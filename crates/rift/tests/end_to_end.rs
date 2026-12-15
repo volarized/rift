@@ -13,6 +13,7 @@ use harness::{
     FailureWindow, StopOnDrop, TestResult, assigned_port_key, await_workspace_ready,
     laid_out_workspace, proxied_call, proxy_client, require_success, run_rift, within,
 };
+use rift_protocol::identity::SymbolAddress;
 use serde_json::json;
 use std::time::Duration;
 
@@ -247,7 +248,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         "the server probed this machine's own toolchain: {map:#}"
     );
     for &(path, kind) in DECLARATION_READS {
-        let id = format!("rift://symbol/{path}");
+        let id = SymbolAddress::parse(&format!("rift://symbol/{path}"))?;
         let answer = proxied_call(
             &client,
             "symbols",
@@ -255,7 +256,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         )
         .await?;
         let candidate = &answer["candidates"][0];
-        assert_eq!(candidate["symbol"]["fqdn"], id, "{answer}");
+        assert_eq!(candidate["symbol"]["fqdn"], id.as_str(), "{answer}");
         assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
         if kind != "export" {
             assert_eq!(
@@ -277,7 +278,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/rust/rift_live_fixture#Point/x";
+    let id = SymbolAddress::parse("rift://symbol/rust/rift_live_fixture#Point/x")?;
     let request = json!({"fqdn":id, "page":1, "max_results":1});
     let symbol = proxied_call(client, "symbols", &request).await?;
     assert_eq!(

@@ -133,9 +133,9 @@ impl RiftMcp {
                     .direction_claims(resolved, (&engines, &roots), fqdn, *direction, end)
                     .await;
                 for answer in answers {
-                    let (complete, rows) = answer?;
-                    admit(&mut coverage, complete, &rows);
-                    claims.rows.extend(rows);
+                    let (complete, answer) = answer?;
+                    admit(&mut coverage, complete, &answer.rows);
+                    claims.rows.extend(answer.rows);
                 }
             }
         }
@@ -152,7 +152,7 @@ impl RiftMcp {
         fqdn: &SymbolAddress,
         direction: TraversalDirection,
         end: tokio::time::Instant,
-    ) -> Vec<Result<(bool, Vec<StoredEdge>), RiftError>> {
+    ) -> Vec<Result<(bool, ProviderClaims), RiftError>> {
         let reads = &resolved.published.reads;
         let mut answers = Vec::new();
         answers.push(
@@ -160,7 +160,15 @@ impl RiftMcp {
                 reads, engines, roots, fqdn, direction, end,
             ))
             .await
-            .map(|calls| (calls.complete, calls.edges)),
+            .map(|calls| {
+                (
+                    calls.complete,
+                    ProviderClaims {
+                        rows: calls.edges,
+                        ..ProviderClaims::default()
+                    },
+                )
+            }),
         );
         answers.push(match direction {
             TraversalDirection::In => Box::pin(rift_server::graph_references(
@@ -171,7 +179,15 @@ impl RiftMcp {
                 rift_server::EngineWalkDeadline::AdmitBefore(end),
             ))
             .await
-            .map(|references| (references.complete, references.edges)),
+            .map(|references| {
+                (
+                    references.complete,
+                    ProviderClaims {
+                        rows: references.edges,
+                        ..ProviderClaims::default()
+                    },
+                )
+            }),
             TraversalDirection::Out => {
                 let occurrences = rift_search::sparql::OccurrenceSelection {
                     source: false,
@@ -206,7 +222,7 @@ fn inventory_rows(
     kind: EdgeKind,
     fqdn: &SymbolAddress,
     direction: TraversalDirection,
-) -> (bool, Vec<StoredEdge>) {
+) -> (bool, ProviderClaims) {
     let rows = inventory
         .edge_facts
         .iter()
@@ -219,7 +235,13 @@ fn inventory_rows(
         })
         .cloned()
         .collect();
-    (!inventory.partial, rows)
+    (
+        !inventory.partial,
+        ProviderClaims {
+            rows,
+            ..ProviderClaims::default()
+        },
+    )
 }
 
 fn admit(coverage: &mut BTreeMap<EdgeProvider, bool>, complete: bool, rows: &[StoredEdge]) {

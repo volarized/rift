@@ -3,7 +3,6 @@ use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::{DEPENDENCIES_MAX, OBSERVATIONS_MAX};
 use rift_core::SourceUnitId;
 use rift_lsp::Framing;
 use schemars::{JsonSchema, schema_for};
@@ -12,12 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::{
-    Batch, Category, CollectionInput, CollectionSource, Collector, Error, MESSAGE_BYTES_MAX,
-};
-
-const SUPPORT_REQUESTS_MAX: usize = DEPENDENCIES_MAX;
-const EXCHANGE_BYTES_MAX: usize = 32 << 20;
+use crate::{Batch, Category, CollectionInput, CollectionSource, Collector, Error};
 
 /// JSON-RPC over Content-Length framed stdio. Starts the child on the first cache miss.
 pub struct StdioCollector {
@@ -108,8 +102,6 @@ struct Exchange<R, W> {
     ready: VecDeque<Vec<u8>>,
     buffer: Vec<u8>,
     id: u64,
-    received_bytes: usize,
-    sent_bytes: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -121,18 +113,20 @@ struct SupportRequest {
 #[derive(JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SourceInput<'a> {
+    key: &'a str,
     unit: String,
     filename: &'a str,
-    sha256: &'a str,
+    identity: &'a [u8; 32],
     text: &'a str,
 }
 
 impl<'a> From<&'a CollectionSource> for SourceInput<'a> {
     fn from(source: &'a CollectionSource) -> Self {
         Self {
+            key: source.unit().key().as_str(),
             unit: source.unit().to_string(),
             filename: source.filename(),
-            sha256: source.sha256(),
+            identity: source.identity().as_bytes(),
             text: source.text(),
         }
     }
@@ -142,7 +136,6 @@ impl<'a> From<&'a CollectionSource> for SourceInput<'a> {
 #[serde(deny_unknown_fields)]
 struct ExtractParams<'a> {
     category: Category,
-    observations_max: usize,
     source: SourceInput<'a>,
 }
 
@@ -190,12 +183,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange<R, W> {
         Self {
             input,
             output,
-            framing: Framing::with_message_limit(MESSAGE_BYTES_MAX),
+            framing: Framing::unbounded(),
             ready: VecDeque::new(),
             buffer: vec![0; 8192],
             id: 0,
-            received_bytes: 0,
-            sent_bytes: 0,
         }
     }
 
@@ -208,25 +199,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange<R, W> {
             .id
             .checked_add(1)
             .ok_or_else(|| Error::Protocol("request ID exhausted".into()))?;
-        self.received_bytes = 0;
-        self.sent_bytes = 0;
         self.send(&json!({
             "jsonrpc": "2.0", "id": self.id, "method": "extractor/extract",
             "params": ExtractParams {
                 category,
-                observations_max: OBSERVATIONS_MAX, source: SourceInput::from(input.selected()),
+                source: SourceInput::from(input.selected()),
             }
         }))
         .await?;
-        for requests in 0..=SUPPORT_REQUESTS_MAX {
+        loop {
             let message = self.receive().await?;
             if message["jsonrpc"] != "2.0" {
                 return Err(Error::Protocol("invalid JSON-RPC version".into()));
             }
             if let Some(method) = message.get("method") {
-                if requests == SUPPORT_REQUESTS_MAX {
-                    break;
-                }
                 if method != "facts/request"
                     || !message["id"].is_string()
                     || message.get("result").is_some()
@@ -254,7 +240,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange<R, W> {
                         .get("message")
                         .and_then(Value::as_str)
                         .ok_or_else(|| Error::Protocol("malformed collector error".into()))?;
-                    let detail: String = detail.chars().take(512).collect();
                     return Err(Error::Protocol(format!("collector returned {detail}")));
                 }
                 _ => {
@@ -264,23 +249,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange<R, W> {
                 }
             }
         }
-        Err(Error::Protocol(
-            "collector exceeded its supporting request bound".into(),
-        ))
     }
 
     async fn send(&mut self, value: &Value) -> Result<(), Error> {
         let data = serde_json::to_vec(value)?;
-        if data.len() > MESSAGE_BYTES_MAX {
-            return Err(Error::Protocol("request exceeds its frame bound".into()));
-        }
+
         let frame = Framing::frame(&data);
-        self.sent_bytes += frame.len();
-        if self.sent_bytes > EXCHANGE_BYTES_MAX {
-            return Err(Error::Protocol(
-                "request exceeds its aggregate byte bound".into(),
-            ));
-        }
+
         self.input.write_all(&frame).await?;
         self.input.flush().await?;
         Ok(())
@@ -297,12 +272,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange<R, W> {
                     "collector closed stdout before its response".into(),
                 ));
             }
-            self.received_bytes += count;
-            if self.received_bytes > EXCHANGE_BYTES_MAX {
-                return Err(Error::Protocol(
-                    "response exceeds its aggregate byte bound".into(),
-                ));
-            }
+
             let frames = self
                 .framing
                 .feed(&self.buffer[..count])
@@ -320,7 +290,19 @@ mod tests {
     fn fixture_source(filename: &str, text: &str) -> CollectionSource {
         let unit = SourceUnitId::parse(&format!("rift://source?namespace=local&path={filename}"))
             .expect("unit");
-        CollectionSource::new(unit, None, None, filename.into(), text.into()).expect("source")
+        CollectionSource::new(
+            rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes([0; 20]),
+                length: 0,
+            },
+            unit,
+            None,
+            None,
+            filename.into(),
+            text.into(),
+            0,
+        )
+        .expect("source")
     }
 
     #[tokio::test]

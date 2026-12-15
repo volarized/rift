@@ -1144,8 +1144,7 @@ fn original_source_is_valid(file: &super::SelectedFile<'_>, originals: &Original
 
 /// Whether `file` holds Rust facts parsed from it under its identity key.
 fn source_is_valid(file: &super::SelectedFile<'_>) -> bool {
-    file.syntax.language().name == "rust"
-        && file.syntax.language().dialect.is_none()
+    ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Rust)
         && file.syntax.parsed_from(file.syntax_source())
 }
 
@@ -2404,7 +2403,7 @@ pub(super) fn module_source_paths(
         }
     }
     for document in documents {
-        if document.syntax().language().name != "rust" {
+        if ShippedLanguage::of(document.syntax().language()) != Some(ShippedLanguage::Rust) {
             continue;
         }
         let path = document.path().as_str();

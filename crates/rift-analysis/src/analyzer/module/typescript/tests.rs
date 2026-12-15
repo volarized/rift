@@ -6,8 +6,8 @@ use rift_protocol::{
     read::{PackageIdentity, SourceKind, SourceLocation},
 };
 use rift_syntax::{
-    JavaScriptSyntaxProvider, ShippedLanguage, SyntaxProvider, SyntaxSource, TypeScriptDialect,
-    TypeScriptSyntaxProvider,
+    EcmaScriptLanguage, JavaScriptSyntaxProvider, ShippedLanguage, SyntaxProvider, SyntaxSource,
+    TypeScriptDialect, TypeScriptSyntaxProvider,
 };
 
 use crate::{ExactPackageInput, ExactPackageLimits, PackageSource};
@@ -171,7 +171,7 @@ fn prepared_observed(
             };
             let provider_language =
                 languages.map_or_else(|| language.clone(), |languages| languages[index].language());
-            if provider_language.name == "javascript" {
+            if ShippedLanguage::of(&provider_language) == Some(ShippedLanguage::JavaScript) {
                 JavaScriptSyntaxProvider::default().analyze(source, input.limits().syntax())
             } else {
                 TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript)
@@ -583,13 +583,16 @@ fn export_conditions_resolve_the_first_one_a_static_consumer_selects() {
             r#"{{"name":"prettier","version":"3.8.5","exports":{exports}}}"#
         ))
         .expect("captured metadata");
-        for (language, expected) in [("typescript", types), ("javascript", implementation)] {
+        for (language, expected) in [
+            (EcmaScriptLanguage::TypeScript, types),
+            (EcmaScriptLanguage::JavaScript, implementation),
+        ] {
             assert_eq!(
                 super::entry_path(&metadata, language)
                     .as_ref()
                     .map(ProjectPath::as_str),
                 expected.strip_prefix("./"),
-                "{language} {exports}"
+                "{language:?} {exports}"
             );
         }
     }
@@ -597,7 +600,7 @@ fn export_conditions_resolve_the_first_one_a_static_consumer_selects() {
         r#"{"name":"prettier","version":"3.8.5","exports":{".":{"types":"./index.d.ts"}}}"#,
     )
     .expect("captured metadata");
-    assert!(super::entry_path(&metadata, "javascript").is_none());
+    assert!(super::entry_path(&metadata, EcmaScriptLanguage::JavaScript).is_none());
 }
 
 #[test]
@@ -1143,7 +1146,7 @@ fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
     let metadata: super::PackageMetadata =
         serde_json::from_str(metadata).expect("original metadata");
     assert!(
-        super::entry_path(&metadata, "typescript").is_none(),
+        super::entry_path(&metadata, EcmaScriptLanguage::TypeScript).is_none(),
         "compiler applicability remains unknown"
     );
 }

@@ -4,7 +4,6 @@ import { once } from "node:events";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const FRAME_BYTES_MAX = 8 << 20;
 const HEADER_BYTES_MAX = 4 << 10;
 const PROGRAM_OPTIONS = {
   allowJs: true,
@@ -14,7 +13,7 @@ const PROGRAM_OPTIONS = {
   types: [],
 };
 
-function offsets(text) {
+export function offsets(text) {
   const bytes = new Uint32Array(text.length + 1);
   let unit = 0;
   let byte = 0;
@@ -49,9 +48,9 @@ export function collect(ts, request, admitted) {
   if (request.category !== "calls") {
     return { coverage: "unsupported", observations: [] };
   }
-  const { filename, text, unit, sha256 } = request.source;
+  const { filename, text, unit, identity } = request.source;
   const source = admitted?.source ?? ts.createSourceFile(filename, text, ts.ScriptTarget.ES2022, true);
-  if (source.text !== text || source.fileName !== filename) {
+  if (source.fileName !== filename || admitted && (!Array.isArray(admitted.identity) || admitted.identity.length !== identity.length || admitted.identity.some((value, index) => value !== identity[index]))) {
     throw new Error("AST does not describe the admitted source");
   }
   if (!Array.isArray(source.parseDiagnostics) || source.parseDiagnostics.length) {
@@ -65,11 +64,9 @@ export function collect(ts, request, admitted) {
   while (pending.length) {
     const [syntaxElement, owner] = pending.pop();
     if (ts.isCallExpression(syntaxElement) || ts.isNewExpression(syntaxElement)) {
-      if (observations.length === request.observations_max) {
-        return { coverage: "partial", observations };
-      }
+
       const targetSyntax = checker.getResolvedSignature(syntaxElement)?.declaration;
-      const target = targetSyntax?.getSourceFile() === source ? { unit, source_sha256: sha256, range: span(targetSyntax) } : null;
+      const target = targetSyntax?.getSourceFile() === source ? { unit, identity, range: span(targetSyntax) } : null;
       observations.push({
         id: String(observations.length),
         occurrence: span(syntaxElement),
@@ -112,7 +109,7 @@ class Frames {
       if (byte === 10 && header.at(-2) === 13 && header.at(-3) === 10 && header.at(-4) === 13) {
         const match = /^Content-Length: ([0-9]{1,8})\r\n\r\n$/i.exec(Buffer.from(header).toString("ascii"));
         const length = Number(match?.[1]);
-        if (!(length > 0 && length <= FRAME_BYTES_MAX)) throw new Error("invalid frame size");
+        if (!(length > 0)) throw new Error("invalid frame size");
         return JSON.parse(await this.body(length));
       }
     }
@@ -134,7 +131,6 @@ class Frames {
 
 async function send(output, message) {
   const data = Buffer.from(JSON.stringify(message));
-  if (data.length > FRAME_BYTES_MAX) throw new Error("response exceeds frame bound");
   const frame = Buffer.concat([Buffer.from(`Content-Length: ${data.length}\r\n\r\n`), data]);
   if (!output.write(frame)) await once(output, "drain");
 }

@@ -380,7 +380,10 @@ impl OccurrenceMembers {
         let target = row
             .target_source
             .as_ref()
-            .and_then(|span| span_coordinate(span, context));
+            .map(|span| {
+                span_coordinate(span, context).ok_or(SymbolUnavailableReason::CorruptPublication)
+            })
+            .transpose()?;
         let targets = self.normalized_targets(
             &NormalizedTarget::Symbol(row.to.clone()),
             target.as_ref(),
@@ -495,17 +498,18 @@ impl OccurrenceMembers {
         let mut records = Vec::new();
         for (target, scope) in &found.targets {
             let target = &self.contributions[*target];
+            let target = OccurrenceTarget {
+                candidate: OccurrenceCandidate::from(target.identity()),
+                symbol: target.address().clone(),
+                source: Some(target.source().uri.clone()),
+                scope: scope.clone(),
+            };
             for owner in &owners {
                 records.push(StoredOccurrence {
                     source: found.source.clone(),
                     key: found.key.clone(),
                     owner: owner.clone(),
-                    target: OccurrenceTarget {
-                        candidate: OccurrenceCandidate::from(target.identity()),
-                        symbol: target.address().clone(),
-                        source: Some(target.source().uri.clone()),
-                        scope: scope.clone(),
-                    },
+                    target: target.clone(),
                     kind: found.kind.clone(),
                     kinds: found.kinds.clone(),
                     provider: found.provider,

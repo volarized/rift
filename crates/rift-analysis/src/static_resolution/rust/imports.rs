@@ -1,5 +1,6 @@
 //! Rust import and placed alias tables resolved against a complete captured namespace.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -146,7 +147,7 @@ impl Imports {
     ) -> Option<()> {
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for imported in file.facts.rust_uses() {
                 if !work.charge() {
@@ -255,7 +256,7 @@ impl Imports {
         let mut declarations = BTreeMap::new();
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
                 if !work.charge() {
@@ -276,7 +277,7 @@ impl Imports {
                     continue;
                 }
                 let identity = rift_core::declaration_address(
-                    "rust",
+                    ShippedLanguage::Rust.name(),
                     file.document.placement.identity_path(),
                     &symbol.qualified_name,
                     0,
@@ -289,7 +290,7 @@ impl Imports {
         }
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for alias in file.document.placement.aliases() {
                 if !work.charge() {

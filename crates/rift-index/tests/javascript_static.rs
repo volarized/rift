@@ -1,6 +1,6 @@
 //! Stored JavaScript and TypeScript edges from captured source.
 
-use rift_core::{ProjectPath, SourceVisibility, TextFileInclusion};
+use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
 use rift_protocol::read::EdgeKind;
 
@@ -804,22 +804,7 @@ fn tsx_callable_variables_keep_recursive_calls_and_closer_shadows() {
 };
 export const Shadowed = (Shadowed: () => JSX.Element) => Shadowed();
 "#;
-    let (_directory, index) = workspace_with_manifest(
-        &[
-            ("main.tsx", source),
-            ("styles.css", "@import 'tailwindcss';"),
-        ],
-        r#"{"name":"fixture","version":"1.0.0","type":"module","devDependencies":{"tailwindcss":"4.1.0"}}"#,
-    );
-    let file = index
-        .file(&ProjectPath::new("main.tsx").expect("fixture path"))
-        .expect("indexed TSX source");
-    assert!(
-        file.syntax()
-            .symbols()
-            .iter()
-            .any(|symbol| symbol.kind == "utility" && symbol.name == "flex")
-    );
+    let (_directory, index) = workspace_with_manifest(&[("main.tsx", source)], module_manifest());
     assert_eq!(
         calls(&index),
         [
@@ -4357,4 +4342,37 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
             .expect("identity coverage")
     );
     assert_eq!(index.edges().dropped_edges(), 0);
+}
+
+#[test]
+fn declaration_file_calls_follow_only_the_runtime_module() {
+    const MAIN: &str =
+        "import { label } from './label';\nexport function run() { return label(); }\n";
+    const DECLARATION: &str = "export declare function label(): string;\n";
+    const MANIFEST: &str = r#"{"name":"fixture","version":"1.0.0","type":"module"}"#;
+    let targets = |files: &[(&str, &str)]| {
+        let (_directory, index) = workspace_with_manifest(files, MANIFEST);
+        let mut found = index
+            .edges()
+            .edges()
+            .filter(|edge| matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Imports))
+            .map(|edge| (edge.kind(), edge.to().as_str().to_owned()))
+            .collect::<Vec<_>>();
+        found.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
+        found
+    };
+    // A declaration file alone establishes no runtime binding for the call.
+    assert!(targets(&[("main.ts", MAIN), ("label.d.ts", DECLARATION)]).is_empty());
+    let runtime = "rift://symbol/javascript/label#label".to_owned();
+    assert_eq!(
+        targets(&[
+            ("main.ts", MAIN),
+            ("label.d.ts", DECLARATION),
+            ("label.js", "export function label() { return 'x'; }\n"),
+        ]),
+        [
+            (EdgeKind::Calls, runtime.clone()),
+            (EdgeKind::Imports, runtime),
+        ]
+    );
 }

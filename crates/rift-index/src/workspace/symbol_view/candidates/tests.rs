@@ -498,7 +498,10 @@ fn successive_edits_project_only_the_records_each_edit_added() {
         let content = "export function shut() {}\n";
         std::fs::write(root.path().join(format!("{file}.ts")), content).expect("edit");
         let path = ProjectPath::new(format!("{file}.ts")).expect("path");
-        let current = crate::FileRecord::Identity(crate::FileDigest::of(content.as_bytes()));
+        let stat = rift_protocol::file_identity::FileStat::of(
+            &std::fs::metadata(root.path().join(path.as_str())).expect("edited stat"),
+        );
+        let current = crate::FileRecord::Identity(crate::workspace::stat_key(stat, true));
         let changes =
             crate::PathChanges::resolve([(path, Some(current))], |path| index.record(path));
         let edited = index.rebuilt(&changes).expect("rebuild");

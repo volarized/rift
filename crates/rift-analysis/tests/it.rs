@@ -10,3 +10,7 @@ mod python_stack;
 mod rust_configuration;
 mod static_analysis_incremental;
 mod whitespace_sources;
+
+#[cfg(feature = "collector")]
+#[path = "../src/test_capture.rs"]
+mod test_capture;

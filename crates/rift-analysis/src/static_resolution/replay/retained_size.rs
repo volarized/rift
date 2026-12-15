@@ -43,9 +43,8 @@ impl StaticReplay {
         let (javascript, tracker) = match &self.javascript {
             Some(context) => {
                 let (modules, tracker) = context.modules.retained_size(tracker);
-                let (dependencies, tracker) =
-                    context.dependencies.get_heap_size_with_tracker(tracker);
-                (modules.saturating_add(dependencies), tracker)
+                let (owners, tracker) = context.owners.get_heap_size_with_tracker(tracker);
+                (modules.saturating_add(owners), tracker)
             }
             None => (0, tracker),
         };

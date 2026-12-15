@@ -997,8 +997,6 @@ pub const SOURCE_WARNINGS_MAX: usize = 8;
 pub enum SyntaxFramework {
     /// Angular templates owned by an imported `Component` decorator.
     Angular,
-    /// Tailwind directives and classes under a known major version.
-    Tailwind,
 }
 
 /// The public field bound that omitted one retained object from a read answer.

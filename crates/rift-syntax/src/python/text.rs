@@ -120,6 +120,30 @@ text_enum! {
 }
 
 text_enum! {
+    /// Python module file suffixes: a runtime source module and its stub.
+    PythonExtension, parse, python_extensions_round_trip {
+        Py => ".py",
+        Pyi => ".pyi",
+    }
+}
+
+impl PythonExtension {
+    /// The module path before the suffix `path` ends with, and that suffix.
+    #[must_use]
+    pub fn split(path: &str) -> Option<(&str, Self)> {
+        [Self::Pyi, Self::Py]
+            .into_iter()
+            .find_map(|extension| Some((path.strip_suffix(extension.as_str())?, extension)))
+    }
+
+    /// Whether the module declares types alone: a stub supplies no runtime binding.
+    #[must_use]
+    pub const fn is_stub(self) -> bool {
+        matches!(self, Self::Pyi)
+    }
+}
+
+text_enum! {
     /// Python module names recognized by resolution.
     PythonModule, parse, python_modules_round_trip {
         Future => "__future__",
@@ -667,4 +691,20 @@ fn python_single_variant_is_exact() {
     assert_eq!(PythonName::parse("property"), Some(PythonName::Property));
     assert_eq!(PythonModule::parse("attrs"), Some(PythonModule::Attrs));
     assert_eq!(PythonKeyword::parse("attrs"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn python_extension_splits_the_module_path_and_marks_stubs() {
+    assert_eq!(
+        PythonExtension::split("pkg/mod.pyi"),
+        Some(("pkg/mod", PythonExtension::Pyi))
+    );
+    assert_eq!(
+        PythonExtension::split("pkg/mod.py"),
+        Some(("pkg/mod", PythonExtension::Py))
+    );
+    assert_eq!(PythonExtension::split("pkg/mod.pyx"), None);
+    assert!(PythonExtension::Pyi.is_stub());
+    assert!(!PythonExtension::Py.is_stub());
 }

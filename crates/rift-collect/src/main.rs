@@ -5,23 +5,20 @@ mod gradle;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rift_collect::{
-    Category, CollectionCache, CollectionSource, CollectionStats, Collector, Error, Inventory,
-    JvmSyntaxCollector, LspCollector, Producer, SOURCE_BYTES_MAX, StdioCollector, contract_schema,
+    Category, CollectionCache, CollectionInput, CollectionSource, CollectionStats, Collector,
+    CompilationBindings, CompilerPublication, Error, Inventory, JvmSyntaxCollector, Producer,
+    StdioCollector, contract_schema,
 };
-use rift_core::{FileDigest, ProjectPath, ProviderId, SourceUnitId};
-use rift_lsp::{EngineLaunch, JvmLanguageServer};
+use rift_core::{FileDigest, FileIdentity, FileStat, ProviderId, SourceUnitId};
 use serde::Deserialize;
 use serde_json::json;
 
 use gradle::GradleSources;
-
-const MANIFEST_BYTES_MAX: u64 = 8 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,22 +40,31 @@ struct Source {
     filename: String,
     #[serde(default = "selected_by_default")]
     selected: bool,
+    bindings: Option<CompilationBindings>,
+}
+
+fn requires_bindings(filename: &str) -> bool {
+    let filename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let Some(provider) = Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .and_then(rift_syntax::registry::provider_for_extension)
+    else {
+        return false;
+    };
+    [
+        rift_syntax::ShippedLanguage::Java,
+        rift_syntax::ShippedLanguage::Kotlin,
+        rift_syntax::ShippedLanguage::Vue,
+        rift_syntax::ShippedLanguage::Svelte,
+        rift_syntax::ShippedLanguage::Css,
+    ]
+    .iter()
+    .any(|language| &language.language() == provider.language())
 }
 
 const fn selected_by_default() -> bool {
     true
-}
-
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(Error::Input(format!(
-            "{} exceeds its byte bound",
-            path.display()
-        )));
-    }
-    Ok(bytes)
 }
 
 fn parse_digest(value: &str) -> Result<FileDigest, Error> {
@@ -84,10 +90,6 @@ enum Mode {
         gradle_root: Option<PathBuf>,
     },
     Static,
-    Lsp {
-        server: JvmLanguageServer,
-        command: Option<(String, Vec<String>)>,
-    },
 }
 
 fn command(
@@ -99,56 +101,6 @@ fn command(
     }
 }
 
-fn lsp_path(root: &Path, absolute: &Path) -> Result<ProjectPath, Error> {
-    let relative = absolute
-        .strip_prefix(root)
-        .map_err(|_| Error::Input("LSP source falls outside its workspace".into()))?;
-    let parts = relative
-        .components()
-        .map(|part| part.as_os_str().to_str())
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::Input("LSP source path must be UTF-8".into()))?;
-    Ok(ProjectPath::new(parts.join("/"))?)
-}
-
-fn lsp_context(
-    context: FileDigest,
-    server: JvmLanguageServer,
-    launch: &EngineLaunch,
-    root: &Path,
-    inventory: &Inventory,
-    paths: &BTreeMap<SourceUnitId, ProjectPath>,
-) -> Result<FileDigest, Error> {
-    // The server may read undeclared dependencies between admitted units. Bind the entire
-    // inventory to retained batches, including sources without incoming target locations.
-    let mut input = serde_json::to_vec(&(
-        context.as_bytes(),
-        server.language_id(),
-        &launch.program,
-        &launch.arguments,
-        root,
-    ))?;
-    for (unit, path) in paths {
-        let source = inventory
-            .get(unit)
-            .ok_or_else(|| Error::Input(format!("missing LSP source: {unit}")))?;
-        serde_json::to_writer(
-            &mut input,
-            &(
-                unit.to_string(),
-                path.as_str(),
-                source.revision().as_bytes(),
-            ),
-        )?;
-    }
-    Ok(FileDigest::of(&input))
-}
-
-struct LspWorkspace {
-    root: PathBuf,
-    paths: BTreeMap<SourceUnitId, ProjectPath>,
-}
-
 struct CollectionRun {
     manifest: Manifest,
     id: ProviderId,
@@ -157,51 +109,62 @@ struct CollectionRun {
     inventory: Inventory,
     selection: Vec<SourceUnitId>,
     cache: CollectionCache,
+    bindings: BTreeMap<SourceUnitId, CompilerPublication>,
+}
+
+#[derive(Clone, Copy)]
+enum PublicationMode {
+    Syntax,
+    Semantic,
 }
 
 impl CollectionRun {
     async fn load(
         manifest_path: &Path,
         cache_path: &Path,
-        lsp: Option<&mut LspWorkspace>,
         gradle: Option<&mut GradleSources>,
     ) -> Result<Self, Error> {
         let root = manifest_root(manifest_path);
-        let mut lsp = lsp;
         let mut gradle = gradle;
-        let mut manifest: Manifest =
-            serde_json::from_slice(&read_bounded(manifest_path, MANIFEST_BYTES_MAX)?)?;
+        let mut manifest: Manifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
         let id = ProviderId::new(manifest.producer.clone())
             .map_err(|error| Error::Input(error.to_string()))?;
         let revision = parse_digest(&manifest.revision)?;
         let context = parse_digest(&manifest.context)?;
         let mut inventory = Inventory::default();
         let mut selection = Vec::new();
+        let mut bindings = BTreeMap::new();
         for source in std::mem::take(&mut manifest.sources) {
             let unit = SourceUnitId::parse(&source.unit)
                 .map_err(|error| Error::Input(error.to_string()))?;
-            let mut path = root.join(source.path);
-            if let Some(lsp) = &mut lsp {
-                path = path.canonicalize()?;
-                if !path.is_file() {
-                    return Err(Error::Input("LSP source must be a regular file".into()));
-                }
-                lsp.paths.insert(unit.clone(), lsp_path(&lsp.root, &path)?);
+            let binding_revision = source
+                .bindings
+                .as_ref()
+                .map_or(0, |compilation| compilation.provider_revision);
+            if let Some(compilation) = source.bindings {
+                bindings.insert(unit.clone(), CompilerPublication::new(compilation)?);
             }
+            let path = root.join(source.path);
             if let Some(gradle) = &mut gradle {
                 gradle.add(unit.clone(), path.canonicalize()?, source.selected);
             }
-            let text = String::from_utf8(read_bounded(&path, SOURCE_BYTES_MAX as u64)?)
+            let identity = FileStat::of(&std::fs::metadata(&path)?);
+            let text = String::from_utf8(std::fs::read(&path)?)
                 .map_err(|error| Error::Input(error.to_string()))?;
+            if FileStat::of(&std::fs::metadata(&path)?) != identity {
+                return Err(Error::Input("source changed while being captured".into()));
+            }
             if source.selected {
                 selection.push(unit.clone());
             }
             inventory.insert(CollectionSource::new(
+                FileIdentity::Stat(identity),
                 unit,
                 source.revision,
                 source.origin,
                 source.filename,
                 text.into(),
+                binding_revision,
             )?)?;
         }
         Ok(Self {
@@ -212,21 +175,23 @@ impl CollectionRun {
             inventory,
             selection,
             cache: CollectionCache::open(cache_path).await?,
+            bindings,
         })
     }
 
     async fn write<C: Collector>(
         &self,
-        context: FileDigest,
+        context: Vec<u8>,
         collector: &mut C,
         output: &mut impl Write,
+        mode: PublicationMode,
     ) -> Result<CollectionStats, Error>
     where
         Error: From<C::Error>,
     {
-        let producer = Producer::new(self.id.clone(), self.revision, context);
+        let producer = Producer::new(self.id.clone(), self.revision, context.clone());
         let mut context_text = String::with_capacity(64);
-        for byte in context.as_bytes() {
+        for byte in &context {
             let _ = write!(context_text, "{byte:02x}");
         }
         self.cache
@@ -237,6 +202,38 @@ impl CollectionRun {
                 &self.selection,
                 self.manifest.category,
                 |source, batch| {
+                    let batch = if matches!(mode, PublicationMode::Semantic)
+                        && (self.bindings.contains_key(source.unit())
+                            || batch.bindings.is_some()
+                            || requires_bindings(source.filename()))
+                    {
+                        let emitted;
+                        let publication = match (self.bindings.get(source.unit()), &batch.bindings)
+                        {
+                            (Some(publication), None) => publication,
+                            (None, Some(compilation)) => {
+                                emitted = CompilerPublication::new(compilation.clone())?;
+                                &emitted
+                            }
+                            (Some(_), Some(_)) => {
+                                return Err(Error::Input(
+                                    "Conflicting compiler-selected candidate bindings".into(),
+                                ));
+                            }
+                            (None, None) => return Err(Error::Input(
+                                "Semantic collection requires compiler-selected candidate bindings"
+                                    .into(),
+                            )),
+                        };
+                        let mut input = CollectionInput::new(&self.inventory, source.unit())?;
+                        serde_json::to_value(publication.publish(
+                            &mut input,
+                            self.manifest.category,
+                            batch,
+                        )?)?
+                    } else {
+                        serde_json::to_value(batch)?
+                    };
                     serde_json::to_writer(
                         &mut *output,
                         &json!({
@@ -246,7 +243,7 @@ impl CollectionRun {
                             "producer": self.manifest.producer,
                             "revision": self.manifest.revision,
                             "context": context_text,
-                            "source_sha256": source.sha256()
+                            "source_identity": source.identity().as_bytes()
                         }),
                     )?;
                     output.write_all(b"\n")?;
@@ -254,57 +251,6 @@ impl CollectionRun {
                 },
             )
             .await
-    }
-
-    async fn write_lsp(
-        &self,
-        server: JvmLanguageServer,
-        workspace: LspWorkspace,
-        command: Option<(String, Vec<String>)>,
-        output: &mut impl Write,
-    ) -> Result<CollectionStats, Error> {
-        let (program, arguments) = match command {
-            Some(command) => command,
-            None => (
-                server.program().to_owned(),
-                server
-                    .arguments(&workspace.root)
-                    .ok_or_else(|| Error::Input("LSP workspace path must be UTF-8".into()))?,
-            ),
-        };
-        let launch = EngineLaunch {
-            program,
-            arguments,
-            environment: BTreeMap::new(),
-            initialization_options: None,
-            startup_timeout: Duration::from_secs(60),
-            request_timeout: Duration::from_secs(15),
-            settle_delay: Duration::from_millis(500),
-            stderr_capture_bytes: 8 << 10,
-        };
-        let context = lsp_context(
-            self.context,
-            server,
-            &launch,
-            &workspace.root,
-            &self.inventory,
-            &workspace.paths,
-        )?;
-        let mut collector = LspCollector::new(
-            server,
-            workspace.root,
-            workspace.paths,
-            launch,
-            Duration::from_secs(60),
-        )?;
-        let result = self.write(context, &mut collector, output).await;
-        let stderr = collector.close().await;
-        if result.is_err()
-            && let Some(stderr) = stderr
-        {
-            eprint!("{}", stderr.text);
-        }
-        result
     }
 }
 
@@ -318,17 +264,6 @@ fn parse_arguments(
     mode: Option<&std::ffi::OsStr>,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<(Mode, PathBuf, PathBuf), Error> {
-    let server = if mode == Some("lsp".as_ref()) {
-        Some(
-            args.next()
-                .as_deref()
-                .and_then(std::ffi::OsStr::to_str)
-                .and_then(JvmLanguageServer::for_language)
-                .ok_or_else(usage)?,
-        )
-    } else {
-        None
-    };
     let [Some(manifest), Some(cache)] = std::array::from_fn(|_| args.next()) else {
         return Err(usage());
     };
@@ -348,27 +283,6 @@ fn parse_arguments(
             }
         }
         Some("static") if args.next().is_none() => Mode::Static,
-        Some("lsp") => {
-            let mut args = args.peekable();
-            let command = if args.peek().is_some() {
-                let (program, arguments) = command(&mut args)?;
-                let text = |value: OsString| {
-                    value
-                        .into_string()
-                        .map_err(|_| Error::Input("LSP command must be UTF-8".into()))
-                };
-                Some((
-                    text(program)?,
-                    arguments.into_iter().map(text).collect::<Result<_, _>>()?,
-                ))
-            } else {
-                None
-            };
-            Mode::Lsp {
-                server: server.ok_or_else(usage)?,
-                command,
-            }
-        }
         _ => return Err(usage()),
     };
     Ok((mode, manifest.into(), cache.into()))
@@ -383,14 +297,6 @@ async fn run() -> Result<bool, Error> {
         return Ok(true);
     }
     let (mode, manifest, cache) = parse_arguments(mode.as_deref(), args)?;
-    let mut lsp = if matches!(mode, Mode::Lsp { .. }) {
-        Some(LspWorkspace {
-            root: manifest_root(&manifest).canonicalize()?,
-            paths: BTreeMap::new(),
-        })
-    } else {
-        None
-    };
     let mut gradle = matches!(
         mode,
         Mode::Stdio {
@@ -399,7 +305,7 @@ async fn run() -> Result<bool, Error> {
         }
     )
     .then(GradleSources::default);
-    let run = CollectionRun::load(&manifest, &cache, lsp.as_mut(), gradle.as_mut()).await?;
+    let run = CollectionRun::load(&manifest, &cache, gradle.as_mut()).await?;
     let mut output = BufWriter::new(io::stdout().lock());
     let stats = match mode {
         Mode::Stdio {
@@ -410,27 +316,35 @@ async fn run() -> Result<bool, Error> {
             let (context, _gradle_directory) = if let Some(root) = gradle_root {
                 let (directory, context) = gradle
                     .ok_or_else(usage)?
-                    .export(&root, &run.inventory, run.context, &mut arguments)
+                    .export(&root, &cache, run.context, &mut arguments)
                     .await?;
                 (context, Some(directory))
             } else {
-                (run.context, None)
+                (run.context.as_bytes().to_vec(), None)
             };
             let mut collector = StdioCollector::new(program, arguments, Duration::from_secs(30));
-            let result = run.write(context, &mut collector, &mut output).await;
+            let result = run
+                .write(
+                    context,
+                    &mut collector,
+                    &mut output,
+                    PublicationMode::Semantic,
+                )
+                .await;
             let closed = collector.close().await;
             let stats = result?;
             closed?;
             stats
         }
         Mode::Static => {
-            let context = FileDigest::of(&[run.context.as_bytes().as_slice(), b"static"].concat());
-            run.write(context, &mut JvmSyntaxCollector, &mut output)
-                .await?
-        }
-        Mode::Lsp { server, command } => {
-            run.write_lsp(server, lsp.ok_or_else(usage)?, command, &mut output)
-                .await?
+            let context = [run.context.as_bytes().as_slice(), b"static"].concat();
+            run.write(
+                context,
+                &mut JvmSyntaxCollector,
+                &mut output,
+                PublicationMode::Syntax,
+            )
+            .await?
         }
     };
     output.flush()?;
@@ -443,7 +357,7 @@ async fn run() -> Result<bool, Error> {
 
 fn usage() -> Error {
     Error::Input(
-        "usage: rift-collect collect MANIFEST CACHE [--gradle-root ROOT] -- PROGRAM [ARGS...] | rift-collect static MANIFEST CACHE | rift-collect lsp LANGUAGE MANIFEST CACHE [-- PROGRAM [ARGS...]] | rift-collect schema"
+        "usage: rift-collect collect MANIFEST CACHE [--gradle-root ROOT] -- PROGRAM [ARGS...] | rift-collect static MANIFEST CACHE | rift-collect schema"
             .into(),
     )
 }
@@ -457,5 +371,23 @@ async fn main() -> std::process::ExitCode {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compiler_bindings_follow_registered_language_and_dialect() {
+        assert!(super::requires_bindings("src/Main.kt"));
+        assert!(super::requires_bindings("src/Main.java"));
+        assert!(!super::requires_bindings("build.gradle.kts"));
+        assert!(!super::requires_bindings("src\\build.gradle.kts"));
+        let language = rift_syntax::registry::provider_for_extension("kts")
+            .expect("script provider")
+            .language();
+        assert_eq!(
+            language,
+            &rift_syntax::ShippedLanguage::KotlinScript.language()
+        );
     }
 }

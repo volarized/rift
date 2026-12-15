@@ -1,5 +1,6 @@
 //! Checked storage for the owned part of a primary file pass.
 
+use rift_syntax::ShippedLanguage;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -69,7 +70,7 @@ impl StaticReplay {
     ) -> Option<Vec<u8>> {
         let source = self.sources.get(path)?.as_ref()?;
         let language = source.facts.upgrade()?;
-        let context = self.portable_context(language.language().name.as_str())?;
+        let context = self.portable_context(ShippedLanguage::of(language.language()))?;
         let entry = self
             .entries
             .get(path)?
@@ -99,13 +100,13 @@ impl StaticReplay {
         }
     }
 
-    fn portable_context(&self, language: &str) -> Option<[u8; DIGEST_BYTES]> {
-        match language {
-            "javascript" | "typescript" => *self.portable_javascript.get_or_init(|| {
+    fn portable_context(&self, language: Option<ShippedLanguage>) -> Option<[u8; DIGEST_BYTES]> {
+        match language? {
+            language if language.is_ecmascript() => *self.portable_javascript.get_or_init(|| {
                 let context = self.javascript.as_ref()?;
-                digest_json(&(context.modules.witness(), &context.dependencies))
+                digest_json(&(context.modules.witness(), &context.owners))
             }),
-            "rust" => *self.portable_rust.get_or_init(|| {
+            ShippedLanguage::Rust => *self.portable_rust.get_or_init(|| {
                 let context = self.rust.as_ref()?;
                 let manifests = context
                     .manifests
@@ -146,12 +147,20 @@ impl StaticReplay {
 impl Source {
     fn portable(&self) -> Option<[u8; DIGEST_BYTES]> {
         *self.portable.get_or_init(|| {
+            // The file key names the bytes; the analyzer digest, language and syntax
+            // limits name how they were parsed.
             let facts = self.facts.upgrade()?;
-            facts.source_identity()?;
-            let syntax = FileDigest::of(&facts.encode().ok()?);
+            let identity = facts.source_identity()?;
+            let limits = facts.syntax_limits()?;
             let placement = self.placement.placement_digest()?;
             digest_json(&(
-                syntax.as_bytes(),
+                identity.as_bytes(),
+                facts.language(),
+                (
+                    limits.source_bytes_max(),
+                    limits.syntax_elements_max(),
+                    limits.syntax_depth_max(),
+                ),
                 placement.as_bytes(),
                 &self.package_binding_admission,
             ))
@@ -186,7 +195,7 @@ pub(super) fn restore(
     let document = file.document;
     if analyzer != env!("RIFT_ANALYZER_DIGEST")
         || document.path.as_str() != path
-        || replay.portable_context(document.facts.language().name.as_str())? != context
+        || replay.portable_context(file.language)? != context
         || replay.path_witness(&path)? != PathWitness::Present(source)
         || !entry.budget_matches(budget)
         || entry.budget > super::super::FileWork::CAPTURED.max(file)

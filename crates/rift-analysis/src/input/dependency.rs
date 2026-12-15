@@ -2,6 +2,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::revision::{Revision, RevisionPoint};
+use rift_syntax::ShippedLanguage;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -106,7 +107,7 @@ impl<'input> PackageDependency<'input> {
             || self.manifest.text() != admitted.text()
             || self.manifest.source_unit() != admitted.source_unit()
             || self.manifest.origin() != admitted.origin()
-            || input.language().name != "rust"
+            || ShippedLanguage::of(input.language()) != Some(ShippedLanguage::Rust)
             || input.language().dialect.is_some()
             || self.publication.analyzer_revision != crate::analyzer_revision()
         {
@@ -233,7 +234,7 @@ impl<'input> PackageDependency<'input> {
         work_max: usize,
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
         let parsed = SymbolAddress::parse(identity.as_str()).ok()?;
-        if parsed.language().name != "rust" || parsed.language().dialect.is_some() {
+        if ShippedLanguage::of(&parsed.language()) != Some(ShippedLanguage::Rust) {
             return None;
         }
         let object = unique(self.publication.objects.iter(), work, work_max, |object| {

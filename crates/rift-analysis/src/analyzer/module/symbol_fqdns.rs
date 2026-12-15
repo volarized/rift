@@ -144,8 +144,10 @@ fn python_local_layouts_do_not_depend_on_build_backend() {
 fn assert_python_layouts(context: &[(&str, &str)]) {
     for path in ["pkg/models.py", "src/pkg/models.py", "pkg/space/models.py"] {
         let found = prepared(&[(path, "class Model:\n    pass\n")], context);
+        // Only a project's build backend imports from its `src` directory.
         let expected = path
             .strip_prefix("src/")
+            .filter(|_| !context.is_empty())
             .unwrap_or(path)
             .strip_suffix(".py")
             .expect("module");

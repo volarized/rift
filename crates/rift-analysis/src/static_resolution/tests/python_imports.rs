@@ -328,3 +328,44 @@ fn test_python_star_imports_name_reads_and_leave_builtins_to_calls() {
         .collect::<Vec<_>>();
     assert_eq!(external, ["rift://symbol/python/builtins#len"]);
 }
+
+#[test]
+fn test_python_regular_packages_shadow_module_files_of_the_same_name() {
+    let main = "import pkg\ndef run():\n    pkg.selected()\n    pkg.shadowed()\n";
+    for stub in [
+        None,
+        Some(("pkg/__init__.pyi", "def selected() -> None: ...\n")),
+    ] {
+        let mut files = vec![
+            ("pkg.py", "def shadowed(): pass\n"),
+            ("pkg/__init__.py", "def selected(): pass\n"),
+            ("main.py", main),
+        ];
+        files.extend(stub);
+        let result = resolution("python", &files, &[], WORK_MAX);
+        assert_eq!(
+            calls(&result, "main.py").map(target).collect::<Vec<_>>(),
+            ["rift://symbol/python/pkg#selected"],
+            "{stub:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_python_modules_in_two_import_roots_stay_unselected() {
+    let main = "import pkg\ndef run(): pkg.target()\n";
+    let result = resolution(
+        "python",
+        &[
+            ("left/pkg.py", "def target(): pass\n"),
+            ("left/main.py", main),
+            ("right/pkg/__init__.py", "def target(): pass\n"),
+            ("right/main.py", main),
+        ],
+        &[],
+        WORK_MAX,
+    );
+    for path in ["left/main.py", "right/main.py"] {
+        assert_eq!(calls(&result, path).count(), 0, "{path}: {result:?}");
+    }
+}

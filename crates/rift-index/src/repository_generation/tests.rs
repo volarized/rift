@@ -64,12 +64,12 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     init(root);
+    std::fs::write(root.join("package.json"), r#"{"name":"fixture"}"#)?;
     std::fs::write(
-        root.join("package.json"),
-        r#"{"dependencies":{"tailwindcss":"3.4.0"}}"#,
+        root.join("component.ts"),
+        "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class View {}",
     )?;
-    std::fs::write(root.join("tailwind.config.js"), "export default {};")?;
-    std::fs::write(root.join("view.html"), "<div class=\"flex\"></div>")?;
+    std::fs::write(root.join("view.html"), "<p>{{ title | uppercase }}</p>")?;
     commit_all(root, "base");
     let visibility = SourceVisibility::default();
     let build = || {
@@ -97,7 +97,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     let original = store.inventory(before.id, 32)?;
     assert!(original[&path].lexical_context.is_some());
 
-    std::fs::write(root.join("package.json"), "{}")?;
+    std::fs::write(root.join("component.ts"), "export class View {}")?;
     build()?.publish_repository_generation(
         "context",
         super::RepositoryLexicalBounds {
@@ -109,7 +109,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         (&visibility, 1),
         &|| false,
     )?;
-    let after = store.head()?.expect("cold checkout after manifest change");
+    let after = store.head()?.expect("cold checkout after component change");
     let current = store.inventory(after.id, 32)?;
     assert_eq!(original[&path].digest, current[&path].digest);
     assert_ne!(
@@ -162,9 +162,10 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     };
     let publish =
         |index: &crate::WorkspaceIndex,
+         profile: &str,
          changed: Option<(&crate::WorkspaceRevision, &BTreeSet<ProjectPath>)>| {
             index.publish_repository_generation(
-                "changed",
+                profile,
                 bounds,
                 false,
                 changed,
@@ -178,7 +179,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     std::fs::create_dir(&root)?;
     tree(&root, "export function open() {}\n")?;
     let first = build(&root)?;
-    assert!(publish(&first, None)?);
+    assert!(publish(&first, "changed", None)?);
     let store = view(&root, "changed")?;
     let before = store.head()?.expect("first checkout");
     let original = store.inventory(before.id, 32)?;
@@ -196,7 +197,11 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let second = build(&root)?;
     let opened = ProjectPath::new("open.ts")?;
     let changed = BTreeSet::from([opened.clone()]);
-    assert!(publish(&second, Some((first.revision(), &changed)))?);
+    assert!(publish(
+        &second,
+        "changed",
+        Some((first.revision(), &changed))
+    )?);
     let after = store.head()?.expect("edited checkout");
     assert_ne!(after.id, before.id);
     assert_eq!(after.commit, before.commit);
@@ -206,15 +211,10 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let close = ProjectPath::new("close.ts")?;
     assert_eq!(current[&close], original[&close]);
 
-    let cold_root = tmp.path().join("cold");
-    std::fs::create_dir(&cold_root)?;
-    tree(&cold_root, edited)?;
-    assert!(publish(&build(&cold_root)?, None)?);
-    let cold = view(&cold_root, "changed")?;
+    assert!(publish(&build(&root)?, "cold", None)?);
+    let cold = view(&root, "cold")?;
     let cold_head = cold.head()?.expect("cold checkout");
-    // The two roots are unversioned, so each keys a file by its own stat record: they
-    // agree on the paths and on everything each stores for them except the keys, which
-    // the stored semantic replay records.
+    // Both independent publications capture the same physical files and compare every stored fact.
     let cold_inventory = cold.inventory(cold_head.id, 32)?;
     assert!(current.keys().eq(cold_inventory.keys()));
     let keyless = |stored: StoredFile| (stored.source, stored.executable, stored.lexical);

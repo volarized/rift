@@ -1,15 +1,13 @@
 //! Package and component context for source-bound framework syntax.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
-use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion};
+use rift_protocol::configuration::SyntaxFrameworkConfiguration;
 use rift_protocol::read::{ReadWarning, SourceAddress, SyntaxFramework};
-use rift_syntax::{
-    AngularTemplate, ByteRange, EcmaScriptExtension, SyntaxDocument, SyntaxLimits, SyntaxSource,
-};
+use rift_syntax::{AngularTemplate, ByteRange, SyntaxDocument, SyntaxLimits, SyntaxSource};
 
 use crate::analyzer::module::typescript::PACKAGE_MANIFEST;
 use crate::{PackageSource, PathMatcher};
@@ -25,8 +23,6 @@ pub struct ResolvedFramework {
     pub angular: bool,
     /// Original ranges of Angular templates owned by TypeScript components.
     pub templates: Vec<ByteRange>,
-    /// Tailwind major version established for this source.
-    pub tailwind: Option<TailwindVersion>,
 }
 
 /// Framework context resolved from bounded captured sources and explicit selections.
@@ -34,7 +30,7 @@ pub struct ResolvedFramework {
 #[derive(Debug, Default)]
 pub struct FrameworkContext {
     files: BTreeMap<ProjectPath, ResolvedFramework>,
-    digests: BTreeMap<ProjectPath, rift_core::FileDigest>,
+    identities: BTreeMap<ProjectPath, Option<rift_core::FileIdentity>>,
     warnings: Vec<ReadWarning>,
     provider_calls: u64,
 }
@@ -42,7 +38,7 @@ pub struct FrameworkContext {
 impl ResolvedFramework {
     /// Applies the retained interpretation to a captured source under its syntax bounds.
     ///
-    /// The caller retains the source whose identity key admitted this context. Ordinary syntax
+    /// The caller retains the source whose file identity admitted this context. Ordinary syntax
     /// and every original range remain unchanged when interpretation is unavailable. An
     /// interpretation whose syntax facts fail their checks returns the ordinary syntax
     /// with one warning. [`FrameworkContext::apply_for_publication`] records the refusal.
@@ -66,22 +62,16 @@ impl ResolvedFramework {
         report: impl FnOnce(&RiftError),
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
         let mut calls = 0;
-        let mut warnings = Vec::new();
-        match self.interpret(source, limits, &document, &mut calls, &mut warnings) {
-            Ok(Some(interpreted)) => Ok((interpreted, warnings, calls)),
-            Ok(None) => Ok((document, warnings, calls)),
+        match self.interpret(source, limits, &document, &mut calls) {
+            Ok(Some(interpreted)) => Ok((interpreted, Vec::new(), calls)),
+            Ok(None) => Ok((document, Vec::new(), calls)),
             Err(error) if facts_refused(&error) => {
                 report(&error);
-                let framework = if self.angular || !self.templates.is_empty() {
-                    SyntaxFramework::Angular
-                } else {
-                    SyntaxFramework::Tailwind
-                };
                 Ok((
                     document,
                     vec![warning(
                         source.path,
-                        framework,
+                        SyntaxFramework::Angular,
                         "Framework interpretation failed validation; original source is retained.",
                     )],
                     calls,
@@ -98,7 +88,6 @@ impl ResolvedFramework {
         limits: SyntaxLimits,
         original: &SyntaxDocument,
         calls: &mut u64,
-        warnings: &mut Vec<ReadWarning>,
     ) -> Result<Option<SyntaxDocument>, RiftError> {
         let mut interpreted: Option<SyntaxDocument> = None;
         if self.angular
@@ -124,24 +113,6 @@ impl ResolvedFramework {
                     .count(),
             )
             .unwrap_or(u64::MAX);
-        }
-        if let Some(version) = self.tailwind {
-            let major = match version {
-                TailwindVersion::V3 => 3,
-                TailwindVersion::V4 => 4,
-            };
-            let current = interpreted.as_ref().unwrap_or(original);
-            let facts = rift_syntax::tailwind_symbols(source, current, major, limits)?;
-            if !facts.unresolved.is_empty() {
-                warnings.push(warning(
-                    source.path,
-                    SyntaxFramework::Tailwind,
-                    "Dynamic class expressions are retained without Tailwind interpretation.",
-                ));
-            }
-            let appended =
-                rift_syntax::append_framework_symbols(source, limits, current, facts.symbols)?;
-            interpreted = Some(appended);
         }
         Ok(interpreted)
     }
@@ -187,8 +158,7 @@ impl get_size2::GetSize for ResolvedFramework {
 }
 
 impl FrameworkContext {
-    /// Resolves nearest package context, imported Angular component ownership, and
-    /// Tailwind version plus configuration or stylesheet evidence.
+    /// Resolves Angular component ownership and explicit framework selections.
     ///
     /// # Errors
     ///
@@ -198,6 +168,7 @@ impl FrameworkContext {
         explicit: &[SyntaxFrameworkConfiguration],
         limits: SyntaxLimits,
         cancelled: &(dyn Fn() -> bool + Sync),
+        identity: &dyn Fn(&ProjectPath) -> Option<rift_core::FileIdentity>,
     ) -> Result<Self, RiftError> {
         let configuration = rift_protocol::configuration::SyntaxConfiguration {
             frameworks: explicit.to_vec(),
@@ -206,7 +177,26 @@ impl FrameworkContext {
         if let Some(violation) = configuration.violation() {
             return Err(rift_core::configuration_violation_error(&violation));
         }
-        let (inputs, provider_calls) = FrameworkInputs::capture(sources, limits, cancelled)?;
+        let identities = sources
+            .iter()
+            .filter_map(|source| Some((source.path(), source.identity()?)))
+            .collect();
+        let sources: BTreeMap<_, _> = sources
+            .iter()
+            .map(|source| (source.path(), source.text()))
+            .collect();
+        let inputs = FrameworkInputs {
+            identities,
+            manifests: sources
+                .keys()
+                .filter(|path| file_name(path) == PACKAGE_MANIFEST)
+                .map(|path| directory(path))
+                .collect(),
+            sources,
+        };
+        if cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
         let explicit = explicit
             .iter()
             .map(|selection| {
@@ -219,10 +209,7 @@ impl FrameworkContext {
                     .map(|matcher| (selection, matcher))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut answer = Self {
-            provider_calls,
-            ..Self::default()
-        };
+        let mut answer = Self::default();
         let mut blocked = std::collections::BTreeSet::new();
         for (path, text) in &inputs.sources {
             if !framework_source(path) {
@@ -244,11 +231,6 @@ impl FrameworkContext {
                     SyntaxFramework::Angular,
                     "More than one explicit framework context matches this source.",
                 );
-                answer.warn(
-                    path,
-                    SyntaxFramework::Tailwind,
-                    "More than one explicit framework context matches this source.",
-                );
                 continue;
             }
             let selected = selections.first().map(|(selection, _)| *selection);
@@ -261,73 +243,20 @@ impl FrameworkContext {
                         && ["html", "htm"]
                             .iter()
                             .any(|claimed| claimed.eq_ignore_ascii_case(extension(path))),
-                tailwind: selected.and_then(|selection| selection.tailwind),
                 ..ResolvedFramework::default()
             };
-            answer.resolve_tailwind(path, &inputs, &mut context);
             answer.resolve_components(path, text, &inputs, limits, &mut context)?;
-            if context.angular || !context.templates.is_empty() || context.tailwind.is_some() {
+            if context.angular || !context.templates.is_empty() {
                 answer.files.insert((*path).clone(), context);
             }
         }
         answer.files.retain(|path, _| !blocked.contains(path));
-        answer.digests = answer
+        answer.identities = answer
             .files
             .keys()
-            .filter_map(|path| Some((path.clone(), *inputs.identities.get(path)?)))
+            .map(|path| (path.clone(), identity(path)))
             .collect();
         Ok(answer)
-    }
-
-    fn resolve_tailwind(
-        &mut self,
-        path: &ProjectPath,
-        inputs: &FrameworkInputs<'_>,
-        context: &mut ResolvedFramework,
-    ) {
-        if context.tailwind.is_some() {
-            return;
-        }
-        let Some((owner, Some(dependencies))) = nearest(&inputs.manifests, path) else {
-            if inputs.intent.contains(path) {
-                self.warn(path, SyntaxFramework::Tailwind, "Tailwind stylesheet has no valid package context; supply explicit framework context.");
-            }
-            return;
-        };
-        let Some(declared) = dependencies.get("tailwindcss") else {
-            if inputs.intent.contains(path) {
-                self.warn(path, SyntaxFramework::Tailwind, "Tailwind stylesheet has no declared package version; supply explicit framework context.");
-            }
-            return;
-        };
-        let version = match locked_version(&inputs.lockfiles, owner) {
-            LockedVersion::Missing => exact_tailwind(declared),
-            LockedVersion::Resolved(version) => Some(version),
-            LockedVersion::Unresolved => None,
-        };
-        match version {
-            Some(version)
-                if inputs
-                    .evidence
-                    .get(owner)
-                    .is_some_and(|(v3, v4)| match version {
-                        TailwindVersion::V3 => *v3,
-                        TailwindVersion::V4 => *v4,
-                    }) =>
-            {
-                context.tailwind = Some(version);
-            }
-            Some(_) => self.warn(
-                path,
-                SyntaxFramework::Tailwind,
-                "Tailwind package has no applicable configuration or stylesheet import.",
-            ),
-            None => self.warn(
-                path,
-                SyntaxFramework::Tailwind,
-                "Tailwind package version is unresolved; supply explicit framework context.",
-            ),
-        }
     }
 
     fn resolve_components(
@@ -372,8 +301,7 @@ impl FrameworkContext {
                     AngularTemplate::External { path: authored } => {
                         let target = relative_source(path, &authored);
                         match target.as_ref().filter(|target| inputs.sources.contains_key(target)) {
-                            Some(target) if ["html", "htm"].iter().any(|claimed| claimed.eq_ignore_ascii_case(extension(target))) && nearest(&inputs.manifests, target).map(|(owner, _)| owner)
-                                == nearest(&inputs.manifests, path).map(|(owner, _)| owner) => {
+                            Some(target) if ["html", "htm"].iter().any(|claimed| claimed.eq_ignore_ascii_case(extension(target))) && nearest(&inputs.manifests, target) == nearest(&inputs.manifests, path) => {
                                 self.files.entry(target.clone()).or_default().angular = true;
                             }
                             _ => self.warn(path, SyntaxFramework::Angular, "Angular template source is missing or outside its component package."),
@@ -395,25 +323,24 @@ impl FrameworkContext {
 
     /// Whether an existing captured input can change bytes while retaining this context.
     /// Both captures must hold the same path. Its membership and package ownership are then
-    /// unchanged, and only manifests, stylesheets, components and interpreted source digests
+    /// unchanged, and only manifests, components and interpreted source witnesses
     /// may change the result.
     #[must_use]
     pub fn retains_edited_source(&self, path: &ProjectPath, before: &str, after: &str) -> bool {
         self.for_path(path).is_none()
-            && !matches!(file_name(path), PACKAGE_MANIFEST | "package-lock.json")
-            && !extension(path).eq_ignore_ascii_case("css")
+            && file_name(path) != PACKAGE_MANIFEST
             && !component_source(path, before)
             && !component_source(path, after)
     }
 
-    /// Context admitted for the captured source under this identity key.
+    /// Context admitted for this captured file identity.
     #[must_use]
     pub fn for_source(
         &self,
         path: &ProjectPath,
-        digest: &rift_core::FileDigest,
+        identity: Option<rift_core::FileIdentity>,
     ) -> Option<&ResolvedFramework> {
-        (self.digests.get(path) == Some(digest))
+        (self.identities.get(path) == Some(&identity))
             .then(|| self.for_path(path))
             .flatten()
     }
@@ -438,10 +365,11 @@ impl FrameworkContext {
     pub fn apply(
         &self,
         source: SyntaxSource<'_>,
+        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, limits, document, |_| {})
+        self.apply_with_refusal(source, identity, limits, document, |_| {})
     }
 
     /// Applies framework interpretation and records any syntax facts refused at publication.
@@ -454,10 +382,11 @@ impl FrameworkContext {
     pub fn apply_for_publication(
         &self,
         source: SyntaxSource<'_>,
+        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, limits, document, |error| {
+        self.apply_with_refusal(source, identity, limits, document, |error| {
             rift_tracing::warn!(
                 component = "index",
                 operation = "index.parse",
@@ -471,6 +400,7 @@ impl FrameworkContext {
     fn apply_with_refusal(
         &self,
         source: SyntaxSource<'_>,
+        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
         report: impl FnOnce(&RiftError),
@@ -478,16 +408,12 @@ impl FrameworkContext {
         let Some(context) = self.for_path(source.path) else {
             return Ok((document, Vec::new(), 0));
         };
-        if source.identity.is_none() || self.digests.get(source.path) != source.identity.as_ref() {
+        if self.identities.get(source.path) != Some(&identity) {
             return Ok((
                 document,
                 vec![warning(
                     source.path,
-                    if context.angular || !context.templates.is_empty() {
-                        SyntaxFramework::Angular
-                    } else {
-                        SyntaxFramework::Tailwind
-                    },
+                    SyntaxFramework::Angular,
                     "Framework context belongs to different source bytes; original source is retained.",
                 )],
                 0,
@@ -503,115 +429,10 @@ impl FrameworkContext {
     }
 }
 
-type PackageDependencies<'source> = BTreeMap<&'source str, Option<BTreeMap<String, String>>>;
-
 struct FrameworkInputs<'source> {
-    sources: BTreeMap<&'source ProjectPath, &'source str>,
     identities: BTreeMap<&'source ProjectPath, rift_core::FileDigest>,
-    manifests: PackageDependencies<'source>,
-    lockfiles: PackageDependencies<'source>,
-    evidence: BTreeMap<&'source str, (bool, bool)>,
-    intent: std::collections::BTreeSet<&'source ProjectPath>,
-}
-
-impl<'source> FrameworkInputs<'source> {
-    fn capture(
-        sources: &[PackageSource<'source>],
-        limits: SyntaxLimits,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(Self, u64), RiftError> {
-        let identities: BTreeMap<_, _> = sources
-            .iter()
-            .filter_map(|source| Some((source.path(), source.identity()?)))
-            .collect();
-        let sources: BTreeMap<_, _> = sources
-            .iter()
-            .map(|source| (source.path(), source.text()))
-            .collect();
-        let manifests = sources
-            .iter()
-            .filter(|(path, _)| file_name(path) == PACKAGE_MANIFEST)
-            .map(|(path, text)| {
-                (
-                    directory(path),
-                    rift_dependency::node_package_dependencies(text.as_bytes()).ok(),
-                )
-            })
-            .collect();
-        let lockfiles = sources
-            .iter()
-            .filter(|(path, _)| file_name(path) == "package-lock.json")
-            .map(|(path, text)| {
-                (
-                    directory(path),
-                    rift_dependency::npm_package_versions(text.as_bytes()).ok(),
-                )
-            })
-            .collect();
-        let mut styles = BTreeMap::new();
-        let mut calls = 0;
-        let provider = rift_syntax::ShippedLanguage::Css
-            .definition()
-            .syntax_provider();
-        for (path, text) in &sources {
-            if extension(path).eq_ignore_ascii_case("css")
-                && text.len() <= limits.source_bytes_max()
-                && text.contains("tailwind")
-            {
-                if cancelled() {
-                    return errors::index::workspace_cancelled().fail();
-                }
-                match provider.analyze(
-                    SyntaxSource {
-                        path,
-                        text,
-                        identity: identities.get(path).copied(),
-                    },
-                    limits,
-                ) {
-                    Ok(document) => {
-                        styles.insert(*path, document);
-                    }
-                    Err(error)
-                        if matches!(
-                            error.slug(),
-                            errors::syntax::source_too_large::SLUG
-                                | errors::syntax::too_many_syntax_elements::SLUG
-                                | errors::syntax::too_deep::SLUG
-                        ) => {}
-                    Err(error) => return Err(error),
-                }
-                calls += 1;
-            }
-        }
-        let mut evidence = BTreeMap::<&str, (bool, bool)>::new();
-        let mut intent = std::collections::BTreeSet::new();
-        for (path, text) in &sources {
-            if cancelled() {
-                return errors::index::workspace_cancelled().fail();
-            }
-            let (v3, v4) = stylesheet_evidence(path, text, styles.get(path));
-            if extension(path).eq_ignore_ascii_case("css") && (v3 || v4) {
-                intent.insert(*path);
-            }
-            if let Some((owner, _)) = nearest(&manifests, path) {
-                let held = evidence.entry(owner).or_default();
-                held.0 |= v3;
-                held.1 |= v4;
-            }
-        }
-        Ok((
-            Self {
-                sources,
-                identities,
-                manifests,
-                lockfiles,
-                evidence,
-                intent,
-            },
-            calls,
-        ))
-    }
+    sources: BTreeMap<&'source ProjectPath, &'source str>,
+    manifests: BTreeSet<&'source str>,
 }
 
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
@@ -665,105 +486,17 @@ fn component_source(path: &ProjectPath, text: &str) -> bool {
         && text.contains("@angular/core")
 }
 
-fn nearest<'owners, 'source, T>(
-    owners: &'owners BTreeMap<&'source str, T>,
-    path: &ProjectPath,
-) -> Option<(&'source str, &'owners T)> {
+fn nearest<'source>(owners: &BTreeSet<&'source str>, path: &ProjectPath) -> Option<&'source str> {
     let mut parent = directory(path);
     loop {
-        if let Some((owner, value)) = owners.get_key_value(parent) {
-            return Some((*owner, value));
+        if let Some(owner) = owners.get(parent) {
+            return Some(*owner);
         }
         if parent.is_empty() {
             return None;
         }
         parent = parent.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
-}
-
-fn exact_tailwind(text: &str) -> Option<TailwindVersion> {
-    match semver::Version::parse(text).ok()?.major {
-        3 => Some(TailwindVersion::V3),
-        4 => Some(TailwindVersion::V4),
-        _ => None,
-    }
-}
-
-enum LockedVersion {
-    Missing,
-    Resolved(TailwindVersion),
-    Unresolved,
-}
-
-fn locked_version(
-    lockfiles: &BTreeMap<&str, Option<BTreeMap<String, String>>>,
-    owner: &str,
-) -> LockedVersion {
-    let Some((root, versions)) = lockfiles
-        .iter()
-        .filter(|(root, _)| {
-            root.is_empty()
-                || owner == **root
-                || owner
-                    .strip_prefix(**root)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-        .max_by_key(|(root, _)| root.len())
-    else {
-        return LockedVersion::Missing;
-    };
-    let Some(versions) = versions.as_ref() else {
-        return LockedVersion::Unresolved;
-    };
-    let relative = owner
-        .strip_prefix(root)
-        .unwrap_or(owner)
-        .trim_start_matches('/');
-    let key = if relative.is_empty() {
-        "node_modules/tailwindcss".to_owned()
-    } else {
-        format!("{relative}/node_modules/tailwindcss")
-    };
-    versions
-        .get(&key)
-        .or_else(|| versions.get("node_modules/tailwindcss"))
-        .map_or(LockedVersion::Missing, |version| {
-            exact_tailwind(version).map_or(LockedVersion::Unresolved, LockedVersion::Resolved)
-        })
-}
-
-fn stylesheet_evidence(
-    path: &ProjectPath,
-    text: &str,
-    document: Option<&SyntaxDocument>,
-) -> (bool, bool) {
-    let mut v3 = file_name(path)
-        .strip_prefix("tailwind.config")
-        .is_some_and(|suffix| {
-            matches!(
-                EcmaScriptExtension::parse(suffix),
-                Some(
-                    EcmaScriptExtension::Js
-                        | EcmaScriptExtension::Cjs
-                        | EcmaScriptExtension::Mjs
-                        | EcmaScriptExtension::Ts
-                )
-            )
-        });
-    let mut v4 = false;
-    if let Some(document) = document {
-        for syntax_element in document.syntax_elements() {
-            v3 |= syntax_element.kind == "at_keyword"
-                && source_range(text, syntax_element.range) == Some("@tailwind");
-            v4 |= syntax_element.kind == "import_statement"
-                && source_range(text, syntax_element.range).is_some_and(|import| {
-                    import.split(['"', '\'']).nth(1).is_some_and(|target| {
-                        target == "tailwindcss" || target.starts_with("tailwindcss/")
-                    })
-                });
-        }
-    }
-    (v3, v4)
 }
 
 fn relative_source(source: &ProjectPath, authored: &str) -> Option<ProjectPath> {
@@ -788,8 +521,4 @@ fn relative_source(source: &ProjectPath, authored: &str) -> Option<ProjectPath> 
         .decode_utf8()
         .ok()?;
     ProjectPath::new(decoded.as_ref()).ok()
-}
-
-fn source_range(text: &str, range: ByteRange) -> Option<&str> {
-    text.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }

@@ -1,3 +1,4 @@
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
@@ -182,7 +183,7 @@ impl<'input> ModulePlacementInput<'input> {
         let _bytes = flags.iter().try_fold(bytes, |bytes, flag| {
             counted_bytes(bytes, flag.len(), self.bytes_max)
         })?;
-        if self.language.name != "rust"
+        if ShippedLanguage::of(self.language) != Some(ShippedLanguage::Rust)
             || !(manifest.as_str() == "Cargo.toml" || manifest.as_str().ends_with("/Cargo.toml"))
             || original.is_none()
             || !crate::analyzer::module::rust_configuration_is_valid(flags)
@@ -330,7 +331,7 @@ impl<'input> ModulePlacementInput<'input> {
         root: PackageSource<'input>,
     ) -> Result<Self, RiftError> {
         if namespace != self.namespace
-            || self.language.name != "rust"
+            || ShippedLanguage::of(self.language) != Some(ShippedLanguage::Rust)
             || self.language.dialect.is_some()
         {
             return Err(invalid());

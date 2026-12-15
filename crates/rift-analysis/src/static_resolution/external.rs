@@ -6,7 +6,8 @@
 //! standard-library names. A declaration identity requires a module boundary established by
 //! the import form, the runtime declaration inventory, or an admitted dependency publication.
 
-use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptPackageCondition};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
@@ -21,7 +22,7 @@ use rift_syntax::{
 use super::python_edges::Read;
 use super::{Binding, File, Index, StaticResolution, Work};
 use crate::ModulePlacementInput;
-use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField, PackageFileFields};
+use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField};
 
 mod names;
 mod sites;
@@ -104,6 +105,14 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) declared: bool,
 }
 
+/// Authored npm dependency names by manifest directory, the npm packages the selection
+/// holds, and each installed package's entry language by install directory.
+pub(super) type JavaScriptOwners = (
+    Vec<(String, BTreeMap<String, String>)>,
+    BTreeSet<String>,
+    BTreeMap<String, BTreeMap<String, &'static str>>,
+);
+
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
     owner: SymbolNamespace,
@@ -124,8 +133,14 @@ pub(super) struct Owners<'source> {
 }
 
 impl<'source> Owners<'source> {
-    pub(super) fn javascript_dependencies(&self) -> &[(String, BTreeMap<String, String>)] {
-        &self.npm
+    /// Every owner input an ECMAScript external target reads: authored dependency names, the
+    /// packages the selection holds, and the entry language of each installed package.
+    pub(super) fn javascript_owners(&self) -> JavaScriptOwners {
+        (
+            self.npm.clone(),
+            self.npm_selected.clone(),
+            self.npm_languages.clone(),
+        )
     }
 
     pub(super) fn new(namespace: &ModulePlacementInput<'source>, work: &mut Work) -> Option<Self> {
@@ -563,16 +578,12 @@ fn npm_dependencies(
     Some(rows)
 }
 
-/// Language a package's entry is written in: TypeScript when the manifest names a type
-/// declaration or a TypeScript entry, else JavaScript.
+/// Language a package's runtime entry is written in: TypeScript when `main`, `module` or a
+/// runtime `exports` branch names a TypeScript source, else JavaScript.
+///
+/// Declaration files and the `types` condition describe types alone; they never decide
+/// what a call runs.
 fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&'static str> {
-    if manifest
-        .as_object()
-        .and_then(PackageFileFields::declared_types)
-        .is_some()
-    {
-        return Some("typescript");
-    }
     let mut pending = [PackageFileField::Main.name(), "module", "exports"]
         .iter()
         .filter_map(|key| manifest.get(key))
@@ -583,18 +594,27 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
         }
         match entry {
             serde_json::Value::String(path)
-                if TYPESCRIPT_SUFFIXES
-                    .iter()
-                    .any(|suffix| path.ends_with(suffix.as_str())) =>
+                if !super::is_declaration_file(path)
+                    && TYPESCRIPT_SUFFIXES
+                        .iter()
+                        .any(|suffix| path.ends_with(suffix.as_str())) =>
             {
-                return Some("typescript");
+                return Some(ShippedLanguage::TypeScript.name());
             }
             serde_json::Value::Array(entries) => pending.extend(entries),
-            serde_json::Value::Object(entries) => pending.extend(entries.values()),
+            serde_json::Value::Object(entries) => pending.extend(
+                entries
+                    .iter()
+                    .filter(|(condition, _)| {
+                        EcmaScriptPackageCondition::parse(condition)
+                            != Some(EcmaScriptPackageCondition::Types)
+                    })
+                    .map(|(_, entry)| entry),
+            ),
             _ => {}
         }
     }
-    Some("javascript")
+    Some(ShippedLanguage::JavaScript.name())
 }
 
 fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) -> Option<()> {
@@ -748,16 +768,18 @@ impl<'source> Index<'source> {
             return None;
         }
         let position = call.range.start;
-        match file.document.facts.language().name.as_str() {
-            "rust" => match call.callee {
+        match file.language {
+            Some(ShippedLanguage::Rust) => match call.callee {
                 StaticCallee::Direct | StaticCallee::Qualified => {
                     self.external_rust(file, call.callee_range, position, true, work)
                 }
                 _ => None,
             },
             // A callee that is not a plain dotted path spells no declaration.
-            "python" => self.external_python(file, file.text(call.callee_range)?, position, work),
-            "javascript" | "typescript" => {
+            Some(ShippedLanguage::Python) => {
+                self.external_python(file, file.text(call.callee_range)?, position, work)
+            }
+            Some(language) if language.is_ecmascript() => {
                 self.external_javascript(file, file.text(call.callee_range)?, position, work)
             }
             _ => None,
@@ -834,10 +856,14 @@ impl<'source> Index<'source> {
         if file.blocked(range.start, work) {
             return None;
         }
-        match file.document.facts.language().name.as_str() {
-            "rust" => self.external_rust(file, range, range.start, false, work),
-            "python" => self.external_python(file, file.text(range)?, range.start, work),
-            "javascript" | "typescript" => {
+        match file.language {
+            Some(ShippedLanguage::Rust) => {
+                self.external_rust(file, range, range.start, false, work)
+            }
+            Some(ShippedLanguage::Python) => {
+                self.external_python(file, file.text(range)?, range.start, work)
+            }
+            Some(language) if language.is_ecmascript() => {
                 self.external_javascript(file, file.text(range)?, range.start, work)
             }
             _ => None,

@@ -1,5 +1,6 @@
 //! Captured Python class order and member lookup.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rift_core::LoopBudget;
@@ -312,7 +313,7 @@ impl<'source> Index<'source> {
     pub(super) fn python_files(&self) -> impl Iterator<Item = &File<'source>> {
         self.files
             .values()
-            .filter(|file| file.document.facts.language().name == "python")
+            .filter(|file| file.language == Some(ShippedLanguage::Python))
     }
 
     /// The bases each class of the selected sources names, up to the bound.

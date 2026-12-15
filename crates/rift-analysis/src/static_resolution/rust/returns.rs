@@ -1,5 +1,6 @@
 //! Return-type owners rebound from a checked complete Rust source set.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
@@ -156,6 +157,6 @@ fn rust_files<'a, 'source>(
 ) -> Vec<&'a File<'source>> {
     files
         .values()
-        .filter(|file| file.document.facts.language().name == "rust")
+        .filter(|file| file.language == Some(ShippedLanguage::Rust))
         .collect()
 }

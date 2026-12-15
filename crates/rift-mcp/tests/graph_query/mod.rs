@@ -709,11 +709,11 @@ async fn an_unresolved_framework_reports_a_warning_beside_the_symbol_inventory()
             ),
             (
                 "docs/package.json",
-                "{\"name\":\"docs\",\"devDependencies\":{\"tailwindcss\":\"^4.0.0\"}}",
+                "{\"name\":\"docs\"}",
             ),
             (
-                "docs/layout.tsx",
-                "export function DocsLayout() {\n  return <div className=\"flex\" />;\n}\n",
+                "docs/layout.ts",
+                "import {Component} from '@angular/core'; @Component({template: selected}) export class DocsLayout {}",
             ),
         ],
         None,
