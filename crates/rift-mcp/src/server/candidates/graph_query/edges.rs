@@ -73,7 +73,7 @@ impl AcquiredAdjacency {
         self.local_edges.extend(read.local_edges.iter().cloned());
         for (seed, calls) in &read.calls {
             self.edge_facts.extend(calls.edges.iter().cloned());
-            self.local.extend(call_occurrences(&calls.edges));
+            self.local.extend(call_occurrences(calls));
             self.local_edges.extend(
                 calls
                     .local
@@ -757,7 +757,6 @@ struct AdjacencyWalk<'request> {
     )>,
     neighbors: BTreeMap<(SymbolAddress, AdjacencyStep), Vec<SymbolAddress>>,
     local_reverse: Option<BTreeMap<SymbolAddress, BTreeSet<SymbolAddress>>>,
-    /// Each local step has proved it used only its accepted capture after a readiness refusal.
     use_installed: Option<bool>,
     /// Package analyses this walk's installed targets were placed in, one per source set.
     installed_analyses: InstalledAnalyses,
@@ -1175,7 +1174,7 @@ impl<'request> AdjacencyWalk<'request> {
             .selected
             .is_none_or(|selection| selection.occurrences.is_some())
         {
-            self.acquired.local.extend(call_occurrences(&calls.edges));
+            self.acquired.local.extend(call_occurrences(&calls));
         }
         self.acquired.edge_facts.extend(calls.edges);
 
@@ -1422,8 +1421,23 @@ impl<'request> AdjacencyWalk<'request> {
     }
 }
 
-fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccurrence> {
-    let calls = edges
+fn call_occurrences(calls: &rift_server::GraphCalls) -> Vec<QueryOccurrence> {
+    let mut authored = BTreeMap::<_, Vec<_>>::new();
+    for (target, ranges) in &calls.local {
+        for source in ranges {
+            authored.entry((target, &source.unit)).or_default().push((
+                source.range.start,
+                source.range.end,
+                source,
+            ));
+        }
+    }
+    let authored = authored
+        .into_iter()
+        .map(|(key, ranges)| (key, rift_analysis::EnclosingDefinitions::new(ranges)))
+        .collect::<BTreeMap<_, _>>();
+    let calls = calls
+        .edges
         .iter()
         .filter(|edge| edge.kinds.contains(&EdgeKind::Calls));
     let mut occurrences = BTreeMap::new();
@@ -1431,6 +1445,15 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
         let Some(source) = &edge.occurrence else {
             continue;
         };
+        let source = [&edge.to, &edge.from]
+            .into_iter()
+            .find_map(|target| {
+                authored
+                    .get(&(target, &source.unit))
+                    .and_then(|ranges| ranges.resolve(source.range.start, source.range.end))
+                    .copied()
+            })
+            .unwrap_or(source);
         let key = (&edge.from, &edge.to, source, &edge.target_revision);
         let held = occurrences.entry(key).or_insert_with(|| QueryOccurrence {
             target: edge.to.clone(),

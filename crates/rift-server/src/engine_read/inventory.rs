@@ -617,9 +617,9 @@ impl EngineInventoryAnswer {
             .iter()
             .map(|definition| {
                 (
-                    definition.caller.clone(),
-                    definition.source.clone(),
-                    definition.at,
+                    definition.site.caller.clone(),
+                    definition.site.source.clone(),
+                    definition.site.at,
                 )
             })
             .collect();
@@ -928,6 +928,7 @@ struct InventoryCallSite {
     name: String,
     caller: SymbolAddress,
     source: rift_protocol::read::SourceUnitSpan,
+    callee: rift_protocol::read::TextRange,
     utf8: Position,
     utf16: Position,
     at: u64,
@@ -935,10 +936,7 @@ struct InventoryCallSite {
 
 #[derive(Debug)]
 struct InventoryDefinition {
-    name: String,
-    at: u64,
-    caller: SymbolAddress,
-    source: rift_protocol::read::SourceUnitSpan,
+    site: InventoryCallSite,
     locations: Vec<Location>,
 }
 
@@ -984,6 +982,10 @@ fn inventory_call_sites(
         };
         sites.push(InventoryCallSite {
             name: name.to_owned(),
+            callee: rift_protocol::read::TextRange {
+                start: call.callee_range.start,
+                end: call.callee_range.end,
+            },
             at: offset as u64,
             caller,
             source: rift_protocol::read::SourceUnitSpan {
@@ -1029,10 +1031,7 @@ async fn read_definitions(
         let answers = session.definition_batch(&positions).await?;
         for (site, locations) in chunk.iter().zip(answers) {
             report.definitions.push(InventoryDefinition {
-                name: site.name.clone(),
-                at: site.at,
-                caller: site.caller.clone(),
-                source: site.source.clone(),
+                site: site.clone(),
                 locations,
             });
         }
@@ -1062,11 +1061,11 @@ fn resolve_definitions(
         })
         .collect();
     for definition in definitions {
-        let answer = calls.entry(definition.caller.clone()).or_default();
+        let answer = calls.entry(definition.site.caller.clone()).or_default();
         if definition.locations.is_empty() {
             answer.complete = false;
         }
-        let caller = SymbolAddress::parse(definition.caller.as_str())?;
+        let caller = SymbolAddress::parse(definition.site.caller.as_str())?;
         for location in definition.locations {
             let file = super::callee_file(
                 packages,
@@ -1075,40 +1074,49 @@ fn resolve_definitions(
                 super::NamedCallee {
                     provider,
                     uri: &location.uri,
-                    name: &definition.name,
+                    name: &definition.site.name,
                     position: location.range.start,
                     encoding,
                 },
             )?;
-            match file {
-                super::CalleeFile::Project(path) => {
-                    if let Some((target, contribution)) = super::project_definition_target(
-                        reads,
-                        &path,
-                        (location.range, encoding),
-                        false,
-                    )? {
-                        let before = answer.edges.len();
-                        answer.push_local(
-                            &definition.caller,
-                            target,
-                            vec![definition.source.clone()],
-                            TraversalDirection::Out,
-                            provider,
-                        );
-                        for edge in &mut answer.edges[before..] {
-                            edge.target_source = Some(contribution.clone());
-                        }
-                    } else {
-                        answer.complete = false;
-                    }
-                }
+            let target = match file {
+                super::CalleeFile::Project(path) => super::project_definition_target(
+                    reads,
+                    &path,
+                    (location.range, encoding),
+                    false,
+                )?,
                 super::CalleeFile::Package(target) => {
                     answer
                         .packages
-                        .push((target, vec![definition.source.clone()]));
+                        .push((target, vec![definition.site.source.clone()]));
+                    continue;
                 }
-                super::CalleeFile::Unaddressed => answer.complete = false,
+                super::CalleeFile::Unaddressed => None,
+            };
+            let Some((target, contribution)) = target else {
+                rift_tracing::warn!(
+                    component = "engine",
+                    caller = definition.site.caller.as_str(),
+                    uri = location.uri.as_str(),
+                    "engine definition names no established declaration"
+                );
+                continue;
+            };
+            let before = answer.edges.len();
+            answer.push_local(
+                &definition.site.caller,
+                target,
+                vec![definition.site.source.clone()],
+                TraversalDirection::Out,
+                provider,
+            );
+            for edge in &mut answer.edges[before..] {
+                edge.target_source = Some(contribution.clone());
+                edge.occurrence = Some(rift_protocol::read::SourceUnitSpan {
+                    unit: definition.site.source.unit.clone(),
+                    range: definition.site.callee.clone(),
+                });
             }
         }
     }
@@ -1128,6 +1136,108 @@ mod tests {
     use rift_core::{SourceVisibility, TextFileInclusion};
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
+
+    fn assert_definition_claims(
+        reads: &ReadService,
+        path: &ProjectPath,
+        address: &str,
+        site: &InventoryCallSite,
+        answer: &GraphCalls,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::{
+            context::{LocalContext, ResolverInputs},
+            identity::SourceAddress,
+            symbol_read::SymbolCandidatesParams,
+        };
+        let context = LocalContext::capture(
+            SourceAddress::parse(&format!(
+                "rift://source?namespace=local&project=app&worktree=main&path={path}"
+            ))?,
+            ResolverInputs::default(),
+        )
+        .map_err(|reason| format!("{reason:?}"))?;
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({"fqdn":address}))?;
+        let claims = rift_index::ProviderClaims {
+            rows: answer.edges.clone(),
+            coverage: BTreeMap::from([(EdgeProvider::Lsp, true)]),
+        };
+        let publication = reads
+            .index()
+            .occurrence_publication(
+                &context,
+                &request,
+                &[TraversalDirection::Out, TraversalDirection::In],
+                &claims,
+            )
+            .map_err(|reason| format!("{reason:?}"))?;
+        let selection = rift_provider::OccurrenceSelection {
+            symbol: request,
+            direction: TraversalDirection::Out,
+            providers: BTreeSet::from([EdgeProvider::Lsp]),
+            kinds: BTreeSet::from([EdgeKind::Calls]),
+        };
+        let read = reads
+            .occurrence_read(&publication, &context, &selection)?
+            .map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!(read.candidates.len(), 1);
+        assert_eq!(read.candidates[0].records.len(), 1);
+        let records = publication
+            .records()
+            .iter()
+            .filter(|row| row.provider == EdgeProvider::Lsp)
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1, "{:?}", publication.records());
+        let claim = records[0];
+        assert_eq!(claim.target.candidate.owner, answer.edges[0].to);
+        assert_eq!(
+            claim
+                .target
+                .source
+                .as_ref()
+                .and_then(|source| source.range()),
+            answer.edges[0]
+                .target_source
+                .as_ref()
+                .map(|source| &source.range)
+        );
+        assert_eq!(claim.source.range(), Some(&site.callee));
+        assert_eq!(
+            claim.key,
+            format!("{}-{}", site.callee.start, site.callee.end)
+        );
+        assert_eq!(
+            claim.derivation,
+            rift_protocol::read::EdgeDerivation::Resolution
+        );
+        assert_eq!(claim.kinds, [EdgeKind::Calls]);
+        let incoming = rift_provider::OccurrenceSelection {
+            symbol: SymbolCandidatesParams {
+                fqdn: claim.target.symbol.clone(),
+                source: claim.target.source.clone(),
+                binding: Some(claim.target.candidate.binding.clone()),
+                ..selection.symbol.clone()
+            },
+            direction: TraversalDirection::In,
+            ..selection
+        };
+        let publication = reads
+            .index()
+            .occurrence_publication(
+                &context,
+                &incoming.symbol,
+                &[TraversalDirection::In],
+                &claims,
+            )
+            .map_err(|reason| format!("{reason:?}"))?;
+        let read = reads
+            .occurrence_read(&publication, &context, &incoming)?
+            .map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!(read.candidates.len(), 1);
+        assert_eq!(read.candidates[0].records.len(), 1);
+        assert_eq!(read.candidates[0].identity.owner(), &answer.edges[0].to);
+        Ok(())
+    }
 
     #[test]
     fn captured_calls_still_read_the_engine_definition() -> Result<(), Box<dyn std::error::Error>> {
@@ -1197,10 +1307,7 @@ mod tests {
             PositionEncoding::Utf8,
             BTreeSet::from([caller.clone()]),
             vec![InventoryDefinition {
-                name: sites[0].name.clone(),
-                at: sites[0].at,
-                caller: caller.clone(),
-                source: sites[0].source.clone(),
+                site: sites[0].clone(),
                 locations: vec![Location {
                     uri,
                     range: lsp_types::Range::new(Position::new(1, 6), Position::new(1, 11)),
@@ -1216,6 +1323,13 @@ mod tests {
             answer.local,
             vec![(local.clone(), vec![sites[0].source.clone()])]
         );
+        assert_definition_claims(
+            &reads,
+            &path,
+            "rift://symbol/typescript/graph#caller",
+            &sites[0],
+            answer,
+        )?;
         Ok(())
     }
 
@@ -1268,10 +1382,7 @@ mod tests {
             PositionEncoding::Utf8,
             BTreeSet::from([caller.clone()]),
             vec![InventoryDefinition {
-                name: sites[0].name.clone(),
-                at: sites[0].at,
-                caller,
-                source: sites[0].source.clone(),
+                site: sites[0].clone(),
                 locations: vec![location.clone()],
             }],
             EdgeProvider::Lsp,

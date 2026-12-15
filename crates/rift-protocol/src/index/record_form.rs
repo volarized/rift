@@ -113,8 +113,10 @@ pub struct PackageUnitRecord {
     pub path: ProjectPath,
     /// The language whose provider parsed it.
     pub language: Language,
-    /// The digest of the file's whole bytes, whatever `source` retained.
+    /// The short display of the captured file key.
     pub content_digest: Digest,
+    /// The complete Git or stat key retained by source capture.
+    pub file_digest: [u8; 32],
     /// The file's source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,

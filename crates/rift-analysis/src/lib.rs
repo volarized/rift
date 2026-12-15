@@ -70,3 +70,6 @@ mod package_syntax;
 pub use package_syntax::{
     PackageSyntax, PackageSyntaxIdentity, PackageSyntaxSource, PackageSyntaxWork,
 };
+
+#[cfg(all(test, feature = "collector"))]
+mod test_capture;

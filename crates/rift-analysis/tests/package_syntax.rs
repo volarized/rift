@@ -408,21 +408,34 @@ fn captured_static_occurrences_survive_package_fact_restoration() {
     let source = "pub fn target() {}\npub fn caller() { target(); target(); }\n";
     let files = [("src/lib.rs", source)];
     let mut retained = Vec::new();
-    let first = analyze(
+    let first = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| capture(source, &mut retained),
+        Some("src/lib.rs"),
     )
     .expect("first package");
+    assert_eq!(
+        first
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+            .count(),
+        2,
+        "fresh publication: {:?}",
+        first.publication()
+    );
     let restored = [checked_restored(&retained[0], source)];
-    let reused = analyze(
+    let reused = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| lookup(source, &restored),
+        Some("src/lib.rs"),
     )
     .expect("restored package");
     let publication = reused.publication();

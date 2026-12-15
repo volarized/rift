@@ -151,7 +151,7 @@ impl AnalyzedFile {
     /// the syntax provider names none.
     fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
         if rift_syntax::RustSourceModule::parse(qualified_name).is_some()
-            && self.file.syntax().language().name == "rust"
+            && ShippedLanguage::of(self.file.syntax().language()) == Some(ShippedLanguage::Rust)
         {
             return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
         }
@@ -635,7 +635,7 @@ fn assemble_package_graph(
 fn limit_python_scoped_aliases(placed: &mut [PlacedFacts<'_>], mut slots: usize) {
     for file in placed
         .iter_mut()
-        .filter(|file| file.facts.language().name == "python")
+        .filter(|file| ShippedLanguage::of(file.facts.language()) == Some(ShippedLanguage::Python))
     {
         let Some(mut anchors) = file.placement.shared_identity_anchors().cloned() else {
             continue;
@@ -713,13 +713,15 @@ impl BindingDemands {
                         .logical_identity_for_symbol(symbol)
                         .is_some()
             }) {
-                let language = facts.language().name.as_str();
-                let demand = if matches!(language, "javascript" | "typescript")
+                let language = ShippedLanguage::of(facts.language());
+                let demand = if language.is_some_and(ShippedLanguage::is_ecmascript)
                     && symbol.is_ecmascript_package_binding()
                 {
-                    demands
-                        .ecmascript
-                        .classify(symbol, language == "javascript", &methods)
+                    demands.ecmascript.classify(
+                        symbol,
+                        language == Some(ShippedLanguage::JavaScript),
+                        &methods,
+                    )
                 } else if symbol.is_python_variadic_parameter() {
                     &mut demands.python_variadic_parameters
                 } else if symbol.is_python_overload_parameter() {
@@ -743,7 +745,7 @@ impl BindingDemands {
                     &mut demands.rust_disjoint
                 } else if symbol.is_rust_shorthand_binding() {
                     &mut demands.rust_shorthand
-                } else if language == "rust" && symbol.is_rust_macro_method() {
+                } else if language == Some(ShippedLanguage::Rust) && symbol.is_rust_macro_method() {
                     &mut demands.rust_macro_methods
                 } else if symbol.is_rust_explicit_local_binding() {
                     &mut demands.rust_explicit
@@ -1445,7 +1447,7 @@ fn scoped_anchor_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
 fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
     let syntax = file.file.syntax();
     let source = u64::try_from(file.file.source().len()).unwrap_or(u64::MAX);
-    (matches!(syntax.language().name.as_str(), "javascript" | "typescript")
+    (ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
         && file.placement.logical_identity(".").is_some()
         && !syntax.has_errors()
         && syntax.left_out_declaration_count() == 0
@@ -2189,7 +2191,7 @@ fn append_attached_comment<'source>(
             })?;
         return Ok(());
     }
-    let source = documentation_source(
+    let mut source = documentation_source(
         identity.clone(),
         source_text,
         origin,
@@ -2197,6 +2199,9 @@ fn append_attached_comment<'source>(
         Some(held.file.syntax().language().clone()),
         Vec::new(),
     );
+    let digest = crate::documentation::file_identity_digest(held.file.digest());
+    source.revision = digest.clone();
+    source.content_digest = digest;
     let mut input = match DocumentationInput::with_limits(source, source_text, &inputs.limits)
         .and_then(|input| input.with_indexed_syntax(held.file.path(), held.file.syntax_facts()))
     {
@@ -2430,7 +2435,7 @@ fn file_module_declarations_retained(file: &AnalyzedFile) -> bool {
     let syntax = file.file.syntax();
     let omitted = syntax.left_out_symbols();
     syntax.left_out_declaration_count() == 0
-        || (syntax.language().name == "javascript"
+        || (ShippedLanguage::of(syntax.language()) == Some(ShippedLanguage::JavaScript)
             && syntax.left_out_declaration_count() == omitted.len()
             && omitted.iter().all(|symbol| {
                 symbol.syntax_element_kind == Some("pair")
@@ -2572,6 +2577,7 @@ impl Records {
             path: path.clone(),
             language: language.clone(),
             content_digest: content_digest.clone(),
+            file_digest: *held.file.digest().as_bytes(),
             source: if publishes_document {
                 retained.text.clone()
             } else {
@@ -2653,9 +2659,9 @@ impl Records {
             .map(|held| {
                 let unit = held.placement.unit().to_string();
                 let syntax = held.file.syntax();
-                let language = syntax.language().name.as_str();
+                let language = ShippedLanguage::of(syntax.language());
                 if !self.symbols_truncated
-                    && matches!(language, "javascript" | "typescript" | "rust")
+                    && language.is_some_and(|it| it.is_ecmascript() || it == ShippedLanguage::Rust)
                     && let Some(module) = held.placement.logical_identity(".")
                     && !objects.contains(module.as_str())
                     && semantics
@@ -2664,7 +2670,7 @@ impl Records {
                         .iter()
                         .any(|edge| !edge.is_file_module_reference())
                 {
-                    let proven = (language != "javascript"
+                    let proven = (language != Some(ShippedLanguage::JavaScript)
                         || javascript_module_source(owner, held))
                         && units.get(&unit) == Some(&true)
                         && !syntax.has_errors()
@@ -2754,7 +2760,7 @@ impl Records {
             .iter()
             .filter_map(|(&module, &held)| Some((module, held?)));
         let javascript = |(_, held): &(&SymbolAddress, &AnalyzedFile)| {
-            held.file.syntax().language().name == "javascript"
+            ShippedLanguage::of(held.file.syntax().language()) == Some(ShippedLanguage::JavaScript)
         };
         // Existing TypeScript and Rust imports retain their place under the package caps.
         let existing = checked
@@ -2762,8 +2768,8 @@ impl Records {
             .filter(|entry| !javascript(entry))
             .chain(checked.clone().filter(javascript));
         let runtime = checked.filter(|(_, held)| {
-            let site = held.file.syntax().language().name.as_str();
-            matches!(site, "javascript" | "typescript")
+            ShippedLanguage::of(held.file.syntax().language())
+                .is_some_and(ShippedLanguage::is_ecmascript)
                 && !crate::static_resolution::is_declaration_file(held.file.path().as_str())
                 && javascript_module_source(owner, held)
         });
@@ -2785,10 +2791,12 @@ impl Records {
             {
                 continue;
             }
-            let direct_roles: &[EdgeKind] = match (language.name.as_str(), supplemental) {
-                ("javascript", false) => &[EdgeKind::Calls],
-                ("javascript", true) => &[EdgeKind::Reads, EdgeKind::Writes],
-                ("typescript", true) => &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes],
+            let direct_roles: &[EdgeKind] = match (ShippedLanguage::of(language), supplemental) {
+                (Some(ShippedLanguage::JavaScript), false) => &[EdgeKind::Calls],
+                (Some(ShippedLanguage::JavaScript), true) => &[EdgeKind::Reads, EdgeKind::Writes],
+                (Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx), true) => {
+                    &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes]
+                }
                 _ => &[],
             };
             let declarations = (!direct_roles.is_empty())
@@ -2827,7 +2835,7 @@ impl Records {
                             )
                     });
                 // The crate-root projection is limited to imports owned outside this package.
-                if language.name == "rust" && !external {
+                if ShippedLanguage::of(language) == Some(ShippedLanguage::Rust) && !external {
                     continue;
                 }
                 if !local && !external {
@@ -2886,19 +2894,19 @@ impl Records {
             let path = held.file.path().as_str();
             let module_extension = matches!(
                 (
-                    language.name.as_str(),
+                    ShippedLanguage::of(language),
                     path.rfind('.')
                         .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
                 ),
                 (
-                    "javascript",
+                    Some(ShippedLanguage::JavaScript),
                     Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
                 ) | (
-                    "typescript",
+                    Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx),
                     Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
                 )
             );
-            let proven = matches!(language.name.as_str(), "javascript" | "typescript")
+            let proven = ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
                 && (module_extension || javascript_module_source(owner, held))
                 && !crate::static_resolution::is_declaration_file(path)
                 && units.get(&held.placement.unit().to_string()) == Some(&true)
@@ -4669,7 +4677,7 @@ mod tests {
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
         let files = [
-            PackageSource::new(&path, source),
+            PackageSource::new(&path, source).with_identity(crate::test_capture::digest(source)),
             PackageSource::new(&readme_path, readme),
         ];
         let input = ExactPackageInput::new(
@@ -4869,7 +4877,7 @@ mod tests {
     #[test]
     fn test_a_publication_that_does_not_decode_is_analyzed_again() {
         let files = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let publication = analyzed(ShippedLanguage::Rust, files.clone());
+        let publication = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
         let stored = rift_core::package_records::encode_package_publication(&publication)
             .expect("publication encodes");
         let mut frame: serde_json::Value =
@@ -4881,7 +4889,7 @@ mod tests {
         let stale = canonical_json(&frame).expect("stale record file");
         assert!(rift_core::package_records::decode_package_publication(stale.as_bytes()).is_err());
 
-        let again = analyzed(ShippedLanguage::Rust, files);
+        let again = super::fixture::captured_analyzed(ShippedLanguage::Rust, files);
         assert_eq!(again, publication);
         let restored = rift_core::package_records::decode_package_publication(
             rift_core::package_records::encode_package_publication(&again)
@@ -5578,8 +5586,8 @@ class _Hidden(_Alone):
     #[test]
     fn test_equal_package_bytes_produce_an_equal_publication() {
         let source = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let first = analyzed(ShippedLanguage::Rust, source.clone());
-        let second = analyzed(ShippedLanguage::Rust, source);
+        let first = super::fixture::captured_analyzed(ShippedLanguage::Rust, source.clone());
+        let second = super::fixture::captured_analyzed(ShippedLanguage::Rust, source);
 
         assert_eq!(first, second);
         assert_eq!(
@@ -5590,21 +5598,15 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_input_file_order_does_not_change_the_publication() {
-        let forward = analyzed(
+        let files = vec![
+            ("src/a.rs", "pub fn alpha() {}\n"),
+            ("src/b.rs", "pub fn beta() {}\n"),
+        ];
+        let forward = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
+        let reversed = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
-            vec![
-                ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
-            ],
+            files.into_iter().rev().collect(),
         );
-        let reversed = analyzed(
-            ShippedLanguage::Rust,
-            vec![
-                ("src/b.rs", "pub fn beta() {}\n"),
-                ("src/a.rs", "pub fn alpha() {}\n"),
-            ],
-        );
-
         assert_eq!(
             canonical_json(&forward).expect("canonical"),
             canonical_json(&reversed).expect("canonical")
@@ -5613,20 +5615,21 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_changing_one_declaration_changes_only_its_own_records() {
-        let before = analyzed(
+        let (root, unchanged) = ("mod a; mod b;\n", "pub fn beta() {}\n");
+        let before = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
-        let after = analyzed(
+        let after = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha(count: u8) {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
 
@@ -5938,7 +5941,8 @@ class _Hidden(_Alone):
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
         let files = [
             PackageSource::new(&readme_path, readme),
-            PackageSource::new(&notebook_path, notebook),
+            PackageSource::new(&notebook_path, notebook)
+                .with_identity(crate::test_capture::digest(notebook)),
         ];
         let unit = rift_core::SourceUnitId::for_package(&package, &notebook_path)
             .expect("package source unit accepts exact package name and path");

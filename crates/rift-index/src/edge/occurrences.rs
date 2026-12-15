@@ -135,7 +135,7 @@ struct Resolver<'a> {
 
 type Member<'a> = (&'a Coordinate, &'a CandidateContribution);
 /// A target member and the local declaration or callable scope it owns the use through.
-type Target<'a> = (Member<'a>, Option<Coordinate>);
+type ScopedMember<'a> = (Member<'a>, Option<Coordinate>);
 
 impl<'a> Resolver<'a> {
     fn new(members: &'a Members<'a>) -> Self {
@@ -198,7 +198,11 @@ impl<'a> Resolver<'a> {
     /// Members `target` establishes, at its exact contribution when one is known. A parameter
     /// or local definition binds to the contribution of the symbol that owns it, with its own
     /// range as the scope; so does an unaddressed definition at `source`.
-    fn targets(&self, target: &NormalizedTarget, source: Option<&Coordinate>) -> Vec<Target<'a>> {
+    fn targets(
+        &self,
+        target: &NormalizedTarget,
+        source: Option<&Coordinate>,
+    ) -> Vec<ScopedMember<'a>> {
         let matches = |member: &CandidateContribution| match target {
             NormalizedTarget::Symbol(owner) => member.identity().owner() == owner,
             NormalizedTarget::Contribution(reference) => member.member() == reference,
@@ -231,7 +235,7 @@ impl<'a> Resolver<'a> {
                 .flat_map(|(coordinate, _)| self.owned(coordinate, source))
                 .collect();
         }
-        let mut targets = Vec::<Target<'a>>::new();
+        let mut targets = Vec::<ScopedMember<'a>>::new();
         for (coordinate, member) in found {
             if self.locals.contains_key(coordinate) {
                 for owned in self.owned(coordinate, coordinate) {
@@ -252,7 +256,7 @@ impl<'a> Resolver<'a> {
 
     /// The members owning a definition at `coordinate` with `scope`: the owner's members
     /// when `coordinate` is local, otherwise its own.
-    fn owned(&self, coordinate: &'a Coordinate, scope: &Coordinate) -> Vec<Target<'a>> {
+    fn owned(&self, coordinate: &'a Coordinate, scope: &Coordinate) -> Vec<ScopedMember<'a>> {
         let owner = self.locals.get(coordinate).copied().unwrap_or(coordinate);
         self.members
             .get_key_value(owner)
@@ -297,7 +301,7 @@ struct Use<'a> {
     producer: Option<rift_protocol::producer::FactProducer>,
     provider: EdgeProvider,
     owners: Vec<Member<'a>>,
-    targets: Vec<Target<'a>>,
+    targets: Vec<ScopedMember<'a>>,
 }
 
 impl<'a> Publication<'a> {
@@ -407,7 +411,16 @@ impl<'a> Publication<'a> {
         if owners.is_empty() {
             owners = self.members.enclosing(&unit);
         }
-        let target = row.target_source.as_ref().and_then(span_coordinate);
+        let target = row
+            .target_source
+            .as_ref()
+            .map(|source| {
+                span_coordinate(source).ok_or(SymbolUnavailableReason::CorruptPublication)
+            })
+            .transpose()?;
+        let targets = self
+            .members
+            .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref());
         let found = Use {
             source: local_source(&unit, self.context)?,
             unit: unit.0.clone(),
@@ -420,9 +433,7 @@ impl<'a> Publication<'a> {
             producer: row.producer.clone(),
             provider: row.provider,
             owners,
-            targets: self
-                .members
-                .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref()),
+            targets,
         };
         self.add(&found)
     }
@@ -475,21 +486,21 @@ impl<'a> Publication<'a> {
                 .collect()
         };
         for ((_, target), scope) in &found.targets {
-            let scope = scope
-                .as_ref()
-                .map(|scope| local_source(scope, self.context))
-                .transpose()?;
+            let target = OccurrenceTarget {
+                candidate: OccurrenceCandidate::from(target.identity()),
+                symbol: target.address().clone(),
+                source: Some(target.source().uri.clone()),
+                scope: scope
+                    .as_ref()
+                    .map(|scope| local_source(scope, self.context))
+                    .transpose()?,
+            };
             for owner in &owners {
                 let record = StoredOccurrence {
                     source: found.source.clone(),
                     key: found.key.clone(),
                     owner: owner.map(OccurrenceOwner::from),
-                    target: OccurrenceTarget {
-                        candidate: OccurrenceCandidate::from(target.identity()),
-                        symbol: target.address().clone(),
-                        source: Some(target.source().uri.clone()),
-                        scope: scope.clone(),
-                    },
+                    target: target.clone(),
                     kind: found.kind.clone(),
                     kinds: found.kinds.clone(),
                     provider: found.provider,

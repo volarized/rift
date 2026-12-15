@@ -157,6 +157,31 @@ pub(super) fn package_result_observed(
     observed: bool,
     supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
 ) -> Result<PackageAnalysis, RiftError> {
+    let mut captures = std::collections::BTreeMap::new();
+    package_result_captured(
+        shipped,
+        files,
+        syntax,
+        metadata,
+        observed,
+        supplied,
+        |text| {
+            *captures
+                .entry((text.as_ptr() as usize, text.len()))
+                .or_insert_with(|| crate::test_capture::digest(text))
+        },
+    )
+}
+
+fn package_result_captured(
+    shipped: ShippedLanguage,
+    files: Vec<(&str, &str)>,
+    syntax: Option<SyntaxLimits>,
+    metadata: Option<(&str, &str)>,
+    observed: bool,
+    supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
+    mut capture: impl FnMut(&str) -> rift_core::FileDigest,
+) -> Result<PackageAnalysis, RiftError> {
     let mut package = identity();
     match shipped {
         ShippedLanguage::JavaScript
@@ -180,15 +205,14 @@ pub(super) fn package_result_observed(
         .collect();
     let sources: Vec<PackageSource<'_>> = files
         .iter()
-        .map(|(path, text)| {
-            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
-        })
+        .map(|(path, text)| PackageSource::new(path, text).with_identity(capture(text)))
         .collect();
     let python_module = python_module(shipped, &files);
     let default_metadata = fixture_metadata(shipped, &files, python_module);
     let (metadata_name, metadata_text) = metadata.unwrap_or(default_metadata);
     let metadata_path = ProjectPath::new(metadata_name).expect("fixture metadata path");
-    let metadata = [PackageSource::new(&metadata_path, metadata_text)];
+    let metadata = [PackageSource::new(&metadata_path, metadata_text)
+        .with_identity(crate::test_capture::digest(metadata_text))];
     let context = if (shipped == ShippedLanguage::Rust
         || python_module.is_some()
         || metadata_name == "package.json")
@@ -322,4 +346,40 @@ fn fixture_metadata(
 /// One package of `files` in `shipped`, analyzed.
 pub(super) fn analyzed(shipped: ShippedLanguage, files: Vec<(&str, &str)>) -> PackagePublication {
     package_analysis(shipped, files).publication().clone()
+}
+
+/// Analyzes immutable source snapshots with their retained stat captures.
+pub(super) fn captured_analyzed(
+    shipped: ShippedLanguage,
+    files: Vec<(&str, &'static str)>,
+) -> PackagePublication {
+    captured_analysis(shipped, files, None)
+        .expect("captured package")
+        .publication()
+        .clone()
+}
+
+pub(super) fn captured_analysis(
+    shipped: ShippedLanguage,
+    files: Vec<(&str, &'static str)>,
+    metadata: Option<(&str, &str)>,
+) -> Result<PackageAnalysis, RiftError> {
+    let captures: std::collections::BTreeMap<_, _> = files
+        .iter()
+        .map(|(_, text)| {
+            (
+                (text.as_ptr() as usize, text.len()),
+                crate::test_capture::static_digest(text),
+            )
+        })
+        .collect();
+    package_result_captured(
+        shipped,
+        files,
+        None,
+        metadata,
+        false,
+        |_| None,
+        |text| captures[&(text.as_ptr() as usize, text.len())],
+    )
 }

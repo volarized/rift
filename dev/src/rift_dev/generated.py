@@ -100,7 +100,9 @@ def write_client(destination: Path) -> None:
 
     # oas3-gen expands an enum with one variant into a string constant at the field.
     # Keep the optional framework field typed by its declared enum.
-    framework = '#[default(Some("angular".to_string()))]\n    pub framework: Option<String>,'
+    framework = (
+        '#[default(Some("angular".to_string()))]\n    pub framework: Option<String>,'
+    )
     if source.count(framework) != 1:
         fail("generated warning must have one framework enum field")
     source = source.replace(framework, "pub framework: Option<SyntaxFramework>,")

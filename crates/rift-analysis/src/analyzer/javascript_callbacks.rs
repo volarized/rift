@@ -1,5 +1,6 @@
 //! Physical caller ownership for directly passed anonymous ECMAScript functions.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUnitId};
@@ -556,7 +557,7 @@ struct CallbackModuleCandidate<'file> {
 impl<'file> CallbackModuleCandidate<'file> {
     fn new(file: &'file AnalyzedFile) -> Option<Self> {
         let syntax = file.file.syntax();
-        if syntax.language().name != "typescript"
+        if !ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_typescript)
             || crate::static_resolution::is_declaration_file(file.file.path().as_str())
             || syntax.primary_symbols_len() != 0
         {
@@ -780,7 +781,7 @@ fn has_checked_value_import(file: &AnalyzedFile, names: &BTreeSet<u64>) -> bool 
 
 fn callback_scopes(file: &AnalyzedFile) -> Option<EnclosingDefinitions<Option<Callback>>> {
     let syntax = file.file.syntax();
-    if !matches!(syntax.language().name.as_str(), "javascript" | "typescript")
+    if !ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
         || syntax.has_errors()
         || syntax.left_out_declaration_count() != 0
     {

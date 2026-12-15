@@ -28,7 +28,7 @@ pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
-    entries: &BTreeSet<(&str, ProjectPath)>,
+    entries: &BTreeSet<(EcmaScriptLanguage, ProjectPath)>,
     selected: &[SelectedFile<'_>],
     prepared: &mut PreparedModule,
 ) {
@@ -58,15 +58,10 @@ pub(super) fn prepare(
         None
     };
     for file in selected {
-        let language = file.syntax.language();
-        let supported = (EcmaScriptLanguage::JavaScript.matches(language.name.as_str())
-            || EcmaScriptLanguage::TypeScript.matches(language.name.as_str()))
-            && language
-                .dialect
-                .as_deref()
-                .is_none_or(|value| EcmaScriptLanguage::Tsx.matches(value));
-        if !supported
-            || entries.contains(&(language.name.as_str(), file.path.clone()))
+        let Some(language) = module_language(file.syntax.language()) else {
+            continue;
+        };
+        if entries.contains(&(language, file.path.clone()))
             || !selected_source_is_valid(files, file)
             || (is_foreign(file.path.as_str(), &foreign) && !private.contains(file.path))
         {
@@ -90,10 +85,10 @@ pub(super) fn prepare(
         let exported = metadata
             .exports
             .as_ref()
-            .is_some_and(|exports| exports.spells_other_file(path, &language.name));
+            .is_some_and(|exports| exports.spells_other_file(path, language));
         if (exported && !relative_types.contains(file.path))
             || modules
-                .get(&(language.name.clone(), module.clone()))
+                .get(&(language.as_str().to_owned(), module.clone()))
                 .is_some_and(|holder| holder.as_deref() != Some(path))
         {
             prepared.unresolved_exports = true;
@@ -102,7 +97,7 @@ pub(super) fn prepare(
         prepared.anchors.remove(path);
         let mut anchors = declaration_anchors(input, file, Some(&module));
         let class_members = class_member_identities(file, &anchors);
-        let commonjs = language.name == EcmaScriptLanguage::JavaScript.as_str()
+        let commonjs = language == EcmaScriptLanguage::JavaScript
             && private_imports::is_commonjs(file, metadata, &scopes);
         let physical = module_scoped_anchors(
             input,
@@ -118,11 +113,26 @@ pub(super) fn prepare(
                 let anchors = prepared.scoped_anchors.entry(path.to_owned()).or_default();
                 std::sync::Arc::make_mut(anchors).extend(physical);
             }
-            modules.insert((language.name.clone(), module), Some(path.to_owned()));
+            modules.insert(
+                (language.as_str().to_owned(), module),
+                Some(path.to_owned()),
+            );
             let restricted = metadata.exports.is_some() || script || private.contains(file.path);
             record_ambient_names(file, &ambient, restricted, ambient_public, prepared);
         }
     }
+}
+
+/// The shipped ECMAScript entry language of a physical module.
+fn module_language(language: &rift_protocol::read::Language) -> Option<EcmaScriptLanguage> {
+    let shipped = rift_syntax::ShippedLanguage::of(language)?;
+    shipped
+        .is_ecmascript()
+        .then_some(if shipped.is_typescript() {
+            EcmaScriptLanguage::TypeScript
+        } else {
+            EcmaScriptLanguage::JavaScript
+        })
 }
 
 /// Records which ambient names of a placed file stay public. A restricted file keeps them
@@ -168,7 +178,7 @@ fn ambient_roots(file: &SelectedFile<'_>) -> BTreeSet<String> {
 fn entry_imported_modules(
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
-    entries: &BTreeSet<(&str, ProjectPath)>,
+    entries: &BTreeSet<(EcmaScriptLanguage, ProjectPath)>,
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
 ) -> BTreeSet<ProjectPath> {
@@ -183,7 +193,7 @@ fn entry_imported_modules(
         .collect::<BTreeMap<_, _>>();
     let mut pending = entries
         .iter()
-        .filter(|(language, _)| *language == EcmaScriptLanguage::TypeScript.as_str())
+        .filter(|(language, _)| *language == EcmaScriptLanguage::TypeScript)
         .map(|(_, path)| path.clone())
         .collect::<Vec<_>>();
     if let Some(exports) = &metadata.exports {
@@ -460,7 +470,7 @@ fn relative_type_modules(
     input: &ModulePlacementInput<'_>,
     files: &PackageFiles<'_>,
     exports: &Exports,
-    entries: &BTreeSet<(&str, ProjectPath)>,
+    entries: &BTreeSet<(EcmaScriptLanguage, ProjectPath)>,
     selected: &[SelectedFile<'_>],
     prepared: &PreparedModule,
     foreign: &BTreeSet<String>,
@@ -486,7 +496,7 @@ fn relative_type_modules(
         .values()
         .copied()
         .filter(|file| {
-            entries.contains(&(EcmaScriptLanguage::TypeScript.as_str(), file.path.clone()))
+            entries.contains(&(EcmaScriptLanguage::TypeScript, file.path.clone()))
                 && prepared
                     .anchors
                     .get(file.path.as_str())
@@ -505,10 +515,10 @@ fn relative_type_modules(
             let Some(next) = declarations.get(&path).copied() else {
                 continue;
             };
-            if entries.contains(&(EcmaScriptLanguage::TypeScript.as_str(), path.clone())) {
+            if entries.contains(&(EcmaScriptLanguage::TypeScript, path.clone())) {
                 continue;
             }
-            if exports.spells_other_file(path.as_str(), EcmaScriptLanguage::TypeScript.as_str())
+            if exports.spells_other_file(path.as_str(), EcmaScriptLanguage::TypeScript)
                 && !exports.permits_relative_declaration(path.as_str(), files)
             {
                 continue;
@@ -625,6 +635,7 @@ fn is_foreign(path: &str, foreign: &BTreeSet<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rift_syntax::ShippedLanguage;
 
     #[test]
     fn wildcard_1721_tries_all_captures_with_subpath_specificity() {
@@ -703,5 +714,22 @@ mod tests {
                 "{exports}"
             );
         }
+    }
+    #[test]
+    fn module_entry_language_uses_shipped_dialects() {
+        for definition in rift_syntax::definitions() {
+            let shipped = definition.shipped();
+            let expected = match shipped {
+                ShippedLanguage::JavaScript => Some(EcmaScriptLanguage::JavaScript),
+                ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
+                    Some(EcmaScriptLanguage::TypeScript)
+                }
+                _ => None,
+            };
+            assert_eq!(module_language(&shipped.language()), expected);
+        }
+        let mut language = ShippedLanguage::JavaScript.language();
+        language.dialect = Some("tsx".to_owned());
+        assert_eq!(module_language(&language), None);
     }
 }
