@@ -211,6 +211,25 @@ jobs:
           uv run --locked --project dev rift-dev rust-architecture
       - name: Clippy
         run: just clippy
+
+      - uses: actions/setup-java@v6.0.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install compiler proof dependencies
+        run: |
+          curl --fail --location --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.5.0-RC2/kotlin-compiler-2.5.0-RC2.zip -o "$RUNNER_TEMP/kotlin.zip"
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
+          curl --fail --location --retry 3 https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar -o "$RUNNER_TEMP/gson.jar"
+          curl --fail --location --retry 3 https://services.gradle.org/distributions/gradle-9.9.4-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          npm ci --prefix tools/semantic-collectors --ignore-scripts
+      - name: Run compiler resolution proofs
+        env:
+          KOTLIN_HOME: ${{ runner.temp }}/kotlin/kotlinc
+          GSON_JAR: ${{ runner.temp }}/gson.jar
+          GRADLE_HOME: ${{ runner.temp }}/gradle/gradle-9.9.4
+        run: just semantic-collector-test
       - name: Rust documentation
         run: just docs
       - name: Rust documentation examples

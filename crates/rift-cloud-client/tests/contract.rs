@@ -540,6 +540,8 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
                 serde_json::from_value::<rift_protocol::mcp_flows::FlowsToolResult>(value)?;
             let (from, to) = result.endpoints();
             let request = rift_protocol::mcp_flows::FlowsToolParams {
+                context: rift_protocol::identity::SymbolNamespace::default(),
+                registry: None,
                 from: from.clone(),
                 to: to.clone(),
                 revision: None,
@@ -768,7 +770,7 @@ fn traversal_search_accepts_typed_provider_projection() -> TestResult {
         ..Default::default()
     };
     request.traversal.get_or_insert_default().seed =
-        Some("rift://symbol/cargo/demo/~/rust/demo#caller".to_owned());
+        Some("rift://symbol/rust/demo#caller".to_owned());
     let mut value = serde_json::to_value(request)?;
     assert!(validator.is_valid(&value), "{value}");
     assert_eq!(value["include"], json!({"providers":true}));
@@ -837,14 +839,7 @@ fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult 
     }
     assert!(visited.contains("SourceAddress"));
     assert!(visited.contains("SymbolAddress"));
-    for internal in [
-        "SourceUnitId",
-        "SourceUnitSpan",
-        "SymbolFqdn",
-        "Revision",
-        "ReleaseOrigin",
-        "ReadWarning",
-    ] {
+    for internal in ["SourceUnitSpan", "Revision", "ReleaseOrigin", "ReadWarning"] {
         assert!(
             !visited.contains(internal),
             "source boundary contains internal lookup model {internal}"

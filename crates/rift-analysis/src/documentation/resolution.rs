@@ -8,7 +8,7 @@ use rift_protocol::documentation::{
     DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
     DocumentationSource, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{Digest, Language, SymbolFqdn};
+use rift_protocol::read::{Digest, Language, SymbolAddress};
 
 use super::identity::canonical_digest;
 use super::links::DocumentationFragment;
@@ -94,7 +94,7 @@ struct LanguageKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DependencyState {
     Target(TargetState),
-    DirectSymbol(Option<SymbolFqdn>),
+    DirectSymbol(Option<SymbolAddress>),
     Qualified(NameState),
     Reference(ReferenceState),
 }
@@ -121,14 +121,14 @@ enum FragmentState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum NameState {
-    Symbol(SymbolFqdn),
+    Symbol(SymbolAddress),
     Missing,
     Ambiguous,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ReferenceState {
-    Match(SymbolFqdn, DocumentationReferenceEvidence),
+    Match(SymbolAddress, DocumentationReferenceEvidence),
     Missing,
     Ambiguous,
 }
@@ -561,12 +561,14 @@ fn resolve_selected(
 ) -> Result<SelectedResults, RiftError> {
     let mut resolvable = select_links(input.resolvable_links, affected);
     let fixed = select_links(input.fixed_unresolved_links, affected);
-    super::resolve_links(
-        input.sources,
-        input.blocks,
-        &mut resolvable,
-        input.fragments,
-    )?;
+    rift_tracing::traced!("documentation.resolve_source_links", {
+        super::links::resolve_indexed_links(
+            &indexes.sources,
+            &indexes.blocks,
+            &mut resolvable,
+            &indexes.fragments,
+        )
+    })?;
     let resolved_count = resolvable.len();
     resolvable.extend(fixed);
     let mut references = super::links::resolve_declaration_links(
@@ -1020,7 +1022,8 @@ mod tests {
         DocumentationSourceFormat, DocumentationSourceIdentity, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+        Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin,
+        TextRange,
     };
 
     use super::super::DocumentationInput;
@@ -1089,8 +1092,8 @@ mod tests {
 
     fn ambiguous_declarations<'a>(
         owner: &DocumentationContentIdentity,
-        rust_symbol: &'a SymbolFqdn,
-        python_symbol: &'a SymbolFqdn,
+        rust_symbol: &'a SymbolAddress,
+        python_symbol: &'a SymbolAddress,
         rust: &'a Language,
         python: &'a Language,
     ) -> [DocumentationDeclaration<'a>; 2] {
@@ -1160,6 +1163,97 @@ mod tests {
                 .recomputed_blocks(),
             expected
         );
+    }
+
+    #[test]
+    fn indexed_source_links_match_complete_resolution() {
+        use super::super::links::{DocumentationFragment, resolve_indexed_links};
+
+        let case = candidate_case();
+        let sources = [
+            case.source.clone(),
+            source_record("target.rst", "Target.\n"),
+        ];
+        let blocks = [case.block.clone()];
+        let links = [
+            "target.rst",
+            "target.rst#anchor",
+            "target.rst#duplicate",
+            "target.rst#missing",
+            "target.rst#%FF",
+            "absent.md",
+            "../../outside.md",
+            "https://example.com/guide",
+        ]
+        .map(|authored| DocumentationLink {
+            block: case.block.identity.clone(),
+            range: TextRange { start: 0, end: 1 },
+            authored: authored.to_owned(),
+            resolution: DocumentationLinkResolution::Unresolved {
+                reason: DocumentationUnresolvedReason::Missing,
+            },
+        });
+        let fragments = ["anchor", "duplicate", "duplicate"].map(|name| DocumentationFragment {
+            source: sources[1].identity.clone(),
+            name: name.to_owned(),
+            range: TextRange { start: 0, end: 7 },
+        });
+        let input = ResolutionInput {
+            sources: &sources,
+            blocks: &blocks,
+            resolvable_links: &links,
+            fixed_unresolved_links: &[],
+            fragments: &fragments,
+            candidates: &[],
+            declarations: &[],
+        };
+        let indexes = ResolverIndexes::new(&input, None).expect("current resolver indexes");
+        let mut complete = links.clone();
+        super::super::resolve_links(&sources, &blocks, &mut complete, &fragments)
+            .expect("complete source resolution");
+        let mut actual = links.clone();
+        resolve_indexed_links(
+            &indexes.sources,
+            &indexes.blocks,
+            &mut actual,
+            &indexes.fragments,
+        )
+        .expect("indexed source resolution");
+        assert_eq!(actual, complete);
+    }
+
+    #[test]
+    fn resolver_checks_fragments_without_affected_links() {
+        let sources = [source_record("guide.md", "Guide.\n")];
+        for (name, range) in [
+            ("", TextRange { start: 0, end: 1 }),
+            ("anchor", TextRange { start: 1, end: 1 }),
+        ] {
+            let fragments = [super::super::DocumentationFragment {
+                source: sources[0].identity.clone(),
+                name: name.to_owned(),
+                range,
+            }];
+            let input = ResolutionInput {
+                sources: &sources,
+                blocks: &[],
+                resolvable_links: &[],
+                fixed_unresolved_links: &[],
+                fragments: &fragments,
+                candidates: &[],
+                declarations: &[],
+            };
+            let complete = super::super::resolve_links(&sources, &[], &mut [], &fragments)
+                .expect_err("invalid complete fragments");
+            let indexed = ResolutionCache::resolve(None, &input)
+                .err()
+                .expect("invalid resolver fragments");
+            assert_eq!(indexed.slug(), complete.slug());
+            assert_eq!(
+                indexed.context().collect::<Vec<_>>(),
+                complete.context().collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -1361,8 +1455,8 @@ mod tests {
         candidates: [DocumentationReferenceCandidate; 6],
         rust_source: DocumentationContentIdentity,
         python_source: DocumentationContentIdentity,
-        rust_symbol: SymbolFqdn,
-        python_symbol: SymbolFqdn,
+        rust_symbol: SymbolAddress,
+        python_symbol: SymbolAddress,
         rust: Language,
         python: Language,
     }

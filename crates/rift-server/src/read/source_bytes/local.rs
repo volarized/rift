@@ -1,7 +1,11 @@
 //! Local source state selection and original-byte slicing.
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use rift_core::FileIdentity;
 use rift_error::{RiftError, errors};
 use rift_history::{GitSourceState, Repository};
 use rift_index::{WorkspaceContentCache, WorkspaceSourcePolicy};
@@ -11,6 +15,8 @@ use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 #[derive(Debug)]
 pub(super) struct LocalSourceBytes {
     address: SourceAddress,
+    root: PathBuf,
+    identity: FileIdentity,
     bytes: Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
 }
@@ -20,6 +26,18 @@ impl LocalSourceBytes {
     #[must_use]
     pub(super) fn address(&self) -> &SourceAddress {
         &self.address
+    }
+
+    /// The accepted source root this selection resolved to.
+    #[must_use]
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The Git blob or saved-file stat record naming the complete file's bytes.
+    #[must_use]
+    pub(super) const fn identity(&self) -> &FileIdentity {
+        &self.identity
     }
 
     /// Original bytes of the complete file, before decoding.
@@ -41,54 +59,104 @@ pub(super) fn local_source_bytes(
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
 ) -> Result<LocalSourceBytes, RiftError> {
-    let root = policy.source_root();
+    if address.namespace() != SourceNamespace::Local {
+        return Err(unavailable(address));
+    }
     let SourceTarget::Path(path) = address.target() else {
         return Err(unavailable(address));
     };
+    let selection = rift_protocol::change::LocalState {
+        project: address.selector("project").map(str::to_owned),
+        worktree: address.selector("worktree").map(str::to_owned),
+        profile: address.selector("profile").map(str::to_owned),
+        ..Default::default()
+    };
+    let selected;
+    let policy = if selection
+        .project
+        .as_deref()
+        .is_some_and(|project| project != "local")
+        || selection.profile.is_some()
+        || selection.worktree.as_deref().is_some_and(|worktree| {
+            worktree != "local" && Path::new(worktree) != policy.source_root()
+        }) {
+        let (root, configuration) = crate::local_source_root(policy.source_root(), &selection)?;
+        let relative = address
+            .selector("submodule")
+            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+        selected = WorkspaceSourcePolicy::for_source(
+            &root,
+            policy.source_limits(),
+            &rift_core::SourceVisibility::from(&configuration.source),
+            &rift_core::TextFileInclusion::from(&configuration),
+            &relative,
+        )?;
+        &selected
+    } else {
+        policy
+    };
+    let root = policy.source_root();
     let selected_root = root.to_str().ok_or_else(|| unavailable(address))?;
-    if address.selector("project").is_some()
-        || address.selector("profile").is_some()
-        || address.namespace() != SourceNamespace::Local
-        || address
-            .selector("worktree")
-            .is_some_and(|value| value != selected_root)
-    {
-        return Err(unavailable(address));
-    }
     let submodule = address.selector("submodule");
     let relative = submodule.map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
     if !policy.visible(&root.join(&relative)) {
         return Err(unavailable(address));
     }
-    let (bytes, revision) = match address.selector("revision") {
+    let git = |file: &rift_history::GitSourceFile| -> Result<_, RiftError> {
+        let bytes = cache.git_source_bytes(file, policy.source_limits())?;
+        let identity = FileIdentity::Blob {
+            id: file.blob(),
+            length: bytes.len() as u64,
+        };
+        Ok((bytes, identity))
+    };
+    let ((bytes, identity), revision) = match address.selector("revision") {
         Some(revision) => {
             let repository = Repository::open(root)?;
             let revision = repository.resolve(revision)?;
             let id = revision.commit_id();
-            let file = repository.source_file(GitSourceState::Commit(revision), submodule, path)?;
-            (
-                cache.git_source_bytes(&file, policy.source_limits())?,
-                Some(id),
-            )
+            let file = repository
+                .select_source(GitSourceState::Commit(revision), submodule)?
+                .file(path)?
+                .ok_or_else(|| unavailable(address))?;
+            (git(&file)?, Some(id))
         }
         None if address.selector("cached").is_some() => {
-            let file =
-                Repository::open(root)?.source_file(GitSourceState::Index, submodule, path)?;
-            (cache.git_source_bytes(&file, policy.source_limits())?, None)
+            let file = Repository::open(root)?
+                .select_source(GitSourceState::Index, submodule)?
+                .file(path)?
+                .ok_or_else(|| unavailable(address))?;
+            (git(&file)?, None)
         }
         None => {
             if let Some(submodule) = submodule {
-                saved_child(root, submodule)?;
+                rift_history::validate_saved_submodule(root, submodule)?;
             }
-            (Arc::new(policy.source_bytes(&relative)?), None)
+            let (bytes, stat) = policy.source_bytes(&relative)?;
+            ((Arc::new(bytes), FileIdentity::Stat(stat)), None)
         }
     };
-    let address = resolved_address(address, selected_root, revision.as_deref())?;
-    LocalSourceBytes::new(address, bytes)
+    let worktree = address
+        .selector("worktree")
+        .filter(|value| *value != "local")
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(|_| unavailable(address))?;
+    let worktree = worktree
+        .as_deref()
+        .map_or(Some(selected_root), |path| path.to_str())
+        .ok_or_else(|| unavailable(address))?;
+    let address = resolved_address(address, worktree, revision.as_deref())?;
+    LocalSourceBytes::new(address, identity, bytes, root.to_path_buf())
 }
 
 impl LocalSourceBytes {
-    fn new(address: SourceAddress, bytes: Arc<Vec<u8>>) -> Result<Self, RiftError> {
+    fn new(
+        address: SourceAddress,
+        identity: FileIdentity,
+        bytes: Arc<Vec<u8>>,
+        root: PathBuf,
+    ) -> Result<Self, RiftError> {
         let range = match address.range() {
             Some(range) => {
                 let start = usize::try_from(range.start).map_err(|_| unavailable(&address))?;
@@ -105,6 +173,8 @@ impl LocalSourceBytes {
         }
         Ok(Self {
             address,
+            root,
+            identity,
             bytes,
             range,
         })
@@ -117,7 +187,7 @@ fn resolved_address(
     revision: Option<&str>,
 ) -> Result<SourceAddress, RiftError> {
     let mut builder = SourceAddress::builder(SourceNamespace::Local, address.target().clone());
-    for key in ["submodule", "cached"] {
+    for key in ["project", "profile", "submodule", "cached"] {
         if let Some(value) = address.selector(key) {
             builder = builder.selector(key, value);
         }
@@ -132,34 +202,6 @@ fn resolved_address(
         builder = builder.range(range.clone());
     }
     builder.build()
-}
-
-fn saved_child(root: &std::path::Path, submodule: &str) -> Result<(), RiftError> {
-    // Each directory prefix may be an ordinary directory or an initialized child checkout.
-    // At least the final prefix must be a child, rather than discovery finding its parent.
-    let mut child = root.to_path_buf();
-    for component in submodule.split('/') {
-        child.push(component);
-        let metadata = std::fs::symlink_metadata(&child).map_err(|error| {
-            errors::server::read_storage()
-                .operation("read child checkout")
-                .path(submodule)
-                .io(error)
-                .error()
-        })?;
-        if !metadata.is_dir() {
-            return errors::server::read_source_unavailable()
-                .path(submodule)
-                .fail();
-        }
-    }
-    let repository = Repository::open(&child)?;
-    if repository.worktree_root() != repository.root() {
-        return errors::server::read_source_unavailable()
-            .path(submodule)
-            .fail();
-    }
-    Ok(())
 }
 
 fn unavailable(address: &SourceAddress) -> RiftError {

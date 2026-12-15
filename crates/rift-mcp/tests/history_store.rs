@@ -52,9 +52,11 @@ fn moved_workspace(root: &Path) -> TestResult {
 async fn travelled_history(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult<Value> {
+    let name = "travelled";
+    let path = "after.rs";
     let search = search_after_population(
         client,
-        &json!({"query": "travelled", "target": "symbol", "include": {"source": true}}),
+        &json!({"query": name, "target": "symbol", "include": {"source": true}}),
     )
     .await?;
     let mut rows = search["results"]
@@ -62,26 +64,28 @@ async fn travelled_history(
         .ok_or("search results are an array")?
         .iter()
         .filter(|row| {
-            row["hit"]["symbol"]["name"] == "travelled"
+            row["hit"]["symbol"]["name"] == name
                 && row["hit"]["symbol"]["language"] == "rust"
-                && row["path"] == "after.rs"
+                && row["path"] == path
         });
-    let row = rows
-        .next()
-        .ok_or("the original travelled declaration is present")?;
-    assert!(rows.next().is_none(), "travelled is unique: {search}");
+    let row = rows.next().ok_or("the declaration is present")?;
+    assert!(rows.next().is_none(), "{name} is unique: {search}");
     assert_eq!(row["hit"]["symbol"]["kind"], "function");
     let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("travelled has an established identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    assert!(matches!(
-        identity.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local
-    ));
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.as_str(), id);
     let request = workspace_client::symbol_request(id)?;
     let candidates = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
+    let source = candidates["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+        .as_str()
+        .ok_or("local source identity")?;
+    assert_eq!(
+        rift_protocol::identity::SourceAddress::parse(source)?.namespace(),
+        rift_protocol::identity::SourceNamespace::Local
+    );
+
     assert_eq!(
         candidates["symbols"][0]["candidates"][0]["symbol"]["name"],
         "travelled"
@@ -139,6 +143,81 @@ async fn complete_history(
                 "the history store did not establish the fixture commits: {history}"
             )
             .into());
+        }
+        tokio::time::sleep(FILL_POLL).await;
+    }
+}
+
+/// Two commits that each change both `paired` and `partner` in `lib.rs`.
+fn paired_workspace(root: &Path) -> TestResult {
+    fs::write(root.join("rift.toml"), hermetic_search::HERMETIC_TABLES)?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='history_fixture'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn paired() {}\npub fn partner() {}\n",
+    )?;
+    init(root);
+    commit_all(root, "introduce the pair");
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn paired() { let _grown = 1; }\npub fn partner() { let _grown = 2; }\n",
+    )?;
+    commit_all(root, "grow the pair");
+    Ok(())
+}
+
+/// The identity of the Rust declaration `name` observed in `path`.
+async fn identity(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &str,
+    path: &str,
+) -> TestResult<String> {
+    let search = search_after_population(
+        client,
+        &json!({"query": name, "target": "symbol", "include": {"source": true}}),
+    )
+    .await?;
+    let mut rows = search["results"]
+        .as_array()
+        .ok_or("search results are an array")?
+        .iter()
+        .filter(|row| {
+            row["hit"]["symbol"]["name"] == name
+                && row["hit"]["symbol"]["language"] == "rust"
+                && row["path"] == path
+        });
+    let row = rows.next().ok_or("the declaration is present")?;
+    assert!(rows.next().is_none(), "{name} is unique: {search}");
+    assert_eq!(row["hit"]["symbol"]["kind"], "function");
+    let id = row["hit"]["symbol"]["fqdn"]
+        .as_str()
+        .ok_or("travelled has an established identity")?;
+    rift_protocol::identity::SymbolAddress::parse(id)?;
+    Ok(id.to_owned())
+}
+
+/// The bindings of a history query once `settled` accepts them, which happens when the
+/// background fill holds the served commits.
+async fn settled_bindings(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    text: &str,
+    settled: impl Fn(&[serde_json::Value]) -> bool,
+) -> TestResult<Vec<serde_json::Value>> {
+    let deadline = tokio::time::Instant::now() + FILL_WAIT_MAX;
+    let request = tool_request("search", &json!({"query": text, "max_results": 100}));
+    loop {
+        let answer = call_retrying_acceptance(client, request.clone()).await?;
+        if let Some(bindings) = answer["answer"]["bindings"].as_array()
+            && settled(bindings)
+        {
+            return Ok(bindings.clone());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("the history never answered: {answer}").into());
         }
         tokio::time::sleep(FILL_POLL).await;
     }
@@ -295,5 +374,30 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     assert!(store_files(&linked.join(".rift")).is_empty());
     first.cancel().await?;
     second.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn co_changed_symbols_answer_with_their_shared_commit_count() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    paired_workspace(directory.path())?;
+    let (client, _server_task) = served_root(directory.path()).await?;
+
+    let paired = identity(&client, "paired", "src/lib.rs").await?;
+    let partner = identity(&client, "partner", "src/lib.rs").await?;
+    let text = format!(
+        "SELECT ?other ?count {{ <{paired}> :coChanges ?other {{| :commitCount ?count |}} }}"
+    );
+    let partnered = |row: &&serde_json::Value| row["other"]["value"] == partner.as_str();
+    let counts = settled_bindings(&client, &text, |rows| {
+        rows.iter().any(|row| partnered(&row))
+    })
+    .await?
+    .iter()
+    .filter(partnered)
+    .map(|row| row["count"]["value"].clone())
+    .collect::<Vec<_>>();
+    assert_eq!(counts, [json!("2")], "both commits changed both functions");
+    client.cancel().await?;
     Ok(())
 }

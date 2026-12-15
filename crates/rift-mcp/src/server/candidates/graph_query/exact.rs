@@ -2,23 +2,24 @@
 use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolsParams;
-use rift_protocol::read::{Symbol, SyntaxElement};
+use rift_protocol::read::Symbol;
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
-use rift_protocol::symbol_read::SymbolAddresses;
+use rift_protocol::symbol_read::SymbolFqdns;
 use rift_protocol::symbol_read::{
     SYMBOL_MAX_RESULTS, SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
 };
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolAddress, SymbolSelection,
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SymbolSelection,
+    SyntaxLocation,
 };
 
 pub(super) struct ExactFacts {
     revision: RevisionIri,
     symbol: Option<Symbol>,
-    kinds: Vec<SyntaxElement>,
+    sources: Vec<crate::global::SelectedSource>,
     source: bool,
     pub(super) publication: rift_protocol::context::PublicationAgreement,
 }
@@ -29,14 +30,25 @@ impl ExactFacts {
         };
         let id = symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &symbol.name,
             kind: &symbol.kind.0,
             language: &symbol.language,
             revision: &self.revision,
         })?;
-        for element in &self.kinds {
-            dataset.insert_declared_syntax_element(id, &self.revision, element, self.source)?;
+        for selected in &self.sources {
+            for span in &selected.spans {
+                dataset.insert_contribution_syntax(
+                    id,
+                    &self.revision,
+                    SyntaxLocation {
+                        unit: &span.unit,
+                        range: &span.range,
+                    },
+                    &selected.read,
+                    self.source,
+                )?;
+            }
         }
         Ok(())
     }
@@ -60,36 +72,26 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         query: &GraphQuery,
         requested_revision: Option<&Revision>,
+        selected_owner: &SymbolNamespace,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
         let Some(id) = selected_symbol(query) else {
             return Ok(Ok(None));
         };
-        let identity = SymbolFqdn::parse(id)?;
-        if identity.namespace().is_local() {
+        if selected_owner.is_local() {
             return Ok(Ok(None));
-        }
-        if query.history_selection().is_some() {
-            return Ok(Err(SearchUnavailable::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
-                view: None,
-                warnings: vec![rift_protocol::read::ReadWarning::GlobalPageWarning {
-                    warning_code: rift_protocol::read::GlobalPageWarningCode::FeatureUnavailable,
-                    detail: Some(
-                        "history for released packages and runtimes is unavailable".to_owned(),
-                    ),
-                }],
-            }));
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let registry = match identity.namespace() {
+        let identity = SymbolAddress::parse(id)?;
+        let owner = selected_owner;
+        let registry = match owner {
             SymbolNamespace::Package { manager, .. } => {
-                configuration.registries.for_manager(&manager)
+                configuration.registries.for_manager(manager)
             }
             _ => None,
         };
         let release = match context.select_release_origin(
-            &identity.namespace(),
+            &selected_owner.address_namespace(),
             registry.as_ref(),
             requested_revision,
         ) {
@@ -101,7 +103,7 @@ impl RiftMcp {
         else {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
-        let request = candidate_request(&identity, &revision, registry.as_ref())?;
+        let request = candidate_request(&identity, &revision, registry.as_ref());
         let client = self
             .global
             .client(&configuration)
@@ -112,7 +114,7 @@ impl RiftMcp {
         let mut facts = ExactFacts {
             revision: RevisionIri::parse(&revision.to_string())?,
             symbol: None,
-            kinds: Vec::new(),
+            sources: Vec::new(),
             source: query
                 .syntax_element_selection()
                 .is_some_and(|selected| selected.source),
@@ -139,7 +141,7 @@ impl RiftMcp {
                 let candidate = &candidates[0];
                 facts.symbol = Some(candidate_symbol(candidate, registry)?);
                 if query.syntax_element_selection().is_some() {
-                    facts.kinds =
+                    facts.sources =
                         crate::global::candidate_syntax(&client, candidate, &mut facts.publication)
                             .await?;
                 }
@@ -150,24 +152,21 @@ impl RiftMcp {
 }
 
 pub(super) fn candidate_request(
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: &Revision,
-    registry: Option<&rift_protocol::identity::Registry>,
-) -> Result<SymbolsParams, RiftError> {
-    let address = rift_analysis::PackageAnalyzer::symbol_address(
-        &id.namespace().with_registry(registry)?,
-        &id.language(),
-        &id.path(),
-    )?;
-    Ok(SymbolsParams {
-        fqdn: SymbolAddresses::one(address),
+    _registry: Option<&rift_protocol::identity::Registry>,
+) -> SymbolsParams {
+    let address = id.clone();
+    SymbolsParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        fqdn: SymbolFqdns::one(address),
         revision: Some(revision.clone()),
         source: None,
         binding: None,
         include: std::collections::BTreeSet::new(),
         page: 1,
         max_results: SYMBOL_MAX_RESULTS,
-    })
+    }
 }
 
 /// Every source page of one candidate read at one publication. A candidate whose sources
@@ -235,13 +234,10 @@ pub(super) fn candidate_symbol(
     candidate: &SymbolCandidate,
     registry: Option<rift_protocol::identity::Registry>,
 ) -> Result<Symbol, RiftError> {
+    candidate_owner(candidate)?;
     let source = candidate.sources.first().ok_or_else(coverage_failure)?;
     Ok(Symbol {
-        fqdn: Some(SymbolFqdn::new(
-            candidate_owner(candidate)?,
-            &candidate.symbol.fqdn.language(),
-            &candidate.symbol.fqdn.path(),
-        )?),
+        fqdn: Some(candidate.symbol.fqdn.clone()),
         registry,
         language: source.language.clone(),
         name: candidate.symbol.name.clone(),
@@ -272,8 +268,8 @@ mod tests {
             .expect("owner");
         let language = rift_protocol::read::Language::from_identity_segment("typescript:tsx")
             .expect("language");
-        let id = SymbolFqdn::new(
-            owner,
+        let id = rift_analysis::PackageAnalyzer::symbol_address(
+            &owner,
             &language,
             &rift_protocol::identity::SymbolPath::file("src/Panel.tsx", vec!["Panel".into()]),
         )
@@ -281,8 +277,7 @@ mod tests {
         let revision = Revision::parse("rift://revision/npm/@acme/ui@1.2.0").expect("release");
         let registry =
             rift_protocol::identity::Registry::parse("registry.npmjs.org").expect("registry");
-        let request =
-            candidate_request(&id, &revision, Some(&registry)).expect("candidate selection");
+        let request = candidate_request(&id, &revision, Some(&registry));
         assert_eq!(
             request.fqdn.as_slice()[0].as_str(),
             "rift://symbol/typescript/@acme/ui/src/Panel#Panel"

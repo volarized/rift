@@ -73,3 +73,7 @@ toml_edit.workspace = true
 [[test]]
 name = "it"
 path = "tests/it.rs"
+
+[[bench]]
+name = "change"
+harness = false

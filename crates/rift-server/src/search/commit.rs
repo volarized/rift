@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use rift_error::errors;
 use rift_history_store::StoreReads;
 use rift_protocol::read::{
-    CommitHit, ProjectPath, ReadWarning, RevisionId, SearchHit, SearchHitTarget, SearchParams,
+    CommitHit, ProjectPath, RevisionId, SearchHit, SearchHitTarget, SearchParams,
     SearchParamsTarget, SearchResult, SearchScope,
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
@@ -76,9 +76,7 @@ pub(super) fn commit_conflict(params: &SearchParams) -> Option<RiftError> {
 impl ReadService {
     /// Answers one commit search from the attached history store: the commits whose
     /// message carries every term of `query`, then the ones carrying some, each group
-    /// newest first. While the store lacks a commit
-    /// the history task's latest fill selects, or the commit `HEAD` names, the answer
-    /// carries `history_store_filling`.
+    /// newest first. Pending history work is logged for the operator.
     ///
     /// # Errors
     ///
@@ -97,16 +95,12 @@ impl ReadService {
         let parsed = parsed_query(query)?;
         let stored = self.commit_store()?;
         let reads = stored.connect()?;
-        // The filler records progress after writing its batch. Read progress first
-        // so a completed batch cannot hide the warning on older search results.
-        let warnings: Vec<ReadWarning> = stored
-            .filling(&reads, self.index().root())?
-            .into_iter()
-            .collect();
+        stored.filling(&reads, self.index().root())?;
+        let warnings = Vec::new();
         let matched = rift_tracing::traced!(component = "search", operation = "search.commits", {
             matched_commits(&reads, &parsed)
         })?;
-        let (ids, pagination) = page(matched.ids, params.page, limit);
+        let (ids, pagination) = page(matched, params.page, limit);
         let mut results = Vec::with_capacity(ids.len());
         for id in &ids {
             results.extend(commit_hit(&reads, id)?);
@@ -135,15 +129,8 @@ impl ReadService {
     }
 }
 
-/// Every commit one search matched, in answer order.
-#[derive(Debug)]
-struct MatchedCommits {
-    ids: Vec<String>,
-}
-
-/// The ids of the commits whose message matches `query`: the precise phase's first, then
-/// the broad phase's the precise one did not answer, each phase newest first.
-fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<MatchedCommits, RiftError> {
+/// Every matching commit, precise matches first and then broad matches, each once.
+fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<Vec<String>, RiftError> {
     let precise = query.render(QueryPhase::Precise);
     let broad = query
         .has_broad_phase()
@@ -152,19 +139,13 @@ fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<MatchedCom
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     for expression in [precise, broad].into_iter().flatten() {
-        let matched = reads.search_messages(&expression)?;
-        append_unseen(&mut ids, &mut seen, matched);
-    }
-    Ok(MatchedCommits { ids })
-}
-
-/// Appends each of `matched` not already in `ids`.
-fn append_unseen(ids: &mut Vec<String>, seen: &mut HashSet<String>, matched: Vec<String>) {
-    for id in matched {
-        if seen.insert(id.clone()) {
-            ids.push(id);
+        for id in reads.search_messages(&expression)? {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
         }
     }
+    Ok(ids)
 }
 
 /// One matched commit as a hit, or `None` when a trim deleted it between the match and
@@ -173,7 +154,7 @@ pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHi
     let Some(commit) = reads.commit(id)? else {
         return Ok(None);
     };
-    let paths = reads.changed_paths(&commit, usize::MAX)?;
+    let paths = reads.changed_paths(&commit)?;
     let hit = CommitHit {
         revision: RevisionId(commit.id.clone()),
         message: commit.message.clone(),

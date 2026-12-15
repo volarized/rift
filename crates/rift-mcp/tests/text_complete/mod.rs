@@ -6,6 +6,8 @@
 
 mod layout;
 
+use std::fmt::Write as _;
+
 use rmcp::model::CallToolResult;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -59,15 +61,58 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         SYMBOLS_TOOL => symbols_text_states(text, structured),
         EDGES_TOOL => edges_text_states(text, structured),
         FLOWS_TOOL => flows_text_states(text, structured),
+        "change" => change_text_states(text, structured),
         other => Err(format!("no text check for the tool `{other}`")),
     };
     verdict.map_err(|failure| format!("{failure}\n--- text ---\n{text}"))
+}
+
+fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let changes = structured["changes"].as_array().ok_or("$.changes")?;
+    let mut lines = text.lines();
+    let noun = if changes.len() == 1 {
+        "result"
+    } else {
+        "results"
+    };
+    let mut title = format!("{} {noun}", changes.len());
+    let page = structured["pagination"]["page"]
+        .as_u64()
+        .ok_or("$.pagination.page")?;
+    let pages = structured["pagination"]["pages"]
+        .as_u64()
+        .ok_or("$.pagination.pages")?;
+    if pages > 1 || page != 1 {
+        let total = structured["pagination"]["total"]
+            .as_u64()
+            .ok_or("$.pagination.total")?;
+        write!(title, " | page {page}/{pages}, total {total} results")
+            .map_err(|error| error.to_string())?;
+    }
+    if lines.next() != Some(title.as_str()) {
+        return Err("change count or page differs from structured output".to_owned());
+    }
+    for change in changes {
+        let line = lines.next().ok_or("missing contribution change")?;
+        let rendered: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| error.to_string())?;
+        if &rendered != change {
+            return Err("contribution change differs from structured output".to_owned());
+        }
+    }
+    if lines.next().is_some() {
+        return Err("unexpected contribution change".to_owned());
+    }
+    Ok(())
 }
 
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first
 /// step, then each further step led by the exact kind of the edge that reaches it, each step
 /// followed by its source when the answer names one.
 fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    if structured["outcome"] == "unavailable" {
+        return unavailable_flows_text_states(text, structured);
+    }
     let mut lines = text.lines();
     for (index, flow) in structured["flows"]
         .as_array()
@@ -99,6 +144,35 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
                 return Err(format!("missing the step `{line_text}` of `{title}`"));
             }
         }
+    }
+    Ok(())
+}
+
+/// Checks the requested pair and reason of an unavailable flow answer.
+fn unavailable_flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let title = text.lines().next().ok_or("$.from: missing title")?;
+    for key in ["from", "to"] {
+        let endpoint = &structured[key];
+        let address = endpoint
+            .as_str()
+            .or_else(|| endpoint["fqdn"].as_str())
+            .ok_or_else(|| format!("$.{key}: missing endpoint"))?;
+        if !title.contains(address) {
+            return Err(format!("$.{key}: missing endpoint in title"));
+        }
+        if let Some(source) = endpoint["source"].as_str()
+            && !title.contains(source)
+        {
+            return Err(format!("$.{key}.source: missing source in title"));
+        }
+    }
+    let reason = structured["reason"].as_str().ok_or("$.reason")?;
+    if reason == "no_results_found" {
+        if !title.starts_with("no flow from ") {
+            return Err("$.reason: missing no-flow answer".to_owned());
+        }
+    } else if !text.lines().any(|line| line.contains(reason)) {
+        return Err("$.reason: missing unavailable reason".to_owned());
     }
     Ok(())
 }

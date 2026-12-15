@@ -10,7 +10,6 @@ use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{
     self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
 };
-use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
     IndexCompactStep, IndexJobState, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
@@ -27,15 +26,6 @@ use crate::style::{
 mod each;
 
 use each::{EntryResult, IndexEntry, IndexOperation};
-
-const SYNC_REVISIONS_DEFAULT: u64 = 3;
-
-/// What `--max-revisions` of sync and `--revisions` of prune count, in one wording.
-macro_rules! revisions_help {
-    () => {
-        "Most Git revisions kept in total across the default branch or release window and every worktree"
-    };
-}
 
 /// Which indexes an index command acts on: the current project's own by default.
 #[derive(Clone, Copy, Debug, clap::Args)]
@@ -56,33 +46,17 @@ pub(super) enum IndexCommand {
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
         full: bool,
-        #[arg(
-            long,
-            help = revisions_help!(),
-            default_value_t = SYNC_REVISIONS_DEFAULT,
-            value_name = "N",
-            value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
-        )]
-        max_revisions: u64,
         /// Run the sync in a detached process.
         #[arg(long)]
         background: bool,
         #[command(flatten)]
         selection: IndexSelection,
     },
-    /// Remove indexed Git revisions of the repository and its worktrees: every revision but
-    /// the checked-out ones, and those within `--revisions` when given.
+    /// Remove indexed Git revisions outside the selected history and live checkouts.
     Prune {
         /// Also include every registered project and its profiles.
         #[arg(long)]
         all: bool,
-        #[arg(
-            long,
-            help = concat!(revisions_help!(), ", besides each worktree's checked-out commit"),
-            value_name = "N",
-            value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
-        )]
-        revisions: Option<u64>,
     },
     /// Compact the workspace and repository indexes. When a server serves the workspace, the
     /// compaction runs in that server between rebuilds and the command follows it.
@@ -563,7 +537,7 @@ pub(super) async fn run(
         IndexCommand::Sync {
             initial: _,
             full,
-            max_revisions,
+
             background,
             selection,
         } => {
@@ -573,25 +547,22 @@ pub(super) async fn run(
                 SyncMode::Initial
             };
             if !selection.projects {
-                return sync_index(root, mode, max_revisions, background, output, readings)
+                return sync_index(root, mode, background, output, readings)
                     .await
                     .map(IndexOutcome::from);
             }
             if background {
-                return launch_projects(mode, max_revisions).await;
+                return launch_projects(mode).await;
             }
-            sync_projects(mode, max_revisions, output, readings).await
+            sync_projects(mode, output, readings).await
         }
-        IndexCommand::Prune { all, revisions } => {
+        IndexCommand::Prune { all } => {
             if !all {
-                return prune_index(root, revisions, output)
-                    .await
-                    .map(IndexOutcome::from);
+                return prune_index(root, output).await.map(IndexOutcome::from);
             }
-            let entries = each::for_each_index(output, async |root: &Path| {
-                prune_index(root, revisions, output).await
-            })
-            .await?;
+            let entries =
+                each::for_each_index(output, async |root: &Path| prune_index(root, output).await)
+                    .await?;
             let failure = each::incomplete(IndexOperation::Prune, &entries);
             let outcome = IndexOutcome::PrunedAll(PruneReport::read(entries));
             if let Some(failure) = failure {
@@ -630,7 +601,7 @@ pub(super) async fn run(
 async fn sync_index(
     root: &Path,
     mode: SyncMode,
-    max_revisions: u64,
+
     background: bool,
     output: &Output,
     readings: Option<Readings>,
@@ -641,14 +612,13 @@ async fn sync_index(
                 SyncMode::Full => IndexSyncMode::Full,
                 SyncMode::Initial => IndexSyncMode::Initial,
             },
-            max_revisions,
         };
         return served_sync((&lock, root), request, background, output).await;
     }
     if background {
         let launch = root.to_path_buf();
         return super::update::run_blocking(move || {
-            index_management::spawn_sync(&launch, mode, max_revisions, false)
+            index_management::spawn_sync(&launch, mode, false)
         })
         .await
         .map(|pid| SyncOutcome::Launched { pid, served: false })
@@ -662,7 +632,6 @@ async fn sync_index(
         root,
         super::BUILD_CHECKOUT,
         mode,
-        max_revisions,
         &report,
     ))
     .await;
@@ -688,21 +657,13 @@ async fn sync_index(
 /// printed whole before the error that names each failed index.
 async fn sync_projects(
     mode: SyncMode,
-    max_revisions: u64,
+
     output: &Output,
     readings: Option<Readings>,
 ) -> Result<IndexOutcome, RiftError> {
     let started = Instant::now();
     let entries = each::for_each_index(output, async |root: &Path| {
-        Box::pin(sync_index(
-            root,
-            mode,
-            max_revisions,
-            false,
-            output,
-            readings.clone(),
-        ))
-        .await
+        Box::pin(sync_index(root, mode, false, output, readings.clone())).await
     })
     .await?;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
@@ -716,13 +677,11 @@ async fn sync_projects(
 
 /// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
-async fn launch_projects(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
+async fn launch_projects(mode: SyncMode) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
-    super::update::run_blocking(move || {
-        index_management::spawn_sync(&root, mode, max_revisions, true)
-    })
-    .await
-    .map(|pid| IndexOutcome::Launched { pid, served: false })
+    super::update::run_blocking(move || index_management::spawn_sync(&root, mode, true))
+        .await
+        .map(|pid| IndexOutcome::Launched { pid, served: false })
 }
 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
@@ -798,16 +757,12 @@ async fn served_compact(
 
 /// Prunes the indexed Git revisions of the repository at `root`. Prints each history store
 /// as it is trimmed.
-async fn prune_index(
-    root: &Path,
-    revisions: Option<u64>,
-    output: &Output,
-) -> Result<PruneOutcome, RiftError> {
+async fn prune_index(root: &Path, output: &Output) -> Result<PruneOutcome, RiftError> {
     let progress = Arc::new(StepProgress::new(*output));
     let shown = Arc::clone(&progress);
     let root = root.to_path_buf();
     let pruned = super::update::run_blocking(move || {
-        index_management::prune(&root, revisions, &|visited, total| {
+        index_management::prune(&root, &|visited, total| {
             shown.step(visited, total, "trimming a worktree's history store");
         })
     })
@@ -2225,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_defaults_to_initial_and_three_revisions() {
+    fn sync_defaults_to_initial() {
         let default = Cli::try_parse_from(["rift", "index", "sync"]).expect("default sync");
         assert!(matches!(
             default.command,
@@ -2233,7 +2188,7 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: false,
                     full: false,
-                    max_revisions: 3,
+
                     background: false,
                     selection: IndexSelection { projects: false },
                 }
@@ -2247,7 +2202,7 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: true,
                     full: false,
-                    max_revisions: 3,
+
                     background: false,
                     selection: IndexSelection { projects: false },
                 }
@@ -2258,7 +2213,6 @@ mod tests {
             "index",
             "sync",
             "--full",
-            "--max-revisions=7",
             "--background",
             "--projects",
         ])
@@ -2269,17 +2223,13 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: false,
                     full: true,
-                    max_revisions: 7,
+
                     background: true,
                     selection: IndexSelection { projects: true },
                 }
             })
         ));
-        for flags in [
-            vec!["--initial", "--full"],
-            vec!["--full", "--initial"],
-            vec!["--full", "--max-revisions=0"],
-        ] {
+        for flags in [vec!["--initial", "--full"], vec!["--full", "--initial"]] {
             assert!(
                 Cli::try_parse_from(["rift", "index", "sync"].into_iter().chain(flags)).is_err()
             );
@@ -2287,28 +2237,18 @@ mod tests {
     }
 
     #[test]
-    fn prune_takes_its_scope_and_retention_as_options() {
-        for (flags, all, revisions) in [
-            (vec![], false, None),
-            (vec!["--all"], true, None),
-            (vec!["--revisions=3"], false, Some(3)),
-            (vec!["--all", "--revisions=3"], true, Some(3)),
-        ] {
+    fn prune_takes_its_scope_as_an_option() {
+        for (flags, all) in [(vec![], false), (vec!["--all"], true)] {
             let parsed = Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags))
                 .expect("prune");
             let Some(CliCommand::Index {
-                command:
-                    IndexCommand::Prune {
-                        all: parsed_all,
-                        revisions: parsed,
-                    },
+                command: IndexCommand::Prune { all: parsed_all },
             }) = parsed.command
             else {
-                panic!("prune parses as prune");
+                panic!("prune command");
             };
-            assert_eq!((parsed_all, parsed), (all, revisions));
+            assert_eq!(parsed_all, all);
         }
-        assert!(Cli::try_parse_from(["rift", "index", "prune", "--revisions=0"]).is_err());
     }
 
     #[test]

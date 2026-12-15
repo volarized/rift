@@ -13,7 +13,6 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
     params,
 };
-use sha2::{Digest as _, Sha256};
 
 use crate::DatabaseName;
 
@@ -26,7 +25,7 @@ pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
 // for them as long as the history store waits.
 const OPEN_WAIT: Duration = Duration::from_secs(1);
 
-type Key = [u8; 32];
+type Key = Vec<u8>;
 
 /// Digest of one analyzer revision. Syntax facts and generation scopes carry the revision
 /// that wrote them.
@@ -138,19 +137,25 @@ impl RepositoryContent {
         (limits, path_mode): (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Key {
-        let mut hasher = Sha256::new();
-        hasher.update(self.analyzer.as_str());
-        hasher.update(digest.as_bytes());
-        hasher.update([path_mode]);
+        let mut key = Vec::new();
+        let analyzer = self.analyzer.as_str().as_bytes();
+        key.extend_from_slice(
+            &u64::try_from(analyzer.len())
+                .expect("analyzer length fits u64")
+                .to_le_bytes(),
+        );
+        key.extend_from_slice(analyzer);
+        key.extend_from_slice(digest.as_bytes());
+        key.push(path_mode);
         for bound in [
             limits.source_bytes_max(),
             limits.syntax_elements_max(),
             limits.syntax_depth_max(),
         ] {
-            hasher.update(u64::try_from(bound).unwrap_or(u64::MAX).to_le_bytes());
+            key.extend_from_slice(&u64::try_from(bound).unwrap_or(u64::MAX).to_le_bytes());
         }
-        hasher.update(provider.language().identity_segment().as_bytes());
-        hasher.finalize().into()
+        key.extend_from_slice(provider.language().identity_segment().as_bytes());
+        key
     }
 
     pub(crate) fn restore(
@@ -167,14 +172,14 @@ impl RepositoryContent {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .prepare_cached(
-                "SELECT facts FROM source_syntax WHERE key = ?1 AND length(facts) <= ?2",
+                "SELECT facts FROM source_syntax WHERE inputs = ?1 AND length(facts) <= ?2",
             )
             .and_then(|mut read| {
                 read.query_row(params![key, bytes_max], |row| row.get(0))
                     .optional()
             })
             .ok()?;
-        let facts = SyntaxFacts::decode(source, context.0, &bytes?).ok()?;
+        let facts = SyntaxFacts::decode(source, digest, context.0, &bytes?).ok()?;
         (facts.language() == provider.language()
             && facts.origin() == rift_syntax::SyntaxOrigin::Provider)
             .then(|| Arc::new(facts))
@@ -226,8 +231,8 @@ impl RepositoryContent {
                 .reader
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .prepare_cached("SELECT 1 FROM source_syntax WHERE key = ?1")
-                .and_then(|mut read| read.exists([key]))
+                .prepare_cached("SELECT 1 FROM source_syntax WHERE inputs = ?1")
+                .and_then(|mut read| read.exists([&key]))
                 .unwrap_or(false)
         {
             return;
@@ -260,7 +265,7 @@ impl RepositoryContent {
                     .unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .take(BATCH_FILES)
-                    .map(|(key, facts)| (*key, Weak::clone(facts)))
+                    .map(|(key, facts)| (key.clone(), Weak::clone(facts)))
                     .collect::<Vec<_>>();
                 let encoded = batch
                     .iter()
@@ -278,8 +283,8 @@ impl RepositoryContent {
                     self.retire_other_analyzers(&transaction)?;
                     {
                         let mut insert = transaction.prepare_cached(
-                            "INSERT INTO source_syntax(key, analyzer, facts) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(key) DO UPDATE SET facts = excluded.facts
+                            "INSERT INTO source_syntax(inputs, analyzer, facts) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(inputs) DO UPDATE SET facts = excluded.facts
                              WHERE source_syntax.facts != excluded.facts",
                         )?;
                         for (key, bytes) in encoded {
@@ -340,16 +345,27 @@ impl RepositoryContent {
     }
 }
 
-/// Creates the store's tables and indexes where they are missing.
+const SYNTAX_LAYOUT: &[&str] = &[
+    "CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer)",
+];
+
+/// Rebuilds stale syntax rows and initializes the generation tables.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS source_syntax (
-            key BLOB PRIMARY KEY,
-            analyzer TEXT NOT NULL,
-            facts BLOB NOT NULL
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
-    )?;
+    let stored = db
+        .prepare(crate::database::LAYOUT_OBJECTS)?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?;
+    if let Some(drops) = crate::database::stale_layout_drops(&stored, SYNTAX_LAYOUT) {
+        for drop in drops {
+            db.execute(&drop, [])?;
+        }
+        for statement in SYNTAX_LAYOUT {
+            db.execute(statement, [])?;
+        }
+    }
     crate::repository_generation::initialize(db)
 }
 
@@ -596,12 +612,6 @@ mod tests {
     // The store opens with `SQLITE_OPEN_NOFOLLOW`, so each test names its database through
     // the canonical temporary directory: on macOS that directory sits behind a link.
 
-    const CREATE: &str = "CREATE TABLE source_syntax (
-        key BLOB PRIMARY KEY,
-        analyzer TEXT NOT NULL,
-        facts BLOB NOT NULL
-    ) WITHOUT ROWID;";
-
     fn analyzed(
         source: &str,
     ) -> Result<(FileDigest, Arc<SyntaxFacts>), Box<dyn std::error::Error>> {
@@ -613,6 +623,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )?
@@ -731,7 +742,7 @@ mod tests {
         assert!(!store.scheduled.load(Ordering::Acquire));
         assert_eq!(store.pending.lock().expect("pending").len(), 1);
 
-        Connection::open(&store.path)?.execute_batch(CREATE)?;
+        Connection::open(&store.path)?.execute_batch(SYNTAX_LAYOUT[0])?;
         scheduled_flush(&store, || {});
         assert!(store.pending.lock().expect("pending").is_empty());
         assert!(restored(&store, digest, source));

@@ -231,8 +231,8 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         None,
     )
     .await?;
-    let id = "rift://symbol/local/~/javascript/beacon#open";
-    let symbol = workspace_client::symbol_request(id)?["fqdn"].clone();
+    let id = "rift://symbol/javascript/beacon#open";
+    let symbol = id;
     let read = call_retrying_acceptance(
         &client,
         tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),
@@ -271,7 +271,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         first["candidates"][0]["symbol"],
         next["candidates"][0]["symbol"]
     );
-    let syntax = workspace_client::syntax_rows(&client, id, revision.as_str()).await?;
+    let syntax = workspace_client::syntax_rows(&client, symbol, revision.as_str()).await?;
     let (head, tail) = (
         syntax_source_spans(&first["candidates"][0], &syntax)?,
         syntax_source_spans(&next["candidates"][0], &syntax)?,
@@ -283,11 +283,13 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         "source pages continue without overlap: {contributions:?}"
     );
     assert_eq!(
-        contributions.first(),
-        Some(&("index.d.ts".to_owned(), "export declare ".len() as u64))
+        contributions
+            .first()
+            .map(|(unit, start)| (unit.as_str(), *start)),
+        Some(("index.d.ts", "export declare ".len() as u64))
     );
     assert_eq!(
-        contributions.last().map(|(path, _)| path.as_str()),
+        contributions.last().map(|(unit, _)| unit.as_str()),
         Some("index.js")
     );
     let refused = client
@@ -330,7 +332,10 @@ fn syntax_source_spans(candidate: &Value, syntax: &[Value]) -> TestResult<Vec<(S
                     row["index"]["value"] == "0"
                         && row["unit"]["value"]
                             .as_str()
-                            .is_some_and(|unit| unit.ends_with(&format!("/{path}")))
+                            .and_then(|unit| {
+                                rift_protocol::identity::SourceAddress::parse(unit).ok()
+                            })
+                            .is_some_and(|unit| unit.local_path() == Some(path.as_str()))
                         && row["start"]["value"]
                             .as_str()
                             .and_then(|value| value.parse::<u64>().ok())

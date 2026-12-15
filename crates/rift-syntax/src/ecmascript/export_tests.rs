@@ -6,7 +6,14 @@ use crate::typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};
 fn analyze(provider: &dyn SyntaxProvider, text: &str) -> SyntaxDocument {
     let path = rift_core::ProjectPath::new("index.ts").expect("fixture path");
     let document = provider
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("fixture source");
     assert!(!document.has_errors());
     document
@@ -176,6 +183,9 @@ fn typescript_export_forms_keep_type_and_namespace_bindings() {
                 SyntaxSource {
                     path: &path,
                     text: "export type * from;\n",
+                    identity: Some(rift_core::FileDigest::of(
+                        "export type * from;\n".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -253,7 +263,14 @@ fn typescript_reexport_name_recovery_refuses_incomplete_sources() {
         "export { type, typeof } from './index.ts';\nconst broken = ;",
     ] {
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("incomplete source");
         assert!(document.has_errors(), "{text}");
         assert!(
@@ -318,6 +335,9 @@ fn empty_exports_are_recorded_and_export_walk_keeps_existing_bounds() {
             SyntaxSource {
                 path: &path,
                 text: "export { first, second, third };",
+                identity: Some(rift_core::FileDigest::of(
+                    "export { first, second, third };".as_bytes(),
+                )),
             },
             SyntaxLimits::new(100, 2, 10).expect("positive limits"),
         )

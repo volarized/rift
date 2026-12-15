@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
+    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolAddress, SymbolOrigin,
+    TextRange,
 };
 use crate::source::pattern_list_violation;
 
@@ -102,7 +103,7 @@ pub enum DocumentationSourceIdentity {
     /// A source unit supplied by an exact package adapter.
     Package {
         /// Canonical package source identity.
-        unit: SourceUnitId,
+        unit: SourceAddress,
     },
 }
 
@@ -200,7 +201,8 @@ pub struct DocumentationSource {
     pub identity: DocumentationContentIdentity,
     /// Source revision supplied by the caller.
     pub revision: DocumentationDigest,
-    /// Digest of the content owner's exact bytes.
+    /// Identity key of the content owner's bytes: a workspace file's Git blob or stat key,
+    /// or the digest of a notebook cell's exact bytes.
     pub content_digest: DocumentationDigest,
     /// Ownership and generation facts supplied by the caller.
     pub origin: SymbolOrigin,
@@ -282,7 +284,7 @@ pub struct DocumentationBlock {
     pub chunks: Vec<DocumentationChunk>,
     /// Owning declaration for an attached comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<SymbolFqdn>,
+    pub symbol: Option<SymbolAddress>,
 }
 
 /// An authored link's resolved destination.
@@ -304,7 +306,7 @@ pub enum DocumentationTarget {
     /// One exact declaration.
     Symbol {
         /// Target declaration identity.
-        symbol: SymbolFqdn,
+        symbol: SymbolAddress,
     },
 }
 
@@ -379,7 +381,7 @@ pub struct DocumentationReference {
     /// Block containing this reference.
     pub block: DocumentationDigest,
     /// Exact declaration this reference describes.
-    pub target: SymbolFqdn,
+    pub target: SymbolAddress,
     /// Reference range in its content owner.
     pub range: TextRange,
     /// Exact authored spelling.

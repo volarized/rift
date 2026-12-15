@@ -1,16 +1,6 @@
 error_namespace! {
     search;
 
-    graph_dataset_limit {
-        message = "graph dataset needs {required} {bound}, exceeding accepted limit {limit}",
-        action = "narrow the facts the dataset is built from below {limit} {bound} and retry",
-        fields = {
-            bound: required(string),
-            limit: required(unsigned),
-            required: required(unsigned),
-        },
-    }
-
     graph_identity_invalid {
         message = "graph fact identity {identity} is not an IRI of the form {expected}",
         action = "pass identities in their canonical wire form and retry",

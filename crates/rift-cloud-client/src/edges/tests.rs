@@ -277,3 +277,24 @@ async fn raw_edge_pages_retain_every_original_record() {
     };
     assert_eq!(candidates[0].edges[0].entries.len(), 101);
 }
+
+#[tokio::test]
+async fn edge_source_owner_matches_the_selected_source() {
+    let mut request = request();
+    request.source =
+        Some(rift_protocol::identity::SourceAddress::parse(SOURCE).expect("selected source"));
+    for (source, accepted) in [
+        (SOURCE.to_owned(), true),
+        (SOURCE.replace("package=demo", "package=other"), false),
+    ] {
+        let mut value = page();
+        value["symbols"][0]["candidates"][0]["sources"] = json!([source]);
+        value["symbols"][0]["candidates"][0]["edges"][0]["from"] = json!(source);
+        let (_server, client) = operation_client(OperationFixture::Edges {
+            pages: vec![value],
+            advertised: true,
+        })
+        .await;
+        assert_eq!(client.edges_with_evidence(&request).await.is_ok(), accepted);
+    }
+}

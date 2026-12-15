@@ -523,7 +523,7 @@ fn patterns() -> [(&'static str, Value); 3] {
                 "description": "One match of the pattern in one package file.",
                 "properties": {
                     "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                    "unit": { "$ref": "#/components/schemas/SourceUnitId" },
+                    "unit": { "$ref": "#/components/schemas/SourceAddress" },
                     "range": { "$ref": "#/components/schemas/TextRange" },
                     "line": {
                         "description": "One-based source line where the match begins.",

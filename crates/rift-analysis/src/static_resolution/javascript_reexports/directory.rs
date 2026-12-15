@@ -14,7 +14,6 @@ use super::super::{File, StaticSource, Work, replay};
 pub(in crate::static_resolution) struct DeferredFile<'source> {
     pub(in crate::static_resolution) document: &'source StaticSource<'source>,
     pub(super) facts: &'source StaticFacts,
-    used: usize,
     table: OnceCell<Option<Box<File<'source>>>>,
 }
 
@@ -22,12 +21,10 @@ impl<'source> DeferredFile<'source> {
     pub(in crate::static_resolution) fn new(
         document: &'source StaticSource<'source>,
         facts: &'source StaticFacts,
-        used: usize,
     ) -> Self {
         Self {
             document,
             facts,
-            used,
             table: OnceCell::new(),
         }
     }
@@ -35,10 +32,9 @@ impl<'source> DeferredFile<'source> {
     fn materialize(&self) -> Option<&File<'source>> {
         self.table
             .get_or_init(|| {
-                // The full charge has already joined the project budget in source order.
-                let mut work = Work::new(self.used);
+                let mut work = Work::new();
                 let file = File::new(self.document, self.facts, None, &|_| false, &mut work)?;
-                (!work.exhausted && work.budget.remaining() == 0).then(|| Box::new(file))
+                Some(Box::new(file))
             })
             .as_deref()
     }

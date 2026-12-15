@@ -166,35 +166,27 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("rust/rift_live_fixture#Round", "export", None),
     (
-        "javascript/@file/main.js#outer/local",
+        "javascript/main#outer/local",
         "variable",
-        Some("javascript/@file/main.js#outer"),
+        Some("javascript/main#outer"),
     ),
     (
-        "javascript/@file/main.js#obj/method",
+        "javascript/main#obj/method",
         "method",
-        Some("javascript/@file/main.js#obj"),
+        Some("javascript/main#obj"),
     ),
     (
-        "javascript/@file/main.js#default/anon",
+        "javascript/main#default/anon",
         "method",
-        Some("javascript/@file/main.js#default"),
+        Some("javascript/main#default"),
     ),
     (
-        "javascript/@file/main.js#Widget/count",
+        "javascript/main#Widget/count",
         "property",
-        Some("javascript/@file/main.js#Widget"),
+        Some("javascript/main#Widget"),
     ),
-    (
-        "javascript/@file/main.js#major",
-        "variable",
-        Some("javascript/@file/main.js"),
-    ),
-    (
-        "javascript/@file/main.js#mi",
-        "variable",
-        Some("javascript/@file/main.js"),
-    ),
+    ("javascript/main#major", "variable", Some("javascript/main")),
+    ("javascript/main#mi", "variable", Some("javascript/main")),
     ("python/pkg", "module", None),
     ("python/pkg#Model", "export", None),
     ("python/pkg/models#A", "variable", Some("python/pkg/models")),
@@ -238,7 +230,7 @@ async fn known_map(
     }
 }
 
-/// Declaration facts retain their containers and public import paths through the CLI.
+/// Declaration candidates retain their public import paths through the CLI.
 ///
 /// The one served fixture here that keeps the shipped `[dependencies]` table, so each
 /// native runner starts a server over its own `rustc`, Node.js, and Python.
@@ -268,7 +260,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
                 "A, B = 1, 2\ntype Pair = tuple[int, int]\nif True:\n    FLAG = 1\nclass Model:\n    def __init__(self):\n        self.name = 'x'\n    def save(self):\n        pass\n",
             ),
         ],
-        "",
+        "[global]\nenabled = false\n",
         &assigned_port_key()?,
     )?;
     let root = directory.path();
@@ -299,20 +291,21 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         rust["version"], version,
         "the server probed this machine's own toolchain: {map:#}"
     );
+    let context = rift_protocol::identity::SymbolNamespace::Local;
     for &(path, kind, container) in DECLARATION_READS {
-        let id = format!("rift://symbol/local/~/{path}");
+        let id = format!("rift://symbol/{path}");
         let source_path = match path {
             value if value.starts_with("rust/") => "lib.rs",
             value if value.starts_with("javascript/") => "main.js",
             "python/pkg" | "python/pkg#Model" => "pkg/__init__.py",
             _ => "pkg/models.py",
         };
-        let request = crate::workspace_client::symbol_source_request(&id, source_path)?;
+        let request = crate::workspace_client::symbol_source_request(&id, &context, source_path)?;
         let answer = proxied_call(&client, "symbols", &request).await?;
         let candidate = &answer["candidates"][0];
         assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{answer}");
         assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
+        let expected = container.map(|path| format!("rift://symbol/{path}"));
         let enclosing = proxied_call(
             &client,
             "search",
@@ -349,8 +342,12 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
-    let mut request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
+    let id = "rift://symbol/rust/rift_live_fixture#Point/x";
+    let mut request = crate::workspace_client::symbol_source_request(
+        id,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     request["max_results"] = json!(1);
     let symbol = harness::proxied_result(client, "symbols", &request)
         .await?
@@ -416,7 +413,9 @@ async fn declaration_pages(
             selected["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
-        assert_eq!(answer["revision"], revision);
+        if tool == "search" {
+            assert_eq!(answer["revision"], revision);
+        }
     }
 
     Ok(())

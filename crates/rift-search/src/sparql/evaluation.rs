@@ -1,22 +1,26 @@
 //! Evaluation of one admitted query over one dataset, within its answer and time bounds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use oxrdf::{BaseDirection, Term, TermRef, Triple};
+use oxrdf::{BaseDirection, GraphName, Term, TermRef, Triple};
 use rift_error::{RiftError, errors};
+use rift_protocol::occurrence::OccurrenceCandidate;
 use rift_protocol::query::{RdfDirection, RdfTerm, RdfTriple};
+use rift_protocol::symbol_read::SymbolUnavailableReason;
 use spareval::{
     CancellationToken, QueryEvaluationError, QueryEvaluator, QueryResults, QuerySolutionIter,
     QueryTripleIter,
 };
+use spargebra::Query;
 
 use super::dataset::GraphDataset;
 use super::expression::ExpressionBudget;
 use super::limits::GraphLimits;
 use super::query::GraphQuery;
 use super::query_thread::{self, Watch};
+use super::resolution::Resolutions;
 
 /// Cancellation one evaluation observes. Cancelling it ends the evaluation at spareval's next
 /// check with `query_cancelled`; the evaluation deadline and the expression byte bound cancel
@@ -55,7 +59,7 @@ impl std::fmt::Debug for QueryCancellation {
 /// One RDF term of an answer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum GraphTerm {
-    /// An IRI, such as a symbol FQDN.
+    /// An IRI, such as a symbol address.
     Iri(String),
     /// A blank node label, stable within one answer.
     BlankNode(String),
@@ -81,6 +85,9 @@ pub struct SolutionTable {
     pub variables: Vec<String>,
     /// One entry per solution, one value per variable; `None` leaves the variable unbound.
     pub rows: Vec<Vec<Option<GraphTerm>>>,
+    /// The candidates a row holds under, by row position: those its shared symbol IRIs stand
+    /// for, and those every resolution observing it keeps. A row no choice changes has none.
+    pub candidates: BTreeMap<usize, BTreeSet<OccurrenceCandidate>>,
 }
 
 /// The answer to one admitted query.
@@ -191,7 +198,11 @@ const fn rdf_direction(direction: BaseDirection) -> RdfDirection {
 }
 
 impl GraphDataset {
-    /// Evaluates `query` within this dataset's bounds.
+    /// Evaluates `query` within this dataset's bounds, once per candidate resolution.
+    ///
+    /// A `SELECT` of positive patterns answers the rows any resolution observes. Every other
+    /// form answers only what every resolution agrees on: `selection` reports resolutions that
+    /// answer differently, `result_bound` more resolutions than one read evaluates.
     ///
     /// Evaluation runs on the query thread while the calling thread holds the deadline: at the
     /// evaluation timeout it cancels `cancellation`, which spareval checks at every dataset read
@@ -204,10 +215,6 @@ impl GraphDataset {
     ///
     /// - `query_answer_limit` when one computed string needs more expression bytes than
     ///   allowed.
-    ///
-    /// An answer that needs more solutions, triples, or term bytes than the bounds allow is
-    /// not refused: it ends at the bound with every solution it holds, the evaluation writes
-    /// the cut to the log once, and the caller pages what it holds.
     /// - `query_deadline_exceeded` when evaluation outlasts the evaluation timeout.
     /// - `query_cancelled` when `cancellation` was cancelled by its holder.
     /// - `query_evaluation_failed` for every other evaluation failure, such as an unknown
@@ -216,7 +223,11 @@ impl GraphDataset {
         &self,
         query: &GraphQuery,
         cancellation: &QueryCancellation,
-    ) -> Result<GraphAnswer, RiftError> {
+    ) -> Result<Result<GraphAnswer, SymbolUnavailableReason>, RiftError> {
+        let resolutions = match Resolutions::of(self.choices(), self.limits().resolutions_max()) {
+            Ok(resolutions) => resolutions,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let limits = self.limits();
         let expired = AtomicBool::new(false);
         let budget = ExpressionBudget::new(limits, cancellation.0.clone());
@@ -225,56 +236,67 @@ impl GraphDataset {
             token: &cancellation.0,
             expired: &expired,
         };
-        let deadline = Deadline::after(limits);
+        let checkpoint = Checkpoint {
+            budget: &budget,
+            deadline: Deadline::after(limits),
+            expired: &expired,
+        };
+        let evaluator = QueryEvaluator::new().with_cancellation_token(cancellation.0.clone());
+        let evaluator = budget.bound(evaluator, query.separators());
+        let named_local = query.names_local_graph();
         let outcome = query_thread::run(Some(watch), || {
-            self.evaluate_here(query, cancellation, &budget, deadline, &expired)
-        })?;
+            let query = query.for_evaluation()?;
+            Ok::<_, RiftError>(resolutions.answer(&query, |query, graphs| {
+                self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
+            }))
+        })??;
         match outcome {
-            Ok((answer, cut)) => {
-                if let Some(cut) = cut {
-                    cut.record();
-                }
-                Ok(answer)
-            }
+            Ok(answer) => Ok(answer),
             Err(Failure::Evaluation(error)) => {
                 Err(evaluation_failure(error, &budget, &expired, limits))
             }
         }
     }
 
-    /// Evaluates `query` on the calling thread, leaving cancellation causes to the caller.
+    /// Evaluates `query` over the default graph `graphs` merge, on the calling thread, leaving
+    /// cancellation causes to the caller. A query that names its own dataset keeps it.
     fn evaluate_here(
         &self,
-        query: &GraphQuery,
-        cancellation: &QueryCancellation,
-        budget: &ExpressionBudget,
-        deadline: Deadline,
-        expired: &AtomicBool,
-    ) -> Result<(GraphAnswer, Option<AnswerCut>), Failure> {
-        let evaluator = QueryEvaluator::new().with_cancellation_token(cancellation.0.clone());
-        let evaluator = budget.bound(evaluator, query.separators());
-        let results = evaluator
-            .prepare(query.query())
-            .execute(self.triples())
-            .map_err(Failure::Evaluation)?;
-        let checkpoint = Checkpoint {
-            budget,
-            deadline,
-            expired,
+        evaluator: &QueryEvaluator,
+        query: &Query,
+        graphs: &[GraphName],
+        checkpoint: &Checkpoint<'_>,
+        named_local: bool,
+    ) -> Result<GraphAnswer, Failure> {
+        let mut local;
+        let dataset = if named_local {
+            local = self.triples().clone();
+            let graph = oxrdf::NamedNode::new_unchecked(super::LOCAL_GRAPH);
+            for selected in graphs {
+                for quad in self.triples().quads_for_graph_name(selected) {
+                    local.insert(oxrdf::TripleRef::from(quad.as_ref()).in_graph(&graph));
+                }
+            }
+            &local
+        } else {
+            self.triples()
         };
-        let (answer, cut) = match results {
-            QueryResults::Boolean(value) => (GraphAnswer::Boolean(value), None),
+        let mut prepared = evaluator.prepare(query);
+        if query.dataset().is_none() {
+            prepared.dataset_mut().set_default_graph(graphs.to_vec());
+        }
+        let results = prepared.execute(dataset).map_err(Failure::Evaluation)?;
+        let answer = match results {
+            QueryResults::Boolean(value) => GraphAnswer::Boolean(value),
             QueryResults::Solutions(solutions) => {
-                let (table, cut) = collect_solutions(solutions, &checkpoint, self.limits())?;
-                (GraphAnswer::Solutions(table), cut)
+                GraphAnswer::Solutions(collect_solutions(solutions, checkpoint)?)
             }
             QueryResults::Graph(triples) => {
-                let (graph, cut) = collect_triples(triples, &checkpoint, self.limits())?;
-                (GraphAnswer::Graph(graph), cut)
+                GraphAnswer::Graph(collect_triples(triples, checkpoint)?)
             }
         };
         checkpoint.observe()?;
-        Ok((answer, cut))
+        Ok(answer)
     }
 }
 
@@ -304,34 +326,20 @@ impl Checkpoint<'_> {
     }
 }
 
-/// Collects at most the solution and term byte bounds, observing the checkpoint per solution.
-///
-/// A solution past either bound ends the collection: the answer holds the solutions before
-/// it, and the cut comes back beside it for the caller to record once.
+/// Collects every solution, observing cancellation and the deadline between rows.
 fn collect_solutions(
     solutions: QuerySolutionIter<'_>,
     checkpoint: &Checkpoint<'_>,
-    limits: &GraphLimits,
-) -> Result<(SolutionTable, Option<AnswerCut>), Failure> {
+) -> Result<SolutionTable, Failure> {
     let variables = solutions
         .variables()
         .iter()
         .map(|variable| variable.as_str().to_owned())
         .collect();
     let mut rows = Vec::new();
-    let mut answer_bytes = 0_usize;
     for solution in solutions {
         checkpoint.observe()?;
         let solution = solution.map_err(Failure::Evaluation)?;
-        let row_bytes = solution
-            .values()
-            .iter()
-            .flatten()
-            .map(|term| term_bytes(term.as_ref()));
-        answer_bytes = row_bytes.fold(answer_bytes, usize::saturating_add);
-        if let Some(cut) = AnswerCut::crossed("solutions", rows.len(), answer_bytes, limits) {
-            return Ok((SolutionTable { variables, rows }, Some(cut)));
-        }
         rows.push(
             solution
                 .values()
@@ -340,74 +348,24 @@ fn collect_solutions(
                 .collect(),
         );
     }
-    Ok((SolutionTable { variables, rows }, None))
+    Ok(SolutionTable {
+        variables,
+        rows,
+        candidates: BTreeMap::new(),
+    })
 }
 
-/// Collects the library's RDF graph without changing its blank node labels, up to the
-/// triple and term byte bounds, as [`collect_solutions`] does.
+/// Collects every RDF triple without changing its blank node labels.
 fn collect_triples(
     triples: QueryTripleIter<'_>,
     checkpoint: &Checkpoint<'_>,
-    limits: &GraphLimits,
-) -> Result<(Vec<Triple>, Option<AnswerCut>), Failure> {
+) -> Result<Vec<Triple>, Failure> {
     let mut graph = Vec::new();
-    let mut answer_bytes = 0_usize;
     for triple in triples {
         checkpoint.observe()?;
-        let triple = triple.map_err(Failure::Evaluation)?;
-        answer_bytes = answer_bytes
-            .saturating_add(term_bytes(triple.subject.as_ref().into()))
-            .saturating_add(triple.predicate.as_str().len())
-            .saturating_add(term_bytes(triple.object.as_ref()));
-        if let Some(cut) = AnswerCut::crossed("triples", graph.len(), answer_bytes, limits) {
-            return Ok((graph, Some(cut)));
-        }
-        graph.push(triple);
+        graph.push(triple.map_err(Failure::Evaluation)?);
     }
-    Ok((graph, None))
-}
-
-/// The answer bound one more solution or triple would cross, with the value it bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AnswerCut {
-    bound: &'static str,
-    limit: usize,
-    held: usize,
-}
-
-impl AnswerCut {
-    /// The bound `count` held rows plus the next one, at `answer_bytes` term bytes, cross.
-    fn crossed(
-        kind: &'static str,
-        count: usize,
-        answer_bytes: usize,
-        limits: &GraphLimits,
-    ) -> Option<Self> {
-        let crossed = [
-            (kind, count.saturating_add(1), limits.solutions_max()),
-            ("answer bytes", answer_bytes, limits.answer_bytes_max()),
-        ];
-        crossed
-            .into_iter()
-            .find(|(_, required, limit)| required > limit)
-            .map(|(bound, _, limit)| Self {
-                bound,
-                limit,
-                held: count,
-            })
-    }
-
-    /// Writes the one record naming the bound, its value, and the rows the answer holds.
-    fn record(self) {
-        rift_tracing::warn!(
-            component = "search",
-            operation = "search.evaluate",
-            bound = self.bound,
-            limit = self.limit,
-            held = self.held,
-            "a SPARQL answer reached its bound; the answer holds the rows before it"
-        );
-    }
+    Ok(graph)
 }
 
 /// The registered refusal one spareval failure maps to.

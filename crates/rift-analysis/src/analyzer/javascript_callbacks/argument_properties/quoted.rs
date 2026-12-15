@@ -1,10 +1,11 @@
 //! Quoted argument properties below an already retained physical callback.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     read::{EdgeKind, SymbolKind},
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
@@ -40,7 +41,7 @@ impl Records {
                 row.syntax_element_kind.as_deref(),
                 Some("arrow_function" | "function_expression")
             ) && row.source_complete
-                && SymbolFqdn::parse(row.symbol.as_str()).is_ok_and(|identity| {
+                && SymbolAddress::parse(row.symbol.as_str()).is_ok_and(|identity| {
                     identity
                         .path()
                         .declarations()
@@ -62,10 +63,10 @@ impl Records {
             .iter()
             .filter_map(|row| row.fqdn.clone())
             .collect();
-        for file in files
-            .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
-        {
+        for file in files.values().filter(|file| {
+            ShippedLanguage::of(file.file.file.syntax().language())
+                == Some(ShippedLanguage::JavaScript)
+        }) {
             let Some(placed) = ranges.get(&file.unit) else {
                 continue;
             };
@@ -127,9 +128,9 @@ impl Records {
         owner: &SymbolNamespace,
         limits: ExactPackageLimits,
         file: &CallbackFile<'_>,
-        roots: &[(&SyntaxSymbol, SymbolFqdn)],
+        roots: &[(&SyntaxSymbol, SymbolAddress)],
         placed: &BTreeSet<ByteRange>,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         if roots.is_empty() || self.symbols_truncated {
             return Ok(());

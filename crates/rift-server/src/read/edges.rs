@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rift_error::RiftError;
 use rift_protocol::{
-    context::LocalContext,
+    context::{LocalContext, PublicationEvidence},
     identity::SourceAddress,
     mcp_edges::{
         CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding, EdgesInclude,
@@ -25,9 +25,70 @@ type EdgeKey = (String, Vec<u8>, OccurrenceCandidate, String, Vec<u8>);
 type EntryKey = (String, String, Vec<u8>);
 
 /// Edges of one candidate, merged across the requested directions.
-struct Adjacency {
+pub struct CandidateEdgeProjection {
     sources: Vec<SourceAddress>,
     edges: BTreeMap<EdgeKey, (CandidateEdge, BTreeMap<EntryKey, EdgeEntry>)>,
+}
+
+impl CandidateEdgeProjection {
+    /// Starts an adjacency for the selected contributions of one candidate.
+    #[must_use]
+    pub fn new(sources: Vec<SourceAddress>) -> Self {
+        Self {
+            sources,
+            edges: BTreeMap::new(),
+        }
+    }
+
+    /// Adds original occurrences in one selected direction.
+    ///
+    /// # Errors
+    /// Refuses inconsistent provider evidence.
+    pub fn add(
+        &mut self,
+        candidate: &CandidateOccurrences,
+        direction: TraversalDirection,
+        include: EdgesInclude,
+    ) -> Result<(), SymbolUnavailableReason> {
+        project(candidate, direction, include, self)
+    }
+
+    /// Adds original records admitted for one selected candidate and direction.
+    ///
+    /// # Errors
+    /// Refuses inconsistent candidate or target evidence.
+    pub fn add_records(
+        &mut self,
+        identity: &OccurrenceCandidate,
+        records: Vec<StoredOccurrence>,
+        context: &LocalContext,
+        direction: TraversalDirection,
+        include: EdgesInclude,
+    ) -> Result<(), SymbolUnavailableReason> {
+        let candidate =
+            CandidateOccurrences::from_records(identity, self.sources.clone(), records, context)?;
+        self.add(&candidate, direction, include)
+    }
+
+    /// Finishes the candidate with entries in physical source order.
+    #[must_use]
+    pub fn finish(self, selected: &SymbolBinding) -> CandidateEdges {
+        CandidateEdges {
+            binding: binding(selected),
+            sources: self.sources,
+            edges: self
+                .edges
+                .into_values()
+                .map(|(mut edge, entries)| {
+                    edge.entries = entries.into_values().collect();
+                    edge.entries.sort_by_key(|entry| {
+                        entry.range.as_ref().map(|range| (range.start, range.end))
+                    });
+                    edge
+                })
+                .collect(),
+        }
+    }
 }
 
 impl ReadService {
@@ -55,7 +116,7 @@ impl ReadService {
             Err(reason) => return unavailable(reason),
         };
         let mut pagination: Option<Pagination> = None;
-        let mut candidates = BTreeMap::<SymbolCandidateIdentity, Adjacency>::new();
+        let mut candidates = BTreeMap::<SymbolCandidateIdentity, CandidateEdgeProjection>::new();
         for direction in directions {
             let selection = OccurrenceSelection {
                 symbol: request.clone(),
@@ -80,11 +141,8 @@ impl ReadService {
             for candidate in read.candidates {
                 let adjacency = candidates
                     .entry(candidate.identity.clone())
-                    .or_insert_with(|| Adjacency {
-                        sources: candidate.sources.clone(),
-                        edges: BTreeMap::new(),
-                    });
-                if let Err(reason) = project(&candidate, *direction, include, adjacency) {
+                    .or_insert_with(|| CandidateEdgeProjection::new(candidate.sources.clone()));
+                if let Err(reason) = adjacency.add(&candidate, *direction, include) {
                     return unavailable(reason);
                 }
             }
@@ -94,25 +152,21 @@ impl ReadService {
         };
         let mut candidates: Vec<_> = candidates
             .into_iter()
-            .map(|(identity, adjacency)| CandidateEdges {
-                binding: binding(identity.binding()),
-                sources: adjacency.sources,
-                edges: adjacency
-                    .edges
-                    .into_values()
-                    .map(|(mut edge, entries)| {
-                        edge.entries = entries.into_values().collect();
-                        edge.entries.sort_by_key(|entry| {
-                            entry.range.as_ref().map(|range| (range.start, range.end))
-                        });
-                        edge
-                    })
-                    .collect(),
-            })
+            .map(|(identity, adjacency)| adjacency.finish(identity.binding()))
             .collect();
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
-        let next_cursor = match page(&mut candidates, &selection, directions, edge_cursor) {
+        let evidence = match self.index.occurrence_evidence() {
+            Ok(evidence) => evidence,
+            Err(reason) => return unavailable(reason),
+        };
+        let next_cursor = match page_candidate_edges(
+            &mut candidates,
+            &selection,
+            directions,
+            edge_cursor,
+            &evidence,
+        ) {
             Ok(cursor) => cursor,
             Err(reason) => return unavailable(reason),
         };
@@ -127,11 +181,15 @@ impl ReadService {
 
 /// Pages entries in candidate, edge and range order, keeping every claim at one physical
 /// occurrence together, including claims grouped under a different target or provider.
-fn page(
+///
+/// # Errors
+/// Refuses a cursor for another selection or an invalid page offset.
+pub fn page_candidate_edges(
     candidates: &mut [CandidateEdges],
     request: &SymbolCandidatesParams,
     directions: &[TraversalDirection],
     cursor: Option<&str>,
+    evidence: &PublicationEvidence,
 ) -> Result<Option<String>, SymbolUnavailableReason> {
     let invalid = || SymbolUnavailableReason::Selection;
     let start = match cursor {
@@ -140,12 +198,16 @@ fn page(
             let bytes = data_encoding::BASE64URL_NOPAD
                 .decode(cursor.as_bytes())
                 .map_err(|_| invalid())?;
-            let (selection, selected_directions, offset): (
+            let (selection, selected_directions, publication, offset): (
                 SymbolCandidatesParams,
                 Vec<TraversalDirection>,
+                PublicationEvidence,
                 u64,
             ) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            if &selection != request || selected_directions != directions {
+            if &selection != request
+                || selected_directions != directions
+                || &publication != evidence
+            {
                 return Err(invalid());
             }
             usize::try_from(offset).map_err(|_| invalid())?
@@ -202,7 +264,7 @@ fn page(
         Ok(None)
     } else {
         let offset = u64::try_from(end).map_err(|_| invalid())?;
-        let bytes = encoded(&(request, directions, offset))?;
+        let bytes = encoded(&(request, directions, evidence, offset))?;
         Ok(Some(data_encoding::BASE64URL_NOPAD.encode(&bytes)))
     }
 }
@@ -224,7 +286,7 @@ fn project(
     candidate: &CandidateOccurrences,
     direction: TraversalDirection,
     include: EdgesInclude,
-    adjacency: &mut Adjacency,
+    adjacency: &mut CandidateEdgeProjection,
 ) -> Result<(), SymbolUnavailableReason> {
     let occurrence = |record: &StoredOccurrence| {
         (

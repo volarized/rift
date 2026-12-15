@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use rift_protocol::documentation::DocumentationHit;
 use rift_protocol::read::{
-    PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceUnitId, Symbol, SymbolFqdn,
+    PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceAddress, Symbol, SymbolAddress,
 };
 use rift_ranking::{QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX};
 
@@ -811,10 +811,10 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let mut generator = settings.into_generator();
     let _ = generator.subschema_for::<crate::ReadContext>();
     let _ = generator.subschema_for::<PackageIdentity>();
-    let _ = generator.subschema_for::<SourceUnitId>();
+    let _ = generator.subschema_for::<SourceAddress>();
     let _ = generator.subschema_for::<Symbol>();
     let _ = generator.subschema_for::<rift_protocol::identity::RegistryFilter>();
-    let _ = generator.subschema_for::<SymbolFqdn>();
+    let _ = generator.subschema_for::<SymbolAddress>();
     let _ = generator.subschema_for::<DocumentationHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();

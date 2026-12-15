@@ -7,7 +7,7 @@ use rift_core::line::{LineEnding, lines_inclusive};
 use rift_error::{RiftError, errors};
 use tree_sitter::{Point, Range};
 
-use crate::{SyntaxDocument, SyntaxLimits, SyntaxSource, TypeScriptDialect};
+use crate::{ShippedLanguage, SyntaxDocument, SyntaxLimits, SyntaxSource, TypeScriptDialect};
 
 /// Host grammar spellings shared by HTML and component grammars.
 const RAW_TEXT: &str = "raw_text";
@@ -24,6 +24,44 @@ enum EmbeddedLanguage {
     JavaScript,
     TypeScript,
     Css,
+}
+
+#[derive(Clone, Copy)]
+enum ScriptScope {
+    Module,
+    Instance { exports_public: bool },
+}
+
+impl ScriptScope {
+    const INSTANCE_SCOPE: &'static str = "<instance>";
+    const MODULE_ATTRIBUTE: &'static str = "module";
+    const SETUP_ATTRIBUTE: &'static str = "setup";
+    const CONTEXT_ATTRIBUTE: &'static str = "context";
+}
+
+#[derive(Clone, Copy)]
+struct EmbeddedSelection {
+    language: EmbeddedLanguage,
+    scope: ScriptScope,
+}
+
+impl EmbeddedSelection {
+    fn scope_symbol(self, mut symbol: crate::SyntaxSymbol) -> crate::SyntaxSymbol {
+        if let ScriptScope::Instance { exports_public } = self.scope {
+            let owner = ScriptScope::INSTANCE_SCOPE;
+            symbol.qualified_name = format!("{owner}.{}", symbol.qualified_name);
+            symbol.container = Some(match symbol.container {
+                Some(container) => format!("{owner}.{container}"),
+                None => owner.to_owned(),
+            });
+            if !exports_public {
+                symbol
+                    .kinds
+                    .retain(|kind| *kind != rift_protocol::read::SymbolKind::Public);
+            }
+        }
+        symbol
+    }
 }
 
 /// Appends bounded script and style facts to the host grammar's document.
@@ -47,13 +85,13 @@ pub(crate) fn append(
         let Some(parent) = syntax_element.parent else {
             continue;
         };
-        let Some(&language) = selections.get(&parent) else {
+        let Some(&selection) = selections.get(&parent) else {
             continue;
         };
         let depth = syntax_element_depth(document, index) + 1;
         let remaining = remaining_limits(source, limits, syntax_elements.len(), depth)?;
         let range = included_range(source.text, syntax_element.range, &lines);
-        let embedded = analyze(language, source, remaining, range)
+        let embedded = analyze(selection.language, source, remaining, range)
             .map_err(|error| aggregate_error(error, source, limits))?;
         admit_depth(source, limits, depth, &embedded)?;
         has_errors |= embedded.has_errors();
@@ -68,8 +106,14 @@ pub(crate) fn append(
                     .error()
             })?;
         append_syntax_elements(&mut syntax_elements, &embedded, index);
-        symbols.extend_from_slice(embedded.symbols());
-        symbols.extend_from_slice(embedded.facts().left_out_symbols());
+        symbols.extend(
+            embedded
+                .symbols()
+                .iter()
+                .chain(embedded.facts().left_out_symbols())
+                .cloned()
+                .map(|symbol| selection.scope_symbol(symbol)),
+        );
     }
     order_syntax_elements(&mut syntax_elements);
     symbols.sort_by_key(|symbol| symbol.range.start);
@@ -80,7 +124,7 @@ pub(crate) fn append(
         symbols,
         has_errors,
     )
-    .with_source_witness(source.text)
+    .with_source_witness(source)
     .with_syntax_limits(limits)
     .with_left_out_declarations(omitted))
 }
@@ -112,7 +156,7 @@ fn analyze(
     }
 }
 
-fn selected_languages(document: &SyntaxDocument, text: &str) -> BTreeMap<usize, EmbeddedLanguage> {
+fn selected_languages(document: &SyntaxDocument, text: &str) -> BTreeMap<usize, EmbeddedSelection> {
     let mut tags = BTreeMap::new();
     let mut attributes: BTreeMap<usize, BTreeMap<&str, &str>> = BTreeMap::new();
     for (index, syntax_element) in document.syntax_elements().iter().enumerate() {
@@ -138,9 +182,47 @@ fn selected_languages(document: &SyntaxDocument, text: &str) -> BTreeMap<usize, 
                 language,
                 script_type,
             )
-            .map(|language| (parent, language))
+            .map(|language| {
+                (
+                    parent,
+                    EmbeddedSelection {
+                        language,
+                        scope: script_scope(document, language, attribute),
+                    },
+                )
+            })
         })
         .collect()
+}
+
+fn script_scope(
+    document: &SyntaxDocument,
+    language: EmbeddedLanguage,
+    attributes: Option<&BTreeMap<&str, &str>>,
+) -> ScriptScope {
+    if matches!(language, EmbeddedLanguage::Css) {
+        return ScriptScope::Module;
+    }
+    let has = |name| attributes.is_some_and(|values| values.contains_key(name));
+    let host = document.language();
+    let instance = if host == &ShippedLanguage::Vue.language() {
+        has(ScriptScope::SETUP_ATTRIBUTE)
+    } else if host == &ShippedLanguage::Svelte.language() {
+        let module = has(ScriptScope::MODULE_ATTRIBUTE)
+            || attributes
+                .and_then(|values| values.get(ScriptScope::CONTEXT_ATTRIBUTE))
+                .is_some_and(|value| *value == ScriptScope::MODULE_ATTRIBUTE);
+        !module
+    } else {
+        false
+    };
+    if instance {
+        ScriptScope::Instance {
+            exports_public: host == &ShippedLanguage::Svelte.language(),
+        }
+    } else {
+        ScriptScope::Module
+    }
 }
 
 fn selection(
@@ -178,7 +260,7 @@ fn attribute<'a>(
             _ => {}
         }
     }
-    name.zip(value)
+    name.map(|name| (name, value.unwrap_or_default()))
 }
 
 fn range_text(text: &str, range: crate::ByteRange) -> Option<&str> {

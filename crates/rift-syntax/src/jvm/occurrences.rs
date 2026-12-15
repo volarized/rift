@@ -76,7 +76,6 @@ pub(super) fn collect(
     source: SyntaxSource<'_>,
     limits: SyntaxLimits,
     category: JvmOccurrenceKind,
-    maximum: usize,
 ) -> Result<JvmOccurrences, RiftError> {
     let tree = parse::tree(source, limits, rules.kinds.grammar(), &[])?;
     let root = tree.root_node();
@@ -86,7 +85,6 @@ pub(super) fn collect(
     };
     let mut pending = vec![Visit::root(root)];
     let mut cursor = root.walk();
-    let mut visited = 0;
     while let Some(mut visit) = pending.pop() {
         if visit.depth > limits.syntax_depth_max() {
             return errors::syntax::too_deep()
@@ -95,13 +93,6 @@ pub(super) fn collect(
                 .fail();
         }
         let node = visit.node;
-        visited += 1;
-        if visited + pending.len() + node.named_child_count() > limits.syntax_elements_max() {
-            return errors::syntax::too_many_syntax_elements()
-                .path(source.path)
-                .syntax_elements_max(limits.syntax_elements_max())
-                .fail();
-        }
         if node.is_missing() || node.is_extra() {
             continue;
         }
@@ -140,10 +131,6 @@ pub(super) fn collect(
             _ => None,
         };
         if let Some(range) = range {
-            if result.occurrences.len() == maximum {
-                result.complete = false;
-                break;
-            }
             result.occurrences.push(JvmOccurrence {
                 range: byte_range(range)?,
                 enclosing: visit.enclosing,

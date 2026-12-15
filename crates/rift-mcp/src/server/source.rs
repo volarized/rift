@@ -91,16 +91,8 @@ fn connection_source(address: &SourceAddress) -> Result<SourceAddress, ErrorData
     let refused = |detail: String| ErrorData::resource_not_found(detail, None);
     let mut selected = address.clone();
     if address.namespace() == SourceNamespace::Local {
-        if address
-            .selector("project")
-            .is_some_and(|value| value != "local")
-        {
-            return Err(refused(
-                "source project does not name this connection".into(),
-            ));
-        }
         let mut uri = SourceAddress::builder(SourceNamespace::Local, address.target().clone());
-        for key in ["submodule", "revision", "cached", "profile"] {
+        for key in ["project", "submodule", "revision", "cached", "profile"] {
             if let Some(value) = address.selector(key) {
                 uri = uri.selector(key, value);
             }

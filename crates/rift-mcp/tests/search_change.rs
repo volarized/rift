@@ -14,7 +14,7 @@ use rift_protocol::error::ErrorCode;
 use rmcp::ServiceExt as _;
 use serde_json::{Value, json};
 use workspace_client::{
-    TestResult, call_retrying_acceptance, captured_seed, failed_call, served_root, tool_request,
+    TestResult, call_retrying_acceptance, captured_owner, failed_call, served_root, tool_request,
 };
 
 /// The baseline revision, tagged `baseline`: one declaration that stays, one that a later
@@ -96,8 +96,8 @@ fn changes(structured: &Value) -> Vec<(String, String, Value, Value)> {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
-                hit["change"]["base_path"].clone(),
-                hit["change"]["head_path"].clone(),
+                contribution_path(&hit["change"]["before"]),
+                contribution_path(&hit["change"]["after"]),
             )
         })
         .collect()
@@ -112,7 +112,7 @@ async fn search_change_answers_every_declaration_the_two_revisions_differ_in() -
         tool_request(
             "search_retrieval",
             &json!({
-                "change": {"base": "baseline", "head": "HEAD"},
+                "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
                 "include": {"source": true}
             }),
         ),
@@ -124,7 +124,7 @@ async fn search_change_answers_every_declaration_the_two_revisions_differ_in() -
         [
             (
                 "added".to_owned(),
-                "introduced".to_owned(),
+                "added".to_owned(),
                 Value::Null,
                 json!("src/added.rs")
             ),
@@ -136,7 +136,7 @@ async fn search_change_answers_every_declaration_the_two_revisions_differ_in() -
             ),
             (
                 "shifted".to_owned(),
-                "signature_changed".to_owned(),
+                "modified".to_owned(),
                 json!("src/shifted.rs"),
                 json!("src/shifted.rs")
             ),
@@ -180,7 +180,7 @@ async fn search_change_against_the_working_tree_answers_uncommitted_edits() -> T
         &client,
         tool_request(
             "search_retrieval",
-            &json!({"change": {"base": "baseline", "head": {"kind": "working_tree"}}}),
+            &json!({"change": {"from": {"revision": "baseline"}, "to": {}}}),
         ),
     )
     .await?;
@@ -190,7 +190,7 @@ async fn search_change_against_the_working_tree_answers_uncommitted_edits() -> T
         [
             (
                 "added".to_owned(),
-                "introduced".to_owned(),
+                "added".to_owned(),
                 Value::Null,
                 json!("src/added.rs")
             ),
@@ -202,7 +202,7 @@ async fn search_change_against_the_working_tree_answers_uncommitted_edits() -> T
             ),
             (
                 "shifted".to_owned(),
-                "signature_changed".to_owned(),
+                "modified".to_owned(),
                 json!("src/shifted.rs"),
                 json!("src/shifted.rs")
             ),
@@ -225,7 +225,10 @@ async fn search_change_with_base_alone_compares_against_head() -> TestResult {
 
     let structured = call_retrying_acceptance(
         &client,
-        tool_request("search_retrieval", &json!({"change": {"base": "baseline"}})),
+        tool_request(
+            "search_retrieval",
+            &json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}}),
+        ),
     )
     .await?;
 
@@ -245,7 +248,7 @@ async fn search_change_with_a_file_target_answers_an_empty_page() -> TestResult 
         &client,
         tool_request(
             "search_retrieval",
-            &json!({"change": {"base": "baseline"}, "target": "file"}),
+            &json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "target": "file"}),
         ),
     )
     .await?;
@@ -261,30 +264,30 @@ async fn search_change_with_a_file_target_answers_an_empty_page() -> TestResult 
 async fn search_change_refuses_the_requests_it_cannot_answer() -> TestResult {
     let (_directory, client, _server_task) = served_change_workspace().await?;
 
-    let seed = captured_seed(&client, "kept", "src/kept.rs").await?;
+    let seed = captured_owner(&client, "kept", "src/kept.rs").await?;
 
     let refusals = [
         (
-            json!({"change": {"base": "baseline"}, "revision": "rift://revision/git/main"}),
+            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "rift://revision/git/main"}),
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({"change": {"base": "baseline"}, "query": "kept"}),
+            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "query": "kept"}),
             ErrorCode::InvalidRequest,
         ),
         (
             json!({
-                "change": {"base": "baseline"},
+                "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
                 "traversal": {"seed": seed}
             }),
             ErrorCode::CapabilityUnavailable,
         ),
         (
-            json!({"change": {"base": "baseline"}, "scope": "all"}),
+            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "scope": "all"}),
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({"change": {"base": "no-such-branch"}}),
+            json!({"change": {"from": {"revision": "no-such-branch"}, "to": {"revision": "HEAD"}}}),
             ErrorCode::ResourceNotFound,
         ),
     ];
@@ -327,7 +330,7 @@ async fn search_change_refuses_a_workspace_with_history_disabled() -> TestResult
         client
             .call_tool(tool_request(
                 "search_retrieval",
-                &json!({"change": {"base": "baseline"}}),
+                &json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}}),
             ))
             .await,
     )?;
@@ -366,7 +369,7 @@ async fn search_change_refuses_a_workspace_with_no_repository() -> TestResult {
         client
             .call_tool(tool_request(
                 "search_retrieval",
-                &json!({"change": {"base": "main"}}),
+                &json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}}),
             ))
             .await,
     )?;
@@ -414,7 +417,10 @@ async fn search_change_pairs_a_declaration_moved_between_paths() -> TestResult {
 
     let structured = call_retrying_acceptance(
         &client,
-        tool_request("search_retrieval", &json!({"change": {"base": "baseline"}})),
+        tool_request(
+            "search_retrieval",
+            &json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}}),
+        ),
     )
     .await?;
 
@@ -422,7 +428,7 @@ async fn search_change_pairs_a_declaration_moved_between_paths() -> TestResult {
         changes(&structured),
         [(
             "travelled".to_owned(),
-            "moved".to_owned(),
+            "modified".to_owned(),
             json!("src/from.rs"),
             json!("src/to.rs")
         )],
@@ -430,10 +436,23 @@ async fn search_change_pairs_a_declaration_moved_between_paths() -> TestResult {
     );
     assert_eq!(
         results(&structured)[0]["hit"]["symbol"]["fqdn"],
-        json!(captured_seed(&client, "travelled", "src/to.rs").await?),
+        json!(captured_owner(&client, "travelled", "src/to.rs").await?),
         "{structured}"
     );
 
     client.cancel().await?;
     Ok(())
+}
+
+fn contribution_path(identity: &Value) -> Value {
+    let source = identity["source"]
+        .as_str()
+        .and_then(|value| rift_protocol::identity::SourceAddress::parse(value).ok());
+    match source
+        .as_ref()
+        .map(rift_protocol::identity::SourceAddress::target)
+    {
+        Some(rift_protocol::identity::SourceTarget::Path(path)) => Value::String(path.clone()),
+        _ => Value::Null,
+    }
 }

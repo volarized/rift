@@ -12,7 +12,7 @@ fn capabilities() -> Capabilities {
 }
 
 fn hit() -> Value {
-    let owner = json!({"source":{"kind":"package","unit":"rift://source/cargo/demo/~/README.md"}});
+    let owner = json!({"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=demo&path=README.md"}});
     json!({
         "documentation_revision":"0123abcd",
         "block":{"identity":"1".repeat(64),"source":owner,"content_digest":"2".repeat(64),
@@ -27,7 +27,7 @@ pub(super) fn page() -> Value {
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
     value["documentation_revision"] = json!("0123abcd");
     value["items"] = json!([{"hit":{"target":"documentation","documentation":hit()},
-        "unit":"rift://source/cargo/demo/~/README.md","range":{"start":0,"end":40},"line":1,
+        "unit":"rift://source?namespace=cargo&package=demo&path=README.md","range":{"start":0,"end":40},"line":1,
         "source":"guide","matched_by":["content","documentation","ranked"]}]);
     value
 }
@@ -36,12 +36,12 @@ fn stored_pages() -> (Value, Value) {
     let mut search = page();
     search["items"][0]["hit"]["documentation"]["documentation_revision"] = json!("abcdef01");
     let mut current = search["items"][0].clone();
-    current["unit"] = json!("rift://source/cargo/other/~/README.md");
+    current["unit"] = json!("rift://source?namespace=cargo&package=other&path=README.md");
     current["hit"]["documentation"]["documentation_revision"] = json!("0123abcd");
     current["hit"]["documentation"]["block"]["identity"] = json!("6".repeat(64));
     current["hit"]["documentation"]["source"]["origin"]["package"] = package_json("other");
     current["hit"]["documentation"]["source"]["identity"]["source"]["unit"] =
-        json!("rift://source/cargo/other/~/README.md");
+        json!("rift://source?namespace=cargo&package=other&path=README.md");
     current["hit"]["documentation"]["block"]["source"] =
         current["hit"]["documentation"]["source"]["identity"].clone();
     search["items"]

@@ -71,9 +71,7 @@ impl<'source> Index<'source> {
         stars.sort_unstable_by_key(|star| std::cmp::Reverse(star.name.start));
         let own = file.python_held_bindings(name);
         for star in stars {
-            if !work.charge() {
-                return StarName::Unknown;
-            }
+            work.charge();
             let scope = Scope::of(file, star);
             if !scope.module {
                 // A star import is valid in a module alone, so nothing tells what one in
@@ -93,7 +91,7 @@ impl<'source> Index<'source> {
             }) {
                 return StarName::None;
             }
-            match self.python_star_name(file, star, name, work) {
+            match self.python_star_name(file, star, name) {
                 StarName::None => {}
                 bound => return bound,
             }
@@ -118,7 +116,6 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         star: &StaticBinding,
         name: &str,
-        work: &mut Work,
     ) -> StarName<'index, 'source> {
         let StaticBindingKind::PythonImport {
             module,
@@ -143,7 +140,7 @@ impl<'source> Index<'source> {
         else {
             return StarName::Unknown;
         };
-        match self.python_star_binds(&qualified, module, name, work) {
+        match self.python_star_binds(&qualified, module, name) {
             Some(true) => StarName::Module(module),
             Some(false) => StarName::None,
             None => StarName::Unknown,
@@ -157,9 +154,8 @@ impl<'source> Index<'source> {
         qualified: &str,
         module: &File<'source>,
         name: &str,
-        work: &mut Work,
     ) -> Option<bool> {
-        if module.document.facts.has_errors() || module.blocked(0, work) {
+        if module.document.facts.has_errors() || module.blocked(0) {
             return None;
         }
         // A binding without a module source belongs to `__all__`: the first names the list,

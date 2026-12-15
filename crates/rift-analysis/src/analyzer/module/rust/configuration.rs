@@ -80,7 +80,7 @@ impl ManifestConfiguration {
         let package = metadata.package.as_ref();
         // The ancestor walk removes one path segment per step, under the source path bound.
         let edition = package.and_then(|package| {
-            Configurations::workspace_edition(directory, package, tables, &mut || true).1
+            Configurations::workspace_edition(directory, package, tables, &mut || {}).1
         });
         let registry_cfg_if = matches!(
             input.namespace(),
@@ -173,12 +173,28 @@ impl Manifest {
             })
             .map(|(name, _)| name.clone())
             .collect::<BTreeSet<_>>();
-        for name in optional {
+        for name in &optional {
             let explicit = format!("dep:{name}");
             if features.values().flatten().any(|value| *value == explicit) {
                 continue;
             }
-            features.entry(name).or_insert_with(|| vec![explicit]);
+            features
+                .entry(name.clone())
+                .or_insert_with(|| vec![explicit]);
+        }
+        // A dependency feature enables an optional dependency's feature; `name?/feature`
+        // does not enable the dependency.
+        let declared = features.keys().cloned().collect::<BTreeSet<_>>();
+        for dependencies in features.values_mut() {
+            let enabled = dependencies
+                .iter()
+                .filter_map(|value| value.split_once('/'))
+                .filter(|(name, feature)| {
+                    !feature.is_empty() && optional.contains(*name) && declared.contains(*name)
+                })
+                .map(|(name, _)| name.to_owned())
+                .collect::<Vec<_>>();
+            dependencies.extend(enabled);
         }
         features
     }
@@ -324,7 +340,7 @@ impl<'input> Configurations<'input> {
         directory: &'a str,
         package: &'a toml::Table,
         manifests: &'a BTreeMap<&str, toml::Table>,
-        charge: &mut impl FnMut() -> bool,
+        charge: &mut impl FnMut(),
     ) -> (Option<(&'a str, &'a toml::Value)>, Option<&'a str>) {
         let workspace = workspace(directory, package, manifests, charge);
         let edition = package.get("edition").and_then(|edition| {
@@ -342,7 +358,7 @@ impl<'input> Configurations<'input> {
     pub(crate) fn checked_directory(
         parent: &str,
         relative: &str,
-        charge: &mut impl FnMut() -> bool,
+        charge: &mut impl FnMut(),
     ) -> Option<ProjectPath> {
         if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
             return None;
@@ -352,9 +368,7 @@ impl<'input> Configurations<'input> {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>();
         for part in relative.split('/') {
-            if !charge() {
-                return None;
-            }
+            charge();
             match part {
                 "." | "" => {}
                 ".." => {
@@ -373,7 +387,7 @@ fn workspace<'a>(
     directory: &'a str,
     package: &toml::Table,
     manifests: &'a BTreeMap<&str, toml::Table>,
-    charge: &mut impl FnMut() -> bool,
+    charge: &mut impl FnMut(),
 ) -> Option<(&'a str, &'a toml::Value)> {
     if let Some(relative) = package.get("workspace") {
         let path = Configurations::checked_directory(directory, relative.as_str()?, charge)?;
@@ -382,9 +396,7 @@ fn workspace<'a>(
     }
     let mut ancestor = directory;
     loop {
-        if !charge() {
-            return None;
-        }
+        charge();
         if let Some(workspace) = manifests
             .get(ancestor)
             .and_then(|manifest| manifest.get("workspace"))
@@ -628,6 +640,21 @@ pub(super) fn split<'tokens, 'source>(
 mod tests {
     use super::{Configuration, Features};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn dependency_feature_enables_only_its_optional_dependency_feature() {
+        let manifest: super::Manifest = toml::from_str(
+            "[package]\nname='fixture'\nversion='0.1.0'\n\
+             [dependencies]\nrenamed={package='other',version='1',optional=true}\n\
+             weak={version='1',optional=true}\nrequired='1'\n\
+             [features]\ndefault=['renamed/inner','weak?/inner','required/inner']\nrequired=[]\n",
+        )
+        .expect("manifest");
+        let features = Features::new(manifest.declared_features());
+        assert_eq!(features.contains("\"renamed\""), Some(true));
+        assert_eq!(features.contains("\"weak\""), Some(false));
+        assert_eq!(features.contains("\"required\""), Some(false));
+    }
 
     #[test]
     fn test_rust_captured_configuration_stays_with_its_manifest() {

@@ -55,7 +55,7 @@ pub(crate) struct Parameters<P>(pub P);
 
 /// Established project identities captured before parameter decoding.
 #[derive(Clone, Debug)]
-pub(crate) struct SymbolExamples(pub(crate) Vec<rift_protocol::identity::SymbolFqdn>);
+pub(crate) struct SymbolExamples(pub(crate) Vec<rift_protocol::identity::SymbolAddress>);
 
 impl SymbolExamples {
     fn requests(&self) -> Option<String> {
@@ -63,14 +63,6 @@ impl SymbolExamples {
             self.0
                 .iter()
                 .take(2)
-                .filter_map(|id| {
-                    rift_analysis::PackageAnalyzer::symbol_address(
-                        &id.namespace().with_registry(None).ok()?,
-                        &id.language(),
-                        &id.path(),
-                    )
-                    .ok()
-                })
                 .map(|id| serde_json::json!({"fqdn": id.as_str()}).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -107,7 +99,7 @@ where
         let field = named_member(&steps[..shape.followed()]);
         let canonical = tool == "symbols" && field.as_deref() == Some("fqdn");
         let accepted = if canonical {
-            Some("rift://symbol/<language>/<module>[#<fragment>]".to_owned())
+            Some("rift://symbol/<language>[/<module>][#<member>]".to_owned())
         } else {
             (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "))
         };
@@ -128,7 +120,7 @@ where
             .mcp();
         if canonical {
             failure = failure.with_message(
-                "Invalid `fqdn`. Pass a symbol FQDN in the form rift://symbol/<language>/<module>[#<fragment>].",
+                "Invalid `fqdn`. Pass a symbol address in the form rift://symbol/<language>[/<module>][#<member>].",
             );
         }
         let error = failure.tool_error(wire::ErrorPhase::Read);

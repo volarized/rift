@@ -73,6 +73,22 @@ pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextErro
     out.finish()
 }
 
+impl Render for rift_protocol::change::ChangeResult {
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        let page = Page {
+            pagination: &self.pagination,
+        };
+        layout::answer_of(out, &page, self.changes.len(), |out| {
+            for change in &self.changes {
+                let value = serde_json::to_string(change)
+                    .map_err(|error| TextError::Custom(error.to_string()))?;
+                out.raw_line(0, &value)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl Render for SearchResult {
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);

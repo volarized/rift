@@ -8,7 +8,7 @@
 use std::time::SystemTime;
 
 /// The file metadata a capture compares before it reads a path again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileStat {
     /// The file's length in bytes.
     pub length: u64,
@@ -27,7 +27,7 @@ pub struct FileStat {
 /// The unix stat fields a rewrite moves while it keeps the length and restores the
 /// modification time.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct UnixStatus {
     /// The device holding the file.
     pub device: u64,
@@ -90,7 +90,9 @@ impl UnixStatus {
 }
 
 /// One Git object id, as the Git index records it for a blob.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct GitBlobId([u8; 20]);
 
 impl GitBlobId {
@@ -117,7 +119,7 @@ impl std::fmt::Display for GitBlobId {
 }
 
 /// What names one file's content without reading its bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FileIdentity {
     /// A tracked file whose working-tree stat equals its Git index entry, and whose entry
     /// is not racy: its modification time precedes the index file's. The blob id names
@@ -154,5 +156,15 @@ mod tests {
         assert_eq!(id.to_string(), "07".repeat(20));
         let stat = FileStat::of(&std::fs::metadata(".").expect("a stat record"));
         assert_eq!(FileIdentity::Stat(stat).length(), stat.length);
+        for identity in [
+            FileIdentity::Blob { id, length: 12 },
+            FileIdentity::Stat(stat),
+        ] {
+            let encoded = serde_json::to_vec(&identity).expect("encode identity");
+            assert_eq!(
+                serde_json::from_slice::<FileIdentity>(&encoded).expect("decode identity"),
+                identity
+            );
+        }
     }
 }

@@ -1,12 +1,13 @@
 //! Private ECMAScript bindings in physically admitted callback bodies.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
-use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceUnitId, SymbolKind, TextRange};
+use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceAddress, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
 use rift_syntax::{
     ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
@@ -20,14 +21,14 @@ use super::{CallbackFile, source_text};
 struct Local<'source> {
     symbol: &'source SyntaxSymbol,
     source: &'source str,
-    identity: SymbolFqdn,
-    callback: SymbolFqdn,
+    identity: SymbolAddress,
+    callback: SymbolAddress,
 }
 
 #[derive(Default)]
 struct PlacedDeclarations {
-    by_range: BTreeMap<(SourceUnitId, ByteRange), Vec<usize>>,
-    identity_counts: BTreeMap<SymbolFqdn, usize>,
+    by_range: BTreeMap<(SourceAddress, ByteRange), Vec<usize>>,
+    identity_counts: BTreeMap<SymbolAddress, usize>,
 }
 
 impl Records {
@@ -84,7 +85,8 @@ impl Records {
                 by_unit
             });
         for file in files.values().filter(|file| {
-            file.file.file.syntax().language().name == "typescript"
+            ShippedLanguage::of(file.file.file.syntax().language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && !crate::static_resolution::is_declaration_file(file.file.file.path().as_str())
         }) {
             let Some(ranges) = placed.get(&file.unit) else {
@@ -115,7 +117,7 @@ impl Records {
         owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         limits: ExactPackageLimits,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
         declarations: &PlacedDeclarations,
     ) -> Result<(), RiftError> {
         let syntax = file.file.file.syntax();
@@ -207,13 +209,13 @@ impl Records {
         &self,
         file: &CallbackFile<'source>,
         placed: &BTreeSet<ByteRange>,
-        occupied: &BTreeSet<SymbolFqdn>,
+        occupied: &BTreeSet<SymbolAddress>,
     ) -> Vec<Vec<Local<'source>>> {
         let syntax = file.file.file.syntax();
         let Some(facts) = syntax.static_facts() else {
             return Vec::new();
         };
-        let Ok(module) = SymbolFqdn::parse(file.module.as_str()) else {
+        let Ok(module) = SymbolAddress::parse(file.module.as_str()) else {
             return Vec::new();
         };
         let source = file.file.file.source();
@@ -380,7 +382,7 @@ impl Records {
     }
 }
 
-fn local_identity(module: &SymbolFqdn, name: String) -> Option<SymbolFqdn> {
+fn local_identity(module: &SymbolAddress, name: String) -> Option<SymbolAddress> {
     let identity = module.with_path(&module.path().clone().child(name)).ok()?;
     Some(identity.clone())
 }

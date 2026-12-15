@@ -1,5 +1,3 @@
-pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
-
 mod occurrences;
 pub use occurrences::{AddressChoices, OccurrenceFlowEvidence};
 
@@ -58,8 +56,6 @@ impl crate::WorkspaceIndex {
 
 #[cfg(test)]
 mod tests {
-    use super::EdgeStore;
-
     #[test]
     fn a_real_workspace_fixture_yields_no_edge() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -75,10 +71,7 @@ mod tests {
             &rift_core::TextFileInclusion::default(),
         )?;
 
-        assert!(index.edges().is_empty());
-        assert!(index.edges().is_complete());
-        let edges: &EdgeStore = index.edges();
-        assert_eq!(edges.dropped_edges(), 0);
+        assert_eq!(index.static_uses().count(), 0);
         Ok(())
     }
 }

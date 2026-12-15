@@ -38,10 +38,9 @@ use rift_index::{
     TextSourceFile, WorkspaceIndex,
 };
 use rift_protocol::read::{
-    CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, MatchedField, PathPattern, PathSelector,
-    ProjectPath as WireProjectPath, ReadWarning, ResultOrder, RevisionId, SOURCE_WARNINGS_MAX,
-    SearchChange, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
-    SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    MatchedField, PathPattern, PathSelector, ProjectPath as WireProjectPath, ReadWarning,
+    ResultOrder, SOURCE_WARNINGS_MAX, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget,
+    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
@@ -963,17 +962,11 @@ fn validate_traversal_seed(
     Ok(())
 }
 
-/// Refuses a `change` beside a field that selects another result set or another tree, and
-/// a revision spelling that breaks the charset [`RevisionId`] advertises. A working-tree
-/// `head` names no revision, so it has no spelling to check.
-///
-/// The `change` block names both sides of the comparison itself, so `revision` has nothing
-/// left to address, and `query` selects a result set of its own. A `scope` past `local`
-/// follows the rule every revision-addressed read applies, since package facts are
-/// served for the current tree alone. A `traversal` is refused beside a comparison by
-/// [`validate_traversal_seed`], since no lane serves the walk from a comparison's changed
-/// declarations.
-fn validate_change(change: &SearchChange, params: &SearchParams) -> Result<(), RiftError> {
+/// Validates each side's Source selectors and rejects competing search selections.
+fn validate_change(
+    change: &rift_protocol::change::ChangeParams,
+    params: &SearchParams,
+) -> Result<(), RiftError> {
     if params.revision.is_some() {
         return errors::server::read_invalid()
             .field("change")
@@ -992,17 +985,14 @@ fn validate_change(change: &SearchChange, params: &SearchParams) -> Result<(), R
             .violation(CURRENT_TREE_ALONE)
             .fail();
     }
-    let sides = [
-        (CHANGE_BASE_FIELD, Some(&change.base)),
-        (CHANGE_HEAD_FIELD, change.head.revision()),
-    ];
-    for (field, revision) in sides {
-        if let Some(violation) = revision.and_then(RevisionId::violation) {
-            return errors::server::read_invalid()
+    for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
+        state.source("selection").map_err(|error| {
+            errors::server::read_invalid()
                 .field(field)
-                .violation(violation.as_str())
-                .fail();
-        }
+                .violation("invalid_source")
+                .cause(error)
+                .error()
+        })?;
     }
     Ok(())
 }
@@ -1240,7 +1230,7 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
+    let mut symbols: BTreeMap<SymbolAddress, usize> = results
         .iter()
         .enumerate()
         .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
@@ -1340,7 +1330,7 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
 /// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolFqdn, usize>,
+    symbols: &mut BTreeMap<SymbolAddress, usize>,
     hit: SearchHit,
 ) {
     if let Some(identity) = hit_symbol_fqdn(&hit) {
@@ -1780,7 +1770,7 @@ pub(crate) fn find_symbol_hit_mut<'a>(
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
@@ -1828,7 +1818,7 @@ fn retained_hit_qualified_name(
         return Ok(qualified);
     }
     if let Some(id) = &symbol.fqdn {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+        let id = rift_protocol::identity::SymbolAddress::parse(id.as_str())?;
         for index in indices.iter().flatten() {
             if let Some(readable) = index.object_by_identity(&id)? {
                 return Ok(readable.facts().qualified_name().to_owned());
@@ -1858,9 +1848,9 @@ pub(crate) fn retain_public_symbol_hits(
         {
             let unit = match (&hit.unit, &hit.path) {
                 (Some(unit), _) => Some(unit.clone()),
-                (None, Some(path)) => Some(crate::read::source_unit_id(
-                    &rift_core::ProjectPath::new(path.0.clone())?,
-                )),
+                (None, Some(path)) => Some(crate::read::file_id(&rift_core::ProjectPath::new(
+                    path.0.clone(),
+                )?)),
                 (None, None) => None,
             };
             let qualified_name = retained_hit_qualified_name(&hit, symbol, indices)?;
@@ -1940,7 +1930,7 @@ mod tests {
     use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
     use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
     use rift_protocol::read::{
-        MatchedField, ResultOrder, SearchParams, SearchParamsTarget, SearchResult, SourceUnitId,
+        MatchedField, ResultOrder, SearchParams, SearchParamsTarget, SearchResult, SourceAddress,
     };
     use rift_ranking::{
         DocumentIdentity, DocumentKind, FieldSet, ParsedQuery, QueryPhase, RankedIdentity,
@@ -3077,8 +3067,9 @@ impl Tower {
     #[test]
     fn search_on_a_captured_snapshot_refuses_a_change_comparison() -> TestResult {
         let (_directory, service) = fixture()?;
-        let params: SearchParams =
-            serde_json::from_value(json!({"change": {"base": "main", "head": "HEAD"}}))?;
+        let params: SearchParams = serde_json::from_value(
+            json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}}),
+        )?;
 
         let error = service
             .search(&params, &StoreAnswer::identifier_only())
@@ -4030,7 +4021,7 @@ impl Tower {
         let names_deep = value["warnings"].as_array().is_some_and(|warnings| {
             warnings.iter().any(|warning| {
                 warning["code"] == "source_unavailable"
-                    && warning["unit"] == "rift://source/project/deep.rs"
+                    && warning["unit"] == "rift://source?namespace=local&path=deep.rs"
             })
         });
         assert!(!names_deep, "{value:#}");
@@ -4298,7 +4289,7 @@ impl Tower {
     #[test]
     fn resolve_ranked_hits_resolves_a_project_declaration_and_skips_a_package_unit() -> TestResult {
         let (_directory, service) = project_fixture("pub fn beacon() {}\n")?;
-        let package_unit = "rift://source/cargo/helper/~/src/lib.rs";
+        let package_unit = "rift://source?namespace=cargo&package=helper&path=src/lib.rs";
         let input = lexical_input(vec![
             (
                 declaration_identity("src/lib.rs", "beacon")?,
@@ -4782,7 +4773,7 @@ impl Tower {
             "path": path
         }))
         .map(|mut hit: SearchHit| {
-            hit.unit = unit.map(|unit| SourceUnitId(unit.to_owned()));
+            hit.unit = unit.map(|unit| SourceAddress::parse(unit).expect("source address"));
             hit
         })
         .expect("a commit hit stub")
@@ -4796,14 +4787,14 @@ impl Tower {
             commit_hit_stub(
                 "9c1d4e70",
                 None,
-                Some("rift://source/cargo/zeta/~/src/lib.rs"),
+                Some("rift://source?namespace=cargo&package=zeta&path=src/lib.rs"),
                 0.5,
             ),
             file_hit_stub("z.rs", 0.5),
             commit_hit_stub(
                 "9c1d4e71",
                 None,
-                Some("rift://source/cargo/alpha/~/src/lib.rs"),
+                Some("rift://source?namespace=cargo&package=alpha&path=src/lib.rs"),
                 0.5,
             ),
         ];
@@ -4813,7 +4804,9 @@ impl Tower {
             .map(|hit| {
                 (
                     hit.path.as_ref().map(|path| path.0.as_str()),
-                    hit.unit.as_ref().map(|unit| unit.0.as_str()),
+                    hit.unit
+                        .as_ref()
+                        .map(rift_protocol::identity::SourceAddress::as_str),
                 )
             })
             .collect();
@@ -4821,8 +4814,14 @@ impl Tower {
             located,
             [
                 (Some("z.rs"), None),
-                (None, Some("rift://source/cargo/alpha/~/src/lib.rs")),
-                (None, Some("rift://source/cargo/zeta/~/src/lib.rs")),
+                (
+                    None,
+                    Some("rift://source?namespace=cargo&package=alpha&path=src/lib.rs")
+                ),
+                (
+                    None,
+                    Some("rift://source?namespace=cargo&package=zeta&path=src/lib.rs")
+                ),
             ]
         );
     }
@@ -4945,8 +4944,8 @@ impl Tower {
     #[test]
     fn validate_search_refuses_a_traversal_riding_beside_a_comparison() {
         for change in [
-            json!({"base": "baseline"}),
-            json!({"base": "baseline", "head": {"kind": "working_tree"}}),
+            json!({"from": {"revision": "baseline"}}),
+            json!({"from": {"revision": "baseline"}, "to": {}}),
         ] {
             let params: SearchParams = serde_json::from_value(json!({
                 "change": change,
@@ -4998,7 +4997,7 @@ impl Tower {
                 "package facts are served for the current tree alone",
             ),
             (
-                json!({"change": {"base": "main"}, "packages": packages}),
+                json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}, "packages": packages}),
                 "packages",
                 "the local scope reads the project alone",
             ),

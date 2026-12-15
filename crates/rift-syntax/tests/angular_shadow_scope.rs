@@ -16,6 +16,7 @@ fn local_component_bindings_do_not_own_templates() {
         let source = SyntaxSource {
             path: &path,
             text: &text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
         };
         let document = ShippedLanguage::TypeScript
             .definition()
@@ -34,7 +35,11 @@ fn local_component_bindings_do_not_own_templates() {
 fn single_arrow_parameter_does_not_inherit_component_import_ownership() {
     let path = ProjectPath::new("component.ts").expect("fixture path");
     let text = "import {Component} from '@angular/core'; const build = Component => { @Component({template:'<p>灯</p>'}) class Local {} };";
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = ShippedLanguage::TypeScript
         .definition()
         .syntax_provider()

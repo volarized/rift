@@ -2,6 +2,19 @@
 
 Generated from the served tool surface.
 
+## change
+
+Compares two independently selected local repository states. Each side carries Source
+selectors. Results retain before and after identities and stored contribution bindings.
+The server records missing source evidence in its operator logs.
+
+Parameters:
+
+- `from` - State before the change; omitted selectors use Source defaults.
+- `to` - State after the change; omitted selectors use Source defaults.
+- `max_results` - Results per page, at most 10,000.
+- `page` - The 1-based page to show from the full comparison.
+
 ## edges
 
 Reads each candidate's edges at each public `fqdn`, in request order. `source` and
@@ -12,6 +25,7 @@ Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
 - `revision` - State of the selected workspace.
 - `source` - Selects contributions before candidate grouping.
@@ -46,6 +60,8 @@ direct edges of one symbol.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
+- `registry` - Selects the defining registry of a package pair.
 - `from` (required) - Where each flow starts: a symbol address, a source address, or an endpoint object.
 - `to` (required) - Where each flow ends.
 - `revision` - State of the selected workspace.
@@ -60,12 +76,12 @@ and flows between them. Search supports queries in SPARQL language, and follows 
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
-A query whose answer needs every fact it selects answers `unavailable` with
-`no_results_found` when the server cannot establish that answer. A bound ends the answer with the rows
-it reached. The server records read warnings and bounds in its logs.
+A read that finds no answer reports `no_results_found`.
+The server records missing source evidence and bounds in its operator logs.
 
 Parameters:
 
+- `context` - Source owner selected independently of the query's symbol addresses.
 - `include` - Optional sections to attach to the query result.
 - `query` (required) - Query text in `language`.
 - `language` - The language of `query`.
@@ -83,6 +99,7 @@ Use source addresses with `resources/read` to read bytes.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
 - `revision` - State of the selected workspace.
 - `source` - Selects contributions before candidate grouping and result bounds.

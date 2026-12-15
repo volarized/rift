@@ -1,51 +1,27 @@
-//! Symbol histories: version-control history read through the syntax tier, answered as
-//! edges from the symbol.
+//! Symbol timelines and co-change edges from captured contribution comparisons.
 //!
-//! A workspace whose server keeps a history store answers a history from
-//! it: the store holds, per analyzed commit, the declarations whose shape
-//! changed and the files moved without a byte changed, and the history
-//! follows the commits it holds from the served revision, then counts the
-//! symbols those commits changed beside it. With no store attached, one
-//! request's composition walks each hit path's first-parent history, parses
-//! the committed blobs with the path's syntax provider, and classifies each
-//! adjacent pair of parsed states into a [`SymbolVersionKind`], which
-//! [`commit_edge`] turns into the wire edge. The caller runs either on its
-//! blocking lane; the classifier itself is sans-I/O.
+//! Reads follow the store's selected commit chain, carrying each contribution's
+//! established owner and source path backwards through paired changes. Co-change
+//! counts the owners captured at the commits, independently of the served tree.
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rift_core::ProjectPath;
 use rift_error::errors;
-use rift_history::{PathHistory, PathRevision, Repository, ResolvedRevision, TreeFile};
-use rift_history_store::edges::{CoChangeTally, DeclarationKey, commit_edge, edge_commit};
+use rift_history::{Repository, ResolvedRevision};
+use rift_history_store::edges::{CoChangeTally, edge_commit};
 use rift_history_store::{StoreReader, StoreReads, StoredCommit};
-use rift_index::{SymbolMatch, WorkspaceIndex};
-use rift_protocol::configuration::{HISTORY_REVISIONS_MAX, HistoryConfiguration, HistoryStrategy};
+use rift_index::SymbolMatch;
+use rift_protocol::change::ChangeKind;
+use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{
-    CO_CHANGE_COMMIT_DECLARATIONS_MAX, CommitAuthor, HistoryCommit, HistoryEdge,
-    ProjectPath as WireProjectPath, ReadWarning, RevisionId, SymbolFqdn, SymbolHistory,
-    SymbolVersionKind,
+    HistoryCommit, HistoryEdge, ProjectPath as WireProjectPath, RevisionId, SymbolAddress,
+    SymbolHistory,
 };
 use rift_protocol::revision::Revision;
-use rift_syntax::{SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol};
 
-use crate::read::{RiftError, project_path};
-
-/// One parse cache key: the path selects the provider and symbol space, the
-/// blob id the exact committed bytes.
-type ParseKey = (String, String);
-
-/// One committed blob's parsed source: the text beside the document
-/// extracted from it. `None` in the cache marks a blob the tier cannot
-/// analyze.
-#[derive(Debug)]
-struct ParsedRevision {
-    text: String,
-    document: SyntaxDocument,
-}
+use crate::read::RiftError;
 
 /// The history store a symbol-history read answers from, the signal that
 /// asks the history task to fill when the store lags a read, and how far the
@@ -88,27 +64,13 @@ impl StoredHistory {
         Arc::clone(&self.progress)
     }
 
-    /// The `history_store_filling` warning a commit search over `reads`
-    /// carries, or `None` when the store holds every commit the latest fill
-    /// selects and, under `everything`, the commit `HEAD` names in the
-    /// workspace at `root`.
-    ///
-    /// A store missing `HEAD`'s commit was planned against an older head, so
-    /// the read asks the history task to fill, as a lagging timeline does.
-    /// Before the task's first plan lands there is nothing to compare with,
-    /// and no warning.
+    /// Logs pending history work and requests a fill when the selected head is absent.
     ///
     /// # Errors
-    ///
-    /// Returns [`RiftError`] when `HEAD` does not resolve or the store cannot
-    /// be read.
-    pub(crate) fn filling(
-        &self,
-        reads: &StoreReads,
-        root: &Path,
-    ) -> Result<Option<ReadWarning>, RiftError> {
+    /// Returns the repository or store error when the selected head cannot be checked.
+    pub(crate) fn filling(&self, reads: &StoreReads, root: &Path) -> Result<(), RiftError> {
         let Some(counts) = self.progress.counts() else {
-            return Ok(None);
+            return Ok(());
         };
         let head_missing = match self.strategy {
             HistoryStrategy::Everything => {
@@ -121,7 +83,17 @@ impl StoredHistory {
         if head_missing {
             (self.lagging)();
         }
-        Ok(counts.filling_warning(head_missing))
+        if head_missing || counts.owed > 0 {
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.read",
+                analyzed = counts.analyzed(),
+                total = counts.total(),
+                head_missing,
+                "history store has pending commits"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -187,33 +159,6 @@ impl FillCounts {
     pub const fn total(self) -> u64 {
         self.total
     }
-
-    /// The warning these counts call for: one while the store lacks a
-    /// selected commit, or the served `HEAD` commit when `head_missing`.
-    fn filling_warning(self, head_missing: bool) -> Option<ReadWarning> {
-        let analyzed = self.analyzed();
-        let detail = match (head_missing, self.owed) {
-            (true, _) => format!(
-                "the history store has not analyzed the commit HEAD names yet, and holds \
-                 {analyzed} of the {} commits its latest fill selects, so a commit it has \
-                 not reached answers nothing; the fill runs in the background, and a later \
-                 search answers the rest",
-                self.total
-            ),
-            (false, 0) => return None,
-            (false, _) => format!(
-                "the history store holds {analyzed} of the {} commits its latest fill \
-                 selects, so a commit it has not reached answers nothing; the fill runs in \
-                 the background, and a later search answers the rest",
-                self.total
-            ),
-        };
-        Some(ReadWarning::HistoryStoreFilling {
-            analyzed,
-            total: self.total,
-            detail,
-        })
-    }
 }
 
 impl std::fmt::Debug for StoredHistory {
@@ -230,24 +175,13 @@ impl std::fmt::Debug for StoredHistory {
 #[derive(Debug)]
 pub(crate) struct SymbolTimelines {
     _span: rift_tracing::Span,
-    source: TimelineSource,
-}
-
-/// Where one request's timelines come from.
-#[derive(Debug)]
-enum TimelineSource {
-    /// The history store the server fills.
-    Store(StoredTimelines),
-    /// A walk of git per request, when no store is attached.
-    Walk(Box<WalkedTimelines>),
+    source: StoredTimelines,
 }
 
 impl SymbolTimelines {
     /// Opens the workspace repository and resolves where timelines start:
     /// the served commit for a revision read, `HEAD` for a current-tree
-    /// read. The walk budget is the configured history depth under the
-    /// protocol's hard bound. With `store` attached, the timelines read it;
-    /// otherwise each walks git.
+    /// read. An attached contribution store supplies every comparison.
     ///
     /// # Errors
     ///
@@ -259,7 +193,6 @@ impl SymbolTimelines {
         root: &Path,
         revision: Option<&RevisionId>,
         history: &HistoryConfiguration,
-        syntax: SyntaxLimits,
         store: Option<&StoredHistory>,
     ) -> Result<Self, RiftError> {
         if !history.enabled {
@@ -272,8 +205,6 @@ impl SymbolTimelines {
             Some(revision) => repository.resolve(&revision.0),
             None => repository.resolve("HEAD"),
         }?;
-        let revisions_max =
-            usize::try_from(history.max_revisions.min(HISTORY_REVISIONS_MAX)).unwrap_or(usize::MAX);
         let span = rift_tracing::debug_span!(
             "symbols",
             component = "index",
@@ -286,22 +217,12 @@ impl SymbolTimelines {
             phase = "start",
             "symbol history started"
         );
-        let source = match store {
-            Some(stored) => TimelineSource::Store(StoredTimelines::open(
-                stored,
-                &start,
-                revision.is_some(),
-                revisions_max,
-            )?),
-            None => TimelineSource::Walk(Box::new(WalkedTimelines {
-                repository,
-                start,
-                revisions_max,
-                syntax,
-                walks: HashMap::new(),
-                parses: HashMap::new(),
-            })),
-        };
+        let stored = store.ok_or_else(|| {
+            errors::server::read_unsupported()
+                .capability("symbol history requires an attached contribution store")
+                .error()
+        })?;
+        let source = StoredTimelines::open(stored, &start, revision.is_some())?;
         Ok(Self {
             _span: span,
             source,
@@ -311,22 +232,16 @@ impl SymbolTimelines {
     /// Composes one symbol's history over every file its declarations live in: one
     /// timeline per distinct path and qualified name among `bindings`, its commit edges
     /// merged newest first, edges of one time keeping their binding order, then the
-    /// symbol's `co_changes` edges over every commit those timelines list. The history is
-    /// complete when every merged timeline is.
-    ///
-    /// Work is one timeline per distinct path, each under the `max_revisions` bound;
-    /// `bindings` is the index's bounded page of the symbol's declarations. Co-change
-    /// reads at most [`CO_CHANGE_COMMIT_DECLARATIONS_MAX`] declarations past one per
-    /// listed commit, and `index` binds each to the served tree's symbol.
+    /// symbol's `co_changes` edges over every commit those timelines list, using the
+    /// owners captured by each comparison.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the repository, the store, or the index cannot be read.
     pub(crate) fn symbol_timeline(
         &mut self,
-        index: &WorkspaceIndex,
         bindings: &[SymbolMatch<'_>],
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
     ) -> Result<SymbolHistory, RiftError> {
         let mut composed = BTreeSet::new();
         let mut merged = PathTimeline::complete();
@@ -338,10 +253,9 @@ impl SymbolTimelines {
             if !composed.insert(key) {
                 continue;
             }
-            let provider = crate::read::language_provider(matched.file.syntax().language());
-            merged.absorb(self.path_timeline(provider, *matched)?);
+            merged.absorb(self.source.timeline(*matched, &identity)?);
         }
-        self.answer(index, identity, merged)
+        self.answer(identity, merged)
     }
 
     /// Composes one hit's history, newest first, with its `co_changes` edges.
@@ -352,34 +266,18 @@ impl SymbolTimelines {
     /// read. A blob the tier cannot analyze contributes no edge instead of failing.
     pub(crate) fn timeline(
         &mut self,
-        index: &WorkspaceIndex,
-        provider: &dyn SyntaxProvider,
         matched: SymbolMatch<'_>,
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
     ) -> Result<SymbolHistory, RiftError> {
-        let timeline = self.path_timeline(provider, matched)?;
-        self.answer(index, identity, timeline)
-    }
-
-    /// One declaration's commit edges and the commits that changed it.
-    fn path_timeline(
-        &mut self,
-        provider: &dyn SyntaxProvider,
-        matched: SymbolMatch<'_>,
-    ) -> Result<PathTimeline, RiftError> {
-        match &mut self.source {
-            TimelineSource::Store(stored) => stored.timeline(matched),
-            TimelineSource::Walk(walked) => walked.timeline(provider, matched),
-        }
+        let timeline = self.source.timeline(matched, &identity)?;
+        self.answer(identity, timeline)
     }
 
     /// The wire history of `identity` from its composed timeline: commit edges newest
-    /// first, then the `co_changes` edges the store's listed commits answer. A walked
-    /// timeline holds no store, so it answers no `co_changes` edge.
+    /// first, then the `co_changes` edges the store's listed commits answer.
     fn answer(
         &self,
-        index: &WorkspaceIndex,
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
         timeline: PathTimeline,
     ) -> Result<SymbolHistory, RiftError> {
         let PathTimeline {
@@ -387,6 +285,13 @@ impl SymbolTimelines {
             touched,
             complete,
         } = timeline;
+        if !complete {
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.timeline",
+                "history store has not reached the start of the selected history"
+            );
+        }
         edges.sort_by_cached_key(|edge| {
             std::cmp::Reverse(
                 edge_commit(edge)
@@ -395,16 +300,19 @@ impl SymbolTimelines {
             )
         });
         let mut tally = CoChangeTally::new(identity.clone());
-        if let TimelineSource::Store(stored) = &self.source {
-            stored.count_co_changes(index, &touched, &mut tally)?;
-        }
-        let (co_changes, co_changes_truncated) = tally.into_edges();
+        self.source.count_co_changes(&touched, &mut tally)?;
+        let co_changes = tally.into_edges();
         edges.extend(co_changes);
+        if !complete {
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.read",
+                "selected history evidence ended the timeline"
+            );
+        }
         Ok(SymbolHistory {
             symbol: identity,
             edges,
-            complete,
-            co_changes_truncated,
         })
     }
 }
@@ -445,8 +353,8 @@ impl PathTimeline {
 #[derive(Debug)]
 struct StoredTimelines {
     reads: StoreReads,
+    first_parent: bool,
     start: Option<String>,
-    revisions_max: usize,
 }
 
 impl StoredTimelines {
@@ -461,7 +369,6 @@ impl StoredTimelines {
         stored: &StoredHistory,
         served: &ResolvedRevision,
         revision_read: bool,
-        revisions_max: usize,
     ) -> Result<Self, RiftError> {
         let reads = stored.connect()?;
         let start = match (stored.strategy, revision_read) {
@@ -477,23 +384,18 @@ impl StoredTimelines {
         }
         Ok(Self {
             reads,
+            first_parent: stored.strategy == HistoryStrategy::Everything,
             start,
-            revisions_max,
         })
     }
 
-    /// One declaration's timeline through the held commits, newest first.
-    ///
-    /// Each held commit contributes the edge of the change the store recorded
-    /// for the declaration at the path it lived at then. A file the commit
-    /// moved without changing a byte, or a declaration it moved unchanged into
-    /// another file, contributes a `renamed_from` edge, and the timeline goes
-    /// on at the path it came from. The timeline is complete once it passes a
-    /// commit compared with nothing; it is not when it meets a commit the
-    /// store does not hold, a boundary, or the `max_revisions` bound first, nor
-    /// when the store holds no commit to start at, as a `selective` store
-    /// holding no release yet does.
-    fn timeline(&self, matched: SymbolMatch<'_>) -> Result<PathTimeline, RiftError> {
+    /// Follows captured contribution owners and paths through the selected commit chain.
+    /// Missing commits and incomplete comparisons end the timeline.
+    fn timeline(
+        &self,
+        matched: SymbolMatch<'_>,
+        identity: &SymbolAddress,
+    ) -> Result<PathTimeline, RiftError> {
         let mut timeline = PathTimeline {
             edges: Vec::new(),
             touched: Vec::new(),
@@ -502,44 +404,80 @@ impl StoredTimelines {
         let Some(start) = self.start.clone() else {
             return Ok(timeline);
         };
-        let qualified_name = matched.symbol.qualified_name.as_str();
+        let mut identity = identity.clone();
         let mut path = matched.file.path().as_str().to_owned();
         let mut next = Some(start);
-        for _ in 0..self.revisions_max {
+        let mut incomplete = false;
+        loop {
             let Some(id) = next else {
-                timeline.complete = true;
+                timeline.complete = !incomplete;
                 break;
             };
             let Some(commit) = self.reads.commit(&id)? else {
                 break;
             };
-            if let Some(change) = self
+            incomplete |= !commit.complete;
+            for record in self
                 .reads
-                .declaration_change(&commit, &path, qualified_name)?
+                .contribution_changes_for(&commit, &identity, &path)?
             {
-                let from = match change {
-                    SymbolVersionKind::Moved => {
-                        self.reads.moved_from(&commit, &path, qualified_name)?
-                    }
-                    _ => None,
+                let selected = record
+                    .change
+                    .after
+                    .as_ref()
+                    .or(record.change.before.as_ref());
+                let Some(selected) = selected else { continue };
+                let rift_protocol::identity::SourceTarget::Path(selected_path) =
+                    selected.source.target()
+                else {
+                    continue;
                 };
-                let edge = commit_edge(
-                    change,
-                    stored_commit(&commit, &path)?,
-                    from.clone().map(WireProjectPath),
-                );
-                timeline.edges.extend(edge);
-                timeline.touched.push(commit.clone());
-                if let Some(old_path) = from {
-                    path = old_path;
+                if selected_path != &path {
+                    continue;
                 }
-            }
-            if let Some(old_path) = self.reads.renamed_from(&commit, &path)? {
-                timeline.edges.push(HistoryEdge::RenamedFrom {
-                    commit: stored_commit(&commit, &path)?,
-                    from: WireProjectPath(old_path.clone()),
+                let owner = record.after.as_ref().or(record.before.as_ref());
+                if owner != Some(&identity) {
+                    continue;
+                }
+                if let Some(previous) = record.before {
+                    identity = previous;
+                }
+                let from = record.change.before.as_ref().and_then(|identity| {
+                    match identity.source.target() {
+                        rift_protocol::identity::SourceTarget::Path(previous)
+                            if previous != &path =>
+                        {
+                            Some(previous.clone())
+                        }
+                        _ => None,
+                    }
                 });
-                path = old_path;
+                let commit_edge = match record.change.kind {
+                    ChangeKind::Added => HistoryEdge::IntroducedIn {
+                        commit: stored_commit(&commit, &path)?,
+                    },
+                    ChangeKind::Removed => HistoryEdge::RemovedIn {
+                        commit: stored_commit(&commit, &path)?,
+                    },
+                    ChangeKind::Modified => match from.as_ref() {
+                        Some(previous) => HistoryEdge::RenamedFrom {
+                            commit: stored_commit(&commit, &path)?,
+                            from: WireProjectPath(previous.clone()),
+                        },
+                        None => HistoryEdge::ChangedIn {
+                            commit: stored_commit(&commit, &path)?,
+                        },
+                    },
+                };
+                if !timeline.edges.contains(&commit_edge) {
+                    timeline.edges.push(commit_edge);
+                }
+                if !timeline.touched.iter().any(|held| held.id == commit.id) {
+                    timeline.touched.push(commit.clone());
+                }
+                if let Some(previous) = from {
+                    path = previous;
+                }
             }
             if commit.boundary {
                 break;
@@ -549,69 +487,21 @@ impl StoredTimelines {
         Ok(timeline)
     }
 
-    /// Counts the `co_changes` of `touched`, the commits that changed the symbol, into
-    /// `tally`: each commit's changed declarations, read one past the bound, bound to the
-    /// served tree's symbols through `index`, each distinct declaration key resolved once.
+    /// Counts partners from captured owners, without resolving against the served tree.
     fn count_co_changes(
         &self,
-        index: &WorkspaceIndex,
         touched: &[StoredCommit],
         tally: &mut CoChangeTally,
     ) -> Result<(), RiftError> {
-        let mut bound: HashMap<DeclarationKey, Option<SymbolFqdn>> = HashMap::new();
-        let mut resolve = |key: &DeclarationKey| -> Result<Option<SymbolFqdn>, RiftError> {
-            if let Some(symbol) = bound.get(key) {
-                return Ok(symbol.clone());
-            }
-            let symbol = served_symbol(index, key)?;
-            bound.insert(key.clone(), symbol.clone());
-            Ok(symbol)
-        };
+        if !self.first_parent {
+            return Ok(());
+        }
         for commit in touched {
-            let changed = self
-                .reads
-                .changed_declarations(commit, CO_CHANGE_COMMIT_DECLARATIONS_MAX + 1)?;
-            tally.count_commit(&changed, &mut resolve)?;
+            let owners = self.reads.changed_owners(commit)?;
+            tally.count_commit(&owners);
         }
         Ok(())
     }
-}
-
-/// The symbol the served tree binds to one declaration key: the logical identity of the
-/// first declaration of that qualified name in the file at that path. `None` when the
-/// served tree holds no such file or declaration, or establishes no identity for it.
-fn served_symbol(
-    index: &WorkspaceIndex,
-    key: &DeclarationKey,
-) -> Result<Option<SymbolFqdn>, RiftError> {
-    let Ok(path) = ProjectPath::new(key.path.clone()) else {
-        return Ok(None);
-    };
-    let Some(file) = index.file(&path) else {
-        return Ok(None);
-    };
-    let Some(declaration) = file
-        .syntax()
-        .symbols()
-        .iter()
-        .find(|symbol| symbol.qualified_name == key.qualified_name)
-    else {
-        return Ok(None);
-    };
-    let address =
-        declaration.provider_address(&file.syntax().language().identity_segment(), path.as_str());
-    let Some(matched) = index
-        .symbols_by_provider_identity(&address, 1)?
-        .into_iter()
-        .next()
-    else {
-        return Ok(None);
-    };
-    let assembled = index.assembled_symbol(matched)?;
-    assembled
-        .identity()
-        .map(|identity| SymbolFqdn::parse(identity.as_str()))
-        .transpose()
 }
 
 /// The commit one held commit names, at the path the declaration lived at in it.
@@ -625,565 +515,28 @@ fn stored_commit(commit: &StoredCommit, path: &str) -> Result<HistoryCommit, Rif
     })
 }
 
-/// Timelines walked through git per request: one repository handle, one
-/// walk per distinct hit path, one parse per distinct committed blob.
-#[derive(Debug)]
-struct WalkedTimelines {
-    repository: Repository,
-    start: ResolvedRevision,
-    revisions_max: usize,
-    syntax: SyntaxLimits,
-    walks: HashMap<String, PathHistory>,
-    parses: HashMap<ParseKey, Option<ParsedRevision>>,
-}
-
-impl WalkedTimelines {
-    /// Composes one hit's timeline: the path's touching commits newest
-    /// first, each parsed through `provider` and classified against its
-    /// adjacent older state. A walk holds no store, so it lists no touched
-    /// commit for co-change.
-    fn timeline(
-        &mut self,
-        provider: &dyn SyntaxProvider,
-        matched: SymbolMatch<'_>,
-    ) -> Result<PathTimeline, RiftError> {
-        let path = matched.file.path();
-        let Self {
-            repository,
-            start,
-            revisions_max,
-            syntax,
-            walks,
-            parses,
-        } = self;
-        let history = match walks.entry(path.as_str().to_owned()) {
-            Entry::Occupied(walked) => walked.into_mut(),
-            Entry::Vacant(unwalked) => {
-                unwalked.insert(repository.path_revisions(start, path.as_str(), *revisions_max)?)
-            }
-        };
-        let mut states = Vec::with_capacity(history.revisions().len());
-        for revision in history.revisions() {
-            states.push(revision_state(
-                repository,
-                parses,
-                provider,
-                *syntax,
-                path,
-                revision,
-                &matched.symbol.qualified_name,
-            )?);
-        }
-        // The state past the oldest walked commit: provably absent when the
-        // walk covered the path's whole history, unknown - contributing no
-        // edge - when the examination bound cut the walk short.
-        let complete = history.is_complete();
-        let boundary = if complete {
-            SymbolState::Absent
-        } else {
-            SymbolState::Unknown
-        };
-        let mut edges = Vec::with_capacity(states.len());
-        for (index, revision) in history.revisions().iter().enumerate() {
-            let older = states.get(index + 1).unwrap_or(&boundary);
-            let Some(kind) = classify(older, &states[index]) else {
-                continue;
-            };
-            let commit = HistoryCommit {
-                revision: Revision::commit(revision.commit_id())?,
-                path: project_path(path),
-                timestamp: revision.timestamp().to_owned(),
-                summary: revision.summary().map(str::to_owned),
-                author: CommitAuthor {
-                    name: revision.author_name().to_owned(),
-                    email: revision.author_email().to_owned(),
-                },
-            };
-            edges.extend(commit_edge(kind, commit, None));
-        }
-        Ok(PathTimeline {
-            edges,
-            touched: Vec::new(),
-            complete,
-        })
-    }
-}
-
-/// The symbol's state at one touching commit: every declaration of
-/// `qualified_name` the committed blob holds, absent when the commit removed
-/// the file or the parse holds none, unknown when the blob cannot be analyzed.
-fn revision_state(
-    repository: &Repository,
-    parses: &mut HashMap<ParseKey, Option<ParsedRevision>>,
-    provider: &dyn SyntaxProvider,
-    syntax: SyntaxLimits,
-    path: &ProjectPath,
-    revision: &PathRevision,
-    qualified_name: &str,
-) -> Result<SymbolState, RiftError> {
-    let Some(blob) = revision.blob() else {
-        return Ok(SymbolState::Absent);
-    };
-    let key = (path.as_str().to_owned(), blob.blob_id());
-    let cached = match parses.entry(key) {
-        Entry::Occupied(occupied) => occupied.into_mut(),
-        Entry::Vacant(vacant) => {
-            vacant.insert(parse_blob(repository, provider, syntax, path, blob)?)
-        }
-    };
-    Ok(match cached {
-        Some(analysis) => SymbolState::of_declarations(
-            analysis
-                .document
-                .symbols()
-                .iter()
-                .filter(|symbol| symbol.qualified_name == qualified_name)
-                .map(|symbol| SymbolShape::from_source(&analysis.text, symbol))
-                .collect(),
-        ),
-        None => SymbolState::Unknown,
-    })
-}
-
-/// Parses one committed blob through the provider under `syntax`. `None`
-/// marks a blob the tier cannot analyze - over the source byte bound, not
-/// UTF-8, or refused by the parser - so its revision contributes no version.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when the object store cannot be read; every
-/// per-blob analysis refusal degrades to `None` instead.
-fn parse_blob(
-    repository: &Repository,
-    provider: &dyn SyntaxProvider,
-    syntax: SyntaxLimits,
-    path: &ProjectPath,
-    blob: &TreeFile,
-) -> Result<Option<ParsedRevision>, RiftError> {
-    let bytes = match repository.blob_bytes(blob, syntax.source_bytes_max()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            if error.slug() == errors::history::blob_too_large::SLUG {
-                return Ok(None);
-            }
-            return error.fail();
-        }
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return Ok(None);
-    };
-    let document = provider
-        .analyze(SyntaxSource { path, text: &text }, syntax)
-        .map(SyntaxDocument::without_package_bindings)
-        .ok();
-    Ok(document.map(|document| ParsedRevision { text, document }))
-}
-
-/// One symbol's state in one file at one revision, as the classifier sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SymbolState {
-    /// The symbol's declarations are in the parsed source, holding these bytes in
-    /// source order; never empty.
-    Present(Vec<SymbolShape>),
-    /// The source parsed without any declaration of the symbol, or the commit
-    /// removed the file.
-    Absent,
-    /// Nothing provable: the blob did not parse, or the revision lies past
-    /// the walk's examination bound.
-    Unknown,
-}
-
-impl SymbolState {
-    /// The state a parse holding `shapes`, one per declaration in source order,
-    /// answers: absent when it holds none.
-    pub(crate) fn of_declarations(shapes: Vec<SymbolShape>) -> Self {
-        if shapes.is_empty() {
-            Self::Absent
-        } else {
-            Self::Present(shapes)
-        }
-    }
-}
-
-/// The byte regions the classifier compares between two adjacent states of
-/// one declaration.
-#[derive(Debug, Clone, Eq, Hash, PartialEq)]
-pub(crate) struct SymbolShape {
-    /// The declaration bytes outside the item syntax element: attached outer
-    /// attributes and doc comments.
-    attachment: String,
-    /// The item syntax element's own bytes.
-    item: String,
-    /// The body's byte range inside `item`; `None` for a declaration
-    /// without one.
-    body: Option<std::ops::Range<usize>>,
-}
-
-impl SymbolShape {
-    /// Cuts one declaration's compared regions out of its file source.
-    pub(crate) fn from_source(source: &str, symbol: &SyntaxSymbol) -> Self {
-        let mut attachment =
-            clipped(source, symbol.range.start, symbol.item_range.start).to_owned();
-        attachment.push_str(clipped(source, symbol.item_range.end, symbol.range.end));
-        let item = clipped(source, symbol.item_range.start, symbol.item_range.end).to_owned();
-        let body = symbol.body_range.map(|body| {
-            let start = offset_in(&item, body.start.saturating_sub(symbol.item_range.start));
-            let end = offset_in(&item, body.end.saturating_sub(symbol.item_range.start));
-            start..end.max(start)
-        });
-        Self {
-            attachment,
-            item,
-            body,
-        }
-    }
-
-    /// The item bytes outside the body - what a body edit leaves untouched.
-    /// The whole item where no body range is declared.
-    fn signature(&self) -> (&str, &str) {
-        match &self.body {
-            Some(body) => (
-                self.item.get(..body.start).unwrap_or(&self.item),
-                self.item.get(body.end..).unwrap_or(""),
-            ),
-            None => (&self.item, ""),
-        }
-    }
-}
-
-/// One provider byte offset clamped into `text`.
-fn offset_in(text: &str, offset: u64) -> usize {
-    usize::try_from(offset)
-        .unwrap_or(text.len())
-        .min(text.len())
-}
-
-/// `source[start..end]` under clamped bounds; empty for an inverted range.
-fn clipped(source: &str, start: u64, end: u64) -> &str {
-    let start = offset_in(source, start);
-    let end = offset_in(source, end).max(start);
-    source.get(start..end).unwrap_or_default()
-}
-
-/// Classifies the transition between two adjacent states of one
-/// symbol; `None` when the pair proves no change worth a version.
-pub(crate) fn classify(older: &SymbolState, newer: &SymbolState) -> Option<SymbolVersionKind> {
-    match (older, newer) {
-        (SymbolState::Unknown, _)
-        | (_, SymbolState::Unknown)
-        | (SymbolState::Absent, SymbolState::Absent) => None,
-        (SymbolState::Absent, SymbolState::Present(_)) => Some(SymbolVersionKind::Introduced),
-        (SymbolState::Present(_), SymbolState::Absent) => Some(SymbolVersionKind::Removed),
-        (SymbolState::Present(older), SymbolState::Present(newer)) => {
-            declarations_change(older, newer)
-        }
-    }
-}
-
-/// The declaration changes one symbol version can name, strongest first.
-const DECLARATION_CHANGE_PRECEDENCE: [SymbolVersionKind; 3] = [
-    SymbolVersionKind::SignatureChanged,
-    SymbolVersionKind::BodyChanged,
-    SymbolVersionKind::DecoratorsChanged,
-];
-
-/// Which part of a symbol's declarations changed between two revisions.
-///
-/// A declaration added or removed changes the symbol's declared interface,
-/// `SignatureChanged`. Otherwise the declarations pair in source order, and the
-/// strongest pair change wins: a signature over a body over decorators.
-fn declarations_change(older: &[SymbolShape], newer: &[SymbolShape]) -> Option<SymbolVersionKind> {
-    if older.len() != newer.len() {
-        return Some(SymbolVersionKind::SignatureChanged);
-    }
-    let changes = older
-        .iter()
-        .zip(newer)
-        .filter_map(|(older, newer)| item_change(older, newer))
-        .collect::<Vec<_>>();
-    DECLARATION_CHANGE_PRECEDENCE
-        .into_iter()
-        .find(|kind| changes.contains(kind))
-}
-
-/// Which part of a present declaration changed between two revisions.
-///
-/// The declared interface dominates: bytes outside the body differing is
-/// `SignatureChanged` even when the body moved too, and a state without a
-/// declared body range on either side treats any item change the same way.
-/// Equal items with differing attachment bytes are `DecoratorsChanged`;
-/// fully equal states contribute no version.
-fn item_change(older: &SymbolShape, newer: &SymbolShape) -> Option<SymbolVersionKind> {
-    if older.item != newer.item {
-        let bodied = older.body.is_some() && newer.body.is_some();
-        let signature_changed = !bodied || older.signature() != newer.signature();
-        return Some(if signature_changed {
-            SymbolVersionKind::SignatureChanged
-        } else {
-            SymbolVersionKind::BodyChanged
-        });
-    }
-    (older.attachment != newer.attachment).then_some(SymbolVersionKind::DecoratorsChanged)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::error::Error;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use rift_core::SourceVisibility;
-    use rift_error::RiftError;
     use rift_index::WorkspaceIndexLimits;
-    use rift_protocol::read::{Language, SyntaxKind};
-    use rift_syntax::{ByteRange, RustSyntaxProvider};
 
     use super::*;
     use crate::read::ReadService;
 
+    fn assert_operator_warning(drain: &mut rift_tracing::LogDrain, operation: &str) {
+        let records = drain.queued_records();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.operation() == operation && record.level() == "warn"),
+            "{records:?}"
+        );
+    }
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-    /// One parsed-state shape cut directly from a source string through the
-    /// same extraction the composer runs.
-    fn shape(
-        source: &str,
-        range: ByteRange,
-        item: ByteRange,
-        body: Option<ByteRange>,
-    ) -> SymbolShape {
-        let symbol = SyntaxSymbol {
-            name: "beacon".to_owned(),
-            qualified_name: "beacon".to_owned(),
-            declaration_ordinal: 0,
-            container: None,
-            kind: "function",
-            syntax_element_kind: None,
-            kinds: Vec::new(),
-            visibility: None,
-            range,
-            item_range: item,
-            name_range: None,
-            body_range: body,
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
-            documentation_ranges: Vec::new(),
-            module_path: None,
-            python_overload: None,
-            rust_structural_impl: false,
-            ecmascript_implicit_export: false,
-        };
-        SymbolShape::from_source(source, &symbol)
-    }
-
-    /// `fn beacon() { <body> }` with an optional attribute prefix, shaped
-    /// the way the rust provider ranges it.
-    fn function_shape(attachment: &str, signature: &str, body: &str) -> SymbolShape {
-        let source = format!("{attachment}{signature}{{{body}}}");
-        let item_start = attachment.len() as u64;
-        let body_start = (attachment.len() + signature.len() + 1) as u64;
-        shape(
-            &source,
-            ByteRange {
-                start: 0,
-                end: source.len() as u64,
-            },
-            ByteRange {
-                start: item_start,
-                end: source.len() as u64,
-            },
-            Some(ByteRange {
-                start: body_start,
-                end: (source.len() - 1) as u64,
-            }),
-        )
-    }
-
-    /// A declaration without a body range, such as `pub struct Beacon;`.
-    fn bodyless_shape(item: &str) -> SymbolShape {
-        shape(
-            item,
-            ByteRange {
-                start: 0,
-                end: item.len() as u64,
-            },
-            ByteRange {
-                start: 0,
-                end: item.len() as u64,
-            },
-            None,
-        )
-    }
-
-    fn present(shape: SymbolShape) -> SymbolState {
-        SymbolState::Present(vec![shape])
-    }
-
-    #[test]
-    fn classify_absent_to_present_is_introduced() {
-        let newer = present(function_shape("", "fn beacon() ", " 1 "));
-        assert_eq!(
-            classify(&SymbolState::Absent, &newer),
-            Some(SymbolVersionKind::Introduced)
-        );
-    }
-
-    #[test]
-    fn classify_present_to_absent_is_removed() {
-        let older = present(function_shape("", "fn beacon() ", " 1 "));
-        assert_eq!(
-            classify(&older, &SymbolState::Absent),
-            Some(SymbolVersionKind::Removed)
-        );
-    }
-
-    #[test]
-    fn classify_signature_change_dominates_a_moved_body() {
-        let older = present(function_shape("", "fn beacon() ", " 1 "));
-        let newer = present(function_shape("", "fn beacon() -> u8 ", " 7 "));
-        assert_eq!(
-            classify(&older, &newer),
-            Some(SymbolVersionKind::SignatureChanged)
-        );
-    }
-
-    #[test]
-    fn classify_body_only_change_is_body_changed() {
-        let older = present(function_shape("", "fn beacon() ", " 1 "));
-        let newer = present(function_shape("", "fn beacon() ", " 2 "));
-        assert_eq!(
-            classify(&older, &newer),
-            Some(SymbolVersionKind::BodyChanged)
-        );
-    }
-
-    #[test]
-    fn classify_attachment_only_change_is_decorators_changed() {
-        let older = present(function_shape("", "fn beacon() ", " 1 "));
-        let newer = present(function_shape("#[inline]\n", "fn beacon() ", " 1 "));
-        assert_eq!(
-            classify(&older, &newer),
-            Some(SymbolVersionKind::DecoratorsChanged)
-        );
-    }
-
-    #[test]
-    fn classify_bodyless_item_change_is_signature_changed() {
-        let older = present(bodyless_shape("pub struct Beacon;"));
-        let newer = present(bodyless_shape("pub struct Beacon(u8);"));
-        assert_eq!(
-            classify(&older, &newer),
-            Some(SymbolVersionKind::SignatureChanged)
-        );
-    }
-
-    /// Every declaration of one symbol takes part in its state: a declaration added or
-    /// removed changes the signature, and otherwise the strongest pair change wins.
-    #[test]
-    fn classify_compares_every_declaration_of_the_symbol() {
-        let one = function_shape("", "fn beacon() ", " 1 ");
-        let two = function_shape("", "fn beacon() ", " 2 ");
-        let attributed = function_shape("#[inline] ", "fn beacon() ", " 1 ");
-        let state = |shapes: &[&SymbolShape]| {
-            SymbolState::of_declarations(shapes.iter().map(|shape| (*shape).clone()).collect())
-        };
-        assert_eq!(state(&[]), SymbolState::Absent);
-        assert_eq!(classify(&state(&[&one, &one]), &state(&[&one, &one])), None);
-        assert_eq!(
-            classify(&state(&[&one]), &state(&[&one, &one])),
-            Some(SymbolVersionKind::SignatureChanged)
-        );
-        assert_eq!(
-            classify(&state(&[&one, &one]), &state(&[&attributed, &two])),
-            Some(SymbolVersionKind::BodyChanged)
-        );
-        assert_eq!(
-            classify(&state(&[&one, &one]), &state(&[&one, &attributed])),
-            Some(SymbolVersionKind::DecoratorsChanged)
-        );
-    }
-
-    #[test]
-    fn classify_unknown_on_either_side_contributes_no_version() {
-        let known = present(function_shape("", "fn beacon() ", " 1 "));
-        assert_eq!(classify(&SymbolState::Unknown, &known), None);
-        assert_eq!(classify(&known, &SymbolState::Unknown), None);
-        assert_eq!(classify(&SymbolState::Unknown, &SymbolState::Absent), None);
-    }
-
-    #[test]
-    fn classify_absent_on_both_sides_contributes_no_version() {
-        assert_eq!(classify(&SymbolState::Absent, &SymbolState::Absent), None);
-    }
-
-    #[test]
-    fn classify_equal_states_contribute_no_version() {
-        let older = present(function_shape("#[inline]\n", "fn beacon() ", " 1 "));
-        let newer = present(function_shape("#[inline]\n", "fn beacon() ", " 1 "));
-        assert_eq!(classify(&older, &newer), None);
-    }
-
-    #[test]
-    fn shape_splits_attachment_item_and_body() {
-        let built = function_shape("#[inline]\n", "fn beacon() ", " 1 ");
-        assert_eq!(built.attachment, "#[inline]\n");
-        assert_eq!(built.item, "fn beacon() { 1 }");
-        assert_eq!(built.signature(), ("fn beacon() {", "}"));
-    }
-
-    #[test]
-    fn shape_clamps_ranges_past_the_source_end() {
-        let clamped = shape(
-            "fn f()",
-            ByteRange { start: 0, end: 400 },
-            ByteRange { start: 2, end: 400 },
-            Some(ByteRange {
-                start: 300,
-                end: 400,
-            }),
-        );
-        assert_eq!(clamped.item, " f()");
-        assert_eq!(clamped.signature(), (" f()", ""));
-    }
-
-    /// The rust provider behind an analyze call counter, so a test proves
-    /// how many parses one composition actually ran.
-    #[derive(Debug)]
-    struct CountingProvider {
-        inner: RustSyntaxProvider,
-        analyzed: AtomicUsize,
-    }
-
-    impl CountingProvider {
-        fn new() -> Self {
-            Self {
-                inner: RustSyntaxProvider::default(),
-                analyzed: AtomicUsize::new(0),
-            }
-        }
-
-        fn analyzed(&self) -> usize {
-            self.analyzed.load(Ordering::SeqCst)
-        }
-    }
-
-    impl SyntaxProvider for CountingProvider {
-        fn language(&self) -> &Language {
-            self.inner.language()
-        }
-
-        fn analyze(
-            &self,
-            source: SyntaxSource<'_>,
-            limits: SyntaxLimits,
-        ) -> Result<SyntaxDocument, RiftError> {
-            self.analyzed.fetch_add(1, Ordering::SeqCst);
-            self.inner.analyze(source, limits)
-        }
-
-        fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {
-            self.inner.syntax_element_kinds(kind)
-        }
-    }
 
     /// A current-tree snapshot of `root` under the default bounds and history table.
     fn current(root: &Path) -> TestResult<ReadService> {
@@ -1227,13 +580,13 @@ mod tests {
     fn timeline_identity(
         service: &ReadService,
         matched: rift_index::SymbolMatch<'_>,
-    ) -> TestResult<rift_protocol::read::SymbolFqdn> {
+    ) -> TestResult<rift_protocol::read::SymbolAddress> {
         let assembled = service.index().assembled_symbol(matched)?;
         let identity = assembled.identity().ok_or("fixture identity absent")?;
-        Ok(SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"))
+        Ok(SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"))
     }
 
-    /// Each edge as one line: its wire tag, its change, and the path its commit names, or
+    /// Each edge as one line: its wire tag and the path its commit names, or
     /// the other symbol and the shared commit count of a `co_changes` edge.
     fn edge_rows(history: &SymbolHistory) -> Vec<String> {
         history
@@ -1242,14 +595,7 @@ mod tests {
             .map(|edge| match edge {
                 HistoryEdge::IntroducedIn { commit } => format!("introduced_in {}", commit.path.0),
                 HistoryEdge::RemovedIn { commit } => format!("removed_in {}", commit.path.0),
-                HistoryEdge::ChangedIn { commit, change } => {
-                    let change = serde_json::to_value(change).unwrap_or_default();
-                    format!(
-                        "changed_in {} {}",
-                        change.as_str().unwrap_or_default(),
-                        commit.path.0
-                    )
-                }
+                HistoryEdge::ChangedIn { commit } => format!("changed_in {}", commit.path.0),
                 HistoryEdge::RenamedFrom { commit, from } => {
                     format!("renamed_from {} from {}", commit.path.0, from.0)
                 }
@@ -1264,63 +610,14 @@ mod tests {
     }
 
     #[test]
-    fn timelines_sharing_one_path_walk_once_and_parse_each_blob_once() -> TestResult {
-        let (directory, service) = shared_path_fixture()?;
-        let provider = CountingProvider::new();
-        let mut timelines = SymbolTimelines::open(
-            directory.path(),
-            None,
-            &HistoryConfiguration::default(),
-            SyntaxLimits::default(),
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-        for name in ["beacon_one", "beacon_two"] {
-            let matches = service
-                .index()
-                .symbols(name, 5)
-                .map_err(|error| error.to_string())?;
-            let timeline = timelines
-                .timeline(
-                    service.index(),
-                    &provider,
-                    matches[0],
-                    timeline_identity(&service, matches[0])?,
-                )
-                .map_err(|error| error.to_string())?;
-            assert_eq!(
-                edge_rows(&timeline),
-                ["changed_in body_changed lib.rs", "introduced_in lib.rs"],
-                "{name} grew after its introduction"
-            );
-        }
-        let TimelineSource::Walk(walked) = &timelines.source else {
-            panic!("no store is attached, so the timelines walk git");
-        };
-        assert_eq!(walked.walks.len(), 1, "two hits on one path share one walk");
-        assert_eq!(
-            provider.analyzed(),
-            2,
-            "two commits hold two distinct blobs; four states reuse them"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn open_refuses_a_disabled_history_provider() {
         let directory = tempfile::tempdir().expect("temp dir");
         let disabled = HistoryConfiguration {
             enabled: false,
             ..HistoryConfiguration::default()
         };
-        let error = SymbolTimelines::open(
-            directory.path(),
-            None,
-            &disabled,
-            SyntaxLimits::default(),
-            None,
-        )
-        .expect_err("a disabled provider must refuse before any repository access");
+        let error = SymbolTimelines::open(directory.path(), None, &disabled, None)
+            .expect_err("a disabled provider must refuse before any repository access");
         assert_eq!(
             error.slug(),
             rift_error::errors::server::read_unsupported::SLUG
@@ -1335,7 +632,6 @@ mod tests {
             directory.path(),
             None,
             &HistoryConfiguration::default(),
-            SyntaxLimits::default(),
             None,
         )
         .expect_err("a repository without commits resolves no HEAD");
@@ -1357,53 +653,57 @@ mod tests {
         service: &ReadService,
         history: &HistoryConfiguration,
     ) -> TestResult<SymbolHistory> {
-        let mut timelines =
-            SymbolTimelines::open(root, None, history, SyntaxLimits::default(), None)
-                .map_err(|error| error.to_string())?;
+        let folder = tempfile::tempdir()?;
+        let store = filled_store(root, folder.path(), history)?;
+        let (stored, _) = stored(&store, history.strategy);
+        let mut timelines = SymbolTimelines::open(root, None, history, Some(&stored))?;
         let matches = service
             .index()
             .symbols("beacon_one", 5)
             .map_err(|error| error.to_string())?;
         let timeline = timelines
-            .timeline(
-                service.index(),
-                &RustSyntaxProvider::default(),
-                matches[0],
-                timeline_identity(service, matches[0])?,
-            )
+            .timeline(matches[0], timeline_identity(service, matches[0])?)
             .map_err(|error| error.to_string())?;
         Ok(timeline)
     }
 
     #[test]
-    fn timeline_over_a_whole_history_is_complete() -> TestResult {
+    fn timeline_over_a_whole_history_classifies_each_change() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let timeline =
             beacon_timeline(directory.path(), &service, &HistoryConfiguration::default())?;
-        assert!(
-            timeline.complete,
-            "a walk that reached the path's first commit covered its whole history"
+        assert_eq!(
+            timeline
+                .edges
+                .iter()
+                .filter(|edge| edge_commit(edge).is_some())
+                .count(),
+            2
         );
         Ok(())
     }
 
     #[test]
-    fn timeline_cut_by_the_revision_bound_is_incomplete() -> TestResult {
+    fn timeline_keeps_every_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let bounded = HistoryConfiguration {
-            max_revisions: 1,
             ..HistoryConfiguration::default()
         };
         let timeline = beacon_timeline(directory.path(), &service, &bounded)?;
-        assert!(
-            !timeline.complete,
-            "a walk the max_revisions bound stopped never reached the first commit"
+        assert_eq!(
+            timeline
+                .edges
+                .iter()
+                .filter(|edge| edge_commit(edge).is_some())
+                .count(),
+            2
         );
         Ok(())
     }
 
     #[test]
     fn timeline_at_a_shallow_boundary_is_incomplete() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let (directory, service) = shared_path_fixture()?;
         let head = Repository::open(directory.path())
             .map_err(|error| error.to_string())?
@@ -1415,10 +715,7 @@ mod tests {
         )?;
         let timeline =
             beacon_timeline(directory.path(), &service, &HistoryConfiguration::default())?;
-        assert!(
-            !timeline.complete,
-            "a clone whose shallow file names the served commit holds none of its parents"
-        );
+        assert_operator_warning(&mut drain, "history.read");
         assert!(
             timeline.edges.is_empty(),
             "nothing older than the boundary is provable, so no edge is classified"
@@ -1444,7 +741,7 @@ mod tests {
                 &rift_core::TextFileInclusion::default(),
                 &rift_core::LanguageFileSelections::default(),
             ),
-            SyntaxLimits::default(),
+            WorkspaceIndexLimits::default(),
         )
         .map_err(|error| error.to_string())?;
         let held = filler.held()?;
@@ -1460,6 +757,15 @@ mod tests {
         filler.write_batch(&records)?;
         filler.trim(plan.keep())?;
         Ok(store)
+    }
+
+    pub(crate) fn attach_store(service: &ReadService) -> TestResult<tempfile::TempDir> {
+        let folder = tempfile::tempdir()?;
+        let history = HistoryConfiguration::default();
+        let store = filled_store(service.index().root(), folder.path(), &history)?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        service.attach_history_store(&stored);
+        Ok(folder)
     }
 
     /// The store handle a read attaches, counting how often a read found the
@@ -1488,20 +794,14 @@ mod tests {
         stored: &StoredHistory,
         name: &str,
     ) -> TestResult<SymbolHistory> {
-        let mut timelines =
-            SymbolTimelines::open(root, None, history, SyntaxLimits::default(), Some(stored))
-                .map_err(|error| error.to_string())?;
+        let mut timelines = SymbolTimelines::open(root, None, history, Some(stored))
+            .map_err(|error| error.to_string())?;
         let matches = service
             .index()
             .symbols(name, 5)
             .map_err(|error| error.to_string())?;
         let timeline = timelines
-            .timeline(
-                service.index(),
-                &RustSyntaxProvider::default(),
-                matches[0],
-                timeline_identity(service, matches[0])?,
-            )
+            .timeline(matches[0], timeline_identity(service, matches[0])?)
             .map_err(|error| error.to_string())?;
         Ok(timeline)
     }
@@ -1527,38 +827,34 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        assert_eq!(commit_edges(&from_store), walked.edges);
-        assert_eq!(from_store.complete, walked.complete);
-        assert!(from_store.complete);
+        assert_eq!(commit_edges(&from_store), commit_edges(&walked));
+        assert!(from_store.is_valid_for(&from_store.symbol));
+        assert!(walked.is_valid_for(&walked.symbol));
         assert_eq!(
             edge_rows(&from_store),
             [
-                "changed_in body_changed lib.rs".to_owned(),
+                "changed_in lib.rs".to_owned(),
                 "introduced_in lib.rs".to_owned(),
                 format!("co_changes {} 2", beacon_two.as_str()),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 1".to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 1"
-                    .to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1".to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1"
-                    .to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1"
-                    .to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#lib 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#package 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1".to_owned(),
             ],
             "both commits changed both declarations, and a walk holds no store"
         );
-        assert_eq!(walked.edges.len(), 2);
+        assert_eq!(commit_edges(&walked).len(), 2);
         let author = edge_commit(&from_store.edges[0]).map(|commit| commit.author.name.as_str());
         assert_eq!(author, Some("Rift Fixture"));
-        assert_eq!(from_store.co_changes_truncated, None);
+
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
-    /// A commit changing more declarations than the co-change bound ties the symbol to none
-    /// of them and is counted, while a narrow commit still ties the two it changed.
+    /// A sweeping introduction retains every contribution partner beside a later edit.
     #[test]
-    fn a_sweeping_commit_counts_toward_no_co_change_and_is_counted() -> TestResult {
+    fn a_sweeping_commit_keeps_every_co_change_partner() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         rift_history::fixture::init(root);
@@ -1566,7 +862,7 @@ mod tests {
             root.join("Cargo.toml"),
             "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n[lib]\npath = \"lib.rs\"\n",
         )?;
-        let fillers = (0..CO_CHANGE_COMMIT_DECLARATIONS_MAX)
+        let fillers = (0..256)
             .map(|index| format!("pub fn filler_{index}() {{}}\n"))
             .collect::<Vec<_>>()
             .concat();
@@ -1586,29 +882,21 @@ mod tests {
         let timeline = stored_timeline(root, &service, &history, &stored, "beacon")?;
 
         let partner = timeline_identity(&service, service.index().symbols("partner", 1)?[0])?;
-        assert_eq!(
-            edge_rows(&timeline),
-            [
-                "changed_in body_changed lib.rs".to_owned(),
-                "introduced_in lib.rs".to_owned(),
-                format!("co_changes {} 1", partner.as_str()),
-            ]
-        );
-        assert_eq!(
-            timeline.co_changes_truncated,
-            Some(rift_protocol::read::CoChangeTruncation {
-                commits_past_bound: 1,
-                symbols_past_bound: 0,
-            }),
-            "the introducing commit changed every declaration at once"
-        );
+        let rows = edge_rows(&timeline);
+        assert_eq!(rows.len(), 264);
+        for number in 0..256 {
+            let name = format!("filler_{number}");
+            let symbol = timeline_identity(&service, service.index().symbols(&name, 1)?[0])?;
+            assert!(rows.contains(&format!("co_changes {symbol} 1")));
+        }
+        assert!(rows.contains(&format!("co_changes {} 2", partner.as_str())));
         Ok(())
     }
 
     /// The timeline of the symbol `id` binds, absent when no declaration binds it.
     fn read_timeline(
         service: &ReadService,
-        id: rift_protocol::read::SymbolFqdn,
+        id: rift_protocol::read::SymbolAddress,
     ) -> TestResult<Option<rift_protocol::read::SymbolHistory>> {
         let index = service.index();
         let (bindings, _) = index.symbols_by_identity_page(&id, 0, usize::MAX)?;
@@ -1616,7 +904,7 @@ mod tests {
             return Ok(None);
         }
         let mut timelines = service.symbol_timelines()?;
-        Ok(Some(timelines.symbol_timeline(index, &bindings, id)?))
+        Ok(Some(timelines.symbol_timeline(&bindings, id)?))
     }
 
     /// A symbol declared twice in one file answers one timeline over both declarations:
@@ -1646,18 +934,26 @@ mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = attach_store(&service)?;
         let matched = service.index().symbols("tick", 1)?[0];
         let Some(history) = read_timeline(&service, timeline_identity(&service, matched)?)? else {
             return Err("the read carries the symbol's history".into());
         };
         assert_eq!(
             edge_rows(&history),
-            ["changed_in body_changed lib.rs", "introduced_in lib.rs"]
+            [
+                "changed_in lib.rs",
+                "introduced_in lib.rs",
+                "co_changes rift://symbol/toml/Cargo.toml#lib 1",
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1",
+            ]
         );
-        assert!(history.complete);
-        let absent =
-            rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#absent")
-                .expect("canonical symbol FQDN");
+        assert!(history.is_valid_for(&history.symbol));
+        let absent = rift_protocol::read::SymbolAddress::parse("rift://symbol/rust/beacon#absent")
+            .expect("canonical symbol FQDN");
         assert!(
             read_timeline(&service, absent)?.is_none(),
             "a symbol no declaration binds reads no timeline"
@@ -1682,12 +978,13 @@ mod tests {
             8,
             "two commit edges and six co-changes"
         );
-        assert!(history.complete);
+        assert!(history.is_valid_for(&history.symbol));
         Ok(())
     }
 
     #[test]
     fn a_stored_timeline_lags_until_the_store_holds_the_served_commit() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;
         let history = HistoryConfiguration::default();
@@ -1698,7 +995,7 @@ mod tests {
 
         let lagging = stored_timeline(root, &service, &history, &stored_empty, "beacon_one")?;
 
-        assert!(!lagging.complete, "the store holds nothing yet");
+        assert_operator_warning(&mut drain, "history.read");
         assert!(lagging.edges.is_empty());
         assert_eq!(lagged.load(Ordering::SeqCst), 1, "the read asks for a fill");
         drop(stored_empty);
@@ -1707,17 +1004,16 @@ mod tests {
         let store = filled_store(directory.path(), folder.path(), &history)?;
         let (stored_filled, lagged) = stored(&store, HistoryStrategy::Everything);
         let caught_up = stored_timeline(root, &service, &history, &stored_filled, "beacon_one")?;
-        assert!(caught_up.complete, "the store holds the whole history now");
+        assert!(caught_up.is_valid_for(&caught_up.symbol));
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
     #[test]
-    fn a_stored_timeline_past_the_window_is_incomplete() -> TestResult {
+    fn a_stored_timeline_reaches_the_first_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;
         let history = HistoryConfiguration {
-            max_revisions: 1,
             ..HistoryConfiguration::default()
         };
         let store = filled_store(directory.path(), folder.path(), &history)?;
@@ -1726,15 +1022,14 @@ mod tests {
         let timeline =
             stored_timeline(directory.path(), &service, &history, &stored, "beacon_one")?;
 
-        assert!(!timeline.complete);
-        assert_eq!(edge_rows(&timeline)[0], "changed_in body_changed lib.rs");
+        assert_eq!(edge_rows(&timeline)[0], "changed_in lib.rs");
         assert_eq!(
             timeline
                 .edges
                 .iter()
                 .filter(|edge| edge_commit(edge).is_some())
                 .count(),
-            1
+            2
         );
         Ok(())
     }
@@ -1765,21 +1060,22 @@ mod tests {
             edge_rows(&timeline),
             [
                 "renamed_from after.rs from before.rs",
-                "changed_in body_changed before.rs",
+                "changed_in before.rs",
                 "introduced_in before.rs",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1",
+                "co_changes rift://symbol/toml/Cargo.toml#lib 2",
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 2",
+                "co_changes rift://symbol/toml/Cargo.toml#package 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1",
             ]
         );
-        assert!(timeline.complete);
+        assert!(timeline.is_valid_for(&timeline.symbol));
         Ok(())
     }
 
     #[test]
     fn a_selective_timeline_lists_the_releases_that_changed_the_declaration() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let (directory, service) = shared_path_fixture()?;
         let root = directory.path();
         rift_history::fixture::git(root, &["tag", "v1.0.0", "HEAD~1"]);
@@ -1795,7 +1091,7 @@ mod tests {
 
         let timeline = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
 
-        assert_eq!(edge_rows(&timeline)[0], "changed_in body_changed lib.rs");
+        assert_eq!(edge_rows(&timeline)[0], "changed_in lib.rs");
         assert_eq!(
             timeline
                 .edges
@@ -1804,10 +1100,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(
-            !timeline.complete,
-            "the oldest selected release is compared with nothing"
-        );
+        assert_operator_warning(&mut drain, "history.read");
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
         Ok(())
     }
@@ -1839,16 +1132,17 @@ mod tests {
             [
                 "renamed_from to.rs from from.rs",
                 "introduced_in from.rs",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 2",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 2",
-                "co_changes rift://symbol/local/~/rust/beacon#arrived 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1",
+                "co_changes rift://symbol/rust/beacon#stays 2",
+                "co_changes rift://symbol/toml/Cargo.toml#lib 2",
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 2",
+                "co_changes rift://symbol/rust/beacon#arrived 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1",
             ],
             "the move introduced `arrived` beside it; the removed `stays` binds no served symbol"
         );
-        assert!(timeline.complete);
+        assert!(timeline.is_valid_for(&timeline.symbol));
         Ok(())
     }
 
@@ -1867,7 +1161,7 @@ mod tests {
                 &rift_core::TextFileInclusion::default(),
                 &rift_core::LanguageFileSelections::default(),
             ),
-            SyntaxLimits::default(),
+            WorkspaceIndexLimits::default(),
         )
         .map_err(|error| error.to_string())?;
         let mut filler = store.filler()?.ok_or("no other filler runs")?;
@@ -1908,6 +1202,7 @@ mod tests {
 
     #[test]
     fn a_selective_timeline_over_a_store_holding_no_release_is_incomplete() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;
         let history = HistoryConfiguration {
@@ -1923,7 +1218,7 @@ mod tests {
         let timeline = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
 
         assert!(timeline.edges.is_empty());
-        assert!(!timeline.complete, "no held release starts the timeline");
+        assert_operator_warning(&mut drain, "history.read");
         assert_eq!(lagged.load(Ordering::SeqCst), 1, "the read asks for a fill");
         Ok(())
     }
@@ -1938,13 +1233,11 @@ mod tests {
         let (everything, _) = stored(&store, HistoryStrategy::Everything);
         selective.progress().record_plan(2, 1);
         everything.progress().record_plan(2, 1);
-        let counts = selective.progress().counts().ok_or("a plan landed")?;
-
-        let warning = selective.filling(&selective.connect()?, unversioned.path())?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        selective.filling(&selective.connect()?, unversioned.path())?;
         let refused = everything.filling(&everything.connect()?, unversioned.path());
 
-        assert!(warning.is_some());
-        assert_eq!(warning, counts.filling_warning(false));
+        assert_operator_warning(&mut drain, "history.read");
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
         assert!(refused.is_err(), "`everything` reads the commit HEAD names");
         let rendered = format!("{selective:?}");
@@ -1964,9 +1257,7 @@ mod tests {
         drop(store);
         fs::remove_dir_all(&common)?;
         let history = HistoryConfiguration::default();
-        let syntax = SyntaxLimits::default();
-
-        let opened = SymbolTimelines::open(directory.path(), None, &history, syntax, Some(&stored));
+        let opened = SymbolTimelines::open(directory.path(), None, &history, Some(&stored));
 
         let refused = opened.expect_err("no folder holds the store's file any more");
         assert_eq!(refused.slug(), errors::history_store::database::SLUG);
@@ -1976,6 +1267,55 @@ mod tests {
             std::error::Error::source(&refused).is_some(),
             "the driver's report rides the cause chain"
         );
+        Ok(())
+    }
+    #[test]
+    fn merge_co_change_counts_shared_contributions_on_first_parent_commits() -> TestResult {
+        use rift_history::fixture::{commit_all, git, init};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon_one() {}\npub fn beacon_two() {}\n",
+        )?;
+        commit_all(root, "introduce both contributions");
+        git(root, &["checkout", "-b", "side"]);
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon_one() { let x = 1; }\npub fn beacon_two() { let y = 2; }\n",
+        )?;
+        commit_all(root, "edit both on side branch");
+        git(root, &["checkout", "main"]);
+        fs::write(root.join("README.md"), "main branch\n")?;
+        commit_all(root, "advance first parent");
+        git(
+            root,
+            &[
+                "merge",
+                "--no-ff",
+                "side",
+                "-m",
+                "merge contribution changes",
+            ],
+        );
+        let service = current(root)?;
+        let folder = tempfile::tempdir()?;
+        let history = HistoryConfiguration::default();
+        let store = filled_store(root, folder.path(), &history)?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        let timeline = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
+        let partner = timeline_identity(&service, service.index().symbols("beacon_two", 1)?[0])?;
+        assert!(
+            timeline.edges.iter().any(|edge| matches!(edge,
+            HistoryEdge::CoChanges { symbol, commits: 2 } if symbol == &partner)),
+            "{timeline:?}"
+        );
+        assert!(timeline.is_valid_for(&timeline.symbol));
         Ok(())
     }
 }

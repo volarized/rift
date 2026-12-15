@@ -52,9 +52,9 @@ def preparing_local(
 
     >>> preparing_local({"outcome": "unavailable", "reason": "index_preparing"}, selection="current")
     True
-    >>> preparing_local({"fqdn": "rift://symbol/local/~/rust/lib#a", "reason": "index_preparing"}, selection="current")
+    >>> preparing_local({"fqdn": "rift://symbol/rust/lib#a", "reason": "index_preparing"}, selection="current")
     True
-    >>> preparing_local({"outcome": "unavailable", "reason": "insufficient_coverage"}, selection="current")
+    >>> preparing_local({"outcome": "unavailable", "reason": "no_results_found"}, selection="current")
     False
     >>> preparing_local({"warnings": [{"code": "local_index_preparing"}]}, selection="current")
     True
@@ -66,12 +66,12 @@ def preparing_local(
     False
     >>> pending = {"outcome": "unavailable", "reason": "index_preparing", "warnings": [{"code": "local_index_preparing"}]}
     >>> for code in ("source_unavailable", "framework_context_unresolved", "large_file_unparsed"):
-    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source/project/lib.rs"}]}
+    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source?namespace=local&path=lib.rs"}]}
     ...     assert preparing_local(mixed, selection="current")
     ...     assert not preparing_local(mixed)
-    ...     assert not preparing_local({"warnings": [{"code": code, "unit": "rift://source/project/lib.rs"}]}, selection="current")
+    ...     assert not preparing_local({"warnings": [{"code": code, "unit": "rift://source?namespace=local&path=lib.rs"}]}, selection="current")
     >>> for code in ("global_response_invalid", "edge_coverage_missing"):
-    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source/project/lib.rs"}]}
+    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source?namespace=local&path=lib.rs"}]}
     ...     assert not preparing_local(mixed, selection="current")
     """
     if selection != "current":
@@ -171,7 +171,7 @@ async def settled_local(
     >>> answer, count = asyncio.run(read([pending], request={"query": "SELECT ?symbol { ?symbol a :Symbol }", "page": 2}))
     >>> answer is pending, count
     (True, 1)
-    >>> refused = {"outcome": "unavailable", "reason": "insufficient_coverage"}
+    >>> refused = {"outcome": "unavailable", "reason": "no_results_found"}
     >>> answer, count = asyncio.run(read([refused], selection="current"))
     >>> answer is refused, count
     (True, 1)

@@ -55,8 +55,12 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for (path, source, name) in cases {
         let id = captured_seed(&client, name, path).await?;
-        let request = workspace_client::symbol_source_request(&id, path)
-            .map_err(|error| format!("{path} ({id}): {error}"))?;
+        let request = workspace_client::symbol_source_request(
+            &id,
+            &rift_protocol::identity::SymbolNamespace::Local,
+            path,
+        )
+        .map_err(|error| format!("{path} ({id}): {error}"))?;
         let logical = request["fqdn"].clone();
         let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
         let candidate = &symbol["symbols"][0]["candidates"][0];

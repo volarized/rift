@@ -69,7 +69,7 @@ impl RepositoryView {
             db.query_row(
                 "SELECT g.id FROM repo_views v JOIN repo_generations g ON g.id=v.generation
              WHERE v.scope=?1 AND v.registration=?2 AND g.revision=?3",
-                params![self.scope, self.registration, expected_revision],
+                params![self.scope.as_ref(), self.registration, expected_revision],
                 |row| row.get(0),
             )
             .optional()

@@ -270,7 +270,7 @@ impl<'a> PatternDeclaration<'a> {
         let range = hit.range.as_ref()?;
         let file = match (&hit.path, &hit.unit) {
             (Some(path), _) => DeclarationFile::Path(path.0.as_str()),
-            (None, Some(unit)) => DeclarationFile::Unit(unit.0.as_str()),
+            (None, Some(unit)) => DeclarationFile::Unit(unit.as_str()),
             (None, None) => return None,
         };
         Some(Self {

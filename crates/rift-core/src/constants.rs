@@ -2,19 +2,12 @@
 
 /// Maximum ASCII bytes in one source-resolver identity.
 pub const SOURCE_RESOLVER_ID_BYTES_MAX: usize = 128;
-/// Maximum bytes in one canonical source-unit URI.
-pub const SOURCE_UNIT_ID_BYTES_MAX: usize = 8_192;
-/// Canonical prefix for resolver-owned source-unit identities.
-pub const SOURCE_UNIT_URI_PREFIX: &str = "rift://source/";
+pub use rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 /// Canonical prefix for symbol FQDNs.
 pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";
 /// Prefix of physical declaration keys.
 pub const DECLARATION_ADDRESS_PREFIX: &str = "rift://declaration/";
 
-/// Canonical source-unit address separator.
-pub const SOURCE_UNIT_SEPARATOR: char = '/';
-/// Encoded width of one source-unit address separator.
-pub const SOURCE_UNIT_SEPARATOR_BYTES: usize = 1;
 /// Punctuation accepted after first source-resolver byte.
 pub const SOURCE_RESOLVER_PUNCTUATION: &[u8] = b"_.-";
 /// Marker introducing one percent-encoded byte.

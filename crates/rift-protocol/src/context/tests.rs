@@ -100,11 +100,11 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
     );
     assert_eq!(
         context.accept_starting(&[], Some("1.0.0")),
-        Err(SelectionUnavailable::Ambiguous)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     assert_eq!(
         context.accept_starting(&[package.clone(), owner("mirror.example")], Some("1.0.0")),
-        Err(SelectionUnavailable::Ambiguous)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     assert_eq!(
         context.accept_starting(&[package.clone(), package.clone()], Some("1.0.0")),
@@ -113,7 +113,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
     assert_eq!(context.accept_starting(&[], None), Ok(()));
     for (failure, reason) in [
         (
-            SelectionUnavailable::Ambiguous,
+            SelectionUnavailable::NoResultsFound,
             SymbolUnavailableReason::NoResultsFound,
         ),
         (
@@ -129,7 +129,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
             SymbolUnavailableReason::ViewContext,
         ),
         (
-            SelectionUnavailable::EvidenceAbsent,
+            SelectionUnavailable::NoResultsFound,
             SymbolUnavailableReason::NoResultsFound,
         ),
         (
@@ -202,7 +202,7 @@ fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact(
     assert_eq!(catalog[0].accept_source(&address), Ok(()));
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &[]),
-        Err(SelectionUnavailable::EvidenceAbsent)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &native),
@@ -417,7 +417,7 @@ fn repository_endpoints_require_full_commits_and_keep_cross_owner_states_separat
 }
 
 #[test]
-fn selection_and_observation_bounds_refuse_before_retention() {
+fn request_pin_and_owner_bounds_refuse_before_retention() {
     let package = owner("pypi.org");
     let pin = ContextPin::new(package.clone(), None).expect("pin");
     assert!(GlobalContext::new(vec![pin.clone(); CONTEXT_SELECTIONS_MAX]).is_ok());
@@ -425,24 +425,9 @@ fn selection_and_observation_bounds_refuse_before_retention() {
         GlobalContext::new(vec![pin; CONTEXT_SELECTIONS_MAX + 1]),
         Err(SelectionUnavailable::Bound)
     ));
-    let input = inputs("Cargo.lock", None)
-        .inputs()
-        .next()
-        .expect("missing input")
-        .clone();
-    assert!(ResolverInputs::new(vec![input.clone(); CONTEXT_SELECTIONS_MAX]).is_ok());
-    assert_eq!(
-        ResolverInputs::new(vec![input; CONTEXT_SELECTIONS_MAX + 1]),
-        Err(SelectionUnavailable::Bound)
-    );
     let context = GlobalContext::default();
     assert_eq!(
         context.accept_starting(&vec![package.clone(); CONTEXT_SELECTIONS_MAX + 1], None),
-        Err(SelectionUnavailable::Bound)
-    );
-    let catalog = vec![release(package.clone(), "1.0.0"); CONTEXT_SELECTIONS_MAX + 1];
-    assert_eq!(
-        context.select(&package, None, Some("1.0.0"), &catalog, &[]),
         Err(SelectionUnavailable::Bound)
     );
     assert!(
@@ -475,7 +460,7 @@ fn changing_bytes_under_one_artifact_filename_refuses_publication_agreement() {
     let source = SourceAddress::parse("rift://source?namespace=pypi&registry=pypi.org&package=beacon-tools&revision=1.0.0&artifact=beacon_tools-1.0.0.tar.gz&path=beacon.py").expect("artifact source");
     assert_eq!(
         GlobalContext::default().select_exact(&source, &[selected('a'), selected('b')], &[]),
-        Err(SelectionUnavailable::Ambiguous)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     let mut read = ReadPublications::default();
     read.admit(&selected('a'), &evidence("v1"))

@@ -14,11 +14,11 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
         .supported_features
         .push("documentation_search".to_owned());
     capabilities.documentation_revision = Some("0123abcd".to_owned());
-    let owner = json!({"source":{"kind":"package","unit":"rift://source/cargo/demo/~/README.md"}});
+    let owner = json!({"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=demo&path=README.md"}});
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
     value["documentation_revision"] = json!("0123abcd");
     value["items"] = json!([{
-        "source":"guide","unit":"rift://source/cargo/demo/~/README.md",
+        "source":"guide","unit":"rift://source?namespace=cargo&package=demo&path=README.md",
         "range":{"start":0,"end":40},"line":1,"matched_by":["content","documentation"],
         "hit":{"target":"documentation","documentation":{
             "documentation_revision":"0123abcd",

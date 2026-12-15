@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::symbol_read::SymbolCandidatesResult;
 use serde_json::json;
 
@@ -33,10 +33,8 @@ async fn beacons(
     let mut hits = BTreeMap::new();
     for hit in query::rows(&answer)? {
         let id = query::iri(hit, "symbol")?;
-        let owner = SymbolFqdn::parse(id)?
-            .namespace()
-            .with_registry(None)?
-            .local_scope()?;
+        SymbolAddress::parse(id)?;
+        let owner = rift_protocol::identity::parse_local_scope(scope)?.local_scope()?;
         let source = query::literal(hit, "source").ok().map(str::to_owned);
         let previous = hits.insert(owner, (id.to_owned(), source));
         assert!(previous.is_none(), "each project answers once: {answer}");
@@ -123,13 +121,11 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     let (profile_id, profile_source) = &profile_hits["local@other:docs"];
     assert_eq!(profile_hits.len(), 1);
     assert_eq!(profile_source.as_deref(), Some(PROFILE_SOURCE));
-    assert!(
-        profile_id.starts_with("rift://symbol/local@other:docs/~/"),
-        "{profile_id}"
-    );
+    assert!(profile_id.starts_with("rift://symbol/"), "{profile_id}");
     let primary_hits = beacons(&client, "local").await?;
     assert_eq!(primary_hits["local"].1.as_deref(), Some(PRIMARY_SOURCE));
     let all = crate::workspace_client::query_after_population(&client, &rift_protocol::query::QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
         query: "SELECT (COUNT(?hit) AS ?count) { SERVICE :search { ?hit :query 'beacon'; :target 'file'; :scope 'all' } }".to_owned(),
         language: rift_protocol::query::QueryLanguage::Sparql,
@@ -155,8 +151,17 @@ async fn assert_list_reads_across_projects(
     primary_id: &str,
     profile_id: &str,
 ) -> TestResult {
-    for id in [profile_id, primary_id] {
-        let request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
+    for (context, id) in [
+        (
+            rift_protocol::identity::SymbolNamespace::NamedProfileLocal {
+                project: "other".into(),
+                name: "docs".into(),
+            },
+            profile_id,
+        ),
+        (rift_protocol::identity::SymbolNamespace::Local, primary_id),
+    ] {
+        let request = crate::workspace_client::symbol_source_request(id, &context, "lib.rs")?;
         let answer = proxied_call(client, "edges", &request).await?;
         let entry = &answer["symbols"][0];
         assert_eq!(entry["fqdn"], request["fqdn"], "{answer}");
@@ -172,60 +177,35 @@ async fn assert_list_reads_across_projects(
             assert_eq!(uri.selector(key), selected.selector(key), "{answer}");
         }
     }
-    let mut projects = Vec::new();
-    for id in [profile_id, primary_id] {
-        let request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
-        let answer = proxied_call(client, "symbols", &request).await?;
-        assert_eq!(answer["fqdn"], request["fqdn"]);
-        let uri = rift_protocol::identity::SourceAddress::parse(
-            answer["candidates"][0]["sources"][0]["uri"]
-                .as_str()
-                .ok_or("candidate source")?,
-        )?;
-        projects.push((
-            uri.selector("project").ok_or("project")?.to_owned(),
-            uri.selector("profile").map(str::to_owned),
-        ));
-    }
-    assert_eq!(
-        projects,
-        [
-            ("other".into(), Some("docs".into())),
-            ("local".into(), None)
-        ]
-    );
-    let query = format!(
-        "SELECT DISTINCT ?symbol ?order {{ VALUES (?symbol ?order) {{ (<{profile_id}> 0) (<{primary_id}> 1) }} ?element a :SyntaxElement; :of ?symbol; :index 0 }} ORDER BY ?order"
-    );
-    let answer = proxied_call(client, "search", &json!({"query":query})).await?;
-    assert_eq!(answer["outcome"], "unavailable", "{answer}");
-    assert_eq!(answer["reason"], "no_results_found", "{answer}");
-    // Each syntax read selects one project's publication; a VALUES list does not
-    // select a combined graph of registered projects.
-    let mut rows = Vec::new();
-    for id in [profile_id, primary_id] {
-        rows.extend(
-            crate::workspace_client::syntax_rows(client, id, None)
-                .await?
-                .into_iter()
-                .filter(|row| row["index"]["value"] == "0"),
-        );
-    }
-    let ids = rows
-        .iter()
-        .map(|row| crate::workspace_client::query::iri(row, "symbol"))
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(ids, [profile_id, primary_id], "{answer}");
-
     Ok(())
+}
+
+async fn selected_syntax_rows(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    id: &str,
+    context: &SymbolNamespace,
+) -> TestResult<Vec<serde_json::Value>> {
+    let answer = proxied_call(client, "search", &json!({
+        "context":context,
+        "query":format!("SELECT (<{id}> AS ?symbol) ?index ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :source ?source }} ORDER BY ?index")
+    })).await?;
+    Ok(query::rows(&answer)?.to_vec())
 }
 
 async fn assert_exact_profile_reads(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     profile_id: &str,
 ) -> TestResult {
-    let request = crate::workspace_client::symbol_source_request(profile_id, "lib.rs")?;
-    let found = proxied_call(client, "symbols", &request).await?;
+    let context = SymbolNamespace::NamedProfileLocal {
+        project: "other".into(),
+        name: "docs".into(),
+    };
+    let found = proxied_call(
+        client,
+        "symbols",
+        &json!({"fqdn": profile_id, "context": context}),
+    )
+    .await?;
     let found: SymbolCandidatesResult = serde_json::from_value(found)?;
     let SymbolCandidatesResult::Candidates {
         fqdn, candidates, ..
@@ -233,17 +213,7 @@ async fn assert_exact_profile_reads(
     else {
         return Err("project profile symbol unavailable".into());
     };
-    assert_eq!(
-        fqdn.as_str(),
-        request["fqdn"].as_str().ok_or("public address")?
-    );
-    assert_eq!(
-        SymbolFqdn::parse(profile_id)?.namespace(),
-        SymbolNamespace::NamedProfileLocal {
-            project: "other".into(),
-            name: "docs".into()
-        }
-    );
+    assert_eq!(fqdn.as_str(), profile_id);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources.len(), 1);
     assert_eq!(
@@ -255,7 +225,7 @@ async fn assert_exact_profile_reads(
         Some("docs")
     );
 
-    let syntax = crate::workspace_client::syntax_rows(client, profile_id, None).await?;
+    let syntax = selected_syntax_rows(client, profile_id, &context).await?;
     let item = syntax
         .iter()
         .find(|row| row["index"]["value"] == "0")

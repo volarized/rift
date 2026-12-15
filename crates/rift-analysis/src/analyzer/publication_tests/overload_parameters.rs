@@ -91,15 +91,6 @@ fn package_python_overloads_keep_each_written_parameter_and_the_implementation_r
         .filter(|edge| !parameter(edge.to.as_str()))
         .cloned()
         .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        PackageConfiguration::default(),
-        Some(prior_edges.len()),
-    );
-    assert_eq!(limited.declarations, published.declarations);
-    assert_eq!(limited.edges, prior_edges);
 
     let limited = publication_with_configuration(
         &files,

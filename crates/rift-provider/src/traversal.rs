@@ -551,6 +551,7 @@ fn callers(
                 })
                 .cloned();
             let caller = OccurrenceTarget {
+                revision: None,
                 candidate: owner.candidate.clone(),
                 symbol: owner.symbol.clone(),
                 source: Some(owner.source.clone()),

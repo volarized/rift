@@ -1,4 +1,4 @@
-//! Bounded inventory acquisition retained with its published source.
+//! Engine inventory acquisition retained with its published source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -6,13 +6,10 @@ use std::sync::Arc;
 use futures_util::{StreamExt, stream};
 use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{EdgeKind, ReadWarning, TraversalDirection};
-use rift_search::sparql::SymbolRelation;
 
-use super::{
-    AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, coverage_failure, relation,
-};
+use super::{AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, coverage_failure};
 
 mod cache;
 pub(crate) use cache::EngineInventoryCache;
@@ -20,7 +17,7 @@ pub(crate) use cache::EngineInventoryCache;
 /// The declarations a whole-inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
 struct InventorySelection<'seeds> {
-    seeds: &'seeds [SymbolFqdn],
+    seeds: &'seeds [SymbolAddress],
     facts: rift_server::EngineInventorySelection,
 }
 
@@ -29,33 +26,32 @@ struct InventorySelection<'seeds> {
 #[derive(Debug, Default)]
 pub(super) struct InventoryRead {
     pub(super) local: Vec<QueryOccurrence>,
-    pub(super) outgoing_references: BTreeMap<SymbolFqdn, Vec<usize>>,
-    pub(super) calls: BTreeMap<SymbolFqdn, rift_server::GraphCalls>,
+    pub(super) outgoing_references: BTreeMap<SymbolAddress, Vec<usize>>,
+    pub(super) calls: BTreeMap<SymbolAddress, rift_server::GraphCalls>,
     packages: Vec<rift_server::PackageEdge>,
-    pub(super) installed: BTreeMap<SymbolFqdn, Arc<super::InstalledTarget>>,
+    pub(super) installed: BTreeMap<SymbolAddress, Arc<super::InstalledTarget>>,
     pub(super) named_package_symbols: BTreeMap<
-        SymbolFqdn,
+        SymbolAddress,
         (
             rift_protocol::read::Symbol,
             rift_search::sparql::RevisionIri,
         ),
     >,
-    pub(super) local_edges: Vec<(SymbolFqdn, SymbolRelation, SymbolFqdn)>,
     pub(super) edge_facts: Vec<rift_protocol::index::StoredEdge>,
-    outgoing_edges: BTreeMap<SymbolFqdn, Vec<usize>>,
-    incoming_edges: BTreeMap<SymbolFqdn, Vec<usize>>,
+    outgoing_edges: BTreeMap<SymbolAddress, Vec<usize>>,
+    incoming_edges: BTreeMap<SymbolAddress, Vec<usize>>,
     pub(super) warnings: Vec<ReadWarning>,
     pub(super) partial: bool,
     pub(super) records: usize,
     missing: MissingKinds,
-    reference_pairs: BTreeSet<(SymbolFqdn, SymbolFqdn)>,
+    reference_pairs: BTreeSet<(SymbolAddress, SymbolAddress)>,
 }
 
 /// The kinds some selected declaration's captured or engine answer left incomplete.
 #[derive(Debug, Default)]
 struct MissingKinds {
-    calls: BTreeSet<SymbolFqdn>,
-    references: BTreeSet<SymbolFqdn>,
+    calls: BTreeSet<SymbolAddress>,
+    references: BTreeSet<SymbolAddress>,
 }
 
 impl InventoryRead {
@@ -96,25 +92,25 @@ impl InventoryRead {
         }
     }
 
-    fn admit_edge(&mut self, from: SymbolFqdn, kind: SymbolRelation, to: SymbolFqdn) {
-        let position = self.local_edges.len();
+    fn admit_edge(&mut self, edge: rift_protocol::index::StoredEdge) {
+        let position = self.edge_facts.len();
         self.outgoing_edges
-            .entry(from.clone())
+            .entry(edge.from.clone())
             .or_default()
             .push(position);
         self.incoming_edges
-            .entry(to.clone())
+            .entry(edge.to.clone())
             .or_default()
             .push(position);
-        self.local_edges.push((from, kind, to));
+        self.edge_facts.push(edge);
     }
 
     pub(super) fn edges(
         &self,
-        seed: &SymbolFqdn,
-        kind: SymbolRelation,
+        seed: &SymbolAddress,
+        kind: EdgeKind,
         direction: TraversalDirection,
-    ) -> impl Iterator<Item = &(SymbolFqdn, SymbolRelation, SymbolFqdn)> {
+    ) -> impl Iterator<Item = &rift_protocol::index::StoredEdge> {
         let positions = match direction {
             TraversalDirection::Out => self.outgoing_edges.get(seed),
             TraversalDirection::In => self.incoming_edges.get(seed),
@@ -122,21 +118,21 @@ impl InventoryRead {
         positions
             .into_iter()
             .flatten()
-            .filter_map(|position| self.local_edges.get(*position))
-            .filter(move |(_, relation, _)| *relation == kind)
+            .filter_map(|position| self.edge_facts.get(*position))
+            .filter(move |edge| edge.kinds.contains(&kind))
     }
 
-    fn admit_references(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+    fn admit_references(&mut self, seed: &SymbolAddress, occurrences: Vec<QueryOccurrence>) {
         self.admit_reference_read(seed, occurrences, false);
     }
 
-    fn admit_occurrences(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+    fn admit_occurrences(&mut self, seed: &SymbolAddress, occurrences: Vec<QueryOccurrence>) {
         self.admit_reference_read(seed, occurrences, true);
     }
 
     fn admit_reference_read(
         &mut self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         occurrences: Vec<QueryOccurrence>,
         physical: bool,
     ) {
@@ -154,12 +150,7 @@ impl InventoryRead {
             }
             self.charge(1);
             if let Some((caller, target)) = pair {
-                if self
-                    .reference_pairs
-                    .insert((caller.clone(), target.clone()))
-                {
-                    self.admit_edge(caller.clone(), SymbolRelation::References, target);
-                }
+                self.reference_pairs.insert((caller.clone(), target));
                 self.outgoing_references
                     .entry(caller)
                     .or_default()
@@ -169,7 +160,7 @@ impl InventoryRead {
         }
     }
 
-    fn admit_calls(&mut self, seed: &SymbolFqdn, calls: rift_server::GraphCalls, replace: bool) {
+    fn admit_calls(&mut self, seed: &SymbolAddress, calls: rift_server::GraphCalls, replace: bool) {
         self.charge(calls.record_count());
         if replace || !self.calls.contains_key(seed) {
             self.calls.insert(seed.clone(), calls);
@@ -179,46 +170,11 @@ impl InventoryRead {
     }
 }
 
-/// Reads the inventory from the captured static facts alone.
-fn captured_inventory(
-    reads: &rift_server::ReadService,
-    inventory: &InventorySelection<'_>,
-) -> Result<InventoryRead, RiftError> {
-    let mut read = InventoryRead::default();
-    for seed in inventory.seeds {
-        if inventory.facts.references {
-            let references =
-                rift_server::captured_graph_references(reads, seed, inventory.facts.enclosing)?;
-            read.charge(references.edges.len());
-            read.edge_facts.extend(references.edges);
-            if !references.complete {
-                read.missing.references.insert(seed.clone());
-            }
-            if inventory.facts.occurrences.is_some() {
-                read.admit_occurrences(seed, references.occurrences);
-            } else {
-                read.admit_references(seed, references.occurrences);
-            }
-        }
-        if inventory.facts.calls {
-            let calls = rift_server::captured_graph_calls(reads, seed, TraversalDirection::Out)?;
-            if !calls.complete {
-                read.missing.calls.insert(seed.clone());
-            }
-            read.admit_calls(seed, calls, true);
-        }
-    }
-    read.report_missing();
-    Ok(read)
-}
-
 impl RiftMcp {
     /// Acquires the calls, references and usages a whole-inventory query reads.
     ///
-    /// The captured static facts answer first. Configured engines read every established
-    /// declaration in file groups, bounded by the source configuration, worker count,
-    /// pending requests, dataset capacity, and request deadline. A failed group keeps the
-    /// captured facts and earlier engine answers, and reports the missing analysis.
+    /// Published occurrence records supply static facts. Configured engines read every
+    /// established declaration in file groups under the shared request deadline.
     pub(in crate::server::candidates::graph_query) async fn acquire_semantic_inventory(
         &self,
         resolved: &ResolvedWorkspace,
@@ -282,44 +238,14 @@ impl RiftMcp {
                 batch_inputs: usize::try_from(workers).unwrap_or(1),
             },
         };
-        let read = if served.is_empty() {
-            self.captured_inventory(reads, &inventory).await?
-        } else {
-            self.inventory_within_budget(resolved, &engines, &inventory, deadline)
-                .await?
-        };
-        acquired.admit_inventory(&read)?;
-        // Physical usages come from the reference inventory. Stream captured facts as
-        // well only when the query also selects their relations or original records.
-        acquired.captured_inventory = (required.edges.relations
-            || required.edges.metadata
-            || required.adjacency.calls
-            || required.adjacency.references)
-            .then_some(required);
-        Ok(acquired)
-    }
-
-    async fn captured_inventory(
-        &self,
-        reads: &Arc<rift_server::ReadService>,
-        inventory: &InventorySelection<'_>,
-    ) -> Result<Arc<InventoryRead>, RiftError> {
-        let capture = Arc::clone(reads);
-        let seeds = inventory.seeds.to_vec();
-        let selection = inventory.facts;
-        let captured = self
-            .blocking
-            .run("captured edge inventory", move || {
-                captured_inventory(
-                    &capture,
-                    &InventorySelection {
-                        seeds: &seeds,
-                        facts: selection,
-                    },
-                )
-            })
+        if served.is_empty() {
+            return Ok(acquired);
+        }
+        let read = self
+            .inventory_within_budget(resolved, &engines, &inventory, deadline)
             .await?;
-        Ok(Arc::new(captured))
+        acquired.admit_inventory(&read)?;
+        Ok(acquired)
     }
 
     /// Reads engine inventory under the request's shared readiness deadline.
@@ -382,10 +308,6 @@ impl RiftMcp {
         let (files, mut read, sources) = self
             .blocking
             .run("engine inventory files", move || {
-                let inventory = InventorySelection {
-                    seeds: &seeds,
-                    facts: selection,
-                };
                 let sources = if selection.references {
                     rift_server::DocumentSources::of(&capture)
                 } else {
@@ -393,7 +315,7 @@ impl RiftMcp {
                 };
                 Ok((
                     capture.engine_inventory_files(&seeds, selection)?,
-                    captured_inventory(&capture, &inventory)?,
+                    InventoryRead::default(),
                     sources,
                 ))
             })
@@ -546,10 +468,8 @@ impl RiftMcp {
                     } else {
                         read.admit_references(&edge.to, vec![occurrence]);
                     }
-                } else {
-                    read.admit_edge(edge.from.clone(), relation(kind)?, edge.to.clone());
                 }
-                read.edge_facts.push(edge);
+                read.admit_edge(edge);
             }
             walk.report_missing_targets(kind, dropped);
         }
@@ -565,7 +485,7 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         kind: EdgeKind,
-        seed: Option<&SymbolFqdn>,
+        seed: Option<&SymbolAddress>,
         occurrences: Option<rift_search::sparql::OccurrenceSelection>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
@@ -632,9 +552,9 @@ impl RiftMcp {
 #[derive(Default)]
 struct EngineCoverage {
     occurrences: bool,
-    seen_calls: BTreeSet<SymbolFqdn>,
-    calls: BTreeMap<SymbolFqdn, bool>,
-    references: BTreeMap<SymbolFqdn, bool>,
+    seen_calls: BTreeSet<SymbolAddress>,
+    calls: BTreeMap<SymbolAddress, bool>,
+    references: BTreeMap<SymbolAddress, bool>,
 }
 
 impl EngineCoverage {
@@ -670,7 +590,9 @@ impl EngineCoverage {
                         .and_modify(|complete| *complete &= references.complete)
                         .or_insert(references.complete);
                     read.charge(references.edges.len());
-                    read.edge_facts.extend(references.edges);
+                    for edge in references.edges {
+                        read.admit_edge(edge);
+                    }
                     read.extend_warnings(references.edge_warnings);
                     if self.occurrences {
                         read.admit_occurrences(&seed, references.occurrences);
@@ -680,9 +602,7 @@ impl EngineCoverage {
                 }
                 for edge in answer.types.into_iter().chain(answer.heritage) {
                     read.charge(1);
-                    let kind = edge.kinds.first().copied().ok_or_else(coverage_failure)?;
-                    read.admit_edge(edge.from.clone(), relation(kind)?, edge.to.clone());
-                    read.edge_facts.push(edge);
+                    read.admit_edge(edge);
                 }
             }
             Ok(None) => {}
@@ -694,13 +614,13 @@ impl EngineCoverage {
     /// Retains the kinds each selected declaration answered.
     fn finish(self, read: &mut InventoryRead) {
         for (seed, complete) in self.calls {
-            if complete {
-                read.missing.calls.remove(&seed);
+            if !complete {
+                read.missing.calls.insert(seed);
             }
         }
         for (seed, complete) in self.references {
-            if complete {
-                read.missing.references.remove(&seed);
+            if !complete {
+                read.missing.references.insert(seed);
             }
         }
     }

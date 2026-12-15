@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 mod captured;
+pub(crate) mod owners;
 pub use captured::PreparedProjectSemantics;
 
 use rift_core::{
@@ -13,10 +14,10 @@ use rift_provider::{
     PublicationSet, SymbolAssembler,
 };
 use rift_syntax::{
-    DocumentPlacement, SYNTAX_PROVIDER_ID, SyntaxDocument, SyntaxFacts, SyntaxPublicationBuilder,
+    DocumentPlacement, SYNTAX_PROVIDER_ID, ShippedLanguage, SyntaxDocument, SyntaxFacts,
+    SyntaxPublicationBuilder,
 };
 
-use crate::edge::EdgeStore;
 use crate::static_resolution::{
     StaticOccurrence, StaticReplay, StaticReplaySource, StaticResolution, StaticSource,
 };
@@ -58,7 +59,8 @@ pub struct PlacedFacts<'a> {
 #[derive(Debug)]
 pub struct WorkspaceSemantics {
     graph: NormalizedGraph,
-    edges: EdgeStore,
+    modules:
+        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
     syntax_provider: ProviderId,
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
@@ -66,10 +68,11 @@ pub struct WorkspaceSemantics {
     external_occurrence_order: Vec<usize>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
+    binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     captured_sources: captured::AdmittedSources,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
     typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
-    definitions: Option<Arc<crate::edge::UnitDefinitions>>,
+    definitions: Arc<owners::UnitDefinitions>,
 }
 
 /// One established usage and the physical declaration its resolver selected.
@@ -79,7 +82,7 @@ pub struct StaticUsage<'a> {
     pub binding: &'a rift_core::DeclarationBinding,
     /// Byte range of the target token in the source.
     pub range: rift_syntax::ByteRange,
-    /// Exact captured source digest.
+    /// Identity key of the captured source.
     pub digest: rift_core::FileDigest,
     /// Role the resolver established at the source token.
     pub role: rift_core::ReferenceRole,
@@ -89,8 +92,31 @@ pub struct StaticUsage<'a> {
     pub target_revision: Option<&'a rift_protocol::revision::Revision>,
 }
 
+/// File module interpretation established by a static resolution batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileModuleUse {
+    /// An ordinary static use.
+    None,
+    /// A checked module binding.
+    Binding,
+    /// A written module specifier.
+    Specifier,
+    /// A `CommonJS` load in an exported binding.
+    CommonJsExportImport,
+    /// A local selector in an incomplete declaration file.
+    IncompleteLocalExport,
+    /// An export selector naming an imported declaration.
+    ImportedExportSelector,
+    /// A qualifier in an inline TypeScript import type.
+    InlineImportType,
+    /// A `CommonJS` load used as a call argument.
+    CommonJsArgumentImport,
+    /// A module specifier in an inline TypeScript import type.
+    InlineImportModule,
+}
+
 /// Original static use before adjacency projection or span deduplication.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaticUse<'a> {
     /// Exact source expression and physical unit.
     pub source: &'a rift_core::DeclarationBinding,
@@ -101,11 +127,67 @@ pub struct StaticUse<'a> {
     /// `syntax` for a structural relation, `resolution` for a resolved reference.
     pub derivation: rift_protocol::read::EdgeDerivation,
     /// Owner the syntax names explicitly, before the enclosing declaration.
-    pub owner: Option<&'a rift_protocol::identity::SymbolFqdn>,
+    pub owner: Option<&'a rift_protocol::identity::SymbolAddress>,
     /// Established target, before selection by logical address.
     pub target: rift_provider::NormalizedTarget,
+    /// Publication owner established for an external target.
+    pub target_owner: Option<&'a rift_protocol::identity::SymbolNamespace>,
     /// Exact target contribution when established.
     pub target_source: Option<&'a rift_core::DeclarationBinding>,
+    /// Selected package or runtime release.
+    pub target_revision: Option<&'a rift_protocol::revision::Revision>,
+    /// File module interpretation established by the resolution batch.
+    pub file_module: FileModuleUse,
+}
+
+impl StaticUse<'_> {
+    /// Whether this reference waits for checked ECMAScript package projection.
+    #[must_use]
+    pub const fn is_file_module_reference(&self) -> bool {
+        !matches!(self.file_module, FileModuleUse::None)
+    }
+
+    /// A checked import at the written module specifier.
+    #[must_use]
+    pub const fn is_written_module_specifier(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::Specifier)
+    }
+
+    /// A `CommonJS` load in an exported binding.
+    #[must_use]
+    pub const fn is_deferred_commonjs_export_import(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::CommonJsExportImport)
+    }
+
+    /// A local selector checked independently in an incomplete declaration file.
+    #[must_use]
+    pub const fn is_incomplete_local_export_reference(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::IncompleteLocalExport)
+    }
+
+    /// A reference at a checked export selector naming an imported declaration.
+    #[must_use]
+    pub const fn is_imported_export_selector(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::ImportedExportSelector)
+    }
+
+    /// A written qualifier in a checked relative inline TypeScript import type.
+    #[must_use]
+    pub const fn is_inline_import_type_reference(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::InlineImportType)
+    }
+
+    /// The module specifier in a checked relative inline TypeScript import type.
+    #[must_use]
+    pub const fn is_inline_import_module(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::InlineImportModule)
+    }
+
+    /// A checked literal load used as a direct call argument.
+    #[must_use]
+    pub const fn is_commonjs_argument_import(&self) -> bool {
+        matches!(self.file_module, FileModuleUse::CommonJsArgumentImport)
+    }
 }
 
 /// One build's captured semantics and documents not included in publication.
@@ -125,11 +207,11 @@ pub struct BuiltSemantics {
 pub struct PreparedSemantics {
     publications: Arc<PublicationSet>,
     modules:
-        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolFqdn>,
+        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
     revision: u64,
     previous_static: Option<Arc<StaticReplay>>,
     previous_usages: Option<Arc<crate::static_resolution::UsageOrder>>,
-    definition_reuse: Option<crate::edge::DefinitionReuse>,
+    definition_reuse: Option<owners::DefinitionReuse>,
     /// Documents outside the publication's declaration capacity.
     pub beyond_declaration_bound: Vec<ProjectPath>,
     /// Documents whose contributions were refused.
@@ -141,17 +223,12 @@ impl PreparedSemantics {
     ///
     /// # Errors
     /// Returns a typed error when graph validation fails.
-    pub fn build(
-        self,
-        edges_max: usize,
-        previous: Option<&NormalizedGraph>,
-    ) -> Result<BuiltSemantics, RiftError> {
-        self.build_with_external(edges_max, previous, None, None, None)
+    pub fn build(self, previous: Option<&NormalizedGraph>) -> Result<BuiltSemantics, RiftError> {
+        self.build_with_external(previous, None, None, None)
     }
 
     fn build_with_external(
         self,
-        edges_max: usize,
         previous: Option<&NormalizedGraph>,
         external: Option<&ExternalTarget<'_>>,
         static_inputs: Option<StaticInputs<'_, '_>>,
@@ -180,63 +257,49 @@ impl PreparedSemantics {
                 }
             })?;
         let syntax_provider = ProviderId::new(SYNTAX_PROVIDER_ID)?;
-        let (edges, static_resolution, definitions) = match static_inputs {
+        let definitions = Arc::new(
+            self.definition_reuse
+                .as_ref()
+                .and_then(|input| owners::UnitDefinitions::reuse(&graph, input))
+                .unwrap_or_else(|| owners::UnitDefinitions::build(&graph)),
+        );
+        let static_resolution = match static_inputs {
             Some((sources, shared, input))
                 if self.beyond_declaration_bound.is_empty()
                     && self.refused_contributions.is_empty() =>
             {
-                rift_tracing::traced!(component = "analysis", operation = "analysis.edges", {
-                    let (edges, resolution, definitions) = EdgeStore::build_resolving_definitions(
-                        &graph,
-                        self.modules,
-                        edges_max,
-                        self.definition_reuse.as_ref(),
-                        || {
-                            rift_tracing::traced!(
-                                component = "analysis",
-                                operation = "analysis.static_resolution",
-                                {
-                                    let work_max = edges_max.saturating_mul(16);
-                                    let previous = self.previous_static.as_deref();
-                                    match artifacts {
-                                        Some(artifacts) => {
-                                            crate::static_resolution::resolve_reusing_with_artifacts(
-                                                &graph, sources, shared, input, work_max, previous,
-                                                artifacts,
-                                            )
-                                        }
-                                        None => crate::static_resolution::resolve_reusing(
-                                            &graph, sources, shared, input, work_max, previous,
-                                        ),
-                                    }
-                                }
-                            )
-                        },
-                    );
-                    (
-                        edges,
-                        resolution,
-                        self.definition_reuse
-                            .is_some()
-                            .then(|| Arc::new(definitions)),
-                    )
-                })
+                rift_tracing::traced!(
+                    component = "analysis",
+                    operation = "analysis.static_resolution",
+                    {
+                        let previous = self.previous_static.as_deref();
+                        match artifacts {
+                            Some(artifacts) => {
+                                crate::static_resolution::resolve_reusing_with_artifacts(
+                                    &graph, sources, shared, input, previous, artifacts,
+                                )
+                            }
+                            None => crate::static_resolution::resolve_reusing(
+                                &graph, sources, shared, input, previous,
+                            ),
+                        }
+                    }
+                )
             }
-            _ => (
-                EdgeStore::build_placed(&graph, self.modules, edges_max),
-                StaticResolution::default(),
-                None,
-            ),
+            _ => StaticResolution::default(),
         };
+        let mut modules = definitions.edge_modules.clone();
+        modules.extend(self.modules);
         let mut semantics = WorkspaceSemantics {
             graph,
-            edges,
+            modules,
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
+            binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -251,7 +314,7 @@ impl PreparedSemantics {
     }
 }
 
-type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolFqdn>
+type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolAddress>
     + 'input;
 type StaticInputs<'call, 'source> = (
     &'call [StaticSource<'source>],
@@ -328,7 +391,10 @@ impl StaticResolution {
 impl WorkspaceSemantics {
     /// Encodes this path's checked static replay artifact for a repository generation.
     #[must_use]
-    pub fn static_replay_artifact(&self, path: &rift_core::ProjectPath) -> Option<Vec<u8>> {
+    pub fn static_replay_artifact(
+        &self,
+        path: &rift_core::ProjectPath,
+    ) -> Option<crate::StaticReplayArtifact> {
         self.static_resolution
             .replay
             .as_ref()?
@@ -345,49 +411,45 @@ impl WorkspaceSemantics {
     ///
     /// Incoming reads require every captured source of the same language, across its dialects.
     /// JavaScript and TypeScript share incoming coverage because their imports can cross languages.
-    /// Parse errors, unresolved calls, missing identities, and exhausted bounds prevent completeness.
-    #[must_use]
-    pub fn static_edge_calls_complete(
-        &self,
-        unit: &rift_core::SourceUnitId,
-        range: Option<rift_syntax::ByteRange>,
-    ) -> bool {
-        self.edges.dropped_edges() == 0 && self.static_call_evidence_complete(unit, range)
-    }
-
-    /// Completeness of original static calls before bounded legacy adjacency projection.
+    /// Parse errors, unresolved calls, and missing identities prevent completeness.
     #[must_use]
     pub fn static_call_evidence_complete(
         &self,
         unit: &rift_core::SourceUnitId,
         range: Option<rift_syntax::ByteRange>,
     ) -> bool {
-        if self.static_resolution.exhausted {
-            return false;
-        }
         let coverage = &self.static_resolution.edge_calls;
         let Some(selected) = coverage.get(unit) else {
             return false;
         };
-        match range {
-            Some(range) => {
-                !selected.unavailable
-                    && !selected
-                        .unresolved
-                        .iter()
-                        .any(|site| range.encloses(*site) || site.encloses(range))
-            }
-            None => coverage
-                .values()
-                .filter(|source| match selected.language.name.as_str() {
-                    "javascript" | "typescript" => {
-                        matches!(source.language.name.as_str(), "javascript" | "typescript")
-                    }
-                    _ => source.language.name == selected.language.name,
-                })
-                .all(|source| !source.unavailable && source.unresolved.is_empty()),
+        if let Some(range) = range {
+            return !selected.unavailable
+                && !selected
+                    .unresolved
+                    .iter()
+                    .any(|site| range.encloses(*site) || site.encloses(range));
         }
+        let Some(language) = ShippedLanguage::from_language(&selected.language)
+            .map(ShippedLanguage::without_dialect)
+        else {
+            return false;
+        };
+        coverage
+            .values()
+            .filter(|source| {
+                let source = ShippedLanguage::from_language(&source.language)
+                    .map(ShippedLanguage::without_dialect);
+                match language {
+                    ShippedLanguage::JavaScript | ShippedLanguage::TypeScript => matches!(
+                        source,
+                        Some(ShippedLanguage::JavaScript | ShippedLanguage::TypeScript)
+                    ),
+                    _ => source == Some(language),
+                }
+            })
+            .all(|source| !source.unavailable && source.unresolved.is_empty())
     }
+
     /// Builds one syntax publication and one normalized graph over one file set.
     ///
     /// Every document takes the project placement, [`DocumentPlacement::project`];
@@ -459,28 +521,7 @@ impl WorkspaceSemantics {
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::build_project_facts_with_edges(
-            documents,
-            declarations_max,
-            crate::EDGES_MAX,
-            revision,
-            previous,
-        )
-    }
-
-    /// Builds project semantics under caller-selected declaration and edge bounds.
-    ///
-    /// # Errors
-    /// Returns a typed error when source placement, publication, or graph validation fails.
-    pub fn build_project_facts_with_edges<'a>(
-        documents: impl IntoIterator<Item = (&'a SyntaxFacts, &'a ProjectPath)>,
-        declarations_max: usize,
-        edges_max: usize,
-        revision: u64,
-        previous: Option<&NormalizedGraph>,
-    ) -> Result<BuiltSemantics, RiftError> {
-        Self::prepare_project_facts(documents, declarations_max, revision)?
-            .build(edges_max, previous)
+        Self::prepare_project_facts(documents, declarations_max, revision)?.build(previous)
     }
 
     /// Admits project declarations before graph construction.
@@ -516,34 +557,12 @@ impl WorkspaceSemantics {
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::build_facts_placed_with_edges(
-            documents,
-            declarations_max,
-            crate::EDGES_MAX,
-            revision,
-            previous,
-        )
-    }
-
-    /// Builds placed facts under caller-selected declaration and edge bounds.
-    ///
-    /// # Errors
-    /// Returns a typed error when publication or graph validation fails.
-    pub fn build_facts_placed_with_edges(
-        documents: &[PlacedFacts<'_>],
-        declarations_max: usize,
-        edges_max: usize,
-        revision: u64,
-        previous: Option<&NormalizedGraph>,
-    ) -> Result<BuiltSemantics, RiftError> {
-        Self::prepare_facts_placed(documents, declarations_max, revision, false)?
-            .build(edges_max, previous)
+        Self::prepare_facts_placed(documents, declarations_max, revision, false)?.build(previous)
     }
 
     pub(crate) fn build_facts_placed_with_external(
         documents: &[PlacedFacts<'_>],
         declarations_max: usize,
-        edges_max: usize,
         revision: u64,
         external: &ExternalTarget<'_>,
         static_inputs: StaticInputs<'_, '_>,
@@ -567,7 +586,7 @@ impl WorkspaceSemantics {
                 )
             },
         )?
-        .build_with_external(edges_max, None, Some(external), Some(static_inputs), None)
+        .build_with_external(None, Some(external), Some(static_inputs), None)
     }
 
     fn prepare_facts_placed(
@@ -693,6 +712,15 @@ impl WorkspaceSemantics {
         self.outside_modules.contains(unit)
     }
 
+    /// Physical sources whose module placement depends on the selected source.
+    pub fn binding_dependents(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.binding_dependents
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
     /// The crate whose coverage the Rust `unit` counts toward, if one does: the crate whose
     /// library namespace alone reaches it, or for a file no library reaches, the library of
     /// the innermost package that contains it.
@@ -701,21 +729,23 @@ impl WorkspaceSemantics {
         self.rust_crates.get(unit).map(String::as_str)
     }
 
-    pub(crate) fn bind_package_release(
-        &mut self,
-        revision: &rift_protocol::revision::Revision,
-        targets: &std::collections::BTreeSet<&rift_protocol::identity::SymbolFqdn>,
-    ) {
-        self.edges.bind_package_release(revision, targets);
+    pub(crate) fn unit_module(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> Option<&rift_protocol::identity::SymbolAddress> {
+        self.modules.get(unit)
     }
 
-    /// Returns the symbol reference adjacency built from this revision's graph.
-    #[must_use]
-    pub const fn edges(&self) -> &EdgeStore {
-        &self.edges
+    pub(crate) fn use_owner<'a>(
+        &'a self,
+        used: &StaticUse<'a>,
+    ) -> Option<&'a rift_protocol::identity::SymbolAddress> {
+        used.owner
+            .or_else(|| self.definitions.enclosing_owner(used.source))
+            .or_else(|| self.unit_module(used.source.unit()))
     }
 
-    fn hold_static_resolution(
+    pub(crate) fn hold_static_resolution(
         &mut self,
         resolution: StaticResolution,
         previous: Option<&Arc<crate::static_resolution::UsageOrder>>,
@@ -742,7 +772,7 @@ impl WorkspaceSemantics {
     /// Whether semantic resolution classified a syntactic local as a constant pattern.
     pub(crate) fn rust_pattern_local(
         &self,
-        identity: &rift_protocol::identity::SymbolFqdn,
+        identity: &rift_protocol::identity::SymbolAddress,
     ) -> bool {
         self.static_resolution
             .rust_pattern_locals
@@ -756,69 +786,118 @@ impl WorkspaceSemantics {
             .filter(|row| row.is_usage())
     }
 
-    /// Original uses of the captured static pass, every kind, including ownerless uses.
-    /// No legacy adjacency or span deduplication participates in this read.
+    /// Static uses in resolution batch order, with repeated rows retained in their first batch.
     pub fn static_uses(&self) -> impl Iterator<Item = StaticUse<'_>> {
         use rift_protocol::read::EdgeDerivation;
-        let internal = self
-            .static_resolution
-            .occurrences
-            .iter()
-            // A structural relation names its owner; without one it establishes no use.
-            .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
-            .map(|row| StaticUse {
-                source: &row.binding,
-                callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
-                kind: row
-                    .edge_kind
-                    .unwrap_or_else(|| crate::edge::role_kind(row.role)),
-                derivation: if row.edge_kind.is_some() {
-                    EdgeDerivation::Syntax
-                } else {
-                    EdgeDerivation::Resolution
-                },
-                owner: row.edge_from.as_ref(),
-                target: row.target.clone(),
-                target_source: row.target_binding.as_ref(),
-            });
-        let external = self.static_resolution.external.iter().map(|row| StaticUse {
-            source: &row.binding,
-            callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
-            kind: row
-                .edge_kind
-                .unwrap_or_else(|| crate::edge::role_kind(row.role)),
-            derivation: if row.declared {
-                EdgeDerivation::Resolution
-            } else {
-                EdgeDerivation::Syntax
-            },
-            owner: row.edge_from.as_ref(),
-            target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
-            target_source: row.target_binding.as_ref(),
-        });
-        internal.chain(external)
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = std::collections::BTreeSet::new();
+        let mut batch_seen = std::collections::BTreeSet::new();
+        let mut position = 0;
+        self.static_resolution
+            .batches()
+            .into_iter()
+            .enumerate()
+            .flat_map(|(batch, rows)| {
+                let internal = rows
+                    .internal
+                    .iter()
+                    .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+                    .map(move |row| StaticUse {
+                        source: &row.binding,
+                        callee: (row.role == rift_core::ReferenceRole::Call)
+                            .then_some(row.callee_range),
+                        kind: row
+                            .edge_kind
+                            .unwrap_or_else(|| crate::static_resolution::role_kind(row.role)),
+                        derivation: if row.edge_kind.is_some() {
+                            EdgeDerivation::Syntax
+                        } else {
+                            EdgeDerivation::Resolution
+                        },
+                        owner: row.edge_from.as_ref(),
+                        target: row.target.clone(),
+                        target_owner: None,
+                        target_source: row.target_binding.as_ref(),
+                        target_revision: None,
+                        file_module: rows.mode,
+                    });
+                let external = rows.external.iter().map(|row| StaticUse {
+                    source: &row.binding,
+                    callee: (row.role == rift_core::ReferenceRole::Call)
+                        .then_some(row.callee_range),
+                    kind: row
+                        .edge_kind
+                        .unwrap_or_else(|| crate::static_resolution::role_kind(row.role)),
+                    derivation: if row.declared {
+                        EdgeDerivation::Resolution
+                    } else {
+                        EdgeDerivation::Syntax
+                    },
+                    owner: row.edge_from.as_ref(),
+                    target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
+                    target_owner: Some(&row.target_owner),
+                    target_source: row.target_binding.as_ref(),
+                    target_revision: row.target_revision.as_ref(),
+                    file_module: FileModuleUse::None,
+                });
+                internal.chain(external).map(move |row| (batch, row))
+            })
+            .filter_map(move |(batch, row)| {
+                let target = match &row.target {
+                    rift_provider::NormalizedTarget::Symbol(target) => (Some(target.clone()), None),
+                    rift_provider::NormalizedTarget::Contribution(target) => {
+                        (None, Some(target.clone()))
+                    }
+                };
+                if batch != position {
+                    seen.append(&mut current);
+                    batch_seen.clear();
+                    position = batch;
+                }
+                let owner = self.use_owner(&row);
+                let key = (
+                    owner,
+                    target,
+                    row.kind,
+                    row.source.unit(),
+                    row.source.range().start(),
+                    row.source.range().end(),
+                    row.target_revision,
+                );
+                let evidence = row
+                    .target_source
+                    .map(|source| (source.unit(), source.range().start(), source.range().end()));
+                let equal = (
+                    key.clone(),
+                    row.callee.map(|range| (range.start, range.end)),
+                    row.derivation,
+                    evidence,
+                );
+                let retain = !seen.contains(&key) && batch_seen.insert(equal);
+                current.insert(key);
+                retain.then_some(row)
+            })
     }
 
     /// Resolved occurrences for one canonical target in this captured publication.
     pub fn static_usages(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<
         Item = (
             &rift_core::DeclarationBinding,
             rift_syntax::ByteRange,
-            rift_core::FileDigest,
             rift_core::ReferenceRole,
         ),
     > {
         self.static_usage_evidence(target)
-            .map(|usage| (usage.binding, usage.range, usage.digest, usage.role))
+            .map(|usage| (usage.binding, usage.range, usage.role))
     }
 
     /// Resolved physical usages, including each exact target coordinate the resolver selected.
     pub fn static_usage_evidence(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<Item = StaticUsage<'_>> {
         let declared = self
             .static_occurrence_order
@@ -826,7 +905,7 @@ impl WorkspaceSemantics {
             .map(|occurrence| StaticUsage {
                 binding: &occurrence.binding,
                 range: occurrence.callee_range,
-                digest: occurrence.source_digest,
+                digest: occurrence.source_identity,
                 role: occurrence.role,
                 target_source: occurrence.target_binding.as_ref(),
                 target_revision: None,
@@ -845,7 +924,7 @@ impl WorkspaceSemantics {
                 StaticUsage {
                     binding: &occurrence.binding,
                     range: occurrence.callee_range,
-                    digest: occurrence.source_digest,
+                    digest: occurrence.source_identity,
                     role: occurrence.role,
                     target_source: occurrence.target_binding.as_ref(),
                     target_revision: occurrence.target_revision.as_ref(),
@@ -885,25 +964,24 @@ impl WorkspaceSemantics {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_graph(
-        graph: NormalizedGraph,
-        syntax_provider: ProviderId,
-        edges_max: usize,
-    ) -> Self {
-        let edges = EdgeStore::build_capped(&graph, edges_max);
+    pub(crate) fn from_graph(graph: NormalizedGraph, syntax_provider: ProviderId) -> Self {
+        let definitions = owners::UnitDefinitions::build(&graph);
+        let modules = definitions.edge_modules.clone();
+        let definitions = Arc::new(definitions);
         Self {
             graph,
-            edges,
+            modules,
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
+            binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
-            definitions: None,
+            definitions,
         }
     }
 
@@ -958,7 +1036,7 @@ impl WorkspaceSemantics {
     pub fn readable_identity_at(
         &self,
         position: usize,
-    ) -> Option<&rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<&rift_protocol::identity::SymbolAddress> {
         let identity = self.graph.record_state(position)?.1?;
         self.graph
             .record_assembles_facts(position)
@@ -1031,7 +1109,7 @@ impl get_size2::GetSize for WorkspaceSemantics {
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.graph, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
-        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.edges, tracker);
+        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.modules, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (field, next) =
@@ -1046,6 +1124,9 @@ impl get_size2::GetSize for WorkspaceSemantics {
             get_size2::GetSize::get_heap_size_with_tracker(&self.rust_crates, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        let (field, tracker) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.binding_dependents, tracker);
+        bytes = bytes.saturating_add(field);
         let (captured, tracker) = self.captured_sources.retained_size(tracker);
         bytes = bytes.saturating_add(captured);
         let (namespace, tracker) = match &self.rust_module_cache {
@@ -1066,14 +1147,11 @@ impl get_size2::GetSize for WorkspaceSemantics {
             None => (0, tracker),
         };
         bytes = bytes.saturating_add(typescript);
-        let (definitions, tracker) = match &self.definitions {
-            Some(definitions) => rift_protocol::retained_arc_material(
-                definitions,
-                tracker,
-                crate::edge::UnitDefinitions::retained_heap,
-            ),
-            None => (0, tracker),
-        };
+        let (definitions, tracker) = rift_protocol::retained_arc_material(
+            &self.definitions,
+            tracker,
+            owners::UnitDefinitions::retained_heap,
+        );
         bytes = bytes.saturating_add(definitions);
         let (static_resolution, tracker) = self.static_resolution.retained_size(tracker);
         let (ordering, tracker) = rift_protocol::retained_arc_material(
@@ -1112,6 +1190,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn beacon() {}\n",
+                    identity: Some(rift_core::FileDigest::of("pub fn beacon() {}\n".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1131,6 +1210,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1140,8 +1220,8 @@ mod tests {
     #[test]
     fn syntax_graph_assembles_existing_symbol_fqdn() {
         let document = document();
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let identity = crate::PackageAnalyzer::symbol_address(
+            &(rift_protocol::identity::SymbolNamespace::Local),
             document.language(),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],
@@ -1149,8 +1229,8 @@ mod tests {
             ),
         )
         .expect("canonical fixture identity");
-        let identity =
-            rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("fixture symbol");
+        let identity = rift_protocol::identity::SymbolAddress::parse(identity.as_str())
+            .expect("fixture symbol");
         let placement = DocumentPlacement::project(&document)
             .expect("physical project placement")
             .with_identity_anchors(std::collections::BTreeMap::from([(
@@ -1174,7 +1254,7 @@ mod tests {
         assert_eq!(
             assembled
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(identity.as_str())
         );
         assert_eq!(assembled.index_revision().get(), 7);

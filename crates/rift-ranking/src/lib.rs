@@ -30,8 +30,8 @@ pub use bm25::{
 pub use body::{BodyMatchPool, BodyTerms, FileRowFrequencies};
 pub use document::{
     CORPUS_TOKENIZER, CorpusRevision, DOCUMENTATION_BYTES_MAX, DocumentFields, DocumentIdentity,
-    DocumentKind, DocumentLocation, FieldSet, IDENTIFIER_TERMS_BYTES_MAX, IDENTITY_BYTES_MAX,
-    IndexDocument, NAME_BYTES_MAX, SIGNATURE_BYTES_MAX, SearchableField,
+    DocumentKind, DocumentLocation, FieldSet, IDENTIFIER_TERMS_BYTES_MAX, IndexDocument,
+    NAME_BYTES_MAX, SIGNATURE_BYTES_MAX, SearchableField,
 };
 pub use fusion::{
     FileRowAnswer, FusedCandidate, Presence, RANK_CONSTANT, RankedCandidates, RankedIdentity,

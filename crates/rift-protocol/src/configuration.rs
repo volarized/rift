@@ -122,22 +122,6 @@ pub const EXECUTION_TIMEOUT_MS_MAX: u64 = 86_400_000;
 pub const EXECUTION_OUTPUT_BYTES_MAX: u64 = 16 << 10;
 /// Evaluations running concurrently across the workspace, at most.
 pub const EXECUTION_CONCURRENT_MAX: u64 = 64;
-/// Revisions the history store holds per worktree or per selected release set, at most.
-pub const HISTORY_REVISIONS_MAX: u64 = 100_000;
-/// Revisions [`HistoryConfiguration::max_revisions`] defaults to.
-pub const HISTORY_REVISIONS_DEFAULT: u64 = 100;
-/// Tree entries and changed paths one history read collects when the key is absent.
-pub const HISTORY_TREE_ENTRIES_DEFAULT: u64 = 65_536;
-/// Tree entries and changed paths one history read accepts, at most.
-pub const HISTORY_TREE_ENTRIES_MAX: u64 = 5_000_000;
-/// Tags a release selection reads when the key is absent.
-pub const HISTORY_RELEASE_TAGS_DEFAULT: u64 = 65_536;
-/// Tags a release selection accepts, at most.
-pub const HISTORY_RELEASE_TAGS_MAX: u64 = 5_000_000;
-/// Deleted files a history commit pairs for moves when the key is absent.
-pub const HISTORY_MOVE_DELETIONS_DEFAULT: u64 = 1_000;
-/// Deleted files a history commit pairs for moves, at most.
-pub const HISTORY_MOVE_DELETIONS_MAX: u64 = 65_536;
 /// Commits one history store batch writes when `providers.history.batch_commits` is absent.
 pub const HISTORY_BATCH_COMMITS_DEFAULT: u64 = 25;
 /// Commits `providers.history.batch_commits` may allow, at most.
@@ -1238,19 +1222,6 @@ pub struct SyntaxFrameworkConfiguration {
     pub include: Vec<crate::read::PathPattern>,
     /// Treat matching HTML sources and owned TypeScript templates as Angular.
     pub angular: bool,
-    /// Tailwind major version whose directives and static classes are interpreted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tailwind: Option<TailwindVersion>,
-}
-
-/// Tailwind versions with distinct stylesheet and configuration syntax.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TailwindVersion {
-    /// Tailwind 3 uses configuration files and `@tailwind` directives.
-    V3,
-    /// Tailwind 4 uses stylesheet imports, theme declarations, and custom utilities.
-    V4,
 }
 
 impl Default for SyntaxConfiguration {
@@ -1315,8 +1286,7 @@ impl SyntaxConfiguration {
 
 /// The `[providers.history]` table. The history provider analyzes the revisions its
 /// strategy selects into the history store, one repository-wide store every worktree
-/// reads, and fills it in the background: `max_revisions` bounds what the store holds,
-/// and the batch and CPU-share keys bound what one fill costs the machine. The server
+/// reads, and fills it in the background. Batch and CPU-share keys control fill work. The server
 /// reads the table at startup, so a change applies on the next start.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1324,25 +1294,6 @@ impl SyntaxConfiguration {
 pub struct HistoryConfiguration {
     /// Whether the history provider runs at all.
     pub enabled: bool,
-    /// Revisions to keep, newest first, from 1 to 100000. Under `everything` the bound
-    /// applies to the default branch and to the commits each live worktree adds. Under
-    /// `selective` it applies to releases.
-    #[schemars(range(min = 1, max = 100_000))]
-    pub max_revisions: u64,
-    /// Tree entries one revision read visits and changed paths one history commit collects,
-    /// 1 to 5000000. A larger revision tree is refused; a larger changed-path set makes the
-    /// history commit a boundary whose changes are unknown.
-    #[schemars(range(min = 1, max = 5_000_000))]
-    pub tree_entries: u64,
-    /// Tags one release selection reads, 1 to 5000000, including tags that name no commit
-    /// or match no release pattern. A larger tag set is refused.
-    #[schemars(range(min = 1, max = 5_000_000))]
-    pub release_tags: u64,
-    /// Deleted files one history commit pairs for declaration moves, after pure renames,
-    /// 1 to 65536. A commit past this bound keeps introduced declarations without pairing
-    /// moves. Raising the bound increases the work to find each moved declaration.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub move_deletions: u64,
     /// Which revisions the history store analyzes.
     pub strategy: HistoryStrategy,
     /// Tag names or tag patterns naming the releases `selective` analyzes, such as `v1.*`,
@@ -1367,10 +1318,7 @@ impl Default for HistoryConfiguration {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_revisions: HISTORY_REVISIONS_DEFAULT,
-            tree_entries: HISTORY_TREE_ENTRIES_DEFAULT,
-            release_tags: HISTORY_RELEASE_TAGS_DEFAULT,
-            move_deletions: HISTORY_MOVE_DELETIONS_DEFAULT,
+
             strategy: HistoryStrategy::Everything,
             releases: Vec::new(),
             batch_commits: HISTORY_BATCH_COMMITS_DEFAULT,
@@ -1384,11 +1332,10 @@ impl Default for HistoryConfiguration {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryStrategy {
-    /// The newest first-parent commits on the default branch and the newest first-parent
-    /// commits each live worktree adds outside its history, up to `max_revisions` apiece.
+    /// Every first-parent commit on the default branch and each live worktree.
     #[default]
     Everything,
-    /// The newest `max_revisions` of the releases `releases` names, in version order, each
+    /// Every release `releases` names, in version order, each
     /// compared with the release before it.
     Selective,
 }
@@ -1397,30 +1344,6 @@ impl HistoryConfiguration {
     /// The table's bounds in key order, then the release rules.
     fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
-            (
-                "providers.history.max_revisions",
-                self.max_revisions,
-                1,
-                HISTORY_REVISIONS_MAX,
-            ),
-            (
-                "providers.history.tree_entries",
-                self.tree_entries,
-                1,
-                HISTORY_TREE_ENTRIES_MAX,
-            ),
-            (
-                "providers.history.release_tags",
-                self.release_tags,
-                1,
-                HISTORY_RELEASE_TAGS_MAX,
-            ),
-            (
-                "providers.history.move_deletions",
-                self.move_deletions,
-                1,
-                HISTORY_MOVE_DELETIONS_MAX,
-            ),
             (
                 "providers.history.releases",
                 self.releases.len() as u64,
@@ -3414,7 +3337,6 @@ mod tests {
         let selection = SyntaxFrameworkConfiguration {
             include: vec![PathPattern("app/**".to_owned()); SYNTAX_FRAMEWORK_PATTERNS_MAX],
             angular: true,
-            tailwind: Some(TailwindVersion::V4),
         };
         configuration.providers.syntax.frameworks = vec![selection; SYNTAX_FRAMEWORKS_MAX];
         assert_eq!(configuration.validate(), Ok(()));
@@ -3449,14 +3371,6 @@ mod tests {
             schema["$defs"]["SyntaxFrameworkConfiguration"]["properties"]["include"]["maxItems"],
             serde_json::json!(SYNTAX_FRAMEWORK_PATTERNS_MAX)
         );
-        assert_eq!(
-            serde_json::to_value(TailwindVersion::V3).expect("version serializes"),
-            serde_json::json!("v3")
-        );
-        assert_eq!(
-            serde_json::to_value(TailwindVersion::V4).expect("version serializes"),
-            serde_json::json!("v4")
-        );
     }
 
     #[test]
@@ -3466,7 +3380,6 @@ mod tests {
         configuration.execution.max_timeout = Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX);
         configuration.execution.max_output = ByteSize::from_bytes(0);
         configuration.execution.max_concurrent = EXECUTION_CONCURRENT_MAX;
-        configuration.providers.history.max_revisions = HISTORY_REVISIONS_MAX;
         assert_eq!(configuration.validate(), Ok(()));
     }
 
@@ -4231,72 +4144,6 @@ mod tests {
     }
 
     #[test]
-    fn test_history_collection_bounds_match_schema_and_runtime() {
-        type Setter = fn(&mut HistoryConfiguration, u64);
-        let schema =
-            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
-        let properties = &schema["$defs"]["HistoryConfiguration"]["properties"];
-        for (key, field, default, maximum, set) in [
-            (
-                "tree_entries",
-                "providers.history.tree_entries",
-                HISTORY_TREE_ENTRIES_DEFAULT,
-                HISTORY_TREE_ENTRIES_MAX,
-                (|history, value| history.tree_entries = value) as Setter,
-            ),
-            (
-                "release_tags",
-                "providers.history.release_tags",
-                HISTORY_RELEASE_TAGS_DEFAULT,
-                HISTORY_RELEASE_TAGS_MAX,
-                (|history, value| history.release_tags = value) as Setter,
-            ),
-            (
-                "move_deletions",
-                "providers.history.move_deletions",
-                HISTORY_MOVE_DELETIONS_DEFAULT,
-                HISTORY_MOVE_DELETIONS_MAX,
-                (|history, value| history.move_deletions = value) as Setter,
-            ),
-        ] {
-            assert_eq!(properties[key]["default"], json!(default));
-            assert_eq!(properties[key]["minimum"], json!(1));
-            assert_eq!(properties[key]["maximum"], json!(maximum));
-            for value in [1, maximum] {
-                let mut configuration = WorkspaceConfiguration::default();
-                set(&mut configuration.providers.history, value);
-                assert_eq!(configuration.validate(), Ok(()));
-            }
-            for value in [0, maximum + 1] {
-                let mut configuration = WorkspaceConfiguration::default();
-                set(&mut configuration.providers.history, value);
-                assert_eq!(
-                    configuration.validate(),
-                    Err(ConfigurationViolation::LimitOutOfRange {
-                        field,
-                        value,
-                        min: 1,
-                        max: maximum
-                    })
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_history_depth_bound_is_enforced() {
-        let mut configuration = WorkspaceConfiguration::default();
-        configuration.providers.history.max_revisions = 0;
-        assert!(matches!(
-            configuration.validate(),
-            Err(ConfigurationViolation::LimitOutOfRange {
-                field: "providers.history.max_revisions",
-                ..
-            })
-        ));
-    }
-
-    #[test]
     fn test_search_weights_must_hold_one_positive_share() {
         let mut configuration = WorkspaceConfiguration::default();
         assert_eq!(
@@ -4750,7 +4597,12 @@ mod tests {
                 "max": ByteSize::from_bytes(QUERY_RETAINED_BYTES_MAX),
             })
         );
-        let cases: [(&str, PatternSetter, [u64; 2]); 2] = [
+        let cases: [(&str, PatternSetter, [u64; 2]); 3] = [
+            (
+                "search.query.resolutions",
+                |search, value| search.query.resolutions = value,
+                [1, crate::query::QUERY_RESOLUTIONS_MAX],
+            ),
             (
                 "search.query.retained_views",
                 |search, value| search.query.retained_views = value,
@@ -5063,7 +4915,6 @@ mod tests {
         let definitions = &schema["$defs"];
         let server = &definitions["ServerConfiguration"]["properties"];
         let execution = &definitions["ExecutionConfiguration"]["properties"];
-        let history = &definitions["HistoryConfiguration"]["properties"];
         let search = &definitions["SearchConfiguration"]["properties"];
         let source = &definitions["SourceConfiguration"]["properties"];
         let documentation = &definitions["DocumentationConfiguration"]["properties"];
@@ -5098,16 +4949,6 @@ mod tests {
                 "concurrent max",
                 &execution["max_concurrent"]["maximum"],
                 json!(EXECUTION_CONCURRENT_MAX),
-            ),
-            (
-                "revisions min",
-                &history["max_revisions"]["minimum"],
-                json!(1),
-            ),
-            (
-                "revisions max",
-                &history["max_revisions"]["maximum"],
-                json!(HISTORY_REVISIONS_MAX),
             ),
             (
                 "pool slots min",

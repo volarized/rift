@@ -2977,7 +2977,7 @@ done
         let slot = pool
             .engine_by_key(&LspProcessKey::named("rust"))
             .expect("slot");
-        start_engine(&slot).await;
+        start_engine(slot).await;
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let started = Instant::now();
         let failure = slot

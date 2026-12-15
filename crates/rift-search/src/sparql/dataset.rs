@@ -1,27 +1,38 @@
-//! The bounded in-memory dataset one graph query is evaluated over.
+//! The in-memory dataset one graph query is evaluated over.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use oxrdf::vocab::rdf;
-use oxrdf::{
-    BlankNode, Dataset, Graph, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
-};
+use oxrdf::{BlankNode, Dataset, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{NAMESPACE_URI_PREFIX, SymbolAddressNamespace, SymbolNamespace};
-use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
+use rift_protocol::identity::{
+    NAMESPACE_URI_PREFIX, SourceAddress, SymbolAddressNamespace, SymbolNamespace,
+};
+use rift_protocol::occurrence::OccurrenceCandidate;
+use rift_protocol::read::{Language, SymbolAddress as LogicalSymbolAddress, TextRange};
+use rift_protocol::source_bytes::{SourceContent, SourceRead};
 use sha2::{Digest as _, Sha256};
 
 use super::limits::GraphLimits;
 use super::vocabulary::{VocabularyClass, VocabularyProperty as Property};
 
 mod flows;
+mod occurrences;
 mod reified_edges;
 mod retrieval;
 
 pub use flows::QueryFlows;
+pub use occurrences::{occurrence_candidates, occurrence_edge};
+
+/// IRI prefix of the graph holding the facts of one set of candidates.
+const CHOICE_GRAPH_PREFIX: &str = "urn:rift:graph:choice:";
+/// The graph of every set of candidates facts were written under.
+pub(super) type ChoiceGraphs = BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>;
 
 /// IRI prefix of a symbol FQDN.
 const SYMBOL_PREFIX: &str = "rift://symbol/";
-/// IRI prefix of a source unit identity.
-const SOURCE_UNIT_PREFIX: &str = "rift://source/";
+/// IRI prefix of a source file address.
+const SOURCE_UNIT_PREFIX: &str = rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 /// IRI prefix of a revision identity.
 const REVISION_PREFIX: &str = "rift://revision/";
 /// IRI prefix of a git commit revision, which the dataset also types `Commit`.
@@ -62,7 +73,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element inside a symbol contribution.
     Contribution {
         /// The symbol the contribution belongs to.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The contribution's item extent.
         span: SyntaxLocation<'a>,
         /// The revision at which the contribution was read.
@@ -73,7 +84,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element outside every declaration, such as a file's outermost syntax element.
     Unit {
         /// The source unit holding it.
-        unit: &'a SourceUnitId,
+        unit: &'a SourceAddress,
         /// The syntax element's preorder position among the unit's syntax elements outside every declaration.
         index: u64,
     },
@@ -83,7 +94,7 @@ pub enum SyntaxAddress<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct SyntaxLocation<'a> {
     /// The source unit holding the syntax element.
-    pub unit: &'a SourceUnitId,
+    pub unit: &'a SourceAddress,
     /// The syntax element's bytes in that unit.
     pub range: &'a TextRange,
 }
@@ -149,9 +160,9 @@ pub enum HistoryEvent {
 
 /// The address of a logical symbol in one captured publication.
 #[derive(Clone, Copy, Debug)]
-pub enum SymbolAddress<'a> {
+pub enum SymbolNode<'a> {
     /// An established canonical symbol address.
-    Established(&'a SymbolFqdn),
+    Established(&'a LogicalSymbolAddress),
     /// The original contribution of a symbol without an established identity.
     Unestablished(&'a rift_core::ContributionReference),
 }
@@ -163,7 +174,7 @@ pub enum GraphFact<'a> {
     /// A symbol with its kind and language.
     Symbol {
         /// The symbol FQDN.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The declaration kind.
         kind: &'a str,
         /// The symbol's language.
@@ -172,7 +183,7 @@ pub enum GraphFact<'a> {
     /// The portable presentation of a captured logical symbol.
     SymbolDetails {
         /// The symbol's address in this selection.
-        address: SymbolAddress<'a>,
+        address: SymbolNode<'a>,
         /// The symbol's name, as written in source.
         name: &'a str,
         /// The declaration kind.
@@ -187,16 +198,16 @@ pub enum GraphFact<'a> {
     /// An edge between two symbols.
     Relation {
         /// The edge's source symbol.
-        source: &'a SymbolFqdn,
+        source: &'a LogicalSymbolAddress,
         /// What the edge states.
         relation: SymbolRelation,
         /// The edge's target symbol.
-        target: &'a SymbolFqdn,
+        target: &'a LogicalSymbolAddress,
     },
     /// A syntax element that uses a symbol.
     Usage {
         /// The used symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The syntax element using it.
         syntax_element: SyntaxAddress<'a>,
     },
@@ -214,7 +225,7 @@ pub enum GraphFact<'a> {
     /// A revision's effect on a symbol.
     History {
         /// The symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// What the revision did.
         event: HistoryEvent,
         /// The revision.
@@ -223,9 +234,9 @@ pub enum GraphFact<'a> {
     /// Two symbols changed in the same commits.
     CoChange {
         /// One symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The symbol it changed with.
-        other: &'a SymbolFqdn,
+        other: &'a LogicalSymbolAddress,
         /// How many commits changed both.
         commit_count: u64,
     },
@@ -238,21 +249,23 @@ pub enum GraphFact<'a> {
     },
 }
 
-/// The bounded set of triples one graph query is evaluated over.
+/// The triples one graph query is evaluated over.
 #[derive(Debug)]
 pub struct GraphDataset {
     dataset: Dataset,
     limits: GraphLimits,
+    choices: ChoiceGraphs,
 }
 
 impl GraphDataset {
-    /// Starts an empty dataset bounded by `limits`.
+    /// Starts an empty dataset evaluated within `limits`.
     pub fn builder(limits: GraphLimits) -> GraphDatasetBuilder {
         GraphDatasetBuilder {
             dataset: Dataset::new(),
             limits,
-            literal_bytes: 0,
             edge_reifiers: std::collections::HashMap::new(),
+            choices: ChoiceGraphs::new(),
+            under: None,
         }
     }
 
@@ -262,7 +275,7 @@ impl GraphDataset {
         self.dataset.len()
     }
 
-    /// The bounds this dataset was built and is evaluated within.
+    /// The bounds this dataset is evaluated within.
     #[must_use]
     pub const fn limits(&self) -> &GraphLimits {
         &self.limits
@@ -271,6 +284,11 @@ impl GraphDataset {
     /// The triples, for evaluation.
     pub(super) const fn triples(&self) -> &Dataset {
         &self.dataset
+    }
+
+    /// The graph of every set of candidates facts were written under.
+    pub(super) const fn choices(&self) -> &ChoiceGraphs {
+        &self.choices
     }
 
     /// A dataset holding arbitrary triples, for conformance cases outside the vocabulary.
@@ -283,22 +301,29 @@ impl GraphDataset {
             .into_iter()
             .map(|triple| triple.in_graph(oxrdf::GraphName::DefaultGraph))
             .collect();
-        Self { dataset, limits }
+        Self {
+            dataset,
+            limits,
+            choices: ChoiceGraphs::new(),
+        }
     }
 }
 
-/// Accumulates [`GraphFact`]s within the triple and literal byte bounds.
+/// Accumulates [`GraphFact`]s.
 #[derive(Debug)]
 #[must_use]
 pub struct GraphDatasetBuilder {
     dataset: Dataset,
     limits: GraphLimits,
-    literal_bytes: usize,
     edge_reifiers: std::collections::HashMap<reified_edges::EdgeEvidence, usize>,
+    choices: ChoiceGraphs,
+    /// The graph facts are written to while [`Self::insert_under`] runs.
+    under: Option<NamedNode>,
 }
 
 impl GraphDatasetBuilder {
-    /// Adds the commit and release events from an acquired symbol history.
+    /// Adds the commit and release events and the co-changed symbols from an acquired symbol
+    /// history.
     ///
     /// # Errors
     /// Returns an identity or graph admission refusal.
@@ -320,7 +345,15 @@ impl GraphDatasetBuilder {
                 }
                 HistoryEdge::ChangedInRelease { revision, .. } => (HistoryEvent::Changed, revision),
                 HistoryEdge::RemovedInRelease { revision } => (HistoryEvent::Removed, revision),
-                HistoryEdge::RenamedFrom { .. } | HistoryEdge::CoChanges { .. } => continue,
+                HistoryEdge::CoChanges { symbol, commits } => {
+                    self.insert(GraphFact::CoChange {
+                        symbol: &history.symbol,
+                        other: symbol,
+                        commit_count: *commits,
+                    })?;
+                    continue;
+                }
+                HistoryEdge::RenamedFrom { .. } => continue,
             };
             self.insert(GraphFact::History {
                 symbol: &history.symbol,
@@ -333,77 +366,154 @@ impl GraphDatasetBuilder {
 
     /// Adds one fact's triples, all or none.
     ///
-    /// A triple the dataset already holds costs nothing, so repeating a fact is free.
+    /// A triple the dataset already holds is not added again, so repeating a fact is free.
     ///
     /// # Errors
     ///
-    /// - `graph_identity_invalid` when an identity is not an IRI of its expected form.
-    /// - `graph_dataset_limit` when the new triples would pass the triple or literal byte bound;
-    ///   the dataset then holds none of them.
+    /// Returns `graph_identity_invalid` when an identity is not an IRI of its expected form; the
+    /// dataset then holds none of the fact's triples.
     pub fn insert(&mut self, fact: GraphFact<'_>) -> Result<(), RiftError> {
         let mut written = TripleWriter::default();
         fact.write_triples(&mut written)?;
-        self.insert_triples(written.0, GraphNameRef::DefaultGraph)
-    }
-
-    fn insert_triples(
-        &mut self,
-        triples: Vec<Triple>,
-        graph: GraphNameRef<'_>,
-    ) -> Result<(), RiftError> {
-        let mut added = Graph::new();
-        for triple in triples {
-            let held = self.dataset.contains(triple.as_ref().in_graph(graph));
-            if !held {
-                added.insert(triple);
-            }
-        }
-        let literal_bytes = added
-            .iter()
-            .map(|triple| literal_bytes(&triple))
-            .sum::<usize>();
-        self.admit(added.len(), literal_bytes)?;
-        self.literal_bytes += literal_bytes;
-        for triple in &added {
-            self.dataset.insert(triple.in_graph(graph));
-        }
+        self.insert_triples(written.0, GraphNameRef::DefaultGraph);
         Ok(())
     }
 
-    /// Adds one syntax element from the existing revision-pinned syntax read.
+    /// Writes the facts `write` inserts under `candidates`: they hold only where the symbol
+    /// IRI of each candidate's owner stands for that candidate. Facts of a named graph keep it.
+    pub fn insert_under<T>(
+        &mut self,
+        candidates: BTreeSet<OccurrenceCandidate>,
+        write: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let next = self.choices.len();
+        let graph = self
+            .choices
+            .entry(candidates)
+            .or_insert_with(|| NamedNode::new_unchecked(format!("{CHOICE_GRAPH_PREFIX}{next}")));
+        let outer = self.under.replace(graph.clone());
+        let written = write(self);
+        self.under = outer;
+        written
+    }
+
+    /// Moves the facts written under candidates that are each alone at their symbol into the
+    /// default graph: no choice changes them.
+    fn settle_sole_candidates(&mut self) {
+        let mut held = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
+        for candidate in self.choices.keys().flatten() {
+            held.entry(candidate_iri(candidate))
+                .or_default()
+                .insert(candidate);
+        }
+        let sole = |set: &BTreeSet<OccurrenceCandidate>| {
+            set.iter()
+                .all(|candidate| held[&candidate_iri(candidate)].len() == 1)
+        };
+        let settled = self.choices.keys().filter(|set| sole(set)).cloned();
+        for set in settled.collect::<Vec<_>>() {
+            let Some(graph) = self.choices.remove(&set) else {
+                continue;
+            };
+            for quad in self
+                .dataset
+                .quads_for_graph_name(&graph)
+                .collect::<Vec<_>>()
+            {
+                self.dataset.remove(&quad);
+                let triple = oxrdf::TripleRef::from(quad.as_ref());
+                self.dataset
+                    .insert(triple.in_graph(GraphNameRef::DefaultGraph));
+            }
+        }
+    }
+
+    fn insert_triples(&mut self, triples: Vec<Triple>, graph: GraphNameRef<'_>) {
+        let graph = match (&self.under, graph) {
+            (Some(under), GraphNameRef::DefaultGraph) => under.as_ref().into(),
+            _ => graph,
+        };
+        for triple in triples {
+            self.dataset.insert(triple.as_ref().in_graph(graph));
+        }
+    }
+
+    /// Adds the syntax elements a source read places in one contribution of `symbol`, numbered in
+    /// pre-order from the contribution's own element at 0.
     ///
     /// # Errors
-    /// Returns a graph admission refusal for an invalid or oversized syntax element.
-    pub fn insert_declared_syntax_element(
+    /// Returns `search_coverage_unavailable` when the read carries no text or syntax, or no element
+    /// spans the contribution, and a graph admission refusal for an oversized element.
+    pub fn insert_contribution_syntax(
         &mut self,
-        symbol: &SymbolFqdn,
+        symbol: &LogicalSymbolAddress,
         revision: &RevisionIri,
-        syntax_element: &rift_protocol::read::SyntaxElement,
+        contribution: SyntaxLocation<'_>,
+        read: &SourceRead,
         include_source: bool,
     ) -> Result<(), RiftError> {
-        let Some(contribution) = &syntax_element.contribution else {
-            return Ok(());
+        let unavailable = || {
+            errors::server::search_coverage_unavailable()
+                .operation("source syntax")
+                .error()
         };
+        let [SourceContent::Text { uri, text, .. }] = read.contents.as_slice() else {
+            return Err(unavailable());
+        };
+        let offset = uri.range().map_or(0, |range| range.start);
+        let held = read
+            .syntax
+            .as_deref()
+            .ok_or_else(unavailable)?
+            .iter()
+            .filter(|element| {
+                element
+                    .contribution
+                    .as_ref()
+                    .and_then(SourceAddress::range)
+                    .is_some_and(|range| range == contribution.range)
+            })
+            .collect::<Vec<_>>();
+        if held
+            .first()
+            .is_none_or(|root| &root.range != contribution.range)
+        {
+            return Err(unavailable());
+        }
         let address = |index| SyntaxAddress::Contribution {
             symbol,
-            span: SyntaxLocation {
-                unit: &contribution.unit,
-                range: &contribution.range,
-            },
+            span: contribution,
             revision,
             index,
         };
-        self.insert(GraphFact::SyntaxElement(SyntaxFact {
-            address: address(syntax_element.index),
-            kind: &syntax_element.kind.0,
-            language: &syntax_element.language,
-            parent: syntax_element.parent.map(address),
-            location: Some(SyntaxLocation {
-                unit: &syntax_element.unit,
-                range: &syntax_element.range,
-            }),
-            source: include_source.then_some(syntax_element.source.as_str()),
-        }))
+        let mut positions = std::collections::BTreeMap::new();
+        for (position, element) in (0_u64..).zip(&held) {
+            let source = element
+                .range
+                .start
+                .checked_sub(offset)
+                .zip(element.range.end.checked_sub(offset))
+                .and_then(|(start, end)| {
+                    text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+                })
+                .ok_or_else(unavailable)?;
+            let parent = element
+                .parent
+                .and_then(|parent| positions.get(&parent).copied());
+            positions.insert(element.index, position);
+            self.insert(GraphFact::SyntaxElement(SyntaxFact {
+                address: address(position),
+                kind: &element.kind.0,
+                language: &element.language,
+                parent: parent.map(address),
+                location: Some(SyntaxLocation {
+                    unit: contribution.unit,
+                    range: &element.range,
+                }),
+                source: include_source.then_some(source),
+            }))?;
+        }
+        Ok(())
     }
 
     /// Adds the item extent and optional excerpt of a captured contribution.
@@ -412,7 +522,7 @@ impl GraphDatasetBuilder {
     /// Returns an identity or graph admission refusal.
     pub fn insert_contribution_excerpt(
         &mut self,
-        id: &SymbolFqdn,
+        id: &LogicalSymbolAddress,
         revision: &RevisionIri,
         location: SyntaxLocation<'_>,
         source: Option<&str>,
@@ -428,54 +538,29 @@ impl GraphDatasetBuilder {
         if let Some(source) = source {
             out.literal(&syntax_element, Property::Source, source);
         }
-        self.insert_triples(out.0, GraphNameRef::DefaultGraph)
+        self.insert_triples(out.0, GraphNameRef::DefaultGraph);
+        Ok(())
     }
 
     /// Publishes the default local facts under their named graph.
-    ///
-    /// # Errors
-    /// Refuses a named graph that exceeds the shared dataset bounds.
-    pub fn publish_local_graph(&mut self) -> Result<(), RiftError> {
+    pub fn publish_local_graph(&mut self) {
         let graph = NamedNode::new_unchecked(super::LOCAL_GRAPH);
         let triples = self
             .dataset
             .quads_for_graph_name(GraphNameRef::DefaultGraph)
             .map(|quad| Triple::new(quad.subject, quad.predicate, quad.object))
             .collect();
-        self.insert_triples(triples, (&graph).into())
+        self.insert_triples(triples, (&graph).into());
     }
 
     /// Accepts the dataset.
     #[must_use]
-    pub fn build(self) -> GraphDataset {
+    pub fn build(mut self) -> GraphDataset {
+        self.settle_sole_candidates();
         GraphDataset {
             dataset: self.dataset,
             limits: self.limits,
-        }
-    }
-
-    /// Refuses `triples` new triples carrying `literal_bytes` past either bound.
-    fn admit(&self, triples: usize, literal_bytes: usize) -> Result<(), RiftError> {
-        let required_triples = self.dataset.len().saturating_add(triples);
-        let required_bytes = self.literal_bytes.saturating_add(literal_bytes);
-        let crossed = [
-            ("triples", required_triples, self.limits.triples_max()),
-            (
-                "literal bytes",
-                required_bytes,
-                self.limits.literal_bytes_max(),
-            ),
-        ];
-        match crossed
-            .into_iter()
-            .find(|(_, required, limit)| required > limit)
-        {
-            Some((bound, required, limit)) => errors::search::graph_dataset_limit()
-                .bound(bound)
-                .limit(limit)
-                .required(required)
-                .fail(),
-            None => Ok(()),
+            choices: self.choices,
         }
     }
 }
@@ -501,8 +586,8 @@ impl GraphFact<'_> {
                 revision,
             } => {
                 let subject: NamedOrBlankNode = match address {
-                    SymbolAddress::Established(symbol) => out.symbol(symbol)?.into(),
-                    SymbolAddress::Unestablished(reference) => out
+                    SymbolNode::Established(symbol) => out.symbol(symbol)?.into(),
+                    SymbolNode::Unestablished(reference) => out
                         .typed(
                             content_blank_node(&[
                                 "symbol",
@@ -656,8 +741,8 @@ impl TripleWriter {
         resource
     }
 
-    fn unit(&mut self, unit: &SourceUnitId) -> Result<NamedNode, RiftError> {
-        let iri = identity_iri(&unit.0, SOURCE_UNIT_PREFIX)?;
+    fn unit(&mut self, unit: &SourceAddress) -> Result<NamedNode, RiftError> {
+        let iri = identity_iri(unit.as_str(), SOURCE_UNIT_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::SourceUnit))
     }
 
@@ -679,7 +764,7 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::Namespace))
     }
 
-    fn symbol(&mut self, symbol: &SymbolFqdn) -> Result<NamedNode, RiftError> {
+    fn symbol(&mut self, symbol: &LogicalSymbolAddress) -> Result<NamedNode, RiftError> {
         let iri = identity_iri(symbol.as_str(), SYMBOL_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }
@@ -742,7 +827,7 @@ impl TripleWriter {
     fn location(
         &mut self,
         subject: &BlankNode,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: &TextRange,
     ) -> Result<(), RiftError> {
         self.location_with(subject, Property::Range, unit, range)
@@ -752,7 +837,7 @@ impl TripleWriter {
         &mut self,
         subject: &BlankNode,
         property: Property,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: &TextRange,
     ) -> Result<(), RiftError> {
         let unit = self.unit(unit)?;
@@ -825,18 +910,6 @@ fn content_blank_node(parts: &[&str]) -> BlankNode {
     ))
 }
 
-/// The literal text bytes one triple carries.
-fn literal_bytes(triple: &Triple) -> usize {
-    let mut object = &triple.object;
-    loop {
-        match object {
-            Term::Literal(literal) => return literal.value().len(),
-            Term::NamedNode(_) | Term::BlankNode(_) => return 0,
-            Term::Triple(triple) => object = &triple.object,
-        }
-    }
-}
-
 /// Accepts `value` as an IRI under `prefix`.
 fn identity_iri(value: &str, prefix: &str) -> Result<NamedNode, RiftError> {
     match NamedNode::new(value.to_owned()) {
@@ -846,4 +919,14 @@ fn identity_iri(value: &str, prefix: &str) -> Result<NamedNode, RiftError> {
             .expected(format!("{prefix}..."))
             .fail(),
     }
+}
+
+/// The public symbol IRI, or the internal key of a document without a public address.
+pub(super) fn symbol_iri(symbol: &LogicalSymbolAddress) -> Result<String, RiftError> {
+    identity_iri(symbol.as_str(), SYMBOL_PREFIX).map(|node| node.as_str().to_owned())
+}
+
+/// The admitted logical address of a candidate.
+pub(super) fn candidate_iri(candidate: &OccurrenceCandidate) -> String {
+    candidate.owner.to_string()
 }

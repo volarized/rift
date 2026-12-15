@@ -200,9 +200,7 @@ impl<'source> Exports<'_, 'source> {
                     && !from.facts.has_javascript_module_syntax()
                     && self.modes.mode(from_path, work) == ModuleMode::CommonJs
             });
-        if work.exhausted {
-            return None;
-        }
+
         module_file_with_runtime_observations(self.files, self.modes, &path, false, commonjs)
     }
 
@@ -343,9 +341,7 @@ impl<'source> Exports<'_, 'source> {
         };
         // An ESM import can use a directly written, named CommonJS export at this checked entry.
         for binding in exports.candidates(Some(&ExportName::Written(name)), false) {
-            if !work.charge() {
-                return false;
-            }
+            work.charge();
             if binding.kind == SyntaxExportKind::Named
                 && binding.container.is_none()
                 && binding.source.is_none()
@@ -420,9 +416,7 @@ impl<'source> Exports<'_, 'source> {
         let mut visited = std::collections::BTreeSet::new();
         while visited.insert(path) {
             let file = self.files.get(path)?;
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if file.module_value.value == ModuleValue::Forward {
                 path = match (name, file.module_value.modules.as_slice()) {
                     (None, &[(module, Some(member))]) => {
@@ -443,7 +437,7 @@ impl<'source> Exports<'_, 'source> {
             .then(|| file.qualified_target(&format!("default.{}", name?)))?
             .filter(|member| {
                 member.symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
-                    && file.exported_pair_is_settled(*member, work)
+                    && file.exported_pair_is_settled(*member)
             });
         }
         None
@@ -479,9 +473,7 @@ impl<'source> Exports<'_, 'source> {
         let mut visited = std::collections::BTreeSet::new();
         let mut found: Option<ResolvedExport<'source>> = None;
         while let Some((file, name, member)) = pending.pop() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !visited.insert((file.document.path.as_str(), name, member)) {
                 continue;
             }
@@ -672,9 +664,7 @@ impl<'source> Exports<'_, 'source> {
         position: u64,
         work: &mut Work,
     ) -> bool {
-        if !work.charge() {
-            return false;
-        }
+        work.charge();
         let role = rift_core::ReferenceRole::Read;
         // The write runs after the key's declaration or fails: source order decides nothing.
         let super::Binding::Found(binding) = file.binding(name, position, |_| true, work) else {
@@ -794,9 +784,7 @@ impl<'source> Exports<'_, 'source> {
         let default =
             name == ExportSlot::Default || named.as_ref().is_some_and(ExportName::is_default);
         for binding in file.exports.as_ref()?.candidates(named.as_ref(), default) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let written = file.text(binding.range)?;
             if !matches_export_form(written, mode)
                 || binding.container.is_some()
@@ -898,9 +886,7 @@ impl<'source> Exports<'_, 'source> {
         work: &mut Work,
     ) -> Option<()> {
         for binding in file.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if binding.container.is_some() {
                 continue;
             }
@@ -939,7 +925,7 @@ impl<'source> Exports<'_, 'source> {
             return names;
         }
         let names = self.read_names(file, work).map(std::rc::Rc::new);
-        if let Some(index) = self.names.filter(|_| !work.exhausted) {
+        if let Some(index) = self.names {
             index.borrow_mut().insert(path, names.clone());
         }
         names
@@ -964,9 +950,7 @@ impl<'source> Exports<'_, 'source> {
         let mut visited = std::collections::BTreeSet::new();
         let mut names = Names::default();
         while let Some(file) = pending.pop() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !visited.insert(file.document.path.as_str()) {
                 continue;
             }
@@ -1521,7 +1505,7 @@ impl<'source> ExportBindings<'source> {
         file: &File<'source>,
         bindings: &'source [rift_syntax::SyntaxExportBinding],
         work: &mut Work,
-    ) -> Option<Self> {
+    ) -> Self {
         let mut read = Self {
             named: BTreeMap::new(),
             literals: BTreeMap::new(),
@@ -1529,9 +1513,7 @@ impl<'source> ExportBindings<'source> {
             stars: Vec::new(),
         };
         for binding in bindings {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             match binding.kind {
                 SyntaxExportKind::All => read.stars.push(binding),
                 SyntaxExportKind::Default => read.defaults.push(binding),
@@ -1545,7 +1527,7 @@ impl<'source> ExportBindings<'source> {
                 }
             }
         }
-        Some(read)
+        read
     }
 
     fn candidates(
@@ -1680,7 +1662,6 @@ impl<'source> File<'source> {
     pub(super) fn typescript_direct_namespace_export_pair(
         &self,
         name: &str,
-        work: &mut Work,
     ) -> Option<[Target<'source>; 2]> {
         if self.document.facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
             || !self.document.facts.declaration_syntax_complete()
@@ -1690,36 +1671,34 @@ impl<'source> File<'source> {
         let [left, right] = self.exports.as_ref()?.named.get(name)?.as_slice() else {
             return None;
         };
-        let declaration = |written: &rift_syntax::SyntaxExportBinding, work: &mut Work| {
+        let declaration = |written: &rift_syntax::SyntaxExportBinding| {
             let local = written.local?;
-            if !work.charge()
-                || written.exported != Some(local)
+            if written.exported != Some(local)
                 || written.source.is_some()
                 || written.container.is_some()
                 || !matches_export_form(self.text(written.range)?, ModuleMode::Esm)
-                || self.blocked(local.start, work)
+                || self.blocked(local.start)
             {
                 return None;
             }
             self.target_at(local)
                 .filter(|target| target.symbol.container.is_none())
         };
-        Some([declaration(left, work)?, declaration(right, work)?])
+        Some([declaration(left)?, declaration(right)?])
     }
 
     pub(super) fn index_javascript_members(&mut self, work: &mut Work) -> Option<()> {
-        self.exports = match self.document.facts.export_bindings() {
-            Some(bindings) => Some(ExportBindings::read(self, bindings, work)?),
-            None => None,
-        };
+        self.exports = self
+            .document
+            .facts
+            .export_bindings()
+            .map(|bindings| ExportBindings::read(self, bindings, work));
         if self.facts.members().is_empty() {
             return Some(());
         }
         let mut declared = None;
         for member in self.facts.members() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             self.members
                 .entry(member.range)
                 .and_modify(|entry| *entry = None)
@@ -1727,9 +1706,7 @@ impl<'source> File<'source> {
         }
         let mut repeated = BTreeMap::new();
         for &range in self.facts.assignments() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if self.text(range)?.contains('\\') {
                 self.unknown_member_writes.insert(None);
             }
@@ -1737,7 +1714,7 @@ impl<'source> File<'source> {
                 continue;
             };
             self.index_javascript_object_write(member, work);
-            self.index_exported_object_write(member, &mut declared, work)?;
+            self.index_exported_object_write(member, &mut declared, work);
             let Some((receiver, slot)) = self.javascript_export_slot(member) else {
                 continue;
             };
@@ -1767,7 +1744,7 @@ impl<'source> File<'source> {
         }
         self.index_commonjs_class_initializations(&repeated);
         self.module_value.writes.sort_unstable();
-        let (value, modules) = self.module_value(work)?;
+        let (value, modules) = self.module_value(work);
         self.module_value.value = value;
         self.module_value.modules = modules;
         Some(())
@@ -1894,16 +1871,14 @@ impl<'source> File<'source> {
     /// What the writes of `module.exports` leave the module with, or `None` once the work
     /// bound is spent. The last write that always runs decides, unless a later one that can run
     /// or not gives another value. A forward of the same module gives the same value.
-    fn module_value(&self, work: &mut Work) -> Option<(ModuleValue, Vec<Required<'source>>)> {
+    fn module_value(&self, work: &mut Work) -> (ModuleValue, Vec<Required<'source>>) {
         let writes = &self.module_value.writes;
         if writes.is_empty() {
-            return Some((ModuleValue::Unwritten, Vec::new()));
+            return (ModuleValue::Unwritten, Vec::new());
         }
         let mut forwards = BTreeMap::<rift_syntax::ByteRange, Vec<Required<'source>>>::new();
         for binding in self.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if binding.container.is_none()
                 && let Some(module) = self.required_module(binding)
             {
@@ -1950,7 +1925,7 @@ impl<'source> File<'source> {
             })
             .max();
         let Some((last_end, last)) = last else {
-            return Some((ModuleValue::Unsettled, Vec::new()));
+            return (ModuleValue::Unsettled, Vec::new());
         };
         let last = forward(last);
         // A write in a function called later, or under a condition after the last one.
@@ -1959,11 +1934,11 @@ impl<'source> File<'source> {
             .filter(|start| runs.get(start).is_none_or(|(end, _)| *end > last_end))
             .map(|start| forward(*start))
             .any(|value| value.is_none() || value != last);
-        Some(match last {
+        match last {
             _ if replaced => (ModuleValue::Unsettled, Vec::new()),
             Some(modules) => (ModuleValue::Forward, modules.clone()),
             None => (ModuleValue::Replaced, Vec::new()),
-        })
+        }
     }
 
     /// Records a write to a member of the value an export assignment declares:
@@ -1974,7 +1949,7 @@ impl<'source> File<'source> {
         member: &rift_syntax::StaticMember,
         declared: &mut Option<BTreeMap<&'source str, Option<rift_syntax::ByteRange>>>,
         work: &mut Work,
-    ) -> Option<()> {
+    ) {
         let Some(name) = self.text(member.receiver).and_then(|receiver| {
             receiver
                 .strip_prefix(EcmaScriptWellKnownName::ModuleExports.as_str())
@@ -1986,11 +1961,11 @@ impl<'source> File<'source> {
                 })
                 .filter(|name| !name.contains(['.', '[', '(']))
         }) else {
-            return Some(());
+            return;
         };
         let declared = match declared {
             Some(declared) => declared,
-            None => declared.insert(self.declared_exports(work)?),
+            None => declared.insert(self.declared_exports(work)),
         };
         // An export declared twice is stable for no call.
         if let Some(Some(declaration)) = declared.get(name) {
@@ -2000,19 +1975,16 @@ impl<'source> File<'source> {
                 .and_modify(|position| *position = None)
                 .or_insert(Some(member.range.start));
         }
-        Some(())
     }
 
     /// Each name an export assignment declares, with its one declaration.
     fn declared_exports(
         &self,
         work: &mut Work,
-    ) -> Option<BTreeMap<&'source str, Option<rift_syntax::ByteRange>>> {
+    ) -> BTreeMap<&'source str, Option<rift_syntax::ByteRange>> {
         let mut declared = BTreeMap::new();
         for binding in self.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let Some(exported) = binding
                 .exported
                 .filter(|&exported| binding.local == Some(exported))
@@ -2026,7 +1998,7 @@ impl<'source> File<'source> {
                     .or_insert(Some(exported));
             }
         }
-        Some(declared)
+        declared
     }
 
     fn javascript_export_slot(
@@ -2179,7 +2151,7 @@ impl<'source> File<'source> {
     }
 
     /// Whether no later property of the exported literal can replace `pair`.
-    pub(super) fn exported_pair_is_settled(&self, pair: Target<'source>, work: &mut Work) -> bool {
+    pub(super) fn exported_pair_is_settled(&self, pair: Target<'source>) -> bool {
         pair.symbol
             .name_range
             .and_then(|range| self.text(range))
@@ -2188,9 +2160,7 @@ impl<'source> File<'source> {
             .into_iter()
             .flatten()
             .any(|binding| {
-                work.charge()
-                    && binding.exported == pair.symbol.name_range
-                    && self.exported_pair(binding).is_some()
+                binding.exported == pair.symbol.name_range && self.exported_pair(binding).is_some()
             })
     }
 
@@ -2390,7 +2360,7 @@ impl<'source> File<'source> {
             }),
             None if !(declaration.is_none()
                 || shorthand
-                || self.blocked(local.start, work)
+                || self.blocked(local.start)
                 || role == rift_core::ReferenceRole::Call
                     && self.javascript_local_written(local, local_name, work)) =>
             {
@@ -2460,9 +2430,7 @@ pub(super) fn relative_path(from: &str, module: &str, work: &mut Work) -> Option
         .rsplit_once('/')
         .map_or_else(Vec::new, |(directory, _)| directory.split('/').collect());
     for segment in module.strip_suffix('/').unwrap_or(module).split('/') {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         match segment {
             "." => {}
             ".." => {

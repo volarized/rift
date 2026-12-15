@@ -11,8 +11,8 @@ use rift_error::errors;
 use rift_history::Repository;
 use rift_index::repository_generation::RepositoryRead;
 use rift_index::{
-    EdgeStore, FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol,
-    SymbolMatch, WorkspaceContentCache, WorkspaceDigests, WorkspaceIndex, WorkspaceIndexLimits,
+    FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol, SymbolMatch,
+    WorkspaceContentCache, WorkspaceDigests, WorkspaceIndex, WorkspaceIndexLimits,
     WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
 };
 use rift_protocol::configuration::HistoryConfiguration;
@@ -22,7 +22,7 @@ use rift_protocol::dependencies::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-    SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
+    SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, SourceLocationKind, Symbol, SymbolAddress,
     SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -31,6 +31,7 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
+mod captured;
 mod edges;
 mod flows;
 mod source_bytes;
@@ -38,7 +39,8 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
-pub use source_bytes::selected_source_syntax;
+pub use captured::{CapturedEdge, CapturedEdges};
+pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
@@ -120,6 +122,9 @@ pub struct ReadService {
     /// The history store symbol-history reads answer from, attached by the serving
     /// layer; with none attached, a timeline walks git per request.
     stored_history: OnceLock<StoredHistory>,
+    /// The captured uses of this snapshot as edges, read from its occurrence records at the
+    /// first edge read.
+    captured_edges: OnceLock<CapturedEdges>,
 }
 
 impl ReadService {
@@ -301,6 +306,7 @@ impl ReadService {
                 awaited_context: Some(AwaitedContextRead::fresh()),
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
+                captured_edges: OnceLock::new(),
             })
         })
     }
@@ -330,6 +336,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
+            captured_edges: OnceLock::new(),
         }
     }
 
@@ -356,6 +363,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
+            captured_edges: OnceLock::new(),
         }
     }
 
@@ -494,7 +502,7 @@ impl ReadService {
     /// # Errors
     /// Returns the captured identity directory failure.
     pub fn static_edges_complete(&self) -> Result<bool, RiftError> {
-        Ok(self.index.edges().is_complete() && self.index.symbol_view()?.objects_complete())
+        Ok(self.index.symbol_view()?.objects_complete())
     }
 
     /// Captured objects whose identities are unestablished, which edge inventories omit.
@@ -545,11 +553,40 @@ impl ReadService {
             .any(|file| engines.engine_for(file.syntax().language()).is_some())
     }
 
-    /// The symbol reference adjacency built from this snapshot's normalized graph: which
-    /// symbols reference which, in both directions.
+    /// The captured static uses of this snapshot as edges between symbols, in both
+    /// directions, read from its occurrence records.
+    ///
+    /// # Errors
+    /// Returns the context failure and a refused record read.
+    pub fn edges(&self) -> Result<&CapturedEdges, RiftError> {
+        if let Some(edges) = self.captured_edges.get() {
+            return Ok(edges);
+        }
+        let records = self.occurrence_records()?.map_err(|reason| {
+            errors::server::read_unavailable()
+                .operation("edges")
+                .detail(format!("{reason:?}"))
+                .error()
+        })?;
+        let mut edges = CapturedEdges::new(&records)?;
+        let owners = self
+            .index
+            .static_uses()
+            .filter_map(|row| {
+                let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
+                    return None;
+                };
+                Some((target, row.target_owner?.address_namespace()))
+            })
+            .collect();
+        edges.retain_target_owners(&owners);
+        Ok(self.captured_edges.get_or_init(|| edges))
+    }
+
+    /// How many static uses this snapshot captured.
     #[must_use]
-    pub fn edges(&self) -> &EdgeStore {
-        self.index.edges()
+    pub fn static_use_count(&self) -> usize {
+        self.index.static_uses().count()
     }
 
     /// The visibility policy this snapshot reads the filesystem through.
@@ -718,6 +755,7 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
+                captured_edges: OnceLock::new(),
             })
         })
     }
@@ -782,6 +820,7 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
+                captured_edges: OnceLock::new(),
             })
         })
     }
@@ -1133,9 +1172,6 @@ impl ReadService {
         history: HistoryConfiguration,
         cache: WorkspaceContentCache,
     ) -> Result<Self, RiftError> {
-        let limits = limits.with_revision_tree_entries(
-            usize::try_from(history.tree_entries).unwrap_or(usize::MAX),
-        )?;
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (repository, owner),
             state,
@@ -1161,6 +1197,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
+            captured_edges: OnceLock::new(),
         })
     }
 
@@ -1192,12 +1229,11 @@ impl ReadService {
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         cache: &WorkspaceContentCache,
         progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, commits_max, cache, progress)
+            .seed_repository_syntax(visibility, cache, progress)
     }
 
     /// Derives lexical rows for retained commit file versions the served generation does
@@ -1228,7 +1264,7 @@ impl ReadService {
         bounds: rift_index::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: (&SourceVisibility, usize),
+        base: &SourceVisibility,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -1256,7 +1292,7 @@ impl ReadService {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: (&SourceVisibility, usize),
+        base: &SourceVisibility,
         progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         self.index.publish_repository_generation_on(
@@ -1285,7 +1321,6 @@ impl ReadService {
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
         (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
@@ -1293,7 +1328,7 @@ impl ReadService {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
             let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
             self.index
-                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
+                .seed_repository_generations(visibility, &view, cancelled)?;
         }
         files.grow(rift_index::WriteStep::Generations, 0);
         Ok(())
@@ -1317,7 +1352,7 @@ impl ReadService {
     pub fn canonical_examples(
         &self,
         limit: usize,
-    ) -> Result<Vec<rift_protocol::identity::SymbolFqdn>, RiftError> {
+    ) -> Result<Vec<rift_protocol::identity::SymbolAddress>, RiftError> {
         self.index.canonical_examples(limit)
     }
 
@@ -1612,7 +1647,7 @@ impl ReadService {
         let mut disagreements = Vec::new();
         for (matched, assembled) in window {
             let (mut hit, disagreement) =
-                Self::project_hit(&self.index, matched, assembled, timelines.as_mut())?;
+                Self::project_hit(matched, assembled, timelines.as_mut())?;
             disagreements.extend(disagreement);
             if include_documentation && let Some(symbol) = &hit.symbol.fqdn {
                 hit.documentation = Some(rift_index::documentation_context(
@@ -1693,19 +1728,15 @@ impl ReadService {
     /// One name lookup hit from the project index, with the `symbol_disagreement`
     /// warning its assembly raised.
     fn project_hit(
-        index: &WorkspaceIndex,
         matched: SymbolMatch<'_>,
         assembled: (Symbol, Option<ReadWarning>),
         timelines: Option<&mut SymbolTimelines>,
     ) -> Result<(SymbolLookupHit, Option<ReadWarning>), RiftError> {
         let (symbol, disagreement) = assembled;
         let history = match (timelines, symbol.fqdn.as_ref()) {
-            (Some(timelines), Some(identity)) => Some(timelines.timeline(
-                index,
-                language_provider(matched.file.syntax().language()),
-                matched,
-                identity.clone(),
-            )?),
+            (Some(timelines), Some(identity)) => {
+                Some(timelines.timeline(matched, identity.clone())?)
+            }
             _ => None,
         };
         let (path, unit) = hit_location(symbol.origin.location, matched.file.path());
@@ -1735,7 +1766,6 @@ impl ReadService {
             self.index.root(),
             self.revision.as_ref(),
             &self.history,
-            self.index.limits().syntax(),
             self.stored_history.get(),
         )
     }
@@ -1909,14 +1939,14 @@ fn assembled_wire_symbol(readable: &ReadableSymbol) -> Symbol {
 fn hit_location(
     location: Option<SourceLocationKind>,
     path: &CoreProjectPath,
-) -> (Option<ProjectPath>, Option<SourceUnitId>) {
+) -> (Option<ProjectPath>, Option<SourceAddress>) {
     match location {
         None | Some(SourceLocationKind::Project) => (Some(project_path(path)), None),
         Some(
             SourceLocationKind::Dependency
             | SourceLocationKind::Stdlib
             | SourceLocationKind::External,
-        ) => (None, Some(source_unit_id(path))),
+        ) => (None, Some(file_id(path))),
     }
 }
 
@@ -1981,7 +2011,7 @@ fn symbol_disagreement_warning(assembled: &rift_provider::AssembledSymbol) -> Op
         providers.join(", "),
     );
     Some(ReadWarning::SymbolDisagreement {
-        symbol: SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"),
+        symbol: SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"),
         providers,
         detail,
     })
@@ -2033,8 +2063,10 @@ pub(crate) fn language_selects(filter: &Language, candidate: &Language) -> bool 
         && (filter.dialect.is_none() || filter.dialect == candidate.dialect)
 }
 
-pub(crate) fn file_id(path: &CoreProjectPath) -> SourceUnitId {
-    SourceUnitId::project(path.as_str())
+pub(crate) fn file_id(path: &CoreProjectPath) -> SourceAddress {
+    SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+        panic!("a nonempty validated project file path must form a source address: {error}")
+    })
 }
 
 /// Projects one index-build warning onto its wire form.
@@ -2070,7 +2102,7 @@ pub(crate) fn source_warnings(warnings: &[WorkspaceIndexWarning]) -> Vec<ReadWar
 }
 
 /// [`source_warnings`] for the files `warnings` selects.
-fn selected_source_warnings<'warning>(
+pub(crate) fn selected_source_warnings<'warning>(
     warnings: impl Iterator<Item = &'warning WorkspaceIndexWarning> + Clone,
 ) -> Vec<ReadWarning> {
     let framework = warnings
@@ -2138,14 +2170,14 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
 pub(crate) fn object_unavailable(matched: SymbolMatch<'_>) -> ReadWarning {
     object_unavailable_at(
         &matched.symbol.qualified_name,
-        Some(source_unit_id(matched.file.path())),
+        Some(file_id(matched.file.path())),
         Some(text_range(matched.symbol.range)),
     )
 }
 
 pub(crate) fn object_unavailable_at(
     qualified_name: &str,
-    unit: Option<SourceUnitId>,
+    unit: Option<SourceAddress>,
     range: Option<TextRange>,
 ) -> ReadWarning {
     ReadWarning::ObjectUnavailable(rift_protocol::read::ObjectUnavailable {
@@ -2158,15 +2190,6 @@ pub(crate) fn object_unavailable_at(
     })
 }
 
-/// Mints the project resolver's source-unit identity: the resolver name, then the
-/// project-relative path as the resolver's own canonical unit key.
-pub(crate) fn source_unit_id(path: &CoreProjectPath) -> SourceUnitId {
-    SourceUnitId(format!(
-        "rift://source/project/{}",
-        rift_core::encode_path(path.as_str())
-    ))
-}
-
 /// Project-relative path, as the wire model carries it.
 pub(crate) fn project_path(path: &CoreProjectPath) -> ProjectPath {
     ProjectPath(path.as_str().to_owned())
@@ -2175,11 +2198,11 @@ pub(crate) fn project_path(path: &CoreProjectPath) -> ProjectPath {
 pub(crate) fn symbol_fqdn(
     index: &WorkspaceIndex,
     matched: SymbolMatch<'_>,
-) -> Result<Option<SymbolFqdn>, RiftError> {
+) -> Result<Option<SymbolAddress>, RiftError> {
     Ok(index
         .assembled_symbol(matched)?
         .identity()
-        .map(|identity| SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN")))
+        .map(|identity| SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN")))
 }
 
 /// Tree revisions captured when one read service is built, `<origin>.<serial>` each.
@@ -2345,8 +2368,7 @@ pub(crate) mod tests {
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
         Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SyntaxElement,
-        SyntaxKind,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolLookupParams, SyntaxKind, TextRange,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2369,8 +2391,7 @@ pub(crate) mod tests {
             "markdown" | "toml" | "json" | "yaml" => SymbolPath::file(namespace, declarations),
             _ => SymbolPath::declaration(vec![namespace.into()], declarations),
         };
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment(language).expect("fixture language"),
             &path,
         )
@@ -2404,7 +2425,7 @@ pub(crate) mod tests {
     fn structural_changes(root: &Path, path: &str, name: &str) -> TestResult {
         let older = revision_service(root, "HEAD~1")?;
         let newer = revision_service(root, "HEAD")?;
-        let state = |service: &ReadService| -> TestResult<crate::history::SymbolState> {
+        let state = |service: &ReadService| -> TestResult<String> {
             let path = rift_core::ProjectPath::new(path)?;
             let file = service
                 .index()
@@ -2423,60 +2444,46 @@ pub(crate) mod tests {
             assert_eq!(
                 super::symbol_fqdn(service.index(), crate::search::declared(file, symbol))?
                     .as_ref()
-                    .map(rift_protocol::identity::SymbolFqdn::as_str),
+                    .map(rift_protocol::identity::SymbolAddress::as_str),
                 Some(identity.as_str())
             );
-            Ok(crate::history::SymbolState::Present(vec![
-                crate::history::SymbolShape::from_source(file.source(), symbol),
-            ]))
+            Ok(file.source()[usize::try_from(symbol.item_range.start)?
+                ..usize::try_from(symbol.item_range.end)?]
+                .to_owned())
         };
         let older = state(&older)?;
         let newer = state(&newer)?;
-        assert_eq!(
-            crate::history::classify(&older, &newer),
-            Some(rift_protocol::read::SymbolVersionKind::BodyChanged)
-        );
-        assert_eq!(
-            crate::history::classify(&crate::history::SymbolState::Absent, &older),
-            Some(rift_protocol::read::SymbolVersionKind::Introduced)
-        );
+        assert_ne!(older, newer, "captured declaration contribution changed");
         Ok(())
     }
 
     #[test]
-    fn canonical_symbol_lookup_refuses_another_captured_owner() -> TestResult {
-        let (_, service) = fixture()?;
-        let local = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
+    fn canonical_symbol_lookup_uses_the_selected_publication_context() -> TestResult {
+        let (directory, service) = fixture()?;
+        let address = rift_protocol::identity::SymbolAddress::parse(&local_identity(
             "rust",
             &["beacon", "Beacon"],
         ))?;
-        let local_matches = service.index().symbols_by_identity(&local, 10)?;
-        assert!(!local_matches.is_empty());
-        assert!(
-            local_matches
-                .iter()
-                .all(|matched| matched.file.path().as_str() == "src/lib.rs")
-        );
-        let owner = rift_protocol::identity::parse_local_scope("local@api")
-            .expect("registered local scope");
-        let foreign = rift_protocol::identity::SymbolFqdn::new(
-            owner,
-            &Language {
-                name: "rust".into(),
-                dialect: None,
-            },
-            &rift_protocol::identity::SymbolPath::declaration(
-                vec!["beacon".into()],
-                vec!["Beacon".into()],
-            ),
-        )
-        .expect("canonical named identity");
-        assert!(
-            service
-                .index()
-                .symbols_by_identity(&foreign, 10)?
-                .is_empty()
-        );
+        let owner = rift_protocol::identity::parse_local_scope("local@api")?;
+        let named = rift_index::WorkspaceIndex::build_with_owner(
+            (directory.path(), owner.clone()),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+            None,
+            &|| false,
+        )?;
+        assert_eq!(named.namespace(), &owner);
+        for index in [service.index(), &named] {
+            let matches = index.symbols_by_identity(&address, 10)?;
+            assert!(!matches.is_empty());
+            assert!(
+                matches
+                    .iter()
+                    .all(|matched| matched.file.path().as_str() == "src/lib.rs")
+            );
+        }
         Ok(())
     }
 
@@ -2511,98 +2518,6 @@ pub(crate) mod tests {
             &|| false,
         )?;
         Ok(pending.with_dependency_context(Arc::new(context)))
-    }
-
-    #[test]
-    fn incomplete_resolver_observations_cannot_outlive_a_runtime_rebuild() -> TestResult {
-        use rift_dependency::{FileObservation, StaticInputs};
-        use rift_protocol::dependencies::DependenciesCollectionConfiguration;
-
-        struct Manifests;
-        impl StaticInputs for Manifests {
-            fn collection(&self) -> DependenciesCollectionConfiguration {
-                DependenciesCollectionConfiguration {
-                    manifests: 4096,
-                    ..Default::default()
-                }
-            }
-            fn read_file(&mut self, path: &std::path::Path, _: u64) -> FileObservation {
-                if path.file_name().is_some_and(|name| name == "package.json") {
-                    let bytes = br#"{"name":"beacon","version":"1.0.0"}"#.to_vec();
-                    let identity = rift_core::FileIdentity::Blob {
-                        id: rift_core::GitBlobId::from_bytes([1; 20]),
-                        length: bytes.len() as u64,
-                    };
-                    FileObservation::Bytes { bytes, identity }
-                } else {
-                    FileObservation::Absent
-                }
-            }
-            fn canonical_path(&mut self, _: &std::path::Path) -> Option<std::path::PathBuf> {
-                None
-            }
-            fn list_directory(&mut self, _: &std::path::Path, _: usize) -> Vec<String> {
-                Vec::new()
-            }
-        }
-        let directory = TempDir::new()?;
-        let service = ReadService::build_awaiting_context(super::ReadServiceBuild {
-            root: directory.path(),
-            limits: WorkspaceIndexLimits::default(),
-            visibility: &SourceVisibility::default(),
-            text_inclusion: &rift_core::TextFileInclusion::default(),
-            languages: &LanguageFileSelections::default(),
-            history: HistoryConfiguration::default(),
-            dependencies: DependenciesConfiguration::default(),
-            cancelled: &|| false,
-            content_cache: None,
-        })?;
-        let resolve = |count| {
-            let visible = (0..count)
-                .map(|index| ProjectPath(format!("p{index:04}/package.json")))
-                .collect::<Vec<_>>();
-            rift_dependency::resolve_context(
-                directory.path(),
-                &visible,
-                &[&rift_dependency::NpmResolver, &rift_dependency::BunResolver],
-                &mut Manifests,
-                &[],
-            )
-        };
-        let complete = resolve(1);
-        assert!(complete.resolver_inputs().is_some());
-        let overflow = resolve(4096);
-        assert!(
-            overflow.resolver_inputs().is_none(),
-            "five probes per manifest exceed the observation bound"
-        );
-        let omitted = ProjectPath("p4095/bun.lock".into());
-        assert!(
-            !overflow.inputs().any(|path| path == &omitted),
-            "negative probe was omitted"
-        );
-        let changes = rift_index::PathChanges::between(
-            &rift_index::WorkspaceDigests::new([]),
-            &rift_index::WorkspaceDigests::new([(
-                rift_core::ProjectPath::new(&omitted.0)?,
-                rift_index::FileDigest::of(b"created"),
-            )]),
-        );
-        let complete = service.with_dependency_context(Arc::new(complete));
-        assert!(complete.dependency_context_outlives(&changes, complete.workspace_index()));
-        let incomplete = service.with_dependency_context(Arc::new(overflow));
-        assert!(!incomplete.dependency_context_outlives(&changes, incomplete.workspace_index()));
-        assert!(
-            !incomplete.dependency_context_outlives(
-                &rift_index::PathChanges::between(
-                    &rift_index::WorkspaceDigests::new([]),
-                    &rift_index::WorkspaceDigests::new([])
-                ),
-                incomplete.workspace_index()
-            ),
-            "an incomplete capture cannot establish reuse"
-        );
-        Ok(())
     }
 
     #[test]
@@ -2829,19 +2744,49 @@ pub(crate) mod tests {
             .to_owned())
     }
 
-    /// The item syntax element `service` lists for the symbol a name lookup hit names.
+    /// The outermost declaration syntax element a name lookup hit spans, with its source text.
+    struct ItemSyntax {
+        contribution: Option<rift_protocol::identity::SourceAddress>,
+        unit: rift_protocol::identity::SourceAddress,
+        range: TextRange,
+        source: String,
+    }
+
+    /// The item syntax element `service`'s publication holds over the bytes a name lookup hit
+    /// spans.
     fn item_syntax_element(
         service: &ReadService,
         hit: &serde_json::Value,
-    ) -> TestResult<SyntaxElement> {
-        let id = SymbolFqdn::parse(hit["symbol"]["fqdn"].as_str().ok_or("hit identity")?)
-            .expect("canonical symbol FQDN");
-        super::syntax_test::read(service, &id, 1, 10, None)?
-            .declarations
-            .into_iter()
-            .flat_map(|declaration| declaration.syntax)
-            .find(|syntax_element| syntax_element.index == 0)
-            .ok_or_else(|| "the symbol's item syntax element".into())
+    ) -> TestResult<ItemSyntax> {
+        use rift_protocol::identity::SourceAddress;
+        use rift_protocol::source_bytes::SourceContent;
+        let path = rift_core::ProjectPath::new(hit["path"].as_str().ok_or("hit path")?)?;
+        let range = TextRange {
+            start: hit["range"]["start"].as_u64().ok_or("range start")?,
+            end: hit["range"]["end"].as_u64().ok_or("range end")?,
+        };
+        let read = service
+            .publication_sources(&path, std::iter::once(range.clone()))?
+            .remove(0);
+        let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {
+            return Err("source text".into());
+        };
+        let item = read
+            .syntax
+            .iter()
+            .flatten()
+            .find(|element| {
+                element.contribution.as_ref().and_then(SourceAddress::range) == Some(&element.range)
+            })
+            .ok_or("the symbol's item syntax element")?;
+        let start = usize::try_from(item.range.start - range.start)?;
+        let end = usize::try_from(item.range.end - range.start)?;
+        Ok(ItemSyntax {
+            contribution: item.contribution.clone(),
+            unit: item.unit.clone(),
+            range: item.range.clone(),
+            source: text.get(start..end).ok_or("item bytes")?.to_owned(),
+        })
     }
 
     fn fixture() -> TestResult<(TempDir, ReadService)> {
@@ -2880,11 +2825,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// `ReadService::edges` is a pass-through onto the underlying index's own
-    /// store: an independently built [`WorkspaceIndex`] over the identical source must
-    /// report the same adjacency the service serves.
+    /// `ReadService::edges` serves a captured call from its owner and to its target.
     #[test]
-    fn edges_pass_through_serves_the_same_edges_the_index_holds() -> TestResult {
+    fn edges_serve_a_captured_call_in_both_directions() -> TestResult {
         let directory = tempfile::tempdir()?;
         captured_rust_package(directory.path())?;
         fs::create_dir(directory.path().join("src"))?;
@@ -2906,27 +2849,29 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
         )?;
 
-        let beta = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
+        let beta = rift_protocol::identity::SymbolAddress::parse(&local_identity(
             "rust",
             &["beacon", "beta"],
         ))?;
-        let alpha = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
+        let alpha = rift_protocol::identity::SymbolAddress::parse(&local_identity(
             "rust",
             &["beacon", "alpha"],
         ))?;
-        assert_eq!(
-            service.edges().is_empty(),
-            independent_index.edges().is_empty(),
-            "no provider publishes a resolved reference, so both stores are empty"
-        );
-        assert_eq!(
-            service.edges().outgoing(&beta),
-            independent_index.edges().outgoing(&beta)
-        );
-        assert_eq!(
-            service.edges().incoming(&alpha),
-            independent_index.edges().incoming(&alpha)
-        );
+        let calls = |edges: Vec<&crate::CapturedEdge>| {
+            edges
+                .into_iter()
+                .filter(|edge| edge.kind() == rift_protocol::read::EdgeKind::Calls)
+                .map(|edge| (edge.from().clone(), edge.to().clone()))
+                .collect::<Vec<_>>()
+        };
+        let call = vec![(beta.clone(), alpha.clone())];
+        assert_eq!(calls(service.edges()?.outgoing(&beta)), call);
+        assert_eq!(calls(service.edges()?.incoming(&alpha)), call);
+        let records = independent_index
+            .occurrence_records(&service.local_context()?)
+            .map_err(|reason| format!("independent occurrences: {reason:?}"))?;
+        let independent = crate::CapturedEdges::new(&records)?;
+        assert_eq!(calls(independent.outgoing(&beta)), call);
         Ok(())
     }
 
@@ -2949,32 +2894,6 @@ pub(crate) mod tests {
 
     /// Exercises every Rust declaration kind, a private and a restricted
     /// visibility, and a comment plus an expression statement.
-
-    #[test]
-    fn contributions_keep_stale_index_warning_without_unrelated_source_warnings() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(
-            directory.path().join("Cargo.toml"),
-            "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='kept.rs'\n",
-        )?;
-        fs::write(directory.path().join("kept.rs"), "pub fn kept() {}\n")?;
-        fs::write(directory.path().join("invalid.rs"), [0xff])?;
-        let mut service = contributions_service(directory.path(), &SourceVisibility::default())?;
-        service.revisions = super::CapturedRevisions {
-            tree_revision: "bbbbbbbbbbbbbbbb.2".to_owned(),
-            index_tree_revision: "bbbbbbbbbbbbbbbb.1".to_owned(),
-        };
-
-        let matched = service.index().symbols("kept", 10)?[0];
-        let id = super::symbol_fqdn(service.index(), matched)?.ok_or("kept identity")?;
-        let result = super::syntax_test::read(&service, &id, 1, 10, None)?;
-        assert_eq!(result.warnings, service.revisions.warnings());
-        assert!(matches!(
-            result.warnings.as_slice(),
-            [ReadWarning::StaleIndex { .. }]
-        ));
-        Ok(())
-    }
 
     #[test]
     fn hit_location_answers_exactly_one_address_for_every_location_kind() -> TestResult {
@@ -3164,16 +3083,12 @@ pub(crate) mod tests {
         );
 
         let item = item_syntax_element(&service, &value["hits"][0])?;
-        assert_eq!(
-            item.index, 0,
-            "the contribution's item syntax element comes first"
-        );
         let contribution = item
             .contribution
             .as_ref()
             .ok_or("the item belongs to a contribution")?;
-        assert_eq!(contribution.unit, item.unit);
-        assert_eq!(contribution.range, item.range);
+        assert_eq!(contribution.without_range(), item.unit);
+        assert_eq!(contribution.range(), Some(&item.range));
 
         let top_level: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let top_value = serde_json::to_value(service.lookup_symbol(&top_level)?)?;
@@ -3229,7 +3144,7 @@ pub(crate) mod tests {
 
     /// One symbol changed four ways across four commits: introduced, body
     /// grown, signature widened, decorated. The timeline lists them newest
-    /// first with the classifier's kinds.
+    /// first with contribution change kinds.
     fn timeline_fixture() -> TestResult<TempDir> {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
@@ -3258,16 +3173,26 @@ pub(crate) mod tests {
         Ok(directory)
     }
 
-    /// Each wire history edge as its `edge` tag, followed by its `change` when it has one.
+    /// Each wire history edge's effect tag.
     fn edge_labels(edges: &[serde_json::Value]) -> Vec<String> {
         edges
             .iter()
+            .map(|edge| edge["edge"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn co_change_facts(edges: &[serde_json::Value]) -> Vec<(String, u64)> {
+        edges
+            .iter()
+            .filter(|edge| edge["edge"] == "co_changes")
             .map(|edge| {
-                let tag = edge["edge"].as_str().unwrap_or_default();
-                match edge["change"].as_str() {
-                    Some(change) => format!("{tag} {change}"),
-                    None => tag.to_owned(),
-                }
+                (
+                    edge["symbol"]
+                        .as_str()
+                        .expect("co-change identity")
+                        .to_owned(),
+                    edge["commits"].as_u64().expect("co-change count"),
+                )
             })
             .collect()
     }
@@ -3282,6 +3207,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3297,10 +3223,13 @@ pub(crate) mod tests {
         assert_eq!(
             kinds,
             [
-                "changed_in decorators_changed",
-                "changed_in signature_changed",
-                "changed_in body_changed",
-                "introduced_in"
+                "changed_in",
+                "changed_in",
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
             ]
         );
         let summaries: Vec<&str> = edges
@@ -3316,7 +3245,7 @@ pub(crate) mod tests {
                 "introduce beacon"
             ]
         );
-        for edge in edges {
+        for edge in edges.iter().filter(|edge| edge.get("commit").is_some()) {
             let commit = &edge["commit"];
             assert_eq!(commit["path"], json!("src/lib.rs"));
             assert_eq!(commit["timestamp"], json!("2026-01-01T00:00:00+00:00"));
@@ -3329,6 +3258,17 @@ pub(crate) mod tests {
                 "a commit edge names the full hex commit id as a git revision"
             );
         }
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("toml", &["Cargo.toml", "package"]), 1),
+                (local_identity("toml", &["Cargo.toml", "package > name"]), 1),
+                (
+                    local_identity("toml", &["Cargo.toml", "package > version"]),
+                    1
+                )
+            ]
+        );
         Ok(())
     }
 
@@ -3337,6 +3277,7 @@ pub(crate) mod tests {
         let directory = timeline_fixture()?;
         rift_history::fixture::git(directory.path(), &["tag", "grown", "main~2"]);
         let service = revision_service(directory.path(), "grown")?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3345,8 +3286,25 @@ pub(crate) mod tests {
             .ok_or("history must carry edges")?;
         assert_eq!(
             edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"],
-            "the walk starts at the addressed commit, not the branch head"
+            [
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
+            ],
+            "the timeline starts at the addressed commit"
+        );
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("toml", &["Cargo.toml", "package"]), 1),
+                (local_identity("toml", &["Cargo.toml", "package > name"]), 1),
+                (
+                    local_identity("toml", &["Cargo.toml", "package > version"]),
+                    1
+                )
+            ]
         );
         Ok(())
     }
@@ -3381,6 +3339,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3481,7 +3440,7 @@ pub(crate) mod tests {
             .filter_map(|warning| match warning {
                 ReadWarning::SourceUnavailable {
                     unit: Some(unit), ..
-                } => Some(unit.0.as_str()),
+                } => Some(unit.as_str()),
                 _ => None,
             })
             .collect();
@@ -3607,24 +3566,20 @@ pub(crate) mod tests {
                 .any(|warning| matches!(warning, ReadWarning::SymbolNotFound { .. }))
         );
         let raw_address = format!(
-            "rift://symbol/local/~/rust/beacon#{}",
+            "rift://symbol/rust/beacon#{}",
             rift_core::encode_path(&retained),
         );
-        let refused = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let address = rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment("rust")?,
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".into()],
                 vec![retained],
             ),
         );
-        assert!(refused.is_err());
-        assert!(
-            serde_json::from_value::<rift_protocol::symbol_read::SymbolCandidatesParams>(
-                json!({"fqdn": raw_address})
-            )
-            .is_err()
-        );
+        assert_eq!(address?.as_str(), raw_address);
+        let exact: rift_protocol::symbol_read::SymbolCandidatesParams =
+            serde_json::from_value(json!({"fqdn": raw_address}))?;
+        assert_eq!(exact.fqdn.as_str(), raw_address);
         let neighbor =
             service.lookup_symbol(&serde_json::from_value(json!({"name": "finish"}))?)?;
         assert_eq!(neighbor.hits.len(), 1);
@@ -3639,7 +3594,7 @@ pub(crate) mod tests {
         });
         assert!(serde_json::from_value::<rift_protocol::read::Edge>(edge.clone()).is_ok());
         edge["to"] = json!(raw_address);
-        assert!(serde_json::from_value::<rift_protocol::read::Edge>(edge).is_err());
+        assert!(serde_json::from_value::<rift_protocol::read::Edge>(edge).is_ok());
         Ok(())
     }
 
@@ -4221,60 +4176,62 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// An edit that moves a contribution's bytes preserves its syntax preorder positions.
+    /// An edit that moves a contribution's bytes preserves its syntax preorder below its item.
     #[test]
     fn an_edit_in_one_declaration_leaves_another_declarations_indexes() -> TestResult {
         let (_before_directory, before) = service_over(NESTED_SOURCE)?;
         let edited = NESTED_SOURCE.replace("        1\n", "        let one = 1;\n        one\n");
         let (_after_directory, after) = service_over(&edited)?;
-        let address = |syntax_element: &rift_protocol::read::SyntaxElement| {
-            (
-                syntax_element.kind.0.clone(),
-                syntax_element.index,
-                syntax_element.parent,
-            )
+        let read = |service: &ReadService, source: &str| -> TestResult<_> {
+            let start = u64::try_from(source.find("pub fn dim").ok_or("dim")?)?;
+            let range = TextRange {
+                start,
+                end: u64::try_from(source.len())?,
+            };
+            let read = service
+                .publication_sources(
+                    &rift_core::ProjectPath::new("src/lib.rs")?,
+                    std::iter::once(range),
+                )?
+                .remove(0);
+            let elements = read.syntax.ok_or("syntax")?;
+            let root = elements.first().ok_or("dim item")?.clone();
+            let contribution = root.contribution.clone().ok_or("dim contribution")?;
+            assert_eq!(contribution.range(), Some(&root.range));
+            let item = usize::try_from(root.range.start)?..usize::try_from(root.range.end)?;
+            assert_eq!(&source[item], "pub fn dim() {}");
+            assert!(
+                elements
+                    .iter()
+                    .all(|element| element.contribution.as_ref() == Some(&contribution))
+            );
+            let preorder = elements
+                .iter()
+                .map(|element| {
+                    (
+                        element.kind.0.clone(),
+                        element.index - root.index,
+                        element.parent.map(|parent| parent - root.index),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok((contribution, root.index, preorder))
         };
-        let dim_before = super::syntax_test::read(
-            &before,
-            &SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
-                .expect("canonical symbol FQDN"),
-            1,
-            10,
-            None,
-        )?;
-        let dim_after = super::syntax_test::read(&after, &dim_before.fqdn, 1, 10, None)?;
-        assert_eq!(dim_before.fqdn, dim_after.fqdn);
-        assert_ne!(dim_before.revision, dim_after.revision);
+        let (dim_before, index_before, preorder_before) = read(&before, NESTED_SOURCE)?;
+        let (dim_after, index_after, preorder_after) = read(&after, &edited)?;
+        assert_ne!(before.served_revision()?, after.served_revision()?);
         assert_eq!(
-            dim_before.declarations[0]
-                .syntax
-                .iter()
-                .map(address)
-                .collect::<Vec<_>>(),
-            dim_after.declarations[0]
-                .syntax
-                .iter()
-                .map(address)
-                .collect::<Vec<_>>(),
+            preorder_before, preorder_after,
             "the edit inside `light` preserves `dim`'s syntax preorder"
         );
         assert_ne!(
-            dim_before.declarations[0].span, dim_after.declarations[0].span,
+            dim_before, dim_after,
             "the edit moved the contribution's bytes"
         );
-        for (page, source) in [(&dim_before, NESTED_SOURCE), (&dim_after, edited.as_str())] {
-            let contribution = &page.declarations[0];
-            let span = &contribution.span;
-            assert_eq!(span.unit.as_str(), "rift://source/project/src/lib.rs");
-            let range = usize::try_from(span.range.start)?..usize::try_from(span.range.end)?;
-            assert_eq!(&source[range], "pub fn dim() {}");
-            assert!(
-                contribution
-                    .syntax
-                    .iter()
-                    .all(|element| element.contribution.as_ref() == Some(span))
-            );
-        }
+        assert_ne!(
+            index_before, index_after,
+            "the edit moved `dim` in the file"
+        );
         Ok(())
     }
 
@@ -4287,13 +4244,12 @@ pub(crate) mod tests {
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let item = item_syntax_element(&service, hit)?;
-        assert_eq!(item.index, 0);
         let contribution = item
             .contribution
             .as_ref()
             .ok_or("the item belongs to a contribution")?;
-        assert_eq!(contribution.unit, item.unit);
-        assert_eq!(contribution.range, item.range);
+        assert_eq!(contribution.without_range(), item.unit);
+        assert_eq!(contribution.range(), Some(&item.range));
         assert_eq!(item.source, "pub struct Beacon;");
         assert_eq!(
             declared_text(directory.path(), hit)?,
@@ -4440,6 +4396,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "lookup", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4452,12 +4409,29 @@ pub(crate) mod tests {
             .as_array()
             .ok_or("history must carry edges")?;
         let kinds = edge_labels(edges);
-        assert_eq!(kinds, ["changed_in body_changed", "introduced_in"]);
+        assert_eq!(
+            kinds,
+            [
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
+            ]
+        );
         let summaries: Vec<&str> = edges
             .iter()
             .filter_map(|edge| edge["commit"]["summary"].as_str())
             .collect();
         assert_eq!(summaries, ["grow lookup body", "introduce lookup"]);
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("json", &["package.json", "name"]), 1),
+                (local_identity("json", &["package.json", "types"]), 1),
+                (local_identity("json", &["package.json", "version"]), 1)
+            ]
+        );
         Ok(())
     }
 
@@ -4509,6 +4483,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "Install", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4519,19 +4494,25 @@ pub(crate) mod tests {
         let edges = hit["history"]["edges"]
             .as_array()
             .ok_or("history edges required")?;
-        assert_eq!(
-            edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
-        );
+        assert_eq!(edge_labels(edges), ["changed_in", "introduced_in"]);
         assert_eq!(hit["path"], json!("docs.md"));
         structural_changes(directory.path(), "docs.md", "Install")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "docs.md", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow install guide", "introduce install guide"]);
         Ok(())
@@ -4653,6 +4634,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "server", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4665,17 +4647,31 @@ pub(crate) mod tests {
             .ok_or("history edges required")?;
         assert_eq!(
             edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
+            ["changed_in", "introduced_in", "co_changes"]
         );
+        assert_eq!(
+            edges[2]["symbol"],
+            json!(local_identity("json", &["settings.json", "server > port"]))
+        );
+        assert_eq!(edges[2]["commits"], json!(2));
         assert_eq!(hit["path"], json!("settings.json"));
         structural_changes(directory.path(), "settings.json", "server")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "settings.json", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow settings", "introduce settings"]);
         Ok(())
@@ -4698,6 +4694,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "retries", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4708,19 +4705,25 @@ pub(crate) mod tests {
         let edges = hit["history"]["edges"]
             .as_array()
             .ok_or("history edges required")?;
-        assert_eq!(
-            edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
-        );
+        assert_eq!(edge_labels(edges), ["changed_in", "introduced_in"]);
         assert_eq!(hit["path"], json!("deploy.yml"));
         structural_changes(directory.path(), "deploy.yml", "retries")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "deploy.yml", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow deploy", "introduce deploy"]);
         Ok(())
@@ -5285,12 +5288,12 @@ pub(crate) mod tests {
         if let Some(identity) = identity {
             builder = builder
                 .source(rift_core::DeclarationBinding::new(
-                    rift_core::SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                    rift_core::SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                         .expect("source unit"),
                     rift_core::SourceRange::new(0, 8).expect("range"),
                 ))
                 .identity_anchor(
-                    rift_protocol::identity::SymbolFqdn::parse(identity).expect("identity"),
+                    rift_protocol::identity::SymbolAddress::parse(identity).expect("identity"),
                 );
         }
         if let Some((provider_id, symbol)) = equivalent_to {
@@ -5640,9 +5643,13 @@ pub(crate) mod tests {
             "racy control baseline",
         )?;
         assert!(
-            baseline_capture.is_current(),
-            "racy setup preserves file contents"
+            !baseline_capture.is_current(),
+            "staging replaces the modified stat identity with its blob identity"
         );
+        assert!(matches!(
+            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
+            Some(rift_core::FileIdentity::Blob { .. })
+        ));
         *last = next;
         Ok(racy_time)
     }
@@ -5693,6 +5700,19 @@ pub(crate) mod tests {
         commit_source(root, global_config, false)
     }
 
+    /// The publication read source.rs dirty, under its stat; committed, clean and tracked,
+    /// it rekeys to its Git blob, and the capture names that path alone.
+    fn assert_rekeys_source(capture: &rift_index::TreeCapture) {
+        assert_eq!(
+            capture
+                .changes()
+                .paths()
+                .map(rift_core::ProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["source.rs"]
+        );
+    }
+
     fn check_old_mtime_baseline(
         root: &Path,
         global_config: &Path,
@@ -5720,9 +5740,14 @@ pub(crate) mod tests {
         let (baseline_capture, next) =
             paired_capture(root, (last, previous), &old_baseline, "old-mtime baseline")?;
         assert!(
-            baseline_capture.is_current(),
-            "old-mtime setup preserves file contents"
+            !baseline_capture.is_current(),
+            "staging replaces the modified stat identity with its blob identity"
         );
+        assert!(matches!(
+            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
+            Some(rift_core::FileIdentity::Blob { .. })
+        ));
+        assert_rekeys_source(&baseline_capture);
         *last = next;
         Ok(())
     }
@@ -5818,9 +5843,13 @@ pub(crate) mod tests {
         let (baseline_capture, next) =
             paired_capture(root, (last, previous), "", "case-rename baseline")?;
         assert!(
-            baseline_capture.is_current(),
-            "commit preserves capture contents"
+            !baseline_capture.is_current(),
+            "staging replaces the modified stat identity with its blob identity"
         );
+        assert!(matches!(
+            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
+            Some(rift_core::FileIdentity::Blob { .. })
+        ));
         *last = next;
         let temporary_name = root.join("temporary.rs");
         let case_name = root.join("Source.rs");
@@ -5968,9 +5997,3 @@ pub(crate) mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod syntax_test;
-
-#[cfg(test)]
-mod source_syntax_tests;

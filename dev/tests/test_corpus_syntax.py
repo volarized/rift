@@ -23,7 +23,10 @@ def answer(page: int, index: int, start: int, end: int, source: str) -> dict:
             "bindings": [
                 {
                     "index": literal(index),
-                    "unit": {"type": "iri", "value": "rift://source/project/probe.py"},
+                    "unit": {
+                        "type": "iri",
+                        "value": "rift://source?namespace=local&path=probe.py",
+                    },
                     "start": literal(start),
                     "end": literal(end),
                     "source": literal(source),
@@ -48,7 +51,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "fqdn": address,
                     "outcome": "unavailable",
-                    "reason": "insufficient_coverage",
+                    "reason": "no_results_found",
                 },
                 {"fqdn": address + "_other", "candidates": []},
             ]:
@@ -88,7 +91,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         corpus = Corpus.__new__(Corpus)
         await corpus.require_symbol_item(
             client,
-            "rift://symbol/local/~/python/probe#lamp",
+            "rift://symbol/python/probe#lamp",
             "probe.py",
             0,
             4,

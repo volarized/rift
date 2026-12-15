@@ -83,7 +83,7 @@ use surface_corpus::SurfaceFixture;
 use tokio::sync::Notify;
 
 /// The tools the workspace server advertises, in served order.
-const SERVED_TOOL_NAMES: [&str; 5] = ["edges", "feedback", "flows", "search", "symbols"];
+const SERVED_TOOL_NAMES: [&str; 6] = ["change", "edges", "feedback", "flows", "search", "symbols"];
 
 #[test]
 fn proxied_engine_bound_covers_two_retry_sequences_and_election() {
@@ -335,7 +335,11 @@ async fn repository_workspace_reads(
         "{search}"
     );
     let symbol_fqdn = workspace_client::captured_seed(client, name, "lib.rs").await?;
-    let request = workspace_client::symbol_source_request(&symbol_fqdn, "lib.rs")?;
+    let request = workspace_client::symbol_source_request(
+        &symbol_fqdn,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     let candidates = proxied_call(client, "symbols", &request)
         .await
         .map_err(|error| format!("candidates: {error:?}"))?;
@@ -357,13 +361,32 @@ async fn repository_workspace_reads(
     Ok(revision)
 }
 
+/// Most reads of the owner's logs before its queued records are written.
+const SETTLED_LOGS_READS_MAX: usize = 20;
+
+/// Reads the owner's logs once two reads a drain flush apart agree.
+///
+/// Records the owner accepted are written on the drain's next flush, so a read taken
+/// within one flush interval of a background step can miss records already accepted.
+async fn settled_repository_logs(root: &Path) -> TestResult<std::process::Output> {
+    let flush =
+        Duration::from_millis(2 * rift_protocol::configuration::LOGS_FLUSH_INTERVAL_MS_DEFAULT);
+    let mut previous = within("repository logs", run_rift(root, &["server", "logs"])).await??;
+    require_success(&previous, "repository logs")?;
+    for _read in 0..SETTLED_LOGS_READS_MAX {
+        tokio::time::sleep(flush).await;
+        let current = within("repository logs", run_rift(root, &["server", "logs"])).await??;
+        require_success(&current, "repository logs")?;
+        if current.stdout == previous.stdout {
+            return Ok(current);
+        }
+        previous = current;
+    }
+    Err("the owner's logs kept growing before the competing start".into())
+}
+
 async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> TestResult {
-    let before = within(
-        "repository logs before competing start",
-        run_rift(root, &["server", "logs"]),
-    )
-    .await??;
-    require_success(&before, "repository logs before competing start")?;
+    let before = settled_repository_logs(root).await?;
     let refused = within(
         "competing foreground start",
         run_rift(root, &["server", "start", "--foreground"]),
@@ -1911,7 +1934,11 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
                 .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
-    let request = workspace_client::symbol_source_request(caller, "caller.rs")?;
+    let request = workspace_client::symbol_source_request(
+        caller,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "caller.rs",
+    )?;
     let exact = proxied_call(&client, "symbols", &request).await?;
     let (uri, start, end) = caller_source_range(&exact)?;
     let resource = client
@@ -2001,7 +2028,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
     let symbol = query::iri(syntax_element, "symbol")?;
     assert_eq!(
         query::iri(syntax_element, "unit")?,
-        "rift://source/project/lib.rs"
+        "rift://source?namespace=local&path=lib.rs"
     );
     let start = query::literal(syntax_element, "start")?.parse::<usize>()?;
     let end = query::literal(syntax_element, "end")?.parse::<usize>()?;
@@ -2009,7 +2036,11 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         .get(start..end)
         .ok_or("original syntax element range")?;
     assert_eq!(query::literal(syntax_element, "source")?, source);
-    let candidate_request = workspace_client::symbol_source_request(symbol, "lib.rs")?;
+    let candidate_request = workspace_client::symbol_source_request(
+        symbol,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     let exact = proxied_call(&client, "symbols", &candidate_request).await?;
     assert_eq!(exact["fqdn"], candidate_request["fqdn"]);
     let uri = exact["candidates"][0]["sources"][0]["uri"]

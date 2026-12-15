@@ -73,6 +73,7 @@ const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
 fn sparql(query: String) -> QueryParams {
     QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         max_results: 10,
         query,
@@ -404,6 +405,7 @@ async fn static_rust_reads_steps_across_pages() -> TestResult {
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
     let finish = captured_seed(&client, "finish", RUST_PATH).await?;
     let parameters = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         max_results: 2,
         ..flows("")
@@ -449,7 +451,7 @@ fn rust_files(source: &str) -> [(&str, &str); 3] {
 }
 
 #[tokio::test]
-async fn static_rust_reports_partial_coverage_for_an_inferred_receiver() -> TestResult {
+async fn static_rust_answers_established_flows_past_an_inferred_receiver() -> TestResult {
     let files = rust_files(RUST_MIXED_SOURCE);
     let (_fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
@@ -463,17 +465,16 @@ async fn static_rust_reports_partial_coverage_for_an_inferred_receiver() -> Test
         warnings
             .iter()
             .any(|warning| warning["code"] == "edge_coverage_missing"),
-        "partial flow must report unavailable call coverage: {partial}"
+        "the server logs the unavailable call coverage: {partial}"
     );
 
     let count = sparql(format!(
         "SELECT (COUNT(?flow) AS ?count) {{ SERVICE :flows {{ ?flow :query '{SEED}' }} }}"
     ));
     let count = query_after_population(&client, &count).await?;
-    assert_eq!(count["outcome"], "unavailable", "partial count: {count}");
     assert_eq!(
         count["reason"], "no_results_found",
-        "partial count: {count}"
+        "the exact count needs the unavailable call facts: {count}"
     );
     let tools = client.list_all_tools().await?;
     let schema = tools

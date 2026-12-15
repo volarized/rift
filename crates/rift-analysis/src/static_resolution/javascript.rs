@@ -175,16 +175,14 @@ impl<'source> PackageModes<'source> {
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
-    ) -> Option<Self> {
+    ) -> Self {
         let mut modes = BTreeMap::new();
         let mut folders = BTreeMap::new();
         let mut observed_files = None;
         let workspace_matcher = WorkspacePackages::matcher(namespace);
         let mut workspace = WorkspacePackages::default();
         for source in namespace.files().iter().chain(namespace.context_sources()) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let Some(directory) = manifest_directory(source.path().as_str()) else {
                 continue;
             };
@@ -195,7 +193,7 @@ impl<'source> PackageModes<'source> {
                 && let Some(matcher) = &workspace_matcher
                 && (directory.is_empty() || matcher.matched(directory, true).is_whitelist())
             {
-                workspace.record(directory, source.text(), manifest, work)?;
+                workspace.record(directory, source.text(), manifest, work);
             }
             modes
                 .entry(directory.to_owned())
@@ -242,11 +240,11 @@ impl<'source> PackageModes<'source> {
             reused_scopes += usize::from(prior.is_some());
             let scope = match prior {
                 Some(scope) => Arc::clone(scope),
-                None => Arc::new(Scopes::new(file, work)?),
+                None => Arc::new(Scopes::new(file, work)),
             };
             scopes.insert(file.document.path.as_str(), scope);
         }
-        Some(Self {
+        Self {
             typescript: ResolutionModes::captured(
                 namespace
                     .files()
@@ -262,7 +260,7 @@ impl<'source> PackageModes<'source> {
             owner: namespace.namespace().clone(),
             scopes,
             reused_scopes,
-        })
+        }
     }
 
     pub(super) fn context(&self) -> ModuleContext {
@@ -293,9 +291,7 @@ impl<'source> PackageModes<'source> {
     ) -> Option<&rift_core::ProjectPath> {
         let entry = self.workspace.entry(package)?;
         for (end, _) in from.rmatch_indices('/') {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let directory = &from[..end];
             if self.folders.contains_key(directory) {
                 return self
@@ -318,7 +314,7 @@ impl<'source> PackageModes<'source> {
     ) -> Option<rift_core::ProjectPath> {
         let imports = self.imports.as_ref()?;
         for (end, _) in from.rmatch_indices('/') {
-            if !work.charge() || self.folders.contains_key(&from[..end]) {
+            if self.folders.contains_key(&from[..end]) {
                 return None;
             }
         }
@@ -337,9 +333,7 @@ impl<'source> PackageModes<'source> {
             return false;
         }
         for (end, _) in path.rmatch_indices('/') {
-            if !work.charge() {
-                return false;
-            }
+            work.charge();
             if let Some(folder) = self.folder(&path[..end]) {
                 return folder.known;
             }
@@ -365,9 +359,7 @@ impl<'source> PackageModes<'source> {
         }
         let mut directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
         loop {
-            if !work.charge() {
-                return ModuleMode::Unknown;
-            }
+            work.charge();
             if let Some(&mode) = self.modes.get(directory) {
                 if mode == ModuleMode::NodeDefault {
                     super::replay::record_file(path);
@@ -672,9 +664,6 @@ impl<'source> Index<'source> {
                 && !facts.has_errors()
                 && facts.left_out_declaration_count() == 0
         }) {
-            if work.exhausted {
-                break;
-            }
             let unit = file.document.placement.unit();
             let Some((calls, coverage)) = candidates.get(unit).zip(result.edge_calls.get_mut(unit))
             else {
@@ -685,9 +674,7 @@ impl<'source> Index<'source> {
             }
             let mut resolved = BTreeSet::new();
             for call in calls {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if let Some(found) = self.javascript_lexical_alias_call(file, call, work) {
                     result.occurrences.push(found);
                     resolved.insert(call.range);
@@ -796,9 +783,6 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         let mut resolved_calls = 0_usize;
         for file in self.files.values() {
-            if work.exhausted {
-                break;
-            }
             let unit = file.document.placement.unit();
             let Some((sites, coverage)) = candidates.get(unit).zip(result.edge_calls.get_mut(unit))
             else {
@@ -813,9 +797,7 @@ impl<'source> Index<'source> {
             let mut resolved = BTreeSet::new();
             let mut assignments = BTreeMap::new();
             for site in sites {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if let Some(found) =
                     self.javascript_assigned_member(file, site, &mut assignments, work)
                 {
@@ -947,9 +929,7 @@ impl<'source> Index<'source> {
             return None;
         }
         for reference in file.facts.references() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if site.call.end <= reference.target.start
                 && reference.target.start < receiver.start
                 && reference.role == ReferenceRole::Read
@@ -1008,7 +988,7 @@ impl<'source> Index<'source> {
         if member.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
             || member.callable().is_some()
             || !(javascript_final_pair(file, member, object, work)
-                || file.exported_pair_is_settled(member, work))
+                || file.exported_pair_is_settled(member))
         {
             return None;
         }
@@ -1091,9 +1071,7 @@ impl<'source> Index<'source> {
             file.declared_types.get(&name).copied().flatten()
         };
         for _ in 0..super::javascript_members::DECLARED_TYPE_DEPTH_MAX {
-            if !work.charge() {
-                return false;
-            }
+            work.charge();
             let Some(named) =
                 self.javascript_target(file, annotation, rift_core::ReferenceRole::Type, work)
             else {
@@ -1132,7 +1110,7 @@ impl<'source> Index<'source> {
         binding: &StaticBinding,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.blocked(binding.name.start, work) {
+        if file.blocked(binding.name.start) {
             return None;
         }
         if let StaticBindingKind::JavaScriptRequire { export, .. } = binding.kind {
@@ -1469,7 +1447,7 @@ impl<'source> Index<'source> {
         }
         let selected = if role == rift_core::ReferenceRole::Read {
             (javascript_final_pair(supplied, target, literal, work)
-                || supplied.exported_pair_is_settled(target, work))
+                || supplied.exported_pair_is_settled(target))
             .then_some(target)
         } else if file.javascript_binding_reassigned(binding) {
             None
@@ -1498,9 +1476,7 @@ impl<'source> Index<'source> {
         let mut receiver_ranges = BTreeSet::new();
         let mut requires = BTreeSet::new();
         for binding in file.facts.bindings() {
-            if !work.charge() {
-                return false;
-            }
+            work.charge();
             let StaticBindingKind::JavaScriptRequire {
                 module,
                 export,
@@ -1702,9 +1678,7 @@ fn javascript_final_pair(
     };
     let mut comma = false;
     tail.chars().all(|character| {
-        if !work.charge() {
-            return false;
-        }
+        work.charge();
         if character == ',' && !comma {
             comma = true;
             return true;
@@ -1731,9 +1705,7 @@ impl File<'_> {
         work: &mut Work,
     ) -> bool {
         for reference in self.facts.references() {
-            if !work.charge() {
-                return false;
-            }
+            work.charge();
             let range = reference.target;
             let Some(name) = self.text(range) else {
                 return false;
@@ -1752,12 +1724,12 @@ impl File<'_> {
             }
             if !self
                 .callbacks
-                .has_named_member_call(range, work, |member| self.text(member) == Some(property))
+                .has_named_member_call(range, |member| self.text(member) == Some(property))
             {
                 return false;
             }
         }
-        !work.exhausted
+        true
     }
 }
 
@@ -1786,9 +1758,7 @@ impl File<'_> {
             let mut innermost: Option<rift_syntax::ByteRange> = None;
             let mut takes = false;
             for candidate in bindings {
-                if !work.charge() {
-                    return true;
-                }
+                work.charge();
                 if !candidate.scope.contains(start) {
                     continue;
                 }
@@ -1835,7 +1805,7 @@ pub(super) fn builtin_commonjs_name<'source>(
 ) -> bool {
     (modes.mode(file.document.path.as_str(), work) == ModuleMode::CommonJs
         || typescript_commonjs(file.document.path.as_str()))
-        && !file.blocked(position, work)
+        && !file.blocked(position)
         && matches!(
             file.binding(name, position, |_| true, work),
             Binding::Missing
@@ -1871,7 +1841,7 @@ fn js_binding_for_use<'source>(
     let role = match usage {
         NameUse::Direct(role) | NameUse::Member(role) => role,
     };
-    if file.blocked(position, work) {
+    if file.blocked(position) {
         return None;
     }
     let mut best: Option<&StaticBinding> = None;
@@ -1940,7 +1910,7 @@ fn js_binding_for_use<'source>(
                 }
             }
         },
-    )?;
+    );
     if !bound {
         return None;
     }

@@ -1,0 +1,2349 @@
+use std::error::Error;
+use std::fs;
+
+use rift_error::errors;
+use rift_history::fixture::{commit_all, git, init};
+use rift_protocol::configuration::HistoryConfiguration;
+use rift_protocol::read::ProjectPath as WireProjectPath;
+use serde_json::{Value, json};
+
+use super::*;
+use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// One comparison over a fixture whose base revision carries the tag
+/// `baseline`: `files` is written and committed on top of it, and whatever
+/// `removed` names is deleted first.
+struct Fixture {
+    directory: tempfile::TempDir,
+    limits: WorkspaceIndexLimits,
+}
+
+impl Fixture {
+    /// Commits `base` as the tagged baseline, then writes `head` over it,
+    /// deleting whatever `removed` names first, and commits that.
+    fn revisions(
+        base: &[(&str, &str)],
+        head: &[(&str, &str)],
+        removed: &[&str],
+    ) -> TestResult<Self> {
+        Self::baseline(base)?.head(head, removed)
+    }
+
+    /// Commits `base` as the tagged baseline.
+    fn baseline(base: &[(&str, &str)]) -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        write_all(directory.path(), base)?;
+        init(directory.path());
+        commit_all(directory.path(), "baseline");
+        git(directory.path(), &["tag", "baseline"]);
+        Ok(Self {
+            directory,
+            limits: WorkspaceIndexLimits::default(),
+        })
+    }
+
+    /// The same fixture under tighter index bounds.
+    const fn under(mut self, limits: WorkspaceIndexLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Writes `head`, deletes `removed`, and commits the result.
+    fn head(self, head: &[(&str, &str)], removed: &[&str]) -> TestResult<Self> {
+        for path in removed {
+            fs::remove_file(self.directory.path().join(path))?;
+        }
+        write_all(self.directory.path(), head)?;
+        commit_all(self.directory.path(), "head");
+        Ok(self)
+    }
+
+    /// Answers the comparison `params` asks for over this fixture, against a
+    /// current index built from the working tree as it stands.
+    fn search(&self, params: &serde_json::Value) -> Result<SearchResult, RiftError> {
+        self.search_with_visibility(params, &SourceVisibility::default())
+    }
+
+    /// Uses the same source visibility for the current index and the comparison.
+    fn search_with_visibility(
+        &self,
+        params: &serde_json::Value,
+        visibility: &SourceVisibility,
+    ) -> Result<SearchResult, RiftError> {
+        let params: SearchParams =
+            serde_json::from_value(params.clone()).expect("test parameters must deserialize");
+        let change = params.change.clone().expect("the test names a change");
+        let root = self.directory.path();
+        let inclusion = TextFileInclusion::default();
+        let history = HistoryConfiguration::default();
+        let current = ReadService::build(root, self.limits, visibility, &inclusion, history)?;
+        search_change(root, &params, &change, &current, self.limits)
+    }
+
+    /// The comparison of `baseline` against `HEAD`, with no other criteria.
+    fn baseline_to_head(&self) -> Result<SearchResult, RiftError> {
+        self.search(
+            &json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}}),
+        )
+    }
+}
+
+fn write_all(root: &std::path::Path, files: &[(&str, &str)]) -> TestResult {
+    for (name, source) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap_or(root))?;
+        fs::write(path, source)?;
+    }
+    Ok(())
+}
+
+/// One hit's declaration name, its change kind, and the two paths it names.
+type ChangeRow = (String, String, Option<String>, Option<String>);
+
+/// Every hit's declaration name, its change kind, and the two paths it names,
+/// in the order the answer carries them.
+fn changes(answer: &SearchResult) -> Vec<ChangeRow> {
+    let wire = serde_json::to_value(answer).expect("a result serializes");
+    wire["results"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|hit| {
+            (
+                text(&hit["hit"]["symbol"]["name"]),
+                text(&hit["change"]["kind"]),
+                changed_path(&hit["change"]["before"]),
+                changed_path(&hit["change"]["after"]),
+            )
+        })
+        .collect()
+}
+
+/// One wire string, read as the payload spells it.
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn change_reports_an_added_declaration_as_introduced() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [("src/added.rs", "pub fn added() {}\n")];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "added".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("src/added.rs".to_owned())
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn change_reports_a_removed_declaration_from_its_base_side() -> TestResult {
+    let base = [
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/gone.rs", "pub fn gone() {}\n"),
+    ];
+    let fixture = Fixture::revisions(&base, &[], &["src/gone.rs"])?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+        "include": {"source": true}
+    }))?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "gone".to_owned(),
+            "removed".to_owned(),
+            Some("src/gone.rs".to_owned()),
+            None
+        )]
+    );
+    let hit = &answer.results[0];
+    assert_eq!(hit.path, Some(WireProjectPath("src/gone.rs".to_owned())));
+    assert_eq!(hit.source.as_deref(), Some("pub fn gone() {}"));
+    assert_eq!(hit.line, Some(1));
+    Ok(())
+}
+
+#[test]
+fn change_reports_modified_contributions_for_interface_body_and_annotation_edits() -> TestResult {
+    let base = [
+        ("src/signature.rs", "pub fn shifted() {}\n"),
+        ("src/body.rs", "pub fn worked() {\n    let x = 1;\n}\n"),
+        (
+            "src/decorators.rs",
+            "/// One.\npub fn documented() {\n    let x = 1;\n}\n",
+        ),
+    ];
+    let head = [
+        ("src/signature.rs", "pub fn shifted(flag: bool) {}\n"),
+        ("src/body.rs", "pub fn worked() {\n    let x = 2;\n}\n"),
+        (
+            "src/decorators.rs",
+            "/// Two.\npub fn documented() {\n    let x = 1;\n}\n",
+        ),
+    ];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [
+            (
+                "worked".to_owned(),
+                "modified".to_owned(),
+                Some("src/body.rs".to_owned()),
+                Some("src/body.rs".to_owned())
+            ),
+            (
+                "documented".to_owned(),
+                "modified".to_owned(),
+                Some("src/decorators.rs".to_owned()),
+                Some("src/decorators.rs".to_owned())
+            ),
+            (
+                "shifted".to_owned(),
+                "modified".to_owned(),
+                Some("src/signature.rs".to_owned()),
+                Some("src/signature.rs".to_owned())
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// A path both revisions index, where the head revision adds one declaration
+/// and drops another, answers one `introduced` hit beside one `removed` hit.
+#[test]
+fn change_reports_a_declaration_added_and_one_dropped_inside_one_path() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\npub fn dropped() {}\n")];
+    let head = [("src/lib.rs", "pub fn kept() {}\npub fn arrived() {}\n")];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [
+            (
+                "arrived".to_owned(),
+                "added".to_owned(),
+                None,
+                Some("src/lib.rs".to_owned())
+            ),
+            (
+                "dropped".to_owned(),
+                "removed".to_owned(),
+                Some("src/lib.rs".to_owned()),
+                None
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// A file both revisions changed outside every declaration answers no hit,
+/// even though the comparison read and parsed it.
+#[test]
+fn change_reports_no_hit_for_a_file_whose_declarations_stand() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [("src/lib.rs", "// a leading comment\npub fn kept() {}\n")];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert!(answer.results.is_empty(), "{answer:?}");
+    assert!(answer.warnings.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// The pointer git-lfs 3.8.0 writes for a file holding `binary payload of unedited\n`.
+const LFS_POINTER: &str = "version https://git-lfs.github.com/spec/v1\noid sha256:84479338e39d2628d302e12c4dfc313cb10e7c1c2aa907b3a8b5a1b24fb61bf2\nsize 27\n";
+
+/// Every hit's row, sorted, so a test states the set a comparison answers.
+fn sorted_changes(answer: &SearchResult) -> Vec<ChangeRow> {
+    let mut rows = changes(answer);
+    rows.sort();
+    rows
+}
+
+fn row(name: &str, kind: &str, base: Option<&str>, head: Option<&str>) -> ChangeRow {
+    (
+        name.to_owned(),
+        kind.to_owned(),
+        base.map(str::to_owned),
+        head.map(str::to_owned),
+    )
+}
+
+/// Compares committed declarations in their working form with captured saved bytes.
+#[test]
+fn change_against_the_working_tree_answers_every_uncommitted_edit() -> TestResult {
+    let crlf = "pub fn kept() {\n    let x = 1;\n}\npub fn edited() {\n    let x = 1;\n}\n";
+    let base = [
+        (
+            ".gitattributes",
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        ),
+        ("assets/model.bin", LFS_POINTER),
+        ("src/staged.rs", "pub fn staged() {\n    let x = 1;\n}\n"),
+        ("src/unstaged.rs", "pub fn unstaged() {}\n"),
+        ("src/deleted.rs", "pub fn deleted() {}\n"),
+        (
+            "src/renamed.rs",
+            "pub fn travelled() {\n    let x = 1;\n}\n",
+        ),
+        ("src/crlf.rs", crlf),
+    ];
+    let fixture = Fixture::baseline(&base)?;
+    let root = fixture.directory.path();
+    git(root, &["config", "core.autocrlf", "true"]);
+    // What a checkout under `core.autocrlf=true` leaves: every text file in CRLF.
+    let checked_out: Vec<(&str, String)> = base[2..]
+        .iter()
+        .map(|(path, text)| (*path, text.replace('\n', "\r\n")))
+        .collect();
+    for (path, text) in &checked_out {
+        fs::write(root.join(path), text)?;
+    }
+    let edits = [
+        ("src/staged.rs", "pub fn staged() {\n    let x = 2;\n}\n"),
+        ("src/unstaged.rs", "pub fn unstaged(flag: bool) {}\n"),
+        (
+            "src/crlf.rs",
+            "pub fn kept() {\n    let x = 1;\n}\npub fn edited() {\n    let x = 2;\n}\n",
+        ),
+        ("src/untracked.rs", "pub fn untracked() {}\n"),
+        ("src/excluded.rs", "pub fn excluded() {}\n"),
+    ];
+    for (path, text) in edits {
+        fs::write(root.join(path), text.replace('\n', "\r\n"))?;
+    }
+    git(root, &["add", "src/staged.rs"]);
+    fs::remove_file(root.join("src/deleted.rs"))?;
+    git(root, &["mv", "src/renamed.rs", "src/moved.rs"]);
+    fs::write(root.join(".git/info/exclude"), "src/excluded.rs\n")?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }))?;
+
+    assert_eq!(
+        sorted_changes(&answer),
+        [
+            row("deleted", "removed", Some("src/deleted.rs"), None),
+            row(
+                "edited",
+                "modified",
+                Some("src/crlf.rs"),
+                Some("src/crlf.rs")
+            ),
+            row(
+                "staged",
+                "modified",
+                Some("src/staged.rs"),
+                Some("src/staged.rs")
+            ),
+            row(
+                "travelled",
+                "modified",
+                Some("src/renamed.rs"),
+                Some("src/moved.rs")
+            ),
+            row(
+                "unstaged",
+                "modified",
+                Some("src/unstaged.rs"),
+                Some("src/unstaged.rs")
+            ),
+            row("untracked", "added", None, Some("src/untracked.rs")),
+        ]
+    );
+    assert!(answer.warnings.is_empty(), "{:?}", answer.warnings);
+    Ok(())
+}
+
+/// Repository exclusions apply to working-tree comparisons unless source visibility
+/// disables them or force-includes the path.
+#[test]
+fn change_against_the_working_tree_follows_repository_excludes_and_source_controls() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    fs::write(root.join("src/excluded.rs"), "pub fn excluded() {}\n")?;
+    fs::write(root.join(".git/info/exclude"), "src/excluded.rs\n")?;
+    let params = json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    });
+
+    for (visibility, included) in [
+        (SourceVisibility::default(), false),
+        (SourceVisibility::new(Vec::new(), Vec::new(), false), true),
+        (
+            SourceVisibility::default().with_force_include(vec!["src/excluded.rs".to_owned()]),
+            true,
+        ),
+    ] {
+        let answer = fixture.search_with_visibility(&params, &visibility)?;
+        let expected = if included {
+            vec![row("excluded", "added", None, Some("src/excluded.rs"))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(sorted_changes(&answer), expected, "{visibility:?}");
+        assert!(answer.warnings.is_empty(), "{answer:?}");
+    }
+    Ok(())
+}
+
+/// An excluded saved path yields no removal and logs the missing source evidence.
+#[test]
+fn excluded_saved_path_logs_missing_evidence_without_reporting_a_removal() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let base = [
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("generated/out.rs", "pub fn generated() {}\n"),
+    ];
+    let fixture = Fixture::baseline(&base)?;
+    let root = fixture.directory.path();
+    fs::write(root.join(".gitignore"), "generated/\n")?;
+    let grown = "pub fn generated(flag: bool) {}\n";
+    fs::write(root.join("generated/out.rs"), grown)?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }))?;
+
+    assert_eq!(changes(&answer), []);
+    assert_operator_warning(&mut drain, "change.compare");
+    Ok(())
+}
+
+/// Pages contribution changes across the complete selected path inventory.
+#[test]
+fn change_pages_the_selected_contributions_across_many_paths() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    let paths_max = 512_usize;
+    for index in 0..=paths_max {
+        fs::write(root.join(format!("added{index}.rs")), "pub fn added() {}\n")?;
+    }
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}},
+        "max_results": 1
+    }))?;
+
+    assert_eq!(answer.pagination.total, (paths_max + 1) as u64);
+    assert_eq!(answer.results.len(), 1);
+    assert!(answer.warnings.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// Built-in working forms compare declarations; external filters and unreadable
+/// saved encodings leave their contribution changes unestablished.
+#[test]
+fn change_compares_captured_source_bytes_under_git_attributes() -> TestResult {
+    let utf16 =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let baseline = [
+        (
+            ".gitattributes",
+            "assets/*.md filter=lfs diff=lfs merge=lfs -text\n\
+                 src/shout.rs filter=upper\n\
+                 docs/notes.md working-tree-encoding=UTF-16LE\n",
+        ),
+        ("assets/diagram.md", LFS_POINTER),
+        ("assets/unedited.md", LFS_POINTER),
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/shout.rs", "pub fn shout() {}\n"),
+    ];
+    write_all(root, &baseline)?;
+    fs::create_dir_all(root.join("docs"))?;
+    fs::write(root.join("docs/notes.md"), utf16("# Notes\n"))?;
+    init(root);
+    commit_all(root, "baseline");
+    git(root, &["tag", "baseline"]);
+    let fixture = Fixture {
+        directory,
+        limits: WorkspaceIndexLimits::default(),
+    };
+    let root = fixture.directory.path();
+    let edited = [
+        ("assets/diagram.md", "# Diagram\n\n## Edited\n"),
+        ("assets/unedited.md", "binary payload of unedited\n"),
+        ("src/lib.rs", "pub fn kept(flag: bool) {}\n"),
+        ("src/shout.rs", "pub fn shout(loud: bool) {}\n"),
+    ];
+    write_all(root, &edited)?;
+    fs::write(root.join("docs/notes.md"), utf16("# Notes\n\n## Added\n"))?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }))?;
+
+    assert_eq!(
+        sorted_changes(&answer),
+        [
+            row("Diagram", "added", None, Some("assets/diagram.md")),
+            row("Edited", "added", None, Some("assets/diagram.md")),
+            row("kept", "modified", Some("src/lib.rs"), Some("src/lib.rs")),
+        ]
+    );
+    assert!(
+        matches!(answer.warnings.as_slice(), [ReadWarning::SourceUnavailable { unit:Some(unit), .. }] if unit.as_str() == "rift://source?namespace=local&path=docs/notes.md"),
+        "{answer:?}"
+    );
+    Ok(())
+}
+
+/// A saved file beyond the byte bound records a source warning.
+#[test]
+fn change_against_the_working_tree_names_a_changed_file_the_current_index_left_out() -> TestResult {
+    let base = [
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/grown.rs", "pub fn grown() {}\n"),
+    ];
+    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
+    let fixture = Fixture::baseline(&base)?.under(limits);
+    let root = fixture.directory.path();
+    let grown = format!("pub fn grown() {{\n    // {}\n}}\n", "x".repeat(2_048));
+    fs::write(root.join("src/grown.rs"), grown)?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }))?;
+
+    assert_eq!(sorted_changes(&answer), []);
+    assert!(
+        matches!(
+            answer.warnings.as_slice(),
+            [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
+                if unit.as_str() == "rift://source?namespace=local&path=src/grown.rs"
+        ),
+        "{answer:?}"
+    );
+    Ok(())
+}
+
+/// Bounds warnings for oversized saved sources and counts the remaining files.
+#[test]
+fn change_against_the_working_tree_names_at_most_the_source_warning_bound() -> TestResult {
+    let filtered: Vec<(String, String)> = (0..9)
+        .map(|index| {
+            (
+                format!("src/f{index:02}.rs"),
+                format!("pub fn f{index:02}() {{}}\n"),
+            )
+        })
+        .collect();
+    let mut base: Vec<(&str, &str)> = filtered
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    base.push(("src/a_grown.rs", "pub fn grown() {}\n"));
+    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
+    let fixture = Fixture::baseline(&base)?.under(limits);
+    let root = fixture.directory.path();
+    for (path, _) in &filtered {
+        fs::write(
+            root.join(path),
+            format!("pub fn edited() {{ /* {} */ }}\n", "x".repeat(2_048)),
+        )?;
+    }
+    let grown = format!("pub fn grown() {{\n    // {}\n}}\n", "x".repeat(2_048));
+    fs::write(root.join("src/a_grown.rs"), grown)?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }))?;
+
+    let units: Vec<Option<&str>> = answer
+        .warnings
+        .iter()
+        .map(|warning| match warning {
+            ReadWarning::SourceUnavailable { unit, .. } => unit.as_ref().map(SourceAddress::as_str),
+            other => panic!("only source_unavailable is expected: {other:?}"),
+        })
+        .collect();
+    let mut expected: Vec<Option<String>> = vec![Some(
+        "rift://source?namespace=local&path=src/a_grown.rs".to_owned(),
+    )];
+    expected.extend((0..7).map(|index| {
+        Some(format!(
+            "rift://source?namespace=local&path=src/f{index:02}.rs"
+        ))
+    }));
+    expected.push(None);
+    let expected: Vec<Option<&str>> = expected.iter().map(Option::as_deref).collect();
+    assert_eq!(units, expected);
+    let Some(ReadWarning::SourceUnavailable { detail, .. }) = answer.warnings.last() else {
+        panic!("the answer must end in the counting warning: {answer:?}");
+    };
+    assert!(
+        detail.starts_with("2 more files are absent from the index"),
+        "{detail}"
+    );
+    Ok(())
+}
+
+#[test]
+fn change_pairs_a_declaration_moved_between_paths() -> TestResult {
+    let base = [("src/from.rs", "pub fn travelled() {}\n")];
+    let head = [("src/to.rs", "pub fn travelled() {}\n")];
+    let fixture = Fixture::revisions(&base, &head, &["src/from.rs"])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "travelled".to_owned(),
+            "modified".to_owned(),
+            Some("src/from.rs".to_owned()),
+            Some("src/to.rs".to_owned())
+        )]
+    );
+    assert_eq!(
+        answer.results[0].path,
+        Some(WireProjectPath("src/to.rs".to_owned())),
+        "a moved hit reads its head side"
+    );
+    Ok(())
+}
+
+#[test]
+fn change_orders_two_moved_declarations_of_one_symbol_before_paging() -> TestResult {
+    let source = "pub struct Task;\nimpl Task {}\n";
+    let fixture = Fixture::revisions(
+        &[("src/task.rs", source)],
+        &[("src/job.rs", source)],
+        &["src/task.rs"],
+    )?;
+    let answer = fixture.baseline_to_head()?;
+    assert_eq!(
+        changes(&answer),
+        vec![row("Task", "modified", Some("src/task.rs"), Some("src/job.rs")); 2]
+    );
+    let starts = |hits: &[SearchHit]| {
+        hits.iter()
+            .map(|hit| hit.range.as_ref().expect("declaration range").start)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(&answer.results), [0, 17]);
+
+    for order in [
+        ResultOrder::Relevance,
+        ResultOrder::Path,
+        ResultOrder::Identity,
+    ] {
+        // Supply the reverse arrival order regardless of how the move groups iterate.
+        let mut hits = answer.results.clone();
+        hits.reverse();
+        order_change_hits(&mut hits, order);
+        assert_eq!(starts(&hits), [0, 17], "{order:?}");
+
+        for (page, start) in [(1, 0), (2, 17)] {
+            let answer = fixture.search(&json!({
+                "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+                "order": order,
+                "max_results": 1,
+                "page": page
+            }))?;
+            assert_eq!(starts(&answer.results), [start], "{order:?} page {page}");
+        }
+    }
+
+    let limits = WorkspaceIndexLimits::default().with_read_bounds(64)?;
+    let answer = fixture.under(limits).baseline_to_head()?;
+    assert_eq!(starts(&answer.results), [0, 17]);
+    assert_eq!(answer.pagination.total, 2);
+    Ok(())
+}
+
+#[test]
+fn change_orders_identical_ranges_in_different_paths_by_path() -> TestResult {
+    let declaration = "pub struct Task;\n";
+    let implementation = "impl Task {    }\n";
+    let fixture = Fixture::revisions(
+        &[
+            ("src/old_type.rs", declaration),
+            ("src/old_impl.rs", implementation),
+        ],
+        &[
+            ("src/new_type.rs", declaration),
+            ("src/new_impl.rs", implementation),
+        ],
+        &["src/old_type.rs", "src/old_impl.rs"],
+    )?;
+    let answer = fixture.baseline_to_head()?;
+    let mut hits = answer.results;
+    let [implementation, declaration] = hits.as_slice() else {
+        panic!("two moved declarations: {hits:#?}");
+    };
+    assert_eq!(implementation.range, declaration.range);
+
+    hits.reverse();
+    order_change_hits(&mut hits, ResultOrder::Identity);
+    assert_eq!(
+        hits.iter().map(|hit| hit.path.as_ref()).collect::<Vec<_>>(),
+        [
+            Some(&WireProjectPath("src/new_impl.rs".to_owned())),
+            Some(&WireProjectPath("src/new_type.rs".to_owned())),
+        ]
+    );
+    Ok(())
+}
+
+/// Two removals sharing one addition's name, kind, and bytes pair with
+/// nothing: the evidence cannot say which removal the addition answers.
+#[test]
+fn ambiguous_moves_emit_an_operator_warning() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let base = [
+        ("src/first.rs", "pub fn travelled() {}\n"),
+        ("src/second.rs", "pub fn travelled() {}\n"),
+    ];
+    let head = [("src/third.rs", "pub fn travelled() {}\n")];
+    let removed = ["src/first.rs", "src/second.rs"];
+    let fixture = Fixture::revisions(&base, &head, &removed)?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(changes(&answer), []);
+    assert_operator_warning(&mut drain, "change.compare");
+    Ok(())
+}
+
+/// An addition sharing a removed declaration's name but written differently
+/// is its own declaration, not the removed one relocated.
+#[test]
+fn change_never_pairs_a_same_named_declaration_written_differently() -> TestResult {
+    let base = [("src/from.rs", "pub fn travelled() {}\n")];
+    let head = [("src/to.rs", "pub fn travelled(flag: bool) {}\n")];
+    let fixture = Fixture::revisions(&base, &head, &["src/from.rs"])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [
+            (
+                "travelled".to_owned(),
+                "removed".to_owned(),
+                Some("src/from.rs".to_owned()),
+                None
+            ),
+            (
+                "travelled".to_owned(),
+                "added".to_owned(),
+                None,
+                Some("src/to.rs".to_owned())
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// A changed path whose bytes are not UTF-8 joins neither side's index, so it
+/// contributes no declaration while every other changed path answers.
+#[test]
+fn change_answers_the_rest_when_one_changed_blob_is_not_utf8() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let fixture = Fixture::baseline(&base)?;
+    let root = fixture.directory.path();
+    fs::write(root.join("src/binary.rs"), [0xff, 0xfe])?;
+    fs::write(root.join("src/added.rs"), "pub fn added() {}\n")?;
+    commit_all(root, "head");
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "added".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("src/added.rs".to_owned())
+        )]
+    );
+    Ok(())
+}
+
+/// `paths` narrows which changed paths are compared, through the same glob
+/// engine every other selector uses.
+#[test]
+fn change_compares_only_the_paths_the_selector_keeps() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [
+        ("src/added.rs", "pub fn added() {}\n"),
+        ("other/added.rs", "pub fn elsewhere() {}\n"),
+    ];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+        "paths": {"include": ["src/**"]}
+    }))?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "added".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("src/added.rs".to_owned())
+        )]
+    );
+    Ok(())
+}
+
+/// A comparison reaches declarations alone, so a `file` target answers none.
+#[test]
+fn change_with_a_file_target_answers_no_hit() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?
+        .head(&[("src/added.rs", "pub fn added() {}\n")], &[])?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+        "target": "file"
+    }))?;
+
+    assert!(answer.results.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// `head` defaults to `HEAD`, and a comparison of one revision against itself
+/// answers nothing.
+#[test]
+fn change_of_one_revision_against_itself_answers_nothing() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+
+    let answer = fixture
+        .search(&json!({"change": {"from": {"revision": "HEAD"}, "to": {"revision": "HEAD"}}}))?;
+
+    assert!(answer.results.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// A changed blob past the per-file byte bound joins neither side's index,
+/// so it contributes no declaration while the changed path beside it answers.
+#[test]
+fn change_answers_the_rest_when_one_changed_blob_is_oversized() -> TestResult {
+    let oversized = format!("pub fn oversized() {{\n    // {}\n}}\n", "x".repeat(2_048));
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [
+        ("src/added.rs", "pub fn added() {}\n"),
+        ("src/oversized.rs", oversized.as_str()),
+    ];
+    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
+    let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "added".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("src/added.rs".to_owned())
+        )]
+    );
+    Ok(())
+}
+
+/// Files without declarations do not consume the contribution result bound.
+#[test]
+fn change_compares_contributions_beside_many_nondeclaration_files() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    // The tree entries sort `added.rs` ahead of the `noise` directory, so the
+    // one declaration this comparison can answer is compared before the
+    // budget is spent on the rest.
+    let root = fixture.directory.path();
+    fs::write(root.join("added.rs"), "pub fn added() {}\n")?;
+    fs::create_dir_all(root.join("noise"))?;
+    let noise_files = 512;
+    for index in 0..noise_files {
+        fs::write(root.join(format!("noise/{index:04}.txt")), "prose\n")?;
+    }
+    commit_all(root, "head");
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "added".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("added.rs".to_owned())
+        )]
+    );
+    assert!(answer.warnings.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// Paging visits every change beyond the workspace result bound.
+#[test]
+fn change_pages_the_full_result_set() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [("src/added.rs", "pub fn first() {}\npub fn second() {}\n")];
+    let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?;
+    let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
+
+    let mut all = Vec::new();
+    for number in 1..=2 {
+        let answer = fixture.search(&json!({"change":{"from":{"revision":"baseline"},"to":{"revision":"HEAD"}},"max_results":1,"page":number}))?;
+        assert_eq!(answer.pagination.total, 2);
+        assert_eq!(answer.results.len(), 1);
+        assert!(answer.warnings.is_empty(), "{answer:?}");
+        all.extend(changes(&answer));
+    }
+    assert_eq!(
+        all.iter()
+            .map(|row| row.0.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["first", "second"])
+    );
+    Ok(())
+}
+
+/// A changed path the syntax provider refuses joins neither side's index, so
+/// it contributes no declaration, the answer names it, and every other
+/// changed path still answers.
+#[test]
+fn change_names_a_changed_path_the_provider_refused() -> TestResult {
+    let refused = format!(
+        "pub fn deep() -> i32 {{ {open}1{close} }}\n",
+        open = "(".repeat(600),
+        close = ")".repeat(600),
+    );
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [
+        ("src/added.rs", "pub fn added() {}\n"),
+        ("src/deep.rs", refused.as_str()),
+    ];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    assert_eq!(
+        changes(&answer),
+        [(
+            "added".to_owned(),
+            "added".to_owned(),
+            None,
+            Some("src/added.rs".to_owned())
+        )]
+    );
+    assert!(
+        matches!(
+            answer.warnings.as_slice(),
+            [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
+                if unit.as_str().contains("deep.rs")
+        ),
+        "{answer:?}"
+    );
+    Ok(())
+}
+
+/// Index bounds tight enough that a file three folders deep crosses them.
+fn shallow_limits() -> TestResult<WorkspaceIndexLimits> {
+    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 2)?;
+    Ok(limits)
+}
+
+/// A base side whose changed path crosses the index's directory depth bound
+/// refuses the comparison rather than answering the head side alone.
+#[test]
+fn change_refuses_a_base_side_past_the_directory_depth_bound() -> TestResult {
+    let base = [
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("a/b/c/deep.rs", "pub fn deep() {}\n"),
+    ];
+    let fixture = Fixture::baseline(&base)?.under(shallow_limits()?);
+    let root = fixture.directory.path();
+    fs::remove_dir_all(root.join("a"))?;
+    commit_all(root, "head");
+
+    let error = fixture
+        .baseline_to_head()
+        .expect_err("the base side crosses the depth bound");
+
+    assert_eq!(error.slug(), errors::index::workspace_too_deep::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "path" && value == "a/b/c/deep.rs" })
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "field" && value == "source.directory_depth" })
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "observed" && value == "3")
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "maximum" && value == "2")
+    );
+    Ok(())
+}
+
+/// A committed head side whose changed path crosses the index's directory depth
+/// bound refuses the comparison once the base side is indexed.
+#[test]
+fn change_refuses_a_head_side_past_the_directory_depth_bound() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let fixture = Fixture::baseline(&base)?.under(shallow_limits()?);
+    let root = fixture.directory.path();
+    write_all(root, &[("a/b/c/deep.rs", "pub fn deep() {}\n")])?;
+    commit_all(root, "head");
+    // The working tree no longer holds the file, so the current index builds.
+    fs::remove_dir_all(root.join("a"))?;
+
+    let error = fixture
+        .baseline_to_head()
+        .expect_err("the head side crosses the depth bound");
+
+    assert_eq!(error.slug(), errors::index::workspace_too_deep::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "path" && value == "a/b/c/deep.rs" })
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "field" && value == "source.directory_depth" })
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "observed" && value == "3")
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "maximum" && value == "2")
+    );
+    Ok(())
+}
+
+/// A comparison answers declarations, and a commit search answers commits.
+#[test]
+fn change_with_a_commit_target_refuses_as_an_invalid_request() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let request = json!({"target": "commit", "query": "kept", "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}});
+
+    let error = fixture
+        .search(&request)
+        .expect_err("a commit search beside change must refuse");
+
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "field" && value == "change")
+    );
+    assert!(error.context().any(|(key, value)| {
+        key == "violation"
+            && value == "a comparison answers declarations, and a commit search answers commits"
+    }));
+    Ok(())
+}
+
+/// `change` names both sides itself, so `rev` has nothing left to address.
+#[test]
+fn change_beside_rev_refuses_as_an_invalid_request() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+
+    let error = fixture
+        .search(&json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "rift://revision/git/main"}))
+        .expect_err("change beside rev must refuse");
+
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "field" && value == "change")
+    );
+    assert!(
+        error.context().any(|(key, value)| {
+            key == "violation" && value == "change names its own revisions"
+        })
+    );
+    Ok(())
+}
+
+/// A lexical query and a comparison select different result sets.
+#[test]
+fn change_beside_query_refuses_as_an_invalid_request() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+
+    let error = fixture
+        .search(&json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "query": "kept"}))
+        .expect_err("change beside query must refuse");
+
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "field" && value == "change")
+    );
+    assert!(error.context().any(|(key, value)| {
+        key == "violation" && value == "query and change select different result sets"
+    }));
+    Ok(())
+}
+
+/// Package facts are served for the current tree alone, so a scope past
+/// `local` refuses beside a comparison of two committed revisions.
+#[test]
+fn change_beside_a_scope_past_local_refuses_as_an_invalid_request() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+
+    for scope in ["global", "all"] {
+        let error = fixture
+            .search(&json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "scope": scope}))
+            .expect_err("change beside a wider scope must refuse");
+        assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+        assert!(
+            error
+                .context()
+                .any(|(key, value)| key == "field" && value == "scope")
+        );
+        assert!(error.context().any(|(key, value)| {
+            key == "violation" && value == "package facts are served for the current tree alone"
+        }));
+    }
+    Ok(())
+}
+
+/// `path` and `identity` take the orders every search answer uses, and
+/// `relevance` falls back to the path order a comparison can state.
+#[test]
+fn change_orders_every_requested_order_deterministically() -> TestResult {
+    let base = [("src/b.rs", "pub fn second() {}\n")];
+    let head = [
+        ("src/a.rs", "pub fn first() {}\n"),
+        ("src/b.rs", "pub fn second(flag: bool) {}\n"),
+    ];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    for order in ["relevance", "path", "identity"] {
+        let answer = fixture.search(&json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "order": order}))?;
+        let names: Vec<String> = changes(&answer).into_iter().map(|hit| hit.0).collect();
+        assert_eq!(names, ["first", "second"], "order={order}");
+    }
+    Ok(())
+}
+
+/// A comparison ranks nothing, so no hit carries a score even when
+/// `include` names one.
+#[test]
+fn change_hits_carry_no_score() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?
+        .head(&[("src/added.rs", "pub fn added() {}\n")], &[])?;
+
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+        "include": {"score": true}
+    }))?;
+
+    assert!(answer.results[0].score.is_none(), "{answer:?}");
+    assert_eq!(answer.results[0].matched_by, [MatchedField::Change]);
+    Ok(())
+}
+
+#[test]
+fn change_refuses_a_revision_that_resolves_to_nothing() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+
+    let error = fixture
+        .search(&json!({"change": {"from": {"revision": "no-such-branch"}, "to": {"revision": "HEAD"}}}))
+        .expect_err("an unknown revision must refuse");
+
+    assert_eq!(error.slug(), errors::history::revision_unknown::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "rev" && value == "no-such-branch" })
+    );
+    Ok(())
+}
+
+#[test]
+fn change_refuses_a_workspace_with_no_repository() -> TestResult {
+    let fixture = Fixture {
+        directory: tempfile::tempdir()?,
+        limits: WorkspaceIndexLimits::default(),
+    };
+
+    let error = fixture
+        .baseline_to_head()
+        .expect_err("a workspace with no repository must refuse");
+
+    assert_eq!(error.slug(), errors::history::unversioned::SLUG);
+    let canonical = fs::canonicalize(fixture.directory.path())?;
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "workspace" && value == canonical.display().to_string() })
+    );
+    Ok(())
+}
+
+#[test]
+fn change_refuses_conflicting_source_states() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+
+    let error = fixture
+        .search(&json!({"change": {"from": {"revision": "HEAD", "cached": true}}}))
+        .expect_err("two selected Git states must refuse");
+
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "field" && value == "change.from" })
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| { key == "violation" && value == "invalid_source" })
+    );
+    Ok(())
+}
+
+/// An ancestry suffix on `base` names the same commit the tag does: `HEAD~1` and
+/// `HEAD^` both reach the baseline one commit below `HEAD`.
+#[test]
+fn change_resolves_an_ancestry_suffix_on_the_base() -> TestResult {
+    let base = [("src/lib.rs", "pub fn kept() {}\n")];
+    let head = [("src/lib.rs", "pub fn kept() {}\npub fn added() {}\n")];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+    let expected = sorted_changes(&fixture.baseline_to_head()?);
+
+    for base in ["HEAD~1", "HEAD^", "HEAD~"] {
+        let answer = fixture
+            .search(&json!({"change": {"from": {"revision": base}, "to": {"revision": "HEAD"}}}))?;
+        assert_eq!(sorted_changes(&answer), expected, "base {base}");
+    }
+    assert_eq!(expected, [row("added", "added", None, Some("src/lib.rs"))]);
+    let error = fixture
+        .search(
+            &json!({"change": {"from": {"revision": "HEAD~1/src"}, "to": {"revision": "HEAD"}}}),
+        )
+        .expect_err("an unresolved Source revision must refuse");
+    assert_eq!(error.slug(), errors::history::revision_unknown::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "rev" && value == "HEAD~1/src")
+    );
+    Ok(())
+}
+
+/// The base revision of the impact fixture: `watched`, the declaration a later
+/// revision widens, with `calls_watched` calling it; and, in a file of its own, an
+/// unrelated declaration spelled the same, with a caller of its own.
+const IMPACT_BASE: &[(&str, &str)] = &[
+    (
+        "lib.rs",
+        "pub fn watched() {}\npub fn calls_watched() {\n    watched();\n}\n",
+    ),
+    (
+        "other.rs",
+        "pub fn watched() {}\npub fn calls_legacy() {\n    watched();\n}\n",
+    ),
+];
+
+/// The head revision of the impact fixture: `watched` takes a parameter, and its
+/// caller's bytes are the base revision's.
+const IMPACT_HEAD: &[(&str, &str)] = &[(
+    "lib.rs",
+    "pub fn watched(flag: bool) {}\npub fn calls_watched() {\n    watched();\n}\n",
+)];
+
+/// A walk needs references a language engine resolves, and an engine session serves
+/// the current tree; the walk from a comparison's changed declarations is not served,
+/// so the server refuses the pairing instead of answering a walk that could follow no
+/// edge.
+#[test]
+fn change_refuses_a_traversal_riding_beside_it() -> TestResult {
+    let fixture = Fixture::revisions(IMPACT_BASE, IMPACT_HEAD, &[])?;
+
+    let error = fixture
+        .search(&json!({
+            "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+            "traversal": {"direction": "in", "kinds": ["calls"]}
+        }))
+        .expect_err("a walk beside a comparison must refuse");
+
+    assert_eq!(error.slug(), errors::server::read_unsupported::SLUG);
+    assert!(error.context().any(|(key, value)| {
+        key == "capability" && value == "edge traversal beside a comparison"
+    }));
+    Ok(())
+}
+
+fn changed_path(identity: &Value) -> Option<String> {
+    let source =
+        rift_protocol::identity::SourceAddress::parse(identity["source"].as_str()?).ok()?;
+    match source.target() {
+        rift_protocol::identity::SourceTarget::Path(path) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn contribution_fixture() -> TestResult<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
+    write_all(
+        root.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("lib.rs", "pub fn beacon() -> u8 { 1 }\n"),
+        ],
+    )?;
+    init(root.path());
+    commit_all(root.path(), "initial");
+    Ok(root)
+}
+
+fn published(root: &Path) -> Result<ReadService, RiftError> {
+    ReadService::build(
+        root,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )
+}
+
+#[test]
+fn shared_comparison_distinguishes_head_cached_and_saved_contributions() -> TestResult {
+    let root = contribution_fixture()?;
+    fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 2 }\n")?;
+    git(root.path(), &["add", "lib.rs"]);
+    fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 3 }\n")?;
+    let current = published(root.path())?;
+    for (from, to) in [
+        (
+            LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            LocalState {
+                cached: true,
+                ..Default::default()
+            },
+        ),
+        (
+            LocalState {
+                cached: true,
+                ..Default::default()
+            },
+            LocalState::default(),
+        ),
+    ] {
+        let answer = local_change(
+            root.path(),
+            &ChangeParams {
+                from,
+                to,
+                ..Default::default()
+            },
+            &current,
+            current.workspace_limits(),
+        )?;
+        let changed = answer
+            .changes
+            .iter()
+            .find(|row| {
+                row.after.as_ref().is_some_and(|identity| {
+                    identity
+                        .fqdn
+                        .as_ref()
+                        .is_some_and(|fqdn| fqdn.as_str().ends_with("#beacon"))
+                })
+            })
+            .expect("changed contribution");
+        assert_eq!(changed.kind, ChangeKind::Modified);
+        assert!(changed.before.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_comparison_detects_a_manifest_binding_change_without_source_edits() -> TestResult {
+    let root = contribution_fixture()?;
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\nname='selected'\npath='lib.rs'\n",
+    )?;
+    let current = published(root.path())?;
+    let repository = Repository::open(root.path())?;
+    let head = repository.resolve("HEAD")?;
+    let selected = repository.select_source(rift_history::GitSourceState::Commit(head), None)?;
+    let blob = selected.entry("lib.rs")?.ok_or("committed source")?.blob();
+    assert!(
+        matches!(current.index().captured_file_identity(&rift_core::ProjectPath::new("lib.rs".to_owned())?), Some(rift_core::FileIdentity::Blob { id, .. }) if id == blob)
+    );
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState::default(),
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let changed = answer.changes.iter().find(|row| row.after.as_ref().is_some_and(|identity| matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "lib.rs"))).ok_or("rebound contribution")?;
+    assert_eq!(changed.kind, ChangeKind::Modified);
+    assert_ne!(
+        changed.before.as_ref().ok_or("before")?.fqdn,
+        changed.after.as_ref().ok_or("after")?.fqdn
+    );
+
+    Ok(())
+}
+
+#[test]
+fn binding_dependents_follow_authored_module_routes_across_directories() -> TestResult {
+    let root = tempfile::tempdir()?;
+    write_all(
+        root.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='routes'\nversion='1.0.0'\n[lib]\npath='src/lib.rs'\n",
+            ),
+            ("src/lib.rs", "pub mod router;\n"),
+            (
+                "src/router.rs",
+                "#[path=\"elsewhere/shared.rs\"] pub mod old;\n",
+            ),
+            ("src/elsewhere/shared.rs", "pub fn beacon() {}\n"),
+            ("unused.rs", "pub fn unrelated() {}\n"),
+        ],
+    )?;
+    init(root.path());
+    commit_all(root.path(), "capture authored module route");
+    fs::write(
+        root.path().join("src/router.rs"),
+        "#[path=\"elsewhere/shared.rs\"] pub mod selected;\n",
+    )?;
+    let current = published(root.path())?;
+    let dependents = current
+        .index()
+        .binding_dependents("src/router.rs")
+        .collect::<Vec<_>>();
+    assert_eq!(dependents, ["src/elsewhere/shared.rs"]);
+    let result = local_change(
+        root.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState::default(),
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let rebound = result.changes.iter().find(|row| row.after.as_ref().is_some_and(|identity| {
+        matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "src/elsewhere/shared.rs")
+    })).ok_or("rebound shared source")?;
+    assert_eq!(rebound.kind, ChangeKind::Modified);
+    assert_ne!(
+        rebound.before.as_ref().ok_or("before")?.fqdn,
+        rebound.after.as_ref().ok_or("after")?.fqdn
+    );
+
+    Ok(())
+}
+
+#[test]
+fn uncovered_removal_emits_an_operator_warning() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let root = contribution_fixture()?;
+    fs::write(root.path().join(".gitignore"), "lib.rs\n")?;
+    fs::write(root.path().join("lib.rs"), "pub fn beacon(flag: bool) {}\n")?;
+    let current = published(root.path())?;
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState::default(),
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    assert_operator_warning(&mut drain, "change.compare");
+    assert!(answer.changes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn distinct_repositories_never_pair_provider_local_references() -> TestResult {
+    let root = contribution_fixture()?;
+    let other = contribution_fixture()?;
+    fs::write(
+        root.path().join("rift.toml"),
+        format!("[projects]\nother = '{}'\n", other.path().display()),
+    )?;
+    let current = published(root.path())?;
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            max_results: Some(100),
+            from: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                project: Some("other".into()),
+                cached: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    assert_eq!(answer.changes.len(), 12);
+    assert!(
+        answer
+            .changes
+            .iter()
+            .all(|change| change.before.is_some() ^ change.after.is_some())
+    );
+
+    assert!(
+        answer
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Added
+                && change.before.is_none()
+                && change.after.is_some())
+    );
+    assert!(
+        answer
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Removed
+                && change.before.is_some()
+                && change.after.is_none())
+    );
+    Ok(())
+}
+
+#[test]
+fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
+    let root = contribution_fixture()?;
+    fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 2 }\n")?;
+    let current = published(root.path())?;
+    let params: SearchParams = serde_json::from_value(
+        json!({"change":{"from":{"revision":"HEAD"},"to":{}}, "scope":"local"}),
+    )?;
+    let selection = params.change.as_ref().expect("selection");
+    let tool = local_change(
+        root.path(),
+        &ChangeParams {
+            from: selection.from.clone(),
+            to: selection.to.clone(),
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let retrieval = search_change(
+        root.path(),
+        &params,
+        selection,
+        &current,
+        current.workspace_limits(),
+    )?;
+    assert_eq!(
+        tool.changes,
+        retrieval
+            .results
+            .into_iter()
+            .filter_map(|row| row.change)
+            .collect::<Vec<_>>()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn shared_comparison_pairs_a_cached_rename_by_blob_identity() -> TestResult {
+    let root = contribution_fixture()?;
+    git(root.path(), &["mv", "lib.rs", "renamed.rs"]);
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='renamed.rs'\n",
+    )?;
+    git(root.path(), &["add", "Cargo.toml"]);
+    let current = published(root.path())?;
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                cached: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let row = answer
+        .changes
+        .iter()
+        .find(|row| {
+            row.after.as_ref().is_some_and(|identity| {
+                identity
+                    .fqdn
+                    .as_ref()
+                    .is_some_and(|fqdn| fqdn.as_str().ends_with("#beacon"))
+            })
+        })
+        .expect("renamed contribution");
+    assert_eq!(row.kind, ChangeKind::Modified);
+    assert_ne!(
+        row.before.as_ref().expect("before").source.target(),
+        row.after.as_ref().expect("after").source.target()
+    );
+    Ok(())
+}
+
+#[test]
+fn each_project_resolves_its_own_saved_repository() -> TestResult {
+    let root = contribution_fixture()?;
+    let other = contribution_fixture()?;
+    fs::write(
+        root.path().join("rift.toml"),
+        format!("[projects]\nother = '{}'\n", other.path().display()),
+    )?;
+    let current = published(root.path())?;
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            max_results: Some(100),
+            from: LocalState::default(),
+            to: LocalState {
+                project: Some("other".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let declarations = answer.changes.iter().filter(|row| {
+        row.after.as_ref().or(row.before.as_ref()).is_some_and(|identity| {
+            matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "lib.rs")
+        })
+    }).collect::<Vec<_>>();
+    assert_eq!(declarations.len(), 2);
+    assert_eq!(declarations[0].kind, ChangeKind::Removed);
+    assert!(declarations[0].after.is_none());
+    assert_eq!(declarations[1].kind, ChangeKind::Added);
+    assert!(declarations[1].before.is_none());
+    assert_eq!(
+        declarations[1]
+            .after
+            .as_ref()
+            .ok_or("after identity")?
+            .source
+            .selector("project"),
+        Some("other")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn submodule_sides_keep_distinct_repository_and_source_identities() -> TestResult {
+    let root = contribution_fixture()?;
+    let first = contribution_fixture()?;
+    let second = contribution_fixture()?;
+    for (name, child) in [("first", &first), ("second", &second)] {
+        git(
+            root.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                child.path().to_str().ok_or("child path")?,
+                name,
+            ],
+        );
+    }
+    commit_all(root.path(), "capture child repositories");
+    let current = published(root.path())?;
+    for (revision, cached) in [(Some("HEAD".into()), false), (None, false), (None, true)] {
+        let answer = local_change(
+            root.path(),
+            &ChangeParams {
+                max_results: Some(100),
+                from: LocalState {
+                    revision: Some("HEAD".into()),
+                    submodule: Some("first".into()),
+                    ..Default::default()
+                },
+                to: LocalState {
+                    revision,
+                    cached,
+                    submodule: Some("second".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &current,
+            current.workspace_limits(),
+        )?;
+        let declarations = answer.changes.iter().filter(|row| {
+            row.after.as_ref().or(row.before.as_ref()).is_some_and(|identity| {
+                matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "lib.rs")
+            })
+        }).collect::<Vec<_>>();
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(declarations[0].kind, ChangeKind::Removed);
+        assert_eq!(declarations[1].kind, ChangeKind::Added);
+        assert_eq!(
+            declarations[0]
+                .before
+                .as_ref()
+                .ok_or("before identity")?
+                .source
+                .selector("submodule"),
+            Some("first")
+        );
+        assert_eq!(
+            declarations[1]
+                .after
+                .as_ref()
+                .ok_or("after identity")?
+                .source
+                .selector("submodule"),
+            Some("second")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn each_worktree_profile_keeps_a_reusable_source_selection() -> TestResult {
+    let root = contribution_fixture()?;
+    write_all(
+        root.path(),
+        &[
+            ("rift.toml", "[profiles.docs]\nroot = 'docs'\n"),
+            (
+                "docs/Cargo.toml",
+                "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("docs/lib.rs", "pub fn beacon() -> u8 { 2 }\n"),
+        ],
+    )?;
+    commit_all(root.path(), "capture profile");
+    let linked = tempfile::tempdir()?;
+    let checkout = linked.path().join("checkout");
+    git(
+        root.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "second",
+            checkout.to_str().ok_or("worktree path")?,
+        ],
+    );
+    let checkout = checkout.canonicalize()?;
+    fs::write(
+        checkout.join("docs/lib.rs"),
+        "pub fn beacon() -> u8 { 3 }\n",
+    )?;
+    let current = published(root.path())?;
+    let from = LocalState {
+        revision: Some("HEAD".into()),
+        profile: Some("docs".into()),
+        ..Default::default()
+    };
+    let to = LocalState {
+        worktree: Some(checkout.to_str().ok_or("checkout")?.into()),
+        profile: Some("docs".into()),
+        ..Default::default()
+    };
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            from,
+            to: to.clone(),
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+
+    assert_eq!(answer.changes.len(), 1);
+    let changed = &answer.changes[0];
+    assert_eq!(changed.kind, ChangeKind::Modified);
+    let before = &changed.before.as_ref().ok_or("before identity")?.source;
+    let after = &changed.after.as_ref().ok_or("after identity")?.source;
+    assert_eq!(before.selector("profile"), Some("docs"));
+    assert_eq!(after.selector("profile"), Some("docs"));
+    assert_eq!(after.selector("worktree"), checkout.to_str());
+    let selected = LocalState {
+        worktree: after.selector("worktree").map(str::to_owned),
+        ..to
+    };
+    let side = selected_side(root.path(), &selected, &current, current.workspace_limits())?;
+    assert_eq!(side.index.index().root(), checkout.join("docs"));
+    assert_eq!(
+        side.index
+            .index()
+            .file(&ProjectPath::new("lib.rs")?)
+            .ok_or("selected file")?
+            .source(),
+        "pub fn beacon() -> u8 { 3 }\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn unavailable_side_selectors_name_the_unavailable_source() -> TestResult {
+    let root = contribution_fixture()?;
+    let current = published(root.path())?;
+    let outside = tempfile::tempdir()?;
+    for selection in [
+        LocalState {
+            project: Some("missing".into()),
+            ..Default::default()
+        },
+        LocalState {
+            profile: Some("missing".into()),
+            ..Default::default()
+        },
+        LocalState {
+            worktree: Some(outside.path().to_str().ok_or("outside path")?.into()),
+            ..Default::default()
+        },
+        LocalState {
+            worktree: Some("missing/worktree".into()),
+            ..Default::default()
+        },
+    ] {
+        let error = selected_side(
+            root.path(),
+            &selection,
+            &current,
+            current.workspace_limits(),
+        )
+        .err()
+        .ok_or("unavailable selection must refuse")?;
+        assert_eq!(error.slug(), errors::server::read_source_unavailable::SLUG);
+        assert!(
+            error
+                .context()
+                .any(|(key, value)| key == "path" && !value.is_empty())
+        );
+    }
+    Ok(())
+}
+
+fn selected_side<'a>(
+    root: &Path,
+    selector: &LocalState,
+    current: &'a ReadService,
+    limits: WorkspaceIndexLimits,
+) -> Result<Side<'a>, RiftError> {
+    let selected = SelectedSide::resolve(root, selector, current, limits)?;
+    let paths = selected.identities.keys().cloned().collect();
+    selected.read(current, limits, &paths, false)
+}
+
+#[test]
+fn a_conflicted_cached_path_leaves_other_path_additions_complete() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let root = contribution_fixture()?;
+    git(root.path(), &["checkout", "-b", "other"]);
+    fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 2 }\n")?;
+    commit_all(root.path(), "edit other");
+    git(root.path(), &["checkout", "main"]);
+    fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 3 }\n")?;
+    commit_all(root.path(), "edit main");
+    let merged = std::process::Command::new("git")
+        .current_dir(root.path())
+        .args(["merge", "other"])
+        .output()?;
+    assert!(!merged.status.success());
+    fs::write(root.path().join("new.rs"), "pub fn introduced() {}\n")?;
+    git(root.path(), &["add", "new.rs"]);
+    let current = published(root.path())?;
+    let answer = local_change(
+        root.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                cached: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    assert_operator_warning(&mut drain, "change.compare");
+    assert!(answer.changes.iter().any(|change| change.kind == ChangeKind::Added && change.after.as_ref().is_some_and(|identity| matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "new.rs"))));
+
+    Ok(())
+}
+
+fn assert_operator_warning(drain: &mut rift_tracing::LogDrain, operation: &str) {
+    let records = drain.queued_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.operation() == operation && record.level() == "warn"),
+        "{records:?}"
+    );
+}
+
+/// Paging established additions keeps uncertain removals out of every page.
+#[test]
+fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let fixture = Fixture::revisions(
+        &[("a.rs", "pub fn before() {}\n")],
+        &[
+            ("a.rs", "\0unparsed"),
+            ("z.rs", "pub fn added() {}\n"),
+            ("zz.rs", "pub fn another() {}\n"),
+        ],
+        &[],
+    )?;
+    let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?;
+    let current = published(fixture.directory.path())?;
+    let answer = local_change(
+        fixture.directory.path(),
+        &ChangeParams {
+            max_results: Some(1),
+            from: LocalState {
+                revision: Some("baseline".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        limits,
+    )?;
+    assert_eq!(answer.changes.len(), 1);
+    assert_eq!(answer.changes[0].kind, ChangeKind::Added);
+    assert_eq!(
+        changed_path(&serde_json::to_value(&answer.changes[0].after)?),
+        Some("z.rs".to_owned())
+    );
+    assert_eq!(answer.pagination.total, 2);
+    assert_eq!(answer.pagination.pages, 2);
+    assert_operator_warning(&mut drain, "change.compare");
+    Ok(())
+}
+
+/// Warnings from unchanged source paths do not accompany a selected comparison.
+#[test]
+fn change_ignores_warnings_from_unchanged_unrelated_files() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        ("lib.rs", "pub fn before() {}\n"),
+        ("unrelated.rs", "\0binary"),
+    ])?;
+    fs::write(
+        fixture.directory.path().join("lib.rs"),
+        "pub fn before() { let grown = 1; }\n",
+    )?;
+    let answer = fixture.search(&json!({"change":{"from":{"revision":"baseline"},"to":{}}}))?;
+    assert_eq!(answer.results.len(), 1);
+    assert!(answer.warnings.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// Emitted identities replay committed, staged and saved bytes under their own context.
+#[test]
+fn change_identities_round_trip_project_worktree_profile_and_git_states() -> TestResult {
+    let root = contribution_fixture()?;
+    let project = contribution_fixture()?;
+    fs::write(
+        root.path().join("rift.toml"),
+        format!("[projects]\nother = '{}'\n", project.path().display()),
+    )?;
+    write_all(
+        project.path(),
+        &[
+            ("rift.toml", "[profiles.docs]\nroot = 'docs'\n"),
+            (
+                "docs/Cargo.toml",
+                "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("docs/lib.rs", "pub fn beacon() -> u8 { 1 }\n"),
+        ],
+    )?;
+    commit_all(project.path(), "capture profile");
+    let linked = tempfile::tempdir()?;
+    let checkout = linked.path().join("checkout");
+    git(
+        project.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            checkout.to_str().ok_or("worktree")?,
+        ],
+    );
+    let checkout = checkout.canonicalize()?;
+    fs::write(
+        checkout.join("docs/lib.rs"),
+        "pub fn beacon() -> u8 { 2 }\n",
+    )?;
+    git(&checkout, &["add", "docs/lib.rs"]);
+    fs::write(
+        checkout.join("docs/lib.rs"),
+        "pub fn beacon() -> u8 { 3 }\n",
+    )?;
+    let committed = LocalState {
+        project: Some("other".into()),
+        profile: Some("docs".into()),
+        revision: Some("HEAD".into()),
+        ..Default::default()
+    };
+    let cached = LocalState {
+        project: Some("other".into()),
+        profile: Some("docs".into()),
+        worktree: Some(checkout.to_str().ok_or("worktree")?.into()),
+        cached: true,
+        ..Default::default()
+    };
+    let saved = LocalState {
+        cached: false,
+        ..cached.clone()
+    };
+    let current = published(root.path())?;
+    for (from, to, before, after) in [
+        (
+            committed,
+            cached.clone(),
+            "pub fn beacon() -> u8 { 1 }",
+            "pub fn beacon() -> u8 { 2 }",
+        ),
+        (
+            cached,
+            saved,
+            "pub fn beacon() -> u8 { 2 }",
+            "pub fn beacon() -> u8 { 3 }",
+        ),
+    ] {
+        let answer = local_change(
+            root.path(),
+            &ChangeParams {
+                from,
+                to,
+                ..Default::default()
+            },
+            &current,
+            current.workspace_limits(),
+        )?;
+        let change = answer.changes.iter().find(|change| change.after.as_ref().is_some_and(|identity| matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "lib.rs"))).ok_or("changed declaration")?;
+        assert_eq!(change.kind, ChangeKind::Modified);
+        for (identity, expected) in [
+            (change.before.as_ref().ok_or("before")?, before),
+            (change.after.as_ref().ok_or("after")?, after),
+        ] {
+            assert_replayed_change_source(&current, identity, expected)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_replayed_change_source(
+    current: &ReadService,
+    identity: &ChangeIdentity,
+    expected: &str,
+) -> TestResult {
+    use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceContent};
+    let policy = current.source_policy().ok_or("source policy")?;
+    let cache = current.workspace_index().content_cache();
+    let ReadSourceResult::Read(read) = current.read_source(
+        &ReadSourceParams::bytes(identity.source.clone()),
+        policy,
+        cache,
+    )?
+    else {
+        return Err("readable change source".into());
+    };
+    let [SourceContent::Text { uri, text, .. }] = read.contents.as_slice() else {
+        return Err("one source text".into());
+    };
+    assert_eq!(text, expected);
+    assert_eq!(uri, &identity.source);
+    let ReadSourceResult::Read(replayed) =
+        current.read_source(&ReadSourceParams::bytes(uri.clone()), policy, cache)?
+    else {
+        return Err("replayed change source".into());
+    };
+    assert_eq!(replayed.contents, read.contents);
+    Ok(())
+}
+
+#[test]
+fn deleted_module_declarations_rebind_unchanged_sources_on_both_committed_sides() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='routes'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("lib.rs", "pub mod foo;\n"),
+            ("foo.rs", "pub fn beacon() {}\n"),
+        ],
+        &[("lib.rs", "pub fn other() {}\n")],
+        &[],
+    )?;
+    let current = published(fixture.directory.path())?;
+    let answer = local_change(
+        fixture.directory.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("baseline".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let row = answer.changes.iter().find(|row| row.before.as_ref().is_some_and(|identity| {
+        matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "foo.rs")
+    })).ok_or("unchanged module contribution must be compared")?;
+    assert_eq!(row.kind, ChangeKind::Modified);
+    assert!(row.before.as_ref().ok_or("before")?.fqdn.is_some());
+    assert!(row.after.as_ref().ok_or("after")?.fqdn.is_none());
+    Ok(())
+}
+
+#[test]
+fn changed_package_metadata_rebinds_unchanged_committed_typescript() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[
+            (
+                "package.json",
+                r#"{"name":"before","version":"1.0.0","types":"index.ts"}"#,
+            ),
+            ("index.ts", "export function beacon() {}\n"),
+        ],
+        &[(
+            "package.json",
+            r#"{"name":"after","version":"1.0.0","types":"index.ts"}"#,
+        )],
+        &[],
+    )?;
+    let current = published(fixture.directory.path())?;
+    let answer = local_change(
+        fixture.directory.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("baseline".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        current.workspace_limits(),
+    )?;
+    let row = answer.changes.iter().find(|row| row.after.as_ref().is_some_and(|identity| {
+        matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "index.ts")
+    })).ok_or("package metadata must rebind the unchanged entry")?;
+    assert_eq!(row.kind, ChangeKind::Modified);
+    assert_ne!(
+        row.before.as_ref().ok_or("before")?.fqdn,
+        row.after.as_ref().ok_or("after")?.fqdn
+    );
+    Ok(())
+}
+
+#[test]
+fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='before'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            ),
+            ("lib.rs", "pub mod foo;\n"),
+            ("foo.rs", "pub fn beacon() {}\n"),
+        ],
+        &[(
+            "Cargo.toml",
+            "[package]\nname='after'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )],
+        &[],
+    )?;
+    let repository = Repository::open(fixture.directory.path())?;
+    let before = repository.resolve("baseline")?;
+    let after = repository.resolve("HEAD")?;
+    let blobs = repository.changed_blobs(Some(&before), &after, &|_| true)?;
+    let (changes, covered, _) = committed_changes(
+        fixture.directory.path(),
+        (Some(&before), &after, blobs.blobs()),
+        fixture.limits,
+        (
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        ),
+        &rift_index::WorkspaceContentCache::default(),
+    )?;
+    assert!(covered);
+    assert!(changes.iter().any(|change| matches!((&change.before, &change.after), (Some(before), Some(after)) if before != after && before.to_string().contains("beacon") && after.to_string().contains("beacon"))));
+    Ok(())
+}
+
+/// The tool pages every established contribution from the selected repository states.
+#[test]
+fn local_change_pages_the_full_comparison() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[("lib.rs", "pub fn kept() {}\n")],
+        &[("added.rs", "pub fn first() {}\npub fn second() {}\n")],
+        &[],
+    )?;
+    let root = fixture.directory.path();
+    let current = ReadService::build(
+        root,
+        fixture.limits,
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    let mut sources = std::collections::BTreeSet::new();
+    for number in 1..=2 {
+        let params = serde_json::from_value(
+            json!({"from":{"revision":"baseline"},"to":{"revision":"HEAD"},"max_results":1,"page":number}),
+        )?;
+        let answer = local_change(root, &params, &current, fixture.limits)?;
+        assert_eq!(answer.pagination.total, 2);
+        assert_eq!(answer.pagination.pages, 2);
+        assert_eq!(answer.changes.len(), 1);
+        assert_eq!(answer.changes[0].kind, ChangeKind::Added);
+        sources.insert(
+            answer.changes[0]
+                .after
+                .as_ref()
+                .ok_or("added source")?
+                .source
+                .to_string(),
+        );
+    }
+    assert_eq!(sources.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn change_retains_every_matching_declaration() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[("src/lib.rs", "pub fn kept() {}\n")],
+        &[("src/added.rs", "pub fn first() {}\npub fn second() {}\n")],
+        &[],
+    )?
+    .under(WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?);
+    let current = published(fixture.directory.path())?;
+    let answer = local_change(
+        fixture.directory.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("baseline".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        fixture.limits,
+    )?;
+    let ranges = answer
+        .changes
+        .iter()
+        .filter_map(|change| change.after.as_ref())
+        .map(|identity| {
+            identity
+                .source
+                .range()
+                .map(|range| (range.start, range.end))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ranges, [Some((0, 17)), Some((18, 36))], "{answer:?}");
+    assert!(
+        answer
+            .changes
+            .iter()
+            .all(|change| change.kind == ChangeKind::Added)
+    );
+    Ok(())
+}

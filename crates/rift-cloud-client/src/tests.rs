@@ -841,7 +841,7 @@ fn package_json(name: &str) -> serde_json::Value {
 
 fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
-        "fqdn":format!("rift://symbol/cargo/{package}/~/rust/{package}/{suffix}#demo"),
+        "fqdn":format!("rift://symbol/rust/{package}/{suffix}#demo"),
         "kind":"function",
         "language":"rust",
         "registry":"crates.io",
@@ -853,7 +853,7 @@ fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
 fn search_hit_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
         "hit":{"target":"symbol", "symbol":symbol_json(package, suffix)},
-        "unit":format!("rift://source/cargo/{package}/~/src/{suffix}.rs"), "range":{"start":0,"end":4}, "line":1,
+        "unit":format!("rift://source?namespace=cargo&package={package}&path=src/{suffix}.rs"), "range":{"start":0,"end":4}, "line":1,
         "matched_by":["name"]
     })
 }
@@ -880,7 +880,8 @@ fn invalid_search_page(mode: &OperationFixture) -> serde_json::Value {
     } else if matches!(mode, OperationFixture::InvalidSource) {
         page["items"][0]["source"] = serde_json::json!("unexpected source");
     } else if matches!(mode, OperationFixture::InvalidSourceIdentity) {
-        page["items"][0]["unit"] = serde_json::json!("rift://source/cargo/other/~/src/first.rs");
+        page["items"][0]["unit"] =
+            serde_json::json!("rift://source?namespace=cargo&package=other&path=src/first.rs");
     }
     page
 }
@@ -2149,7 +2150,7 @@ fn traversal_request() -> PackageSearchRequest {
         target: None,
         view: None,
         traversal: Some(SearchTraversal {
-            seed: Some("rift://symbol/stdlib/node/~/javascript/fs/readFile".to_owned()),
+            seed: Some("rift://symbol/javascript/fs/readFile".to_owned()),
             to: None,
             depth: Some(1),
             direction: None,
@@ -2168,24 +2169,20 @@ fn traversal_request_preserves_runtime_seed_without_lexical_fields() {
     }
     assert_eq!(
         value["traversal"]["seed"],
-        "rift://symbol/stdlib/node/~/javascript/fs/readFile"
+        "rift://symbol/javascript/fs/readFile"
     );
 }
 
 #[test]
-fn traversal_request_refuses_missing_seed_local_owner_and_excess_depth() {
+fn traversal_request_refuses_missing_seed_invalid_address_and_excess_depth() {
     for (seed, depth, field) in [
         (None, 1, "traversal.seed"),
         (
-            Some("rift://symbol/local/~/rust/demo/beacon"),
+            Some("rift://symbol/rust/demo%2fbeacon"),
             1,
             "traversal.seed",
         ),
-        (
-            Some("rift://symbol/stdlib/node/~/javascript/fs/readFile"),
-            3,
-            "traversal",
-        ),
+        (Some("rift://symbol/javascript/fs/readFile"), 3, "traversal"),
     ] {
         let mut request = traversal_request();
         let traversal = request.traversal.as_mut().expect("traversal");
@@ -2612,7 +2609,7 @@ async fn test_fixture_rejects_invalid_origin_and_source() {
     let cases = [
         (OperationFixture::InvalidOrigin, "origin"),
         (OperationFixture::InvalidSource, "source"),
-        (OperationFixture::InvalidSourceIdentity, "source_identity"),
+        (OperationFixture::InvalidSourceIdentity, "symbol.origin"),
     ];
     for (mode, field) in cases {
         let (_server, client) = operation_client(mode).await;
@@ -2664,24 +2661,26 @@ async fn test_hits_accept_the_symbol_fqdn_package_analysis_mints() {
         value["hit"]["symbol"]["fqdn"] = serde_json::json!(id);
         serde_json::from_value::<SearchHit>(value).expect("search hit fixture")
     };
-    let minted = "rift://symbol/cargo/demo/~/rust/demo/surface/demo";
+    let minted = "rift://symbol/rust/demo/surface#demo";
     let candidate = domain::search_hit_identity(&hit(minted));
     assert!(candidate.is_ok(), "{minted}: {candidate:?}");
-    for (id, field) in [
-        ("rift://symbol/local/~/rust/demo/demo", "symbol.fqdn"),
-        (
-            "rift://symbol/cargo/other/~/rust/demo/demo",
-            "symbol.origin",
-        ),
-        ("rift://symbol/npm/demo/~/typescript/demo/demo", "symbol"),
-        ("rift://symbol/cargo/demo/~/python/demo/demo", "symbol"),
+    for id in [
+        "rift://symbol/typescript/demo/surface#demo",
+        "rift://symbol/python/demo/surface#demo",
     ] {
-        let error = domain::search_hit_identity(&hit(id)).expect_err("identity refusal");
-        assert_registered_field(&error, "rift.client.response_invalid", field);
+        let error = domain::search_hit_identity(&hit(id)).expect_err("language refusal");
+        assert_registered_field(&error, "rift.client.response_invalid", "symbol");
     }
+    let mut wrong_owner = search_hit_json("demo", "first");
+    wrong_owner["hit"]["symbol"]["origin"]["package"]["name"] = json!("other");
+    let wrong_owner: SearchHit = serde_json::from_value(wrong_owner).expect("source owner fixture");
+    assert_registered_field(
+        &domain::search_hit_identity(&wrong_owner).expect_err("source owner refusal"),
+        "rift.client.response_invalid",
+        "symbol.origin",
+    );
     let mut malformed = search_hit_json("demo", "first");
-    malformed["hit"]["symbol"]["fqdn"] =
-        serde_json::json!("rift://symbol/rust/cargo/demo/src/first.rs/demo");
+    malformed["hit"]["symbol"]["fqdn"] = serde_json::json!("not-a-symbol");
     assert!(serde_json::from_value::<SearchHit>(malformed).is_err());
 }
 
@@ -2693,9 +2692,13 @@ fn test_released_source_path_uses_namespace_coordinates() {
     let owner = domain::package_identity(&package)
         .namespace()
         .expect("owner");
-    let unit = rift_protocol::identity::released_source_identity(&owner, "src/first.rs")
-        .expect("source unit");
-    assert_eq!(unit, "rift://source/cargo/demo/~/src/first.rs");
+    let unit = rift_protocol::identity::SourceAddress::released_file(&owner, "src/first.rs")
+        .expect("source unit")
+        .to_string();
+    assert_eq!(
+        unit,
+        "rift://source?namespace=cargo&package=demo&path=src/first.rs"
+    );
     assert_eq!(
         package_source_path(&package, &unit).expect("same namespace"),
         "src/first.rs"
@@ -2759,7 +2762,7 @@ fn test_capabilities_still_searching_declaration_source_are_refused() {
 
 #[test]
 fn generated_read_warning_preserves_bound_and_source_evidence() {
-    let unit = "rift://source/stdlib/node/~/lib/fs.js";
+    let unit = "rift://source?namespace=stdlib&runtime=node&path=lib/fs.js";
     let value = serde_json::json!({
         "code": "object_unavailable", "unit": unit,
         "range": {"start": 4, "end": 12}, "qualified_name": "fs::wide",

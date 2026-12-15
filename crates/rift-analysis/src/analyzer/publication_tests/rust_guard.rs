@@ -24,7 +24,7 @@ impl Table {
 const TUPLE: &str = "impl Table { pub fn tuple(&mut self) { let _owner = guard((0, self), |(index, entry)| { *index += 1; entry.reset() }); } }\n";
 const INHERENT: &str = "impl<T, F: FnMut(&mut T)> Guard<T, F> { fn fill(&mut self) {} }\n";
 const DEREF_MUT: &str = "impl<T, F: FnMut(&mut T)> DerefMut for Guard<T, F> { fn deref_mut(&mut self) -> &mut T { &mut self.value } }\n";
-const PREFIX: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const PREFIX: &str = "rift://symbol/rust/beacon";
 
 fn analyze(source: &str) -> PackageAnalysis {
     fixture::package_result_with_metadata(
@@ -61,15 +61,11 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
         let range = TextRange { start, end };
         let complete = |edge: &rift_protocol::index::StoredEdge| {
             edge.kinds == [kind]
-                && edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|location| location.unit.0 == unit && location.range == range)
+                && edge.occurrence.as_ref().is_some_and(|location| {
+                    location.unit.as_str() == unit && location.range == range
+                })
         };
-        let stored = semantics
-            .edges()
-            .edges()
-            .map(crate::edge::Edge::to_protocol)
+        let stored = super::static_edges(&semantics, &publication.revision)
             .filter(complete)
             .collect::<Vec<_>>();
         let published = publication
@@ -91,11 +87,8 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
             assert_eq!(published, [edge]);
             assert_eq!(edge.target_revision.as_ref(), Some(&publication.revision));
             assert!(
-                semantics
-                    .edges()
-                    .incoming(&edge.to)
-                    .iter()
-                    .any(|incoming| incoming.to_protocol() == *edge)
+                super::static_edges(&semantics, &publication.revision)
+                    .any(|incoming| incoming.to == edge.to && incoming == *edge)
             );
         } else {
             assert!(

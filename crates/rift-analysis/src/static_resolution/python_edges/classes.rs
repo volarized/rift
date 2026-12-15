@@ -1,11 +1,11 @@
 //! Captured Python class order and member lookup.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rift_core::LoopBudget;
 use rift_protocol::read::SymbolKind;
 
-use super::super::{Binding, File, FileWork, Index, Target, Work};
+use super::super::{Binding, File, Index, Target, Work};
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
 use rift_syntax::{
@@ -151,7 +151,6 @@ impl ClassKey<'_> {
 #[derive(Default)]
 pub(in crate::static_resolution) struct ClassOrders<'source> {
     orders: Orders<'source>,
-    pub(in crate::static_resolution) ended: bool,
 }
 
 type Orders<'source> = BTreeMap<ClassKey<'source>, ClassOrder<'source>>;
@@ -260,35 +259,26 @@ impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn python_member_owners(
         &self,
         work: &mut Work,
-    ) -> Option<MemberOwners<'source>> {
+    ) -> MemberOwners<'source> {
         let mut owners = MemberOwners::default();
         for file in self.python_files() {
             for symbol in file.document.facts.symbols() {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 if let Some(container) = symbol.container.as_deref() {
                     let class = ClassKey::Declaration(file.document.path.as_str(), container);
                     owners.0.entry(&symbol.name).or_default().insert(class);
                 }
             }
         }
-        Some(owners)
+        owners
     }
 
     /// Reads the order of every Python class, under the shares of the files that declare
     /// them. A class past that bound has no order, and the others keep theirs.
     pub(in crate::static_resolution) fn python_class_orders(
         &self,
-        shares: FileWork,
         work: &mut Work,
     ) -> ClassOrders<'source> {
-        let bound = self
-            .python_files()
-            .map(|file| shares.max(file))
-            .fold(0, usize::saturating_add)
-            .min(work.budget.remaining());
-        let mut apart = Work::new(bound);
         let mut orders = BTreeMap::from([
             (
                 ClassKey::Object,
@@ -299,20 +289,15 @@ impl<'source> Index<'source> {
                 ClassOrder::inherited(ClassKey::Object, true),
             ),
         ]);
-        let bases = self.python_bases(&mut apart);
-        order_classes(bases, &mut orders, &mut apart);
-        let used = bound.saturating_sub(apart.budget.remaining());
-        work.budget = LoopBudget::new(work.budget.remaining().saturating_sub(used));
-        ClassOrders {
-            orders,
-            ended: apart.exhausted,
-        }
+        let bases = self.python_bases(work);
+        order_classes(bases, &mut orders, work);
+        ClassOrders { orders }
     }
 
     pub(super) fn python_files(&self) -> impl Iterator<Item = &File<'source>> {
         self.files
             .values()
-            .filter(|file| file.document.facts.language().name == "python")
+            .filter(|file| file.language == Some(ShippedLanguage::Python))
     }
 
     /// The bases each class of the selected sources names, up to the bound.
@@ -321,15 +306,11 @@ impl<'source> Index<'source> {
         for file in self.python_files() {
             let mut heritage = BTreeMap::<ByteRange, Vec<ByteRange>>::new();
             for edge in file.facts.heritage_edges() {
-                if !work.charge() {
-                    return pending;
-                }
+                work.charge();
                 heritage.entry(edge.from).or_default().push(edge.target);
             }
             for symbol in file.document.facts.symbols() {
-                if !work.charge() {
-                    return pending;
-                }
+                work.charge();
                 if !symbol.kinds.contains(&SymbolKind::Constructible) {
                     continue;
                 }
@@ -338,9 +319,7 @@ impl<'source> Index<'source> {
                     symbol,
                 };
                 let written = symbol.name_range.and_then(|name| heritage.get(&name));
-                let Some(bases) = self.python_class_bases(file, written, work) else {
-                    return pending;
-                };
+                let bases = self.python_class_bases(file, written, work);
                 pending.insert(key(target), bases);
             }
         }
@@ -352,12 +331,10 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         written: Option<&Vec<ByteRange>>,
         work: &mut Work,
-    ) -> Option<Vec<Option<ClassKey<'source>>>> {
+    ) -> Vec<Option<ClassKey<'source>>> {
         let mut bases = Vec::new();
         for &range in written.into_iter().flatten() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let library = self.python_library_name(file, range, work);
             let base = if library
                 .as_deref()
@@ -371,7 +348,7 @@ impl<'source> Index<'source> {
             };
             bases.push(base);
         }
-        (!work.exhausted).then_some(bases)
+        bases
     }
 
     /// The class an external base expression names. The builtin `object` has one shared key.
@@ -423,10 +400,10 @@ impl<'source> Index<'source> {
         // A name a module re-exports is read once the module has run.
         let mut pending = vec![(file, name, Some(position))];
         while let Some((file, name, position)) = pending.pop() {
-            if !work.charge() || !visited.insert((file.document.path.as_str(), name)) {
+            if !visited.insert((file.document.path.as_str(), name)) {
                 return false;
             }
-            if file.blocked(position.unwrap_or(0), work) {
+            if file.blocked(position.unwrap_or(0)) {
                 return false;
             }
             // A binding of an inner scope around the read hides the star imports.
@@ -636,9 +613,7 @@ impl<'source> Index<'source> {
         let complete = self.edge_python_classes.orders.get(&key(class))?.complete;
         let owner = declaration.symbol.container.as_deref()?;
         for ancestor in ordered(&self.edge_python_classes.orders, key(class)) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if ancestor == key(written) {
                 return Some(true);
             }
@@ -660,9 +635,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let owners = self.python_members.others(key(class), name)?;
         for ancestor in ordered(&self.edge_python_classes.orders, key(class)).skip(1) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if ancestor.blocks_member(name) {
                 return None;
             }
@@ -752,9 +725,7 @@ impl<'source> Index<'source> {
         contributions
             .filter(|symbol| symbol.name_range != target.symbol.name_range)
             .any(|symbol| {
-                if !work.charge() {
-                    return true;
-                }
+                work.charge();
                 let contribution = Target {
                     file: file.document,
                     symbol,
@@ -773,9 +744,7 @@ impl<'source> Index<'source> {
     ) -> Option<Value<'source>> {
         let mut visited = BTreeSet::new();
         loop {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if let Value::Symbol(target) = value
                 && let Some(class) = self.python_aliases.target(target)
             {
@@ -842,7 +811,7 @@ impl<'source> Index<'source> {
             if target.symbol.kinds.contains(&SymbolKind::Constructible) {
                 return Some(target);
             }
-            if !work.charge() || !visited.insert(key(target)) {
+            if !visited.insert(key(target)) {
                 return None;
             }
             let file = self.files.get(target.file.path.as_str())?;
@@ -886,7 +855,7 @@ impl<'source> Index<'source> {
             .strip_suffix(']')?
             .trim();
         if file.by_name.contains_key(PythonBuiltin::Type.as_str())
-            || file.blocked(annotation.start, work)
+            || file.blocked(annotation.start)
             || !matches!(
                 self.python_star(file, PythonBuiltin::Type.as_str(), annotation.start, work),
                 StarName::None
@@ -929,7 +898,7 @@ impl<'source> Index<'source> {
             return None;
         };
         if !PythonName::Property.matches(file.text(decorator)?)
-            || file.blocked(decorator.start, work)
+            || file.blocked(decorator.start)
             || !matches!(
                 self.python_star(file, PythonName::Property.as_str(), decorator.start, work),
                 StarName::None
@@ -943,15 +912,13 @@ impl<'source> Index<'source> {
             .into_iter()
             .flatten()
         {
-            if !work.charge() || binding.scope.contains(decorator.start) {
+            if binding.scope.contains(decorator.start) {
                 return None;
             }
         }
         let class = file.qualified_target(getter.symbol.container.as_deref()?)?;
         for binding in python_slot_bindings(file, class, &getter.symbol.name) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if binding.name != range && !python_property_accessor(file, getter, binding) {
                 return None;
             }
@@ -998,9 +965,7 @@ impl<'source> Index<'source> {
         // Getter, setter and deleter contributions of one property are one member slot.
         let mut property = true;
         for binding in bindings.clone() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             property &= file.target_at(binding.name).is_some_and(|contribution| {
                 contribution.symbol.kinds.contains(&SymbolKind::Property)
                     && contribution.symbol.qualified_name == target.symbol.qualified_name
@@ -1021,9 +986,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let owners = self.python_members.others(key(class), name)?;
         for ancestor in ordered(&self.edge_python_classes.orders, key(class)).skip(1) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if ancestor.blocks_member(name) {
                 return None;
             }
@@ -1104,9 +1067,7 @@ fn python_property_slot<'source>(
 ) -> Option<Target<'source>> {
     let mut first = None;
     for binding in bindings {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let contribution = file.target_at(binding.name)?;
         if !contribution.symbol.kinds.contains(&SymbolKind::Property)
             || contribution.symbol.qualified_name != target.symbol.qualified_name
@@ -1134,9 +1095,7 @@ fn order_classes<'source>(
         let known = bases.iter().flatten().collect::<BTreeSet<_>>();
         let mut missing = 0;
         for base in known {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let ClassKey::External(..) = base {
                 orders.insert(*base, ClassOrder::inherited(ClassKey::Object, true));
             } else if !orders.contains_key(base) {
@@ -1155,14 +1114,10 @@ fn order_classes<'source>(
             continue;
         };
         let order = merge_order(class, &bases, orders, work);
-        if work.exhausted {
-            return;
-        }
+
         orders.insert(class, order.unwrap_or_else(ClassOrder::invalid));
         for derived in derived.remove(&class).into_iter().flatten() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(missing) = waiting.get_mut(&derived) {
                 *missing -= 1;
                 if *missing == 0 {
@@ -1172,9 +1127,7 @@ fn order_classes<'source>(
         }
     }
     for class in pending.into_keys() {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         orders.insert(class, ClassOrder::partial(class));
     }
 }
@@ -1185,9 +1138,7 @@ fn merge_order<'source>(
     orders: &Orders<'source>,
     work: &mut Work,
 ) -> Option<ClassOrder<'source>> {
-    if !work.charge() {
-        return None;
-    }
+    work.charge();
     if bases.is_empty() {
         return Some(ClassOrder::inherited(ClassKey::Object, true));
     }
@@ -1204,9 +1155,7 @@ fn merge_order<'source>(
     let mut known = BTreeSet::new();
     let mut complete = true;
     for base in bases {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         match base {
             Some(base) => {
                 if !known.insert(*base) {
@@ -1233,9 +1182,7 @@ fn merge_order<'source>(
     for base in &direct {
         let mut sequence = VecDeque::new();
         for class in ordered(orders, *base) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             sequence.push_back(class);
         }
         sequences.push(sequence);
@@ -1304,9 +1251,7 @@ impl<'source> Merge<'source> {
         let first = *self.ready.first()?;
         let selected = *self.sequences.get(first)?.front()?;
         for index in self.heads.remove(&selected)? {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             self.ready.remove(&index);
             let sequence = self.sequences.get_mut(index)?;
             sequence.pop_front();
@@ -1401,7 +1346,7 @@ mod tests {
                     continue;
                 };
                 let expected = scanned(class(index), sequences.clone());
-                let mut work = Work::new(10_000);
+                let mut work = Work::new();
                 let found = merge_sequences(class(index), sequences, &mut work).map(|order| {
                     let OrderedClasses::Merged(classes) = order.classes else {
                         panic!("a merged order");

@@ -29,6 +29,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -54,16 +55,14 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
         );
     }
     let input = published.reads.local_search_view_input()?;
-    assert!(!input.semantic_seeds(100)?.is_empty());
-    assert!(input.semantic_seeds(1).is_err(), "seed bounds still apply");
     let (seeds, coverage) = input.inventory_seeds()?;
-    assert!(!seeds.is_empty());
+    assert_eq!(input.semantic_seeds()?, seeds);
     assert_eq!(coverage, rift_server::InventoryCoverage::Complete);
     Ok(())
 }
 
-/// An inventory that left a capture out answers its rows, but an absence or an aggregate over
-/// it is a claim the left-out capture may contradict, so those refuse.
+/// An inventory that left a capture out refuses exact claims and names the capture in
+/// its operator warnings.
 #[tokio::test]
 async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_captures()
 -> TestResult {
@@ -86,6 +85,7 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -94,12 +94,13 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
             .0
             .result;
         let QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-            reason, warnings, ..
+            reason: SymbolUnavailableReason::NoResultsFound,
+            warnings,
+            ..
         }) = &result
         else {
             return Err(format!("{query}: {result:?}").into());
         };
-        assert_eq!(*reason, SymbolUnavailableReason::NoResultsFound, "{query}");
         assert!(
             warnings.iter().any(|warning| matches!(warning,
             ReadWarning::EdgeCoverageMissing { detail, .. }
@@ -113,6 +114,7 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
 async fn assert_unestablished_capture(server: &RiftMcp) -> TestResult {
     let broken = server
         .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?s { ?s a :Symbol; :name 'Broken' }".to_owned(),
             ..Default::default()
         })

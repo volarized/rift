@@ -19,7 +19,7 @@ impl GraphDatasetBuilder {
     /// Projects complete flow records into their service's named graph.
     ///
     /// # Errors
-    /// Refuses invalid endpoint identities or a projection past the dataset bounds.
+    /// Refuses invalid endpoint identities.
     pub fn insert_flows(
         &mut self,
         selection: &RetrievalSelection,
@@ -28,7 +28,7 @@ impl GraphDatasetBuilder {
         for path in &flows.paths {
             let mut writer = TripleWriter::default();
             write_path(&mut writer, path)?;
-            self.insert_triples(writer.0, (&selection.graph).into())?;
+            self.insert_triples(writer.0, (&selection.graph).into());
         }
         Ok(())
     }

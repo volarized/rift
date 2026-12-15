@@ -19,6 +19,9 @@ use super::limits::GraphLimits;
 use super::query::refused;
 use super::retrieval::{self, RetrievalSelection};
 
+/// Most rows the `VALUES` tables of one join may multiply to, a guard on inline input.
+const INLINE_ROWS_MAX: usize = 10_000;
+
 /// The feature a join of patterns sharing no variable is refused as.
 const CARTESIAN_PRODUCT: &str = "a cartesian product of patterns sharing no variable";
 
@@ -39,7 +42,18 @@ pub(super) struct Admission {
     pub(super) embedded_patterns: usize,
     pub(super) semantics: Option<SemanticInventory>,
     pub(super) reification: EdgeReification,
+    /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
+    /// patterns under at most an outer slice.
+    pub(super) answer: AnswerRequirement,
     reifier: ReifierReads,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AnswerRequirement {
+    #[default]
+    Rows,
+    Witness,
+    Exact,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,7 +73,7 @@ struct ReifierReads {
 ///
 /// spareval's hash join checks no cancellation between the rows it joins in memory, so rows
 /// written inline would join past the deadline: the product of every `VALUES` table's row count
-/// is refused past the solution bound. Rows read from the dataset reach the token at every read.
+/// is refused past the inline row bound. Rows read from the dataset reach the token at every read.
 ///
 /// The walk keeps an explicit stack, so algebra depth never deepens the call stack. Its work
 /// is one step per algebra element, bounded by the query byte bound the parser ran under,
@@ -76,6 +90,8 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         return refused("a FROM or FROM NAMED clause outside the selected local dataset");
     }
     let describes = matches!(query, Query::Describe(_));
+    let selects = matches!(query, Query::Select(_));
+    let asks = matches!(query, Query::Ask(_));
     let describes_namespace = matches!(query, Query::Describe(describe) if matches!(
         &describe.pattern,
         QueryExpression::Extend { expression: Expression::NamedNode(iri), .. }
@@ -105,20 +121,38 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         named_local,
         ..Admission::default()
     };
+    let mut exact = false;
+    let mut outer = true;
     let mut pending = Pending::from(Visit::Pattern(root));
     while let Some(visit) = pending.next(limits)? {
         match visit {
             Visit::Pattern(pattern) => {
+                let outer = std::mem::take(&mut outer);
+                exact |= match pattern {
+                    QueryExpression::Slice { .. } => !outer,
+                    QueryExpression::LeftJoin { .. }
+                    | QueryExpression::Minus { .. }
+                    | QueryExpression::Group { .. } => true,
+                    _ => false,
+                };
                 joined.count(pattern);
                 admit_pattern(pattern, &mut admission, &mut pending)?;
             }
             Visit::Expression(expression) => {
-                admission.embedded_patterns +=
-                    usize::from(matches!(expression, Expression::Exists(_)));
+                let exists = matches!(expression, Expression::Exists(_));
+                exact |= exists;
+                admission.embedded_patterns += usize::from(exists);
                 push_expression_children(expression, &mut pending);
             }
         }
     }
+    admission.answer = if asks && !exact {
+        AnswerRequirement::Witness
+    } else if exact || !selects {
+        AnswerRequirement::Exact
+    } else {
+        AnswerRequirement::Rows
+    };
     joined.admit(limits)?;
     admission.reification = admission
         .reification
@@ -217,7 +251,7 @@ impl Joined {
     }
 
     /// Refuses more patterns than the planner may order, or inline rows joining past the
-    /// solution bound.
+    /// inline row bound.
     fn admit(&self, limits: &GraphLimits) -> Result<(), RiftError> {
         if self.patterns > limits.patterns_max() {
             return errors::search::query_structure_limit()
@@ -226,10 +260,10 @@ impl Joined {
                 .limit(limits.patterns_max())
                 .fail();
         }
-        if self.inline_rows > limits.solutions_max() {
+        if self.inline_rows > INLINE_ROWS_MAX {
             return errors::search::query_answer_limit()
                 .bound("joined VALUES rows")
-                .limit(limits.solutions_max())
+                .limit(INLINE_ROWS_MAX)
                 .fail();
         }
         Ok(())
@@ -302,8 +336,7 @@ fn admit_pattern<'a>(
             admission.symbol_only &=
                 super::requirements::symbol_patterns(patterns).is_some_and(|selection| {
                     if let super::SymbolSelection::Identified(id) = selection {
-                        rift_protocol::identity::SymbolFqdn::parse(id)
-                            .is_ok_and(|id| id.namespace().is_local())
+                        rift_protocol::identity::SymbolAddress::parse(id).is_ok()
                     } else {
                         true
                     }

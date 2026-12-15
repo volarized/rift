@@ -208,3 +208,118 @@ async fn source_resources_keep_the_accepted_root_through_an_alias() -> TestResul
     server.cancel().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn change_identities_read_resources_in_a_linked_project_profile() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    use rift_protocol::change::{ChangeParams, LocalState};
+    let root = tempfile::tempdir()?;
+    let project = captured_profile_project()?;
+    init(root.path());
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='host'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn host() {}\n")?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        format!("[projects]\nother = '{}'\n", project.path().display()),
+    )?;
+    commit_all(root.path(), "host");
+    let linked = tempfile::tempdir()?;
+    let checkout = linked.path().join("checkout");
+    git(
+        project.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            checkout.to_str().ok_or("worktree")?,
+        ],
+    );
+    let checkout = checkout.canonicalize()?;
+    std::fs::write(
+        checkout.join("docs/lib.rs"),
+        "pub fn beacon() -> u8 { 2 }\n",
+    )?;
+    let workspace =
+        crate::RiftMcp::build_settled(root.path(), rift_index::WorkspaceIndexLimits::default())
+            .await?;
+    let result = workspace
+        .change(crate::parameters::Parameters(ChangeParams {
+            from: LocalState {
+                project: Some("other".into()),
+                profile: Some("docs".into()),
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                project: Some("other".into()),
+                profile: Some("docs".into()),
+                worktree: Some(checkout.to_str().ok_or("worktree")?.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .await?
+        .0;
+    let change = result.changes.iter().find(|row| row.after.as_ref().is_some_and(|identity| matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "lib.rs"))).ok_or("changed declaration")?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, served) = tokio::join!(().serve(a), workspace.serve(b));
+    let client = client?;
+    let served = served?;
+    for (identity, expected) in [
+        (
+            change.before.as_ref().ok_or("before")?,
+            "pub fn beacon() -> u8 { 1 }",
+        ),
+        (
+            change.after.as_ref().ok_or("after")?,
+            "pub fn beacon() -> u8 { 2 }",
+        ),
+    ] {
+        let answer = client
+            .read_resource(ReadResourceRequestParams::new(identity.source.to_string()))
+            .await?;
+        let [ResourceContents::TextResourceContents { uri, text, .. }] = answer.contents.as_slice()
+        else {
+            return Err("one source text".into());
+        };
+        assert_eq!(uri, &identity.source.to_string());
+        assert_eq!(text, expected);
+        assert_eq!(
+            client
+                .read_resource(ReadResourceRequestParams::new(uri.clone()))
+                .await?
+                .contents,
+            answer.contents
+        );
+    }
+    client.cancel().await?;
+    served.cancel().await?;
+    Ok(())
+}
+
+fn captured_profile_project() -> TestResult<tempfile::TempDir> {
+    use rift_history::fixture::{commit_all, init};
+    let project = tempfile::tempdir()?;
+    init(project.path());
+    std::fs::create_dir(project.path().join("docs"))?;
+    std::fs::write(
+        project.path().join("rift.toml"),
+        "[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    std::fs::write(
+        project.path().join("docs/Cargo.toml"),
+        "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(
+        project.path().join("docs/lib.rs"),
+        "pub fn beacon() -> u8 { 1 }\n",
+    )?;
+    commit_all(project.path(), "profile");
+
+    Ok(project)
+}

@@ -1,21 +1,21 @@
 //! Python receivers annotated `Optional[X]`, `Union[X, None]` or `X | None`.
 
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 const HEADER: &str = "import typing\nimport typing as t\nfrom typing import Optional, Union\nclass Item:\n    def read(self) -> int: return 1\nclass Other:\n    def read(self) -> int: return 2\ndef make() -> Item: return Item()\n";
 
 fn readers(body: &str) -> Vec<String> {
     let source = format!("{HEADER}{body}");
-    let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", &source)], &[]);
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, &source).ends_with(".read()")
-                && target(edge) == "rift://symbol/local/~/python/main#Item/read"
+                && target(edge) == "rift://symbol/python/main#Item/read"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
             from.as_str()
-                .strip_prefix("rift://symbol/local/~/python/main#")
+                .strip_prefix("rift://symbol/python/main#")
                 .expect("declaration in the main module")
                 .to_owned()
         })

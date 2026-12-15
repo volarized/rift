@@ -1,4 +1,4 @@
-//! Reifiers for physical uses of symbols with more than one possible target.
+//! Reifiers for the target coordinates of physical symbol uses.
 
 use std::mem::{Discriminant, discriminant};
 
@@ -24,13 +24,13 @@ pub(super) struct EdgeEvidence {
 }
 
 fn span_key(span: &SourceUnitSpan) -> (String, u64, u64) {
-    (span.unit.0.clone(), span.range.start, span.range.end)
+    (span.unit.to_string(), span.range.start, span.range.end)
 }
 
 impl GraphDatasetBuilder {
     /// Writes a plain relation and the reifier data the query requests for this use.
-    /// Pass each target coordinate only when the caller can establish ambiguity and the
-    /// analysis names the exact contribution or revision. Both absent writes just the relation.
+    /// Pass the exact contribution and revision the analysis establishes. Both absent
+    /// writes just the relation.
     ///
     /// # Errors
     /// Refuses an invalid identity or a fact that needs more triples or literal bytes than fit.
@@ -75,7 +75,7 @@ impl GraphDatasetBuilder {
             out.0
                 .push(Triple::new(node, rdf::REIFIES, evidence.relation.clone()));
         }
-        self.insert_triples(out.0, GraphNameRef::DefaultGraph)?;
+        self.insert_triples(out.0, GraphNameRef::DefaultGraph);
         if annotated && known.is_none() {
             self.edge_reifiers.insert(evidence, ordinal);
         }

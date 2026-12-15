@@ -28,9 +28,7 @@ impl LocalCrates {
         let mut manifests = BTreeMap::new();
         let mut libraries = BTreeMap::new();
         for source in input.files().iter().chain(input.context_sources()) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let path = source.path().as_str();
             let directory = if path == "Cargo.toml" {
                 ""
@@ -54,9 +52,7 @@ impl LocalCrates {
             }
         }
         for (&directory, (_, library, root)) in &libraries {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let manifest = manifests.get(directory)?;
             let (workspace, edition) = RustConfigurations::workspace_edition(
                 directory,
@@ -78,9 +74,7 @@ impl LocalCrates {
                 continue;
             };
             for (name, dependency) in dependencies {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 if let Some((alias, target)) =
                     local_dependency(name, dependency, directory, workspace, &libraries, work)
                     && target != library
@@ -95,7 +89,7 @@ impl LocalCrates {
                 }
             }
         }
-        (!work.exhausted).then_some(result)
+        Some(result)
     }
 }
 
@@ -112,7 +106,7 @@ impl<'source> Namespaces<'source> {
         let position = call.range.start;
         let module = self.module(file, position, work)?;
         let dependencies = self.local_crates.dependencies.get(module.first()?)?;
-        if file.blocked(position, work) {
+        if file.blocked(position) {
             return None;
         }
         let text = file.text(call.callee_range)?;

@@ -1,16 +1,16 @@
 //! Python scopes: which binding of a name a position reads.
 
-use super::{WORK_MAX, calls, resolution, target};
+use super::{calls, resolution, target};
 
 const NAMES: &str = "def h(): pass\ndef o(): pass\n";
 
 /// The calls of one module as `caller -> callee`.
 fn called(body: &str) -> Vec<String> {
     let source = format!("{NAMES}{body}");
-    let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
-    assert!(!result.exhausted);
+    let result = resolution("python", &[("main.py", &source)], &[]);
+
     let name = |identity: &str| {
-        let identity = rift_protocol::identity::SymbolFqdn::parse(identity)
+        let identity = rift_protocol::identity::SymbolAddress::parse(identity)
             .expect("canonical Python declaration");
         assert_eq!(identity.path().module(), ["main"]);
         identity.path().declarations().join("/")
@@ -243,7 +243,7 @@ fn test_python_annotations_read_past_the_parameters() {
 #[test]
 fn test_python_external_names_follow_the_same_scopes() {
     let source = "import re\nclass C:\n    re = 1\n    len = 1\n    def m(self, re=re.compile('')): return len('')\n    def n(self): re.escape('')\ndef f(len=len('')): pass\ndef g():\n    with f() as re: re.escape('')\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let called = result
         .external
         .iter()

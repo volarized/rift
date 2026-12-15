@@ -7,6 +7,7 @@
 //! drift apart.
 
 pub mod canonical;
+pub mod change;
 mod retained_size;
 pub use retained_size::{
     btree_material_bytes, retained_arc_material, retained_arc_slice_material,
@@ -15,7 +16,6 @@ pub use retained_size::{
 };
 pub mod configuration;
 pub mod context;
-pub mod contributions_read;
 pub mod dependencies;
 pub mod diagnostic;
 pub mod documentation;

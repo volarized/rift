@@ -11,16 +11,15 @@ use super::CONTEXT_SELECTIONS_MAX;
 /// Why a context cannot establish an exact selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectionUnavailable {
-    /// Several owners or states remain applicable to an exact selection.
-    Ambiguous,
+    /// No single applicable state is established: several remain, or the required input or
+    /// publication evidence is absent.
+    NoResultsFound,
     /// Explicit selectors disagree.
     Conflicting,
     /// The catalog holds no applicable collected state.
     Unavailable,
     /// Reads disagree about their selected publication.
     Stale,
-    /// Required input or publication evidence is absent.
-    EvidenceAbsent,
     /// The selection exceeds its count or byte bound.
     Bound,
 }
@@ -32,9 +31,7 @@ impl SelectionUnavailable {
         match self {
             Self::Conflicting | Self::Stale => SymbolUnavailableReason::ViewContext,
             Self::Unavailable => SymbolUnavailableReason::ExactRelease,
-            Self::Ambiguous | Self::EvidenceAbsent | Self::Bound => {
-                SymbolUnavailableReason::NoResultsFound
-            }
+            Self::NoResultsFound | Self::Bound => SymbolUnavailableReason::NoResultsFound,
         }
     }
 }
@@ -243,7 +240,7 @@ impl GlobalContext {
     /// Importer targets call this operation with their recorded version as `revision`.
     ///
     /// # Errors
-    /// Refuses conflicting pins, missing defaults, unavailable releases or excessive catalogs.
+    /// Refuses conflicting pins, missing defaults, unavailable releases or excessive compatibility tags.
     pub fn select<'catalog>(
         &self,
         owner: &ContextOwner,
@@ -252,9 +249,7 @@ impl GlobalContext {
         catalog: &'catalog [SelectedRelease],
         compatibility: &[WheelTag],
     ) -> Result<Vec<&'catalog SelectedRelease>, SelectionUnavailable> {
-        if catalog.len() > CONTEXT_SELECTIONS_MAX
-            || compatibility.len() > crate::index::PACKAGE_ARTIFACT_TAGS_MAX
-        {
+        if compatibility.len() > crate::index::PACKAGE_ARTIFACT_TAGS_MAX {
             return Err(SelectionUnavailable::Bound);
         }
         let pin = self.pins.get(owner).and_then(Option::as_deref);
@@ -296,7 +291,7 @@ impl GlobalContext {
         }
         let owners = owners.iter().collect::<BTreeSet<_>>();
         if revision.is_some() && owners.len() != 1 {
-            return Err(SelectionUnavailable::Ambiguous);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         Ok(())
     }
@@ -372,10 +367,10 @@ impl SelectedRelease {
     pub fn accept_source(&self, source: &SourceAddress) -> Result<(), SelectionUnavailable> {
         self.owner.accept_source(source)?;
         if source.selector("submodule").is_some() {
-            return Err(SelectionUnavailable::EvidenceAbsent);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         if matches!(self.owner, ContextOwner::Package { .. }) && self.artifact.is_none() {
-            return Err(SelectionUnavailable::EvidenceAbsent);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         if source.selector("revision") != Some(self.revision.as_str()) {
             return Err(SelectionUnavailable::Conflicting);

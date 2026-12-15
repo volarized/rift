@@ -18,7 +18,7 @@ impl<'source> Index<'source> {
             && let Some(root) = unaliased_import_root(file, first)
             && rest
                 .iter()
-                .all(|binding| work.charge() && unaliased_import_root(file, binding) == Some(root))
+                .all(|binding| unaliased_import_root(file, binding) == Some(root))
         {
             return Some(first);
         }
@@ -40,9 +40,7 @@ impl<'source> Index<'source> {
         let mut implementation = None;
         let mut signatures_end = 0;
         for binding in [first, second].into_iter().chain(bindings) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let target = file.target_at(binding.name)?.callable()?;
             if &target.symbol.qualified_name != qualified {
                 return None;
@@ -86,7 +84,7 @@ impl<'source> Index<'source> {
         let Some(module_name) = file.text(*module) else {
             return false;
         };
-        if file.blocked(decorator.start, work) {
+        if file.blocked(decorator.start) {
             return false;
         }
         if self.edge_python.paths.contains_key(module_name) {

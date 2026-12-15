@@ -463,7 +463,7 @@ fn refusals_name_the_field_and_the_bound() -> TestResult {
             rift_error::errors::server::read_invalid::SLUG,
         ),
         (
-            json!({"pattern": "TODO", "change": {"base": "main"}}),
+            json!({"pattern": "TODO", "change": {"from": {"revision": "main"}}}),
             "committed revisions",
             rift_error::errors::server::read_invalid::SLUG,
         ),
@@ -796,9 +796,10 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
     };
     assert_eq!(
         files,
-        &[rift_protocol::read::SourceUnitId(
-            "rift://source/project/huge.rs".to_owned()
-        )]
+        &[
+            rift_protocol::read::SourceAddress::parse("rift://source?namespace=local&path=huge.rs")
+                .expect("source address")
+        ]
     );
     assert!(detail.contains("max_file"), "{detail}");
     Ok(())

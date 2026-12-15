@@ -1,7 +1,7 @@
 //! Internal graph records and advertised occurrence read bounds.
 
 use crate::read::{
-    Edge, EdgeKind, SourceUnitId, SourceUnitSpan, Symbol, SymbolFqdn, TraversalDirection,
+    Edge, EdgeKind, SourceAddress, SourceUnitSpan, Symbol, SymbolAddress, TraversalDirection,
 };
 use crate::symbol_read::SymbolContribution;
 use schemars::JsonSchema;
@@ -103,11 +103,11 @@ pub enum EdgeRecordIdentity<'a> {
     /// target, physical occurrence and target release.
     Edge {
         /// The symbol the edge starts at.
-        from: &'a SymbolFqdn,
+        from: &'a SymbolAddress,
         /// The provider's exact kind.
         kind: &'a crate::read::ExactKind,
         /// The symbol the edge points at.
-        to: &'a SymbolFqdn,
+        to: &'a SymbolAddress,
         /// The physical occurrence, when the edge was read from source.
         occurrence: Option<&'a SourceUnitSpan>,
         /// The package or runtime release selected for the target.
@@ -117,11 +117,11 @@ pub enum EdgeRecordIdentity<'a> {
     /// target release.
     Usage {
         /// The enclosing declaration, when established.
-        enclosing: Option<&'a SymbolFqdn>,
+        enclosing: Option<&'a SymbolAddress>,
         /// The portable kind the usage establishes.
         kind: EdgeKind,
         /// The symbol referenced at this location.
-        target: &'a SymbolFqdn,
+        target: &'a SymbolAddress,
         /// The exact source unit and byte range.
         source: &'a SourceUnitSpan,
         /// The package or runtime release selected for the target.
@@ -183,7 +183,7 @@ impl EdgeRecordId {
             optional(hasher, value.map(ToString::to_string).as_deref());
         }
         fn span(hasher: &mut sha2::Sha256, span: &SourceUnitSpan) {
-            field(hasher, span.unit.as_str());
+            field(hasher, &span.unit.to_string());
             hasher.update(span.range.start.to_be_bytes());
             hasher.update(span.range.end.to_be_bytes());
         }
@@ -216,7 +216,7 @@ impl EdgeRecordId {
                 target_revision,
             } => {
                 field(&mut hasher, "usage");
-                optional(&mut hasher, enclosing.map(SymbolFqdn::as_str));
+                optional(&mut hasher, enclosing.map(SymbolAddress::as_str));
                 field(&mut hasher, kind.as_ref());
                 field(&mut hasher, target.as_str());
                 span(&mut hasher, source);
@@ -308,10 +308,10 @@ impl EdgeInclude {
 #[serde(deny_unknown_fields)]
 pub struct QueryOccurrence {
     /// The canonical symbol referenced at this location.
-    pub target: SymbolFqdn,
+    pub target: SymbolAddress,
     /// The enclosing declaration, when the provider can establish it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enclosing: Option<SymbolFqdn>,
+    pub enclosing: Option<SymbolAddress>,
     /// The exact source unit and UTF-8 byte range of the occurrence.
     pub source: SourceUnitSpan,
     /// The exact target contribution established by the resolver.
@@ -368,7 +368,7 @@ pub struct QuerySymbol {
 #[serde(deny_unknown_fields)]
 pub struct QuerySource {
     /// The physical source owner and path.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// Full digest of the selected physical bytes, including when text is unrequested.
     pub digest: crate::identity::SourceDigest,
     /// Exact UTF-8 text of the selected source unit, absent when unavailable or unrequested.
@@ -379,20 +379,23 @@ pub struct QuerySource {
 #[cfg(test)]
 mod tests {
     use super::{EDGE_RECORD_ID_HEX_LEN, EdgeRecordId, EdgeRecordIdentity};
-    use crate::identity::SymbolFqdn;
-    use crate::read::{EdgeKind, ExactKind, SourceUnitId, SourceUnitSpan, TextRange};
+    use crate::identity::SymbolAddress;
+    use crate::read::{EdgeKind, ExactKind, SourceAddress, SourceUnitSpan, TextRange};
     use crate::revision::Revision;
 
-    const FROM: &str = "rift://symbol/pypi/idna/~/python/idna/codec#Codec";
-    const TO: &str = "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode";
+    const FROM: &str = "rift://symbol/python/idna/codec#Codec";
+    const TO: &str = "rift://symbol/python/idna/codec#Codec/decode";
 
-    fn fqdn(value: &str) -> SymbolFqdn {
+    fn fqdn(value: &str) -> SymbolAddress {
         serde_json::from_value(serde_json::json!(value)).expect("fqdn")
     }
 
     fn span(start: u64) -> SourceUnitSpan {
         SourceUnitSpan {
-            unit: SourceUnitId("rift://source/pypi/idna/~/idna/codec.py".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
+            )
+            .expect("source address"),
             range: TextRange {
                 start,
                 end: start + 6,
@@ -466,8 +469,8 @@ mod tests {
     fn derived_id_is_stable_eight_lowercase_hex_characters() {
         let first = edge_id(EDGE);
         assert_eq!(first, edge_id(EDGE));
-        assert_eq!(first, "158b56c8");
-        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "6bd5956a");
+        assert_eq!(first, "52440f7e");
+        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "c66d3add");
         let anonymous = Case { from: "", ..EDGE };
         for id in [first, usage_id(anonymous, EdgeKind::Calls)] {
             assert_eq!(id.len(), EDGE_RECORD_ID_HEX_LEN);

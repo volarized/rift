@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::{ContributionReference, ProviderId, ProviderSymbolId};
 use rift_protocol::{
     context::{LocalContext, PublicationEvidence},
-    identity::{SourceAddress, SourceNamespace},
+    identity::{SourceAddress, SourceNamespace, SymbolAddress},
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeKind, EdgeProvider, Pagination, TraversalDirection},
-    symbol_read::{SYMBOL_MAX_RESULTS, SymbolCandidatesParams, SymbolUnavailableReason},
+    symbol_read::{
+        SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason,
+    },
 };
 
 use crate::{CandidateContribution, SymbolCandidateCatalog, SymbolCandidateIdentity};
@@ -26,6 +28,23 @@ impl From<&SymbolCandidateIdentity> for OccurrenceCandidate {
             member: identity.member().symbol().as_str().to_owned(),
         }
     }
+}
+
+/// The candidate of a package or runtime symbol as its release publishes it: the symbol itself.
+///
+/// # Errors
+/// Returns [`rift_error::RiftError`] when `symbol` is not a symbol address.
+pub fn release_candidate(
+    symbol: &SymbolAddress,
+) -> Result<OccurrenceCandidate, rift_error::RiftError> {
+    Ok(OccurrenceCandidate {
+        owner: symbol.clone(),
+        binding: SymbolBinding::default(),
+        provider: "global".into(),
+        member: ProviderSymbolId::for_symbol(symbol.as_str())?
+            .as_str()
+            .into(),
+    })
 }
 
 /// Retains the exact admitted member and contribution selected by the candidate catalog.
@@ -88,6 +107,31 @@ pub struct CandidateOccurrences {
     pub records: Vec<StoredOccurrence>,
     /// Compatible portable occurrences. Exact provider records remain independently readable.
     pub portable: Vec<PortableOccurrence>,
+}
+
+impl CandidateOccurrences {
+    /// Groups original records for one admitted candidate and its selected contributions.
+    ///
+    /// # Errors
+    /// Refuses inconsistent target evidence.
+    pub fn from_records(
+        candidate: &OccurrenceCandidate,
+        sources: Vec<SourceAddress>,
+        records: Vec<StoredOccurrence>,
+        context: &LocalContext,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let identity = identity(candidate)?;
+        for row in &records {
+            validate(row)?;
+        }
+        let portable = group(&records, context, &BTreeSet::new())?;
+        Ok(Self {
+            identity,
+            sources,
+            records,
+            portable,
+        })
+    }
 }
 
 /// Selected candidate adjacency and its page after context and provider filtering.

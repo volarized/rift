@@ -4,15 +4,12 @@ use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
 use rift_protocol::read::{
-    CoChangeTruncation, EdgeProvider, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
-    SymbolLookupHit,
+    EdgeProvider, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::{SymbolBinding, SymbolCandidatesResult};
 
-use super::facts::{
-    Facts, author_of, block_of, cut_hash, date_of, describe, location, spaced_name,
-};
+use super::facts::{Facts, author_of, block_of, cut_hash, date_of, describe, location};
 use super::layout::Lines;
 use crate::output::text::TextError;
 
@@ -114,36 +111,11 @@ fn history_section(
     history: &SymbolHistory,
     own_path: Option<&ProjectPath>,
 ) -> Result<(), TextError> {
-    let SymbolHistory {
-        symbol: _,
-        edges,
-        complete,
-        co_changes_truncated,
-    } = history;
+    let SymbolHistory { symbol: _, edges } = history;
     lines.blank()?;
-    lines.line(
-        0,
-        if *complete {
-            "history:"
-        } else {
-            "history (incomplete):"
-        },
-    )?;
+    lines.line(0, "history:")?;
     for edge in edges {
         edge_entry(lines, edge, own_path)?;
-    }
-    if let Some(CoChangeTruncation {
-        commits_past_bound,
-        symbols_past_bound,
-    }) = co_changes_truncated
-    {
-        lines.line(
-            ENTRY_INDENT,
-            &format!(
-                "co-changes truncated: {commits_past_bound} commits past bound, \
-                 {symbols_past_bound} symbols past bound"
-            ),
-        )?;
     }
     Ok(())
 }
@@ -160,11 +132,9 @@ fn edge_entry(
     let mut facts = Facts::default();
     let mut detail = Facts::default();
     let commit = match edge {
-        HistoryEdge::IntroducedIn { commit } | HistoryEdge::RemovedIn { commit } => commit,
-        HistoryEdge::ChangedIn { commit, change } => {
-            detail.push(&spaced_name(change)?);
-            commit
-        }
+        HistoryEdge::IntroducedIn { commit }
+        | HistoryEdge::ChangedIn { commit }
+        | HistoryEdge::RemovedIn { commit } => commit,
         HistoryEdge::RenamedFrom { commit, from } => {
             detail.push_value(&from.0);
             commit
@@ -176,11 +146,9 @@ fn edge_entry(
             return lines.line(ENTRY_INDENT, facts.as_str());
         }
         HistoryEdge::IntroducedInRelease { revision }
+        | HistoryEdge::ChangedInRelease { revision }
         | HistoryEdge::RemovedInRelease { revision } => {
-            return release_entry(lines, edge, revision, None);
-        }
-        HistoryEdge::ChangedInRelease { revision, change } => {
-            return release_entry(lines, edge, revision, Some(&spaced_name(change)?));
+            return release_entry(lines, edge, revision);
         }
     };
     let HistoryCommit {
@@ -202,19 +170,15 @@ fn edge_entry(
     lines.line(DETAIL_INDENT, summary.as_deref().unwrap_or_default())
 }
 
-/// Writes one release edge: the release version, the edge, and the change it names.
+/// Writes one release edge and the release version it names.
 fn release_entry(
     lines: &mut Lines<'_>,
     edge: &HistoryEdge,
     revision: &Revision,
-    change: Option<&str>,
 ) -> Result<(), TextError> {
     let mut facts = Facts::default();
     facts.push_value(revision.release_version().unwrap_or_default());
     facts.push(&edge_name(edge)?);
-    if let Some(change) = change {
-        facts.push(change);
-    }
     lines.line(ENTRY_INDENT, facts.as_str())
 }
 

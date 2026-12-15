@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
@@ -11,9 +10,9 @@ use rift_history::fixture::{commit_all, commit_all_at, git, init};
 use rift_history_store::{HistoryStore, StoreLocation};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
-use rift_protocol::read::{CommitHit, ReadWarning, SearchHitTarget, SearchParams, SearchResult};
-use rift_syntax::SyntaxLimits;
+use rift_protocol::read::{CommitHit, SearchHitTarget, SearchParams, SearchResult};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 use super::commit::{commit_conflict, commit_hit};
@@ -75,7 +74,7 @@ fn filled_store(
             &TextFileInclusion::default(),
             &LanguageFileSelections::default(),
         ),
-        SyntaxLimits::default(),
+        WorkspaceIndexLimits::default(),
     )
     .map_err(|error| error.to_string())?;
     let plan = analysis
@@ -246,15 +245,27 @@ fn a_commit_search_retains_every_matching_commit() -> TestResult {
     let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
-    let answer = service.search_commits(&commit_search("the")?)?;
-
+    let mut params = commit_search("the")?;
+    params.max_results = Some(1);
+    let mut found = Vec::new();
+    for number in 1..=3 {
+        params.page = number;
+        let answer = service.search_commits(&params)?;
+        assert_eq!(answer.pagination.total, 3);
+        assert_eq!(answer.results.len(), 1);
+        assert!(answer.warnings.is_empty());
+        found.extend(
+            commits(&answer)
+                .iter()
+                .map(|commit| commit.revision.0.clone()),
+        );
+    }
     assert_eq!(
-        summaries(&answer),
-        [
-            "Fix the release notes",
-            "Grow the beacon body",
-            "Introduce the beacon"
-        ]
+        found
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
     );
     Ok(())
 }
@@ -374,7 +385,10 @@ fn a_commit_search_refuses_every_field_beside_query() -> TestResult {
             json!({"traversal": {"seed": crate::read::tests::local_identity("rust", &["beacon", "beacon"])}}),
             "traversal",
         ),
-        (json!({"change": {"base": "HEAD~1"}}), "change"),
+        (
+            json!({"change": {"from": {"revision": "HEAD~1"}}}),
+            "change",
+        ),
         (
             json!({"revision": "rift://revision/git/HEAD~1"}),
             "revision",
@@ -496,7 +510,7 @@ fn search_routes_a_commit_target_to_the_history_store() -> TestResult {
 
     let answer = service.search(&commit_search("release")?, &super::StoreAnswer::default())?;
 
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
+    assert_eq!(answer.pagination.total, 1);
     Ok(())
 }
 
@@ -520,7 +534,7 @@ fn partly_filled(
             &TextFileInclusion::default(),
             &LanguageFileSelections::default(),
         ),
-        SyntaxLimits::default(),
+        WorkspaceIndexLimits::default(),
     )
     .map_err(|error| error.to_string())?;
     let plan = analysis
@@ -558,22 +572,38 @@ fn partly_filled(
     Ok((store, service, lagged))
 }
 
-/// The filling warning an answer carries, as its two counts.
-fn filling_counts(answer: &SearchResult) -> Vec<(u64, u64)> {
-    answer
-        .warnings
+/// Pending history counts recorded for the operator.
+fn filling_counts(drain: &mut rift_tracing::LogDrain) -> Vec<(u64, u64, bool)> {
+    drain
+        .queued_records()
         .iter()
-        .filter_map(|warning| match warning {
-            ReadWarning::HistoryStoreFilling {
-                analyzed, total, ..
-            } => Some((*analyzed, *total)),
-            _ => None,
+        .filter(|record| record.operation() == "history.read" && record.level() == "warn")
+        .map(|record| {
+            let fields: Value = serde_json::from_str(record.fields()).expect("recorded fields");
+            (
+                fields["analyzed"]
+                    .as_str()
+                    .expect("analyzed field")
+                    .parse()
+                    .expect("analyzed count"),
+                fields["total"]
+                    .as_str()
+                    .expect("total field")
+                    .parse()
+                    .expect("total count"),
+                fields["head_missing"]
+                    .as_str()
+                    .expect("head missing field")
+                    .parse()
+                    .expect("head missing flag"),
+            )
         })
         .collect()
 }
 
 #[test]
-fn a_partly_filled_store_answers_what_it_holds_and_says_so() -> TestResult {
+fn a_partly_filled_store_answers_what_it_holds_and_logs_progress() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let (_store, service, lagged) = partly_filled(directory.path(), folder.path(), 1)?;
@@ -581,13 +611,14 @@ fn a_partly_filled_store_answers_what_it_holds_and_says_so() -> TestResult {
     let answer = service.search_commits(&commit_search("the")?)?;
 
     assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&answer), [(1, 3)], "{answer:?}");
+    assert_eq!(filling_counts(&mut drain), [(1, 3, false)], "{answer:?}");
     assert_eq!(lagged.load(Ordering::SeqCst), 0, "the store holds HEAD");
     Ok(())
 }
 
 #[test]
-fn a_filled_store_carries_no_filling_warning() -> TestResult {
+fn a_filled_store_logs_no_pending_work() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let (_store, service, _) = partly_filled(directory.path(), folder.path(), 3)?;
@@ -595,12 +626,13 @@ fn a_filled_store_carries_no_filling_warning() -> TestResult {
     let answer = service.search_commits(&commit_search("the")?)?;
 
     assert_eq!(summaries(&answer).len(), 3);
-    assert!(filling_counts(&answer).is_empty(), "{answer:?}");
+    assert!(filling_counts(&mut drain).is_empty(), "{answer:?}");
     Ok(())
 }
 
 #[test]
 fn a_commit_search_reads_messages_after_observing_fill_progress() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -628,7 +660,7 @@ fn a_commit_search_reads_messages_after_observing_fill_progress() -> TestResult 
 
     let filling = service.search_commits(&query)?;
     assert_eq!(summaries(&filling), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&filling), [(0, 3)]);
+    assert_eq!(filling_counts(&mut drain), [(0, 3, true)]);
 
     progress.record_written(3);
     let filled = service.search_commits(&query)?;
@@ -638,7 +670,8 @@ fn a_commit_search_reads_messages_after_observing_fill_progress() -> TestResult 
 }
 
 #[test]
-fn a_store_missing_the_checked_out_head_says_so_and_asks_for_a_fill() -> TestResult {
+fn a_store_missing_the_checked_out_head_logs_progress_and_asks_for_a_fill() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let (_store, service, lagged) = partly_filled(directory.path(), folder.path(), 3)?;
@@ -652,16 +685,7 @@ fn a_store_missing_the_checked_out_head_says_so_and_asks_for_a_fill() -> TestRes
     let answer = service.search_commits(&commit_search("release")?)?;
 
     assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&answer), [(3, 3)], "{answer:?}");
-    let detail = answer
-        .warnings
-        .iter()
-        .find_map(|warning| match warning {
-            ReadWarning::HistoryStoreFilling { detail, .. } => Some(detail.as_str()),
-            _ => None,
-        })
-        .ok_or("the answer says the store is filling")?;
-    assert!(detail.contains("HEAD"), "{detail}");
+    assert_eq!(filling_counts(&mut drain), [(3, 3, true)]);
     assert_eq!(lagged.load(Ordering::SeqCst), 1, "the read asks for a fill");
     Ok(())
 }

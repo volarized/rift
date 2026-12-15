@@ -35,9 +35,7 @@ pub use content_cache::WorkspaceContentCache;
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
 };
-pub use edge::{
-    AddressChoices, EDGES_MAX, Edge, EdgeStore, OccurrenceFlowEvidence, ProviderClaims,
-};
+pub use edge::{AddressChoices, OccurrenceFlowEvidence, ProviderClaims};
 pub use file_progress::{FileProgress, WriteStep};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{
@@ -54,7 +52,9 @@ pub use rift_analysis::documentation::{DocumentationCollection, documentation_co
 pub use rift_analysis::documentation::{
     DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget,
 };
-pub use rift_analysis::{ArchiveMemberKind, ForceIncludeReach, PathMatcher, PathVerdict};
+pub use rift_analysis::{
+    ArchiveMemberKind, ForceIncludeReach, PathMatcher, PathVerdict, module_context_paths,
+};
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
 pub use workspace::{
@@ -72,3 +72,7 @@ pub use workspace::{
 /// Compile-time marker for index-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLayer;
+
+#[cfg(test)]
+#[path = "../tests/support/occurrences.rs"]
+mod test_occurrences;

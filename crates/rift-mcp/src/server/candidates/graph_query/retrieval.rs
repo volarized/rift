@@ -114,7 +114,10 @@ fn hold_page(
 
 /// Whether a producer reports facts omitted from its answer.
 fn is_producer_bound(warning: &ReadWarning) -> bool {
-    matches!(warning, ReadWarning::ChangeTruncated { .. })
+    {
+        let _ = warning;
+        false
+    }
 }
 
 fn unavailable(reason: SymbolUnavailableReason, mut page: Box<SearchResult>) -> SearchUnavailable {
@@ -186,7 +189,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
             warning,
             ReadWarning::StaleIndex { .. }
                 | ReadWarning::LexicalRankingUnavailable { .. }
-                | ReadWarning::HistoryStoreFilling { .. }
                 | ReadWarning::GlobalAccessDisabled
                 | ReadWarning::GlobalPageWarning { .. }
                 | ReadWarning::PackageAbsent { .. }

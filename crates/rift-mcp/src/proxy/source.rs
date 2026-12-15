@@ -57,7 +57,20 @@ impl RiftProxy {
         else {
             return Ok(selected);
         };
-        let matches = |backend: &&Self| backend.source_root() == Some(worktree);
+        let matches = |backend: &&Self| {
+            let Some(root) = backend.source_root() else {
+                return false;
+            };
+            root == worktree
+                || rift_server::local_source_root(
+                    std::path::Path::new(root),
+                    &rift_protocol::change::LocalState {
+                        worktree: Some(worktree.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .is_ok()
+        };
         if key.is_some() || address.selector("project") == Some("local") {
             return matches(&selected)
                 .then_some(selected)
@@ -138,7 +151,7 @@ pub(in crate::proxy) fn source_key(address: &SourceAddress) -> Option<String> {
     }
 }
 
-fn source_address(
+pub(in crate::proxy) fn source_address(
     address: &SourceAddress,
     selection: Option<&SourceAddress>,
 ) -> Result<SourceAddress, ErrorData> {

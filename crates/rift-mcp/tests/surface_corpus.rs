@@ -16,6 +16,7 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
+        ("change", json!({"from":{"revision":"HEAD"},"to":{}})),
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
@@ -143,11 +144,17 @@ pub(crate) async fn prepared_corpus(
             } else {
                 discovered_id(client, &discovery, &name, None).await?
             };
+            let context = (request["scope"] == "global").then(
+                || json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}),
+            );
             let object = request.as_object_mut().ok_or("corpus request object")?;
             for field in ["name", "scope", "packages"] {
                 object.remove(field);
             }
             object.insert("fqdn".to_owned(), json!(id));
+            if let Some(context) = context {
+                object.insert("context".to_owned(), context);
+            }
         }
         if *tool == "symbols"
             && let Some(name) = request["symbol_name"].as_str()
@@ -246,7 +253,7 @@ async fn discovered_id(
         "original range: {row}"
     );
     let id = crate::workspace_client::query::iri(row, "symbol")?;
-    let _ = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let _ = rift_protocol::identity::SymbolAddress::parse(id)?;
     Ok(id.to_owned())
 }
 
@@ -381,10 +388,9 @@ fn traversal_search_corpus() -> Vec<(&'static str, Value)> {
 }
 
 /// The declaration every walk in this corpus starts at.
-pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/~/python/traversal_callee#callee";
+pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/python/traversal_callee#callee";
 /// The one declaration referencing it, and the seed of every outgoing walk.
-pub(crate) const TRAVERSAL_CALLER: &str =
-    "rift://symbol/local/~/python/traversal_caller#calls_callee";
+pub(crate) const TRAVERSAL_CALLER: &str = "rift://symbol/python/traversal_caller#calls_callee";
 
 /// Edge and flow reads: a project symbol and a pair the traversal fixture joins by one call
 /// edge.
@@ -451,20 +457,20 @@ fn change_search_corpus() -> Vec<(&'static str, Value)> {
         (
             "search",
             json!({
-                "change": { "base": "baseline", "head": "HEAD" },
+                "change": { "from": {"revision": "baseline"}, "to": {"revision": "HEAD"} },
                 "include": {"source": true}
             }),
         ),
         (
             "search",
             json!({
-                "change": { "base": "baseline", "head": { "kind": "working_tree" } },
+                "change": { "from": {"revision": "baseline"}, "to": {} },
                 "include": {"source": true}
             }),
         ),
         (
             "search",
-            json!({ "change": { "base": "HEAD~1", "head": "HEAD" } }),
+            json!({ "change": { "from": {"revision": "HEAD~1"}, "to": {"revision": "HEAD"} } }),
         ),
     ]
 }

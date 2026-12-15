@@ -1060,7 +1060,7 @@ pub fn declare_workspace_contract(schema: &mut Schema) {
         schema,
         property!(WorkspaceConfiguration, profiles),
         keyword::PROPERTY_NAMES,
-        json!({"pattern": "^[a-z][a-z0-9_-]*$", "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len(), "not": {"enum": ["local", "global", "all"]}}),
+        json!({"pattern": "^[a-z][a-z0-9_-]*$", "not": {"enum": ["local", "global", "all"]}}),
     );
 }
 
@@ -1859,20 +1859,6 @@ pub fn symbol_lookup_hit_addresses_one_location(schema: &mut Schema) {
     let path = property!(SymbolLookupHit, path);
     let unit = property!(SymbolLookupHit, unit);
     append(schema, one_of(vec![requires(&[path]), requires(&[unit])]));
-}
-
-/// A [`SyntaxElement`](crate::read::SyntaxElement) states `default: []` on `kinds` and `regions`, and
-/// `default: {}` on `extensions`.
-pub fn declare_syntax_element_empty_defaults(schema: &mut Schema) {
-    use crate::read::SyntaxElement;
-    declare_empty_array_defaults(
-        schema,
-        &[
-            property!(SyntaxElement, kinds),
-            property!(SyntaxElement, regions),
-        ],
-    );
-    declare_empty_object_defaults(schema, &[property!(SyntaxElement, extensions)]);
 }
 
 /// A [`Symbol`](crate::read::Symbol) states `default: []` on its collection fields,
@@ -2940,15 +2926,6 @@ mod tests {
         let object = json!({});
         assert_default_cases(vec![
             (
-                "SyntaxElement",
-                serde_json::to_value(schema_for!(crate::read::SyntaxElement)).expect("schema"),
-                vec![
-                    ("kinds", array.clone()),
-                    ("regions", array.clone()),
-                    ("extensions", object.clone()),
-                ],
-            ),
-            (
                 "Symbol",
                 serde_json::to_value(schema_for!(crate::read::Symbol)).expect("schema"),
                 vec![
@@ -2996,7 +2973,7 @@ mod tests {
             (
                 "SymbolLookupResult",
                 serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
-                vec![("warnings", array.clone())],
+                vec![("warnings", array)],
             ),
         ]);
     }

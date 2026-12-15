@@ -1,5 +1,7 @@
 //! Files without tokens stay in the index.
 
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
 use rift_protocol::read::EdgeKind;
@@ -51,28 +53,27 @@ fn python_modules_without_tokens_are_declared_and_contained() {
             index.warnings()
         );
         for identity in [
-            "rift://symbol/local/~/python/pkg",
-            "rift://symbol/local/~/python/pkg#x",
-            "rift://symbol/local/~/python/pkg/a",
+            "rift://symbol/python/pkg",
+            "rift://symbol/python/pkg#x",
+            "rift://symbol/python/pkg/a",
         ] {
             assert!(declares(&index, identity), "{text:?}: {identity}");
         }
         assert!(
-            index.edges().edges().any(|edge| {
-                edge.kind() == EdgeKind::Contains
-                    && edge.from().as_str() == "rift://symbol/local/~/python/pkg"
-                    && edge.to().as_str() == "rift://symbol/local/~/python/pkg#x"
+            owned_occurrences(&index).into_iter().any(|edge| {
+                edge.kinds[0] == EdgeKind::Contains
+                    && occurrence_owner(&edge).as_str() == "rift://symbol/python/pkg"
+                    && edge.target.candidate.owner.as_str() == "rift://symbol/python/pkg#x"
             }),
             "{text:?}"
         );
-        let mut edges = index
-            .edges()
-            .edges()
+        let mut edges = owned_occurrences(&index)
+            .into_iter()
             .map(|edge| {
                 (
-                    format!("{:?}", edge.kind()),
-                    edge.from().as_str().to_owned(),
-                    edge.to().as_str().to_owned(),
+                    format!("{:?}", edge.kinds[0]),
+                    occurrence_owner(&edge).as_str().to_owned(),
+                    edge.target.candidate.owner.as_str().to_owned(),
                 )
             })
             .collect::<Vec<_>>();

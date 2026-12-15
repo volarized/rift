@@ -1201,7 +1201,7 @@ mod tests {
                 .collect::<Vec<_>>();
             if let [id] = ids.as_slice() {
                 break (
-                    rift_protocol::identity::SymbolFqdn::parse(id)?,
+                    rift_protocol::read::SymbolAddress::parse(id)?,
                     response.structured_content.as_ref().ok_or("query result")?["revision"].clone(),
                 );
             }
@@ -1216,7 +1216,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"fqdn": rift_analysis::PackageAnalyzer::symbol_address(&selected.namespace().with_registry(None)?, &selected.language(), &selected.path())?})
+                    serde_json::json!({"fqdn": selected})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,
@@ -1580,7 +1580,6 @@ mod tests {
         for root in [&linked, &main] {
             let request = IndexSyncRequest {
                 mode: IndexSyncMode::Initial,
-                max_revisions: 1,
             };
             let mut status = crate::request_index_sync(&lock, root, request)
                 .await
@@ -1646,9 +1645,14 @@ mod tests {
         .await??;
         assert_eq!(index.file_count(), cold.file_count());
         assert_eq!(
-            index.edges(),
-            cold.edges(),
-            "the index beside a peer holds the edges a cold build of the worktree holds"
+            index
+                .static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>(),
+            cold.static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>(),
+            "the index beside a peer holds the uses a cold build of the worktree holds"
         );
         assert_eq!(
             index.index_documents(),
@@ -2131,13 +2135,19 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
-        // Index storage keeps a table outside its layout, so storage opens; the repository
-        // content store then refuses the build, as its index needs a column the table lacks.
+        // Workspace storage leaves these tables alone. The repository content store cannot
+        // rebuild the syntax table while another table references its stored row.
         let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
             .ok_or("repository index path")?;
         std::fs::create_dir_all(index.parent().ok_or("repository index directory")?)?;
-        rusqlite::Connection::open(&index)?
-            .execute_batch("CREATE TABLE source_syntax (key BLOB PRIMARY KEY) WITHOUT ROWID;")?;
+        rusqlite::Connection::open(&index)?.execute_batch(
+            "CREATE TABLE source_syntax (key BLOB PRIMARY KEY) WITHOUT ROWID;
+                 INSERT INTO source_syntax VALUES(x'00');
+                 CREATE TABLE syntax_reference(
+                    source BLOB REFERENCES source_syntax(key) ON DELETE RESTRICT
+                 );
+                 INSERT INTO syntax_reference VALUES(x'00');",
+        )?;
         // Storage alone opens over this file, so the refusal below comes from the build.
         drop(crate::WorkspaceStorage::open(&root).await?);
         let registry = unserved_registry(&root)?;

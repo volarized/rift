@@ -7,7 +7,7 @@ use rift_core::ProjectPath;
 use std::sync::Arc;
 
 use super::{
-    ParsedSource, WORK_MAX, calls, parse_sources, resolution_from_parsed, resolve_replayed,
+    ParsedSource, calls, parse_sources, resolution_from_parsed, resolve_replayed,
     resolve_rust_shared, resolve_unshared,
 };
 
@@ -37,7 +37,7 @@ fn a_held_declaration_table_counts_once_in_the_retained_size() {
         ("leaf.ts", leaf.as_str()),
     ];
     let parsed = parse_sources(&sources);
-    let result = resolve_replayed(&sources, &parsed, WORK_MAX, None);
+    let result = resolve_replayed(&sources, &parsed, None);
     let replay = result.replay.as_deref().expect("retained lookup tables");
     let (total, beside, tables) = replay.retained_beside_declarations();
     assert!(tables > 0, "the pass keeps the leaf's declaration table");
@@ -66,7 +66,7 @@ fn the_ecmascript_tier_releases_its_weakest_passes_at_its_byte_bound() {
         ("busy.ts", busy.as_str()),
     ];
     let parsed = parse_sources(&sources);
-    let result = resolve_replayed(&sources, &parsed, WORK_MAX, None);
+    let result = resolve_replayed(&sources, &parsed, None);
     let replay = result.replay.as_deref().expect("retained primary passes");
     let charge = |source| replay.ecmascript_tier_keeps(&[(path("p"), source)]).1;
     let (small, large) = (charge("main.ts"), charge("busy.ts"));
@@ -167,7 +167,6 @@ fn a_body_edit_recomputes_the_file_and_its_readers_only() {
         "rust",
         &sources(&after),
         &[MANIFEST],
-        WORK_MAX,
         &parsed_after,
         &resolve_unshared,
     );

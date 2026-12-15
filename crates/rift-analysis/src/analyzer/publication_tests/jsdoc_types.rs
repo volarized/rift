@@ -25,7 +25,7 @@ fn javascript_jsdoc_import_and_require_types_publish_has_type_edges() {
         publication
             .validate_facts()
             .expect("valid JSDoc publication");
-        let expected = format!("rift://symbol/npm/x/~/javascript/x#{name}");
+        let expected = format!("rift://symbol/javascript/x#{name}");
         assert!(
             publication.edges.iter().any(|edge| {
                 edge.kinds == [EdgeKind::HasType]

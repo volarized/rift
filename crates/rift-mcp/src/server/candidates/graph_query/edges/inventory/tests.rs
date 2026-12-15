@@ -1,6 +1,9 @@
 use super::*;
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, TextRange};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, TextRange};
 use rift_search::sparql::GraphLimits;
+
+/// Records an inventory read already holds before the tested admission.
+const RECORDS_HELD: usize = 100;
 
 #[test]
 fn engine_inventory_propagates_readiness_failures() {
@@ -69,18 +72,23 @@ async fn a_seeded_inventory_refuses_when_its_engine_cannot_answer()
     )?;
     let selected = query.adjacency_selection().ok_or("seeded calls")?;
     let result = server
-        .acquire_adjacency(&resolved, &selected, deadline)
+        .acquire_adjacency(
+            &resolved,
+            &selected,
+            deadline,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )
         .await;
     assert!(result.is_err(), "an engine failure refuses the inventory");
     assert_eq!(captures.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
-fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
+fn references() -> (SymbolAddress, Vec<QueryOccurrence>) {
     let target =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/test/target").expect("canonical symbol FQDN");
+        SymbolAddress::parse("rift://symbol/rust/test/target").expect("canonical symbol FQDN");
     let caller =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/test/caller").expect("canonical symbol FQDN");
+        SymbolAddress::parse("rift://symbol/rust/test/caller").expect("canonical symbol FQDN");
     let occurrences = [10, 30]
         .into_iter()
         .map(|start| QueryOccurrence {
@@ -89,7 +97,8 @@ fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
             target: target.clone(),
             enclosing: Some(caller.clone()),
             source: SourceUnitSpan {
-                unit: SourceUnitId("rift://source/project/lib.rs".to_owned()),
+                unit: SourceAddress::parse("rift://source?namespace=local&path=lib.rs")
+                    .expect("source address"),
                 range: TextRange {
                     start,
                     end: start + 6,
@@ -105,13 +114,19 @@ fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
 fn reference_pairs_charge_each_caller_once() {
     let (target, occurrences) = references();
     let mut read = InventoryRead {
-        records: GraphLimits::default().triples_max() - 1,
+        records: RECORDS_HELD - 1,
         ..InventoryRead::default()
     };
     read.admit_references(&target, occurrences);
-    assert_eq!(read.local_edges.len(), 1);
+    assert_eq!(
+        read.outgoing_references
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        read.local.len()
+    );
     assert_eq!(read.local.len(), 1);
-    assert_eq!(read.records, GraphLimits::default().triples_max());
+    assert_eq!(read.records, RECORDS_HELD);
 }
 
 #[test]
@@ -125,7 +140,13 @@ fn occurrence_reads_keep_each_reference_range() {
         .map(|occurrence| occurrence.source.range.start)
         .collect();
     assert_eq!(starts, vec![10, 30]);
-    assert_eq!(read.local_edges.len(), 1);
+    assert_eq!(
+        read.outgoing_references
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        read.local.len()
+    );
     assert_eq!(read.records, 2);
 }
 
@@ -147,7 +168,7 @@ async fn package_calls_keep_all_records_before_naming()
     let engines = server.engine_pool_for(&resolved.published).await;
     let reads = &resolved.published.reads;
     let roots = rift_server::CalleeRoots::read(reads, &engines);
-    let seed = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#encode")?;
+    let seed = SymbolAddress::parse("rift://symbol/rust/fixture#encode")?;
     let mut calls = Box::pin(rift_server::graph_calls(
         reads,
         &engines,
@@ -161,19 +182,18 @@ async fn package_calls_keep_all_records_before_naming()
     assert_eq!(calls.packages[0].1.len(), 1);
     calls.local.clear();
     calls.edges.clear();
-    let maximum = GraphLimits::default().triples_max();
     let mut read = InventoryRead {
-        records: maximum - 2,
+        records: RECORDS_HELD - 2,
         ..Default::default()
     };
     read.admit_calls(&seed, calls.clone(), true);
-    assert_eq!(read.records, maximum);
+    assert_eq!(read.records, RECORDS_HELD);
     read.admit_calls(&seed, calls.clone(), false);
-    assert_eq!(read.records, maximum + 2);
+    assert_eq!(read.records, RECORDS_HELD + 2);
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
-        SymbolFqdn::parse("rift://symbol/cargo/serde_json/~/rust/serde_json/ser#to_string")?,
+        SymbolAddress::parse("rift://symbol/rust/serde_json/ser#to_string")?,
         occurrences,
         (None, None),
     );
@@ -209,7 +229,7 @@ fn repeated_reference_provider_records_survive_inventory_collection() {
         })
         .collect();
     let mut read = InventoryRead {
-        records: GraphLimits::default().triples_max() - 1,
+        records: RECORDS_HELD - 1,
         ..InventoryRead::default()
     };
     let answer = rift_server::EngineInventory {
@@ -233,5 +253,49 @@ fn repeated_reference_provider_records_survive_inventory_collection() {
         .expect("every provider record");
     assert_eq!(read.edge_facts.len(), 2);
     assert_eq!(read.local.len(), 1);
-    assert_eq!(read.records, GraphLimits::default().triples_max() + 2);
+    assert_eq!(read.records, RECORDS_HELD + 2);
+}
+
+#[test]
+fn incomplete_engine_answers_keep_their_facts_and_report_missing_kinds() {
+    let (target, occurrences) = references();
+    let mut read = InventoryRead::default();
+    let mut coverage = EngineCoverage::default();
+    coverage
+        .admit(
+            &mut read,
+            Ok(Some(rift_server::EngineInventory {
+                calls: vec![(
+                    target.clone(),
+                    rift_server::GraphCalls {
+                        local: vec![(target.clone(), vec![occurrences[0].source.clone()])],
+                        complete: false,
+                        ..Default::default()
+                    },
+                )],
+                references: vec![(
+                    target.clone(),
+                    rift_server::GraphReferences {
+                        occurrences,
+                        edges: Vec::new(),
+                        complete: false,
+                        edge_warnings: Vec::new(),
+                    },
+                )],
+                types: Vec::new(),
+                heritage: Vec::new(),
+                warnings: Vec::new(),
+                packages: Vec::new(),
+            })),
+        )
+        .expect("engine facts");
+    coverage.finish(&mut read);
+    read.report_missing();
+    assert_eq!(read.calls[&target].local.len(), 1);
+    assert_eq!(read.local.len(), 1);
+    assert!(read.partial);
+    assert!(
+        matches!(read.warnings.as_slice(), [ReadWarning::EdgeCoverageMissing { kinds, .. }]
+        if kinds == &[EdgeKind::Calls, EdgeKind::References])
+    );
 }

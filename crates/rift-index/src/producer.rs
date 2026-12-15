@@ -15,7 +15,7 @@ use rift_protocol::index::{
 use rift_protocol::producer::{
     FactCoverage, FactKind, FactProducer, ProducerEdge, ProducerFacts, ProducerOccurrence,
 };
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolFqdn};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, SymbolAddress};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxSource};
 
 use crate::located_syntax_element::{LocatedSyntax, SyntaxAddress};
@@ -32,7 +32,7 @@ pub const PRODUCER_FACTS_MAX: u32 = PACKAGE_SYMBOLS_CEILING;
 struct ParsedUnit<'publication> {
     source: &'publication str,
     document: Option<SyntaxDocument>,
-    declarations: Vec<Option<SymbolFqdn>>,
+    declarations: Vec<Option<SymbolAddress>>,
 }
 
 /// Resolves byte ranges inside a publication's source units to syntax element addresses.
@@ -42,8 +42,8 @@ struct ParsedUnit<'publication> {
 pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
     limits: SyntaxLimits,
-    addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolFqdn>,
-    parsed: BTreeMap<SourceUnitId, ParsedUnit<'publication>>,
+    addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolAddress>,
+    parsed: BTreeMap<SourceAddress, ParsedUnit<'publication>>,
 }
 
 impl std::fmt::Debug for PublicationSyntax<'_> {
@@ -63,7 +63,7 @@ impl<'publication> PublicationSyntax<'publication> {
         for declaration in &publication.declarations {
             addresses.insert(
                 (
-                    declaration.unit.0.as_str(),
+                    declaration.unit.as_str(),
                     declaration.range.start,
                     declaration.range.end,
                 ),
@@ -87,7 +87,7 @@ impl<'publication> PublicationSyntax<'publication> {
     /// retained source no longer parses.
     pub fn syntax_element_at(
         &mut self,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: ByteRange,
         matching: SyntaxMatch,
     ) -> Result<LocatedSyntax, RiftError> {
@@ -113,7 +113,7 @@ impl<'publication> PublicationSyntax<'publication> {
 
     fn parse(
         &self,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: ByteRange,
     ) -> Result<ParsedUnit<'publication>, RiftError> {
         let record = self
@@ -130,6 +130,8 @@ impl<'publication> PublicationSyntax<'publication> {
                     SyntaxSource {
                         path: &path,
                         text: &record.source,
+                        // Located syntax is read once and never matched to a file.
+                        identity: None,
                     },
                     self.limits,
                 )
@@ -150,15 +152,15 @@ impl<'publication> PublicationSyntax<'publication> {
     /// declaration whose range is the declaration's item range.
     fn declarations_of(
         &self,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         document: &SyntaxDocument,
-    ) -> Vec<Option<SymbolFqdn>> {
+    ) -> Vec<Option<SymbolAddress>> {
         document
             .symbols()
             .iter()
             .map(|symbol| {
                 let key = (
-                    unit.0.as_str(),
+                    unit.as_str(),
                     symbol.item_range.start,
                     symbol.item_range.end,
                 );
@@ -301,7 +303,7 @@ fn resolve_edge(
                 address: SyntaxAddress::Contribution { symbol, .. },
                 ..
             }),
-        ) => SymbolFqdn::parse(symbol.as_str()).expect("canonical symbol FQDN"),
+        ) => SymbolAddress::parse(symbol.as_str()).expect("canonical symbol FQDN"),
         (None, Some(_)) => return Err(invalid("edges.occurrence", "outside_declaration")),
         (None, None) => return Err(invalid("edges.from", "missing")),
     };
@@ -372,9 +374,9 @@ fn invalid(field: &str, violation: &str) -> RiftError {
         .error()
 }
 
-fn unresolved(unit: &SourceUnitId, range: ByteRange) -> RiftError {
+fn unresolved(unit: &SourceAddress, range: ByteRange) -> RiftError {
     errors::analysis::producer_range_unresolved()
-        .unit(unit.0.as_str())
+        .unit(unit.as_str())
         .start(range.start)
         .end(range.end)
         .error()

@@ -440,7 +440,14 @@ fn test_contextual_global_keeps_identifier_ranges_and_ambient_scope() {
     for dialect in [TypeScriptDialect::TypeScript, TypeScriptDialect::Tsx] {
         let provider = dialect.provider();
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("contextual global syntax");
         assert!(!document.has_errors());
         for (prefix, occurrence) in [
@@ -472,6 +479,9 @@ fn test_contextual_global_keeps_identifier_ranges_and_ambient_scope() {
                 SyntaxSource {
                     path: &path,
                     text: "function broken(global: ) {}",
+                    identity: Some(rift_core::FileDigest::of(
+                        "function broken(global: ) {}".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -487,7 +497,14 @@ fn test_newline_separated_generic_call_signatures_keep_their_spans() {
     for dialect in [TypeScriptDialect::TypeScript, TypeScriptDialect::Tsx] {
         let provider = dialect.provider();
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("call signature syntax");
         assert!(!document.has_errors());
         let signatures = document
@@ -514,6 +531,9 @@ fn test_newline_separated_generic_call_signatures_keep_their_spans() {
                 SyntaxSource {
                     path: &path,
                     text: "export type Invalid<T> = { (): T <U>(value: U): U }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "export type Invalid<T> = { (): T <U>(value: U): U }".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -524,6 +544,7 @@ fn test_newline_separated_generic_call_signatures_keep_their_spans() {
                 SyntaxSource {
                     path: &path,
                     text: "type Control<T> = { value: Array<\n T\n> };\nconst comparison = 1\n< 2;\nconst genericValue = <T,>(value: T): T => value;\nconst invoked = genericValue\n<string>('value');",
+                    identity: Some(rift_core::FileDigest::of("type Control<T> = { value: Array<\n T\n> };\nconst comparison = 1\n< 2;\nconst genericValue = <T,>(value: T): T => value;\nconst invoked = genericValue\n<string>('value');".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -546,7 +567,14 @@ fn test_generic_inline_import_types_keep_following_declarations() {
         let provider = dialect.provider();
         let parse = |text| {
             provider
-                .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text,
+                        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    },
+                    SyntaxLimits::default(),
+                )
                 .expect("generic inline import fixture")
         };
         let document = parse(source);

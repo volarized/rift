@@ -26,9 +26,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         for member in member.split('.').map(str::trim) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let source = self.files.get(owner.file.path.as_str())?;
             if role != ReferenceRole::Type
                 && let Some(annotation) = owner
@@ -139,9 +137,7 @@ impl<'source> Index<'source> {
         let mut visited = BTreeSet::new();
         // Alias traversal shares the work budget and has a separate depth bound.
         for _ in 0..DECLARED_TYPE_DEPTH_MAX {
-            if !work.charge()
-                || !visited.insert((current.file.path, current.symbol.qualified_name.as_str()))
-            {
+            if !visited.insert((current.file.path, current.symbol.qualified_name.as_str())) {
                 return None;
             }
             if matches!(
@@ -309,9 +305,7 @@ impl<'source> Index<'source> {
         let entries = file.facts.object_members();
         let mut holder: Option<(rift_syntax::ByteRange, rift_syntax::ByteRange)> = None;
         for &(function, object) in entries {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if function.contains(position)
                 && holder.is_none_or(|(inner, _)| inner.encloses(function))
             {
@@ -348,9 +342,7 @@ impl<'source> Index<'source> {
             end: object.end,
         };
         for symbol in file.symbols_in_range(names) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let item = symbol.item_range;
             if symbol.name != member || !object.encloses(item) {
                 continue;
@@ -396,9 +388,7 @@ impl<'source> Index<'source> {
         let mut assigned: Option<Target<'source>> = None;
         let mut replaced = false;
         while let Some(class) = pending.pop() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !visited.insert((class.file.path, class.symbol.qualified_name.as_str())) {
                 continue;
             }
@@ -412,7 +402,7 @@ impl<'source> Index<'source> {
                     work,
                 )
                 .map(|target| {
-                    tail.and_then(|_| file.javascript_constructing_write(target, class, work))
+                    tail.and_then(|_| file.javascript_constructing_write(target, class))
                         .unwrap_or(target)
                 });
             if role == ReferenceRole::Call
@@ -497,9 +487,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> bool {
         for &(start, target) in &file.assignments.member_writes {
-            if !work.charge() {
-                return true;
-            }
+            work.charge();
             let Some((receiver, property)) = super::written_member(target) else {
                 continue;
             };
@@ -586,9 +574,7 @@ impl<'source> Index<'source> {
         let mut pending = vec![owner];
         let mut visited = BTreeSet::new();
         while let Some(current) = pending.pop() {
-            if !work.charge() {
-                return true;
-            }
+            work.charge();
             if !visited.insert((current.file.path, current.symbol.qualified_name.as_str())) {
                 continue;
             }
@@ -616,7 +602,7 @@ impl<'source> Index<'source> {
             .binary_search_by_key(&target.start, |copy| copy.target.start)
             .ok()?;
         let copy = copies.get(position).filter(|copy| copy.target == target)?;
-        if file.blocked(target.start, work) {
+        if file.blocked(target.start) {
             return None;
         }
         let written = file.members.get(&copy.target).copied().flatten()?;
@@ -644,11 +630,7 @@ impl<'source> Index<'source> {
             .assignments
             .name_writes
             .get(name)
-            .is_some_and(|writes| {
-                writes
-                    .iter()
-                    .any(|&write| !work.charge() || binding.scope.contains(write))
-            })
+            .is_some_and(|writes| writes.iter().any(|&write| binding.scope.contains(write)))
         {
             return None;
         }
@@ -764,9 +746,7 @@ impl<'source> Index<'source> {
         let file = self.files.get(class.file.path.as_str())?;
         let mut bases = Vec::new();
         for edge in file.facts.heritage_edges() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if edge.kind == EdgeKind::Extends
                 && Some(edge.from) == class.symbol.name_range
                 && let Some(base) = self.javascript_heritage_target(file, edge, work)
@@ -852,9 +832,7 @@ impl<'source> File<'source> {
     ) -> Option<Target<'source>> {
         let mut found = None;
         for symbol in self.named(name) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if matches!(
                 EcmaScriptSymbolKind::parse(symbol.kind),
                 Some(EcmaScriptSymbolKind::Class | EcmaScriptSymbolKind::Interface)
@@ -877,7 +855,6 @@ impl<'source> File<'source> {
         &self,
         field: Target<'source>,
         class: Target<'source>,
-        work: &mut Work,
     ) -> Option<Target<'source>> {
         let name = field.symbol.name_range?;
         if !self.facts.valueless_field(name) || self.declared_types.contains_key(&name) {
@@ -885,7 +862,6 @@ impl<'source> File<'source> {
         }
         let static_field = field.symbol.kinds.contains(&SymbolKind::Static);
         self.named(&field.symbol.qualified_name)
-            .take_while(|_| work.charge())
             .find(|symbol| {
                 symbol.syntax_element_kind
                     == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
@@ -914,9 +890,7 @@ impl<'source> File<'source> {
         // stands for the member only when nothing declares it.
         let mut assigned: Option<Target<'source>> = None;
         for symbol in self.named(name) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !class_range.encloses(symbol.range)
                 || symbol.kinds.contains(&SymbolKind::Static) != (mode == MemberMode::Static)
             {
@@ -967,8 +941,7 @@ impl<'source> File<'source> {
     ) -> Option<MemberMode> {
         let mut symbol = scopes.definition(self, position, position.checked_add(1)?)?;
         while let Some(container) = symbol.container.as_deref() {
-            if !work.charge()
-                || symbol.kind == EcmaScriptSymbolKind::Function.as_str()
+            if symbol.kind == EcmaScriptSymbolKind::Function.as_str()
                 || (symbol.kind == EcmaScriptSymbolKind::Method.as_str()
                     && container != class.symbol.qualified_name)
             {
@@ -985,7 +958,7 @@ impl<'source> File<'source> {
                 // The container has no single declaration, as a member of an object
                 // literal beside a declared return type of the same shape. The class
                 // member that holds the position decides.
-                return self.javascript_holding_member_mode(class, position, work);
+                return Some(self.javascript_holding_member_mode(class, position, work));
             };
             symbol = parent.symbol;
         }
@@ -998,12 +971,10 @@ impl<'source> File<'source> {
         class: Target<'source>,
         position: u64,
         work: &mut Work,
-    ) -> Option<MemberMode> {
+    ) -> MemberMode {
         let mut mode = MemberMode::Instance;
         for symbol in self.document.facts.symbols() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if symbol.container.as_deref() == Some(class.symbol.qualified_name.as_str())
                 && class.symbol.range.encloses(symbol.range)
                 && symbol.range.contains(position)
@@ -1012,6 +983,6 @@ impl<'source> File<'source> {
                 mode = MemberMode::Static;
             }
         }
-        Some(mode)
+        mode
     }
 }

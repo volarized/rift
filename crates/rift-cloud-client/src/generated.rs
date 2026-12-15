@@ -20,6 +20,8 @@
 //! REST contract for declaration search and symbol, edge, flow, and source reads, with namespace statistics.
 
 use serde::{Deserialize, Serialize};
+static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(rift_protocol::identity::SYMBOL_ADDRESS_PATTERN).expect("symbol address regex"));
+static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(rift_protocol::identity::SYMBOL_ADDRESS_PATTERN).expect("symbol address regex"));
 use validator::Validate;
 static REGEX_FLOW_SELECTION_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
@@ -36,7 +38,7 @@ static REGEX_PACKAGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = st
 static REGEX_SEARCH_TRAVERSAL_SEED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
-            "^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?|stdlib/[a-z][a-z0-9_-]*|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+)/~/[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?$",
+            "^rift://symbol/[a-z][a-z0-9._-]*(?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})+)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|(?:%(?:[01][0-9A-F]|2[0235F]|3[CEF]|5[B-E]|60|7[B-DF])|%(?:C[2-9A-F]|D[0-9A-F])%[89AB][0-9A-F]|%E0%[AB][0-9A-F]%[89AB][0-9A-F]|%E[1-9A-CEF](?:%[89AB][0-9A-F]){2}|%ED%[89][0-9A-F]%[89AB][0-9A-F]|%F0%[9AB][0-9A-F](?:%[89AB][0-9A-F]){2}|%F[1-3](?:%[89AB][0-9A-F]){3}|%F4%8[0-9A-F](?:%[89AB][0-9A-F]){2}))*)?$",
         )
         .expect("invalid regex")
 });
@@ -143,14 +145,15 @@ pub struct PackageIdentity {
     #[validate(length(max = 4_096u64))]
     pub version: String,
 }
-/// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-pub type SourceUnitId = String;
-/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-/// and is connected through Edge.
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
+/// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+/// reads, and relations to other symbols are edges.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct Symbol {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub fqdn: Option<String>,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     pub registry: Option<String>,
@@ -170,7 +173,7 @@ pub struct Symbol {
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
     /// package.
     pub origin: Option<SymbolOrigin>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub container: Option<String>,
     /// Language keywords qualifying the declaration: `export`, `async`, `const`. Absent
     /// when empty.
@@ -202,8 +205,9 @@ pub struct Symbol {
     #[default(Some(false))]
     pub document_local: Option<bool>,
 }
-/// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-pub type SymbolFqdn = String;
+/// Logical symbol address qualified by language, module and optional member path.
+pub type SymbolAddress = String;
+/// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
 /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
 pub type Language = String;
 /// A provider-local kind preserving the construct name used by that language implementation.
@@ -660,7 +664,7 @@ pub struct TypeExpression {
     pub language: String,
     /// The type as it is written: `Optional[Config]`, `&mut [u8]`, `string | null`.
     pub source: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub resolved: Option<String>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
     /// Keys and values use RFC 8785 canonical JSON. Consumers skip entries they do not
@@ -725,7 +729,7 @@ pub struct SignatureLink {
     /// another, so that `end` is never below `start` is asserted by the surface
     /// validation tests instead.
     pub range: TextRange,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub symbol: String,
 }
 /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -845,7 +849,7 @@ pub struct DocumentationBlock {
     pub language: Option<String>,
     /// Existing ranked documents intersecting this block, in source order.
     pub chunks: Option<Vec<DocumentationChunk>>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub symbol: Option<String>,
 }
 /// Full lowercase SHA-256 digest for documentation content and identity.
@@ -867,7 +871,7 @@ pub enum DocumentationSourceIdentity {
     #[default]
     ProjectPath(DocumentationSourceIdentityProjectPath),
     /// A source unit supplied by an exact package adapter.
-    SourceUnitId(DocumentationSourceIdentitySourceUnitId),
+    SourceAddress(DocumentationSourceIdentitySourceAddress),
 }
 impl DocumentationSourceIdentity {
     /// A visible workspace file.
@@ -878,8 +882,8 @@ impl DocumentationSourceIdentity {
         })
     }
     /// A source unit supplied by an exact package adapter.
-    pub fn unit_id(unit: String) -> Self {
-        Self::SourceUnitId(DocumentationSourceIdentitySourceUnitId {
+    pub fn address(unit: String) -> Self {
+        Self::SourceAddress(DocumentationSourceIdentitySourceAddress {
             unit,
             ..Default::default()
         })
@@ -1353,14 +1357,14 @@ pub struct GraphHop {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub from: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
     pub kind: String,
     /// Portable classification, so a query for `imports` finds local kinds such as `import`
     /// and `use` alike.
     pub kinds: Vec<EdgeKind>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub to: String,
     /// One byte range in a source-catalog unit.
     pub occurrence: Option<SourceUnitSpan>,
@@ -1594,7 +1598,7 @@ impl<'de> serde::Deserialize<'de> for EdgeKind {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -1726,87 +1730,99 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
         }
     }
 }
-/// How one declaration differs between the two compared revisions, and where it lives on
-/// each side.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+/// One shared contribution comparison record.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolChange {
-    /// What the revision did to the symbol.
-    pub kind: SymbolVersionKind,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    pub base_path: Option<String>,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    pub head_path: Option<String>,
+pub struct ContributionChange {
+    /// The established effect of the comparison on one contribution.
+    pub kind: ChangeKind,
+    /// One contribution's Source address, binding and optional public symbol address.
+    #[validate(nested)]
+    pub before: Option<ChangeIdentity>,
+    /// One contribution's Source address, binding and optional public symbol address.
+    #[validate(nested)]
+    pub after: Option<ChangeIdentity>,
 }
-/// What the revision did to the symbol.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum SymbolVersionKind {
-    /// The revision brought the symbol into existence.
+/// The established effect of the comparison on one contribution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+pub enum ChangeKind {
+    /// Bytes, binding or source path changed.
+    #[serde(rename = "modified")]
     #[default]
-    Introduced,
-    /// The revision changed the implementation without touching the signature.
-    BodyChanged,
-    /// The revision changed the declared interface.
-    SignatureChanged,
-    /// The revision relocated the declaration to another path.
-    Moved,
-    /// The revision deleted the declaration.
+    Modified,
+    /// This contribution was absent before.
+    #[serde(rename = "added")]
+    Added,
+    /// This contribution is absent after.
+    #[serde(rename = "removed")]
     Removed,
-    /// The revision changed the annotations on the declaration.
-    DecoratorsChanged,
 }
-impl core::fmt::Display for SymbolVersionKind {
+impl core::fmt::Display for ChangeKind {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Introduced => write!(f, "introduced"),
-            Self::BodyChanged => write!(f, "body_changed"),
-            Self::SignatureChanged => write!(f, "signature_changed"),
-            Self::Moved => write!(f, "moved"),
+            Self::Modified => write!(f, "modified"),
+            Self::Added => write!(f, "added"),
             Self::Removed => write!(f, "removed"),
-            Self::DecoratorsChanged => write!(f, "decorators_changed"),
         }
     }
 }
-impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
+impl<'de> serde::Deserialize<'de> for ChangeKind {
     fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "introduced" => Ok(SymbolVersionKind::Introduced),
-            "body_changed" => Ok(SymbolVersionKind::BodyChanged),
-            "signature_changed" => Ok(SymbolVersionKind::SignatureChanged),
-            "moved" => Ok(SymbolVersionKind::Moved),
-            "removed" => Ok(SymbolVersionKind::Removed),
-            "decorators_changed" => Ok(SymbolVersionKind::DecoratorsChanged),
+            "modified" => Ok(ChangeKind::Modified),
+            "added" => Ok(ChangeKind::Added),
+            "removed" => Ok(ChangeKind::Removed),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
                         &s,
-                        &[
-                            "introduced",
-                            "body_changed",
-                            "signature_changed",
-                            "moved",
-                            "removed",
-                            "decorators_changed",
-                        ],
+                        &["modified", "added", "removed"],
                     ),
                 )
             }
         }
     }
+}
+/// One contribution's Source address, binding and optional public symbol address.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIdentity {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    #[validate(length(max = 8_192u64), regex(path = "REGEX_CHANGE_IDENTITY_FQDN"))]
+    pub fqdn: Option<String>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
+    pub source: String,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+}
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+pub struct SymbolBinding {
+    /// Additional properties not defined in the schema.
+    #[serde(flatten)]
+    pub additional_properties: std::collections::HashMap<String, String>,
 }
 /// A bounded edge walk starting at one symbol.
 ///
@@ -1824,11 +1840,8 @@ impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchTraversal {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_TRAVERSAL_SEED")
-    )]
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    #[validate(regex(path = "REGEX_SYMBOL_FQDN"))]
     pub seed: Option<String>,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
     /// for edges leaving it.
@@ -1843,11 +1856,8 @@ pub struct SearchTraversal {
     #[validate(range(min = 1, max = 2))]
     #[default(Some(1u64))]
     pub depth: Option<u64>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_TRAVERSAL_SEED")
-    )]
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    #[validate(regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: Option<String>,
 }
 /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
@@ -1921,16 +1931,6 @@ pub struct SymbolsParams {
     #[validate(nested)]
     pub context: Option<ReadContext>,
 }
-/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-pub type SymbolAddress = String;
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
-pub struct SymbolBinding {
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, String>,
-}
 /// Candidate results in the same order as the requested public addresses.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -1966,7 +1966,7 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// The read found nothing it can answer for this exact selection.
+    /// The selected read has no answer.
     NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
@@ -2336,7 +2336,7 @@ impl<'de> serde::Deserialize<'de> for PositionEncoding {
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
+    #[validate(length(min = 1u64))]
     pub unit: String,
     /// Zero-based source line.
     #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
@@ -3121,7 +3121,7 @@ impl<'de> serde::Deserialize<'de> for PackageAvailability {
 #[serde(deny_unknown_fields)]
 pub struct ReadSourceParams {
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
+    #[validate(length(min = 1u64))]
     pub uri: String,
     /// Metadata to return with the bytes.
     pub include: Option<Vec<rift_protocol::source_bytes::SourceInclude>>,
@@ -3335,7 +3335,7 @@ pub struct PackagePatternRequest {
 pub struct PackagePatternHit {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -4248,10 +4248,10 @@ pub struct DocumentationSourceIdentityProjectPath {
 /// A source unit supplied by an exact package adapter.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct DocumentationSourceIdentitySourceUnitId {
+pub struct DocumentationSourceIdentitySourceAddress {
     #[default("package".to_string())]
     pub kind: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
 }
 /// A valid identifier stored in the notebook.
@@ -4287,8 +4287,8 @@ pub struct SearchHitTargetDocumentationHit {
 pub struct SearchHitTargetSymbol {
     #[default("symbol".to_string())]
     pub target: String,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     pub symbol: Symbol,
 }
 /// A file hit: one entry of the tree, whether or not any provider reads it.

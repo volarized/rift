@@ -255,7 +255,7 @@ async fn a_raised_providers_syntax_bound_indexes_the_file_the_default_leaves_out
 
 /// Whether the request logged a `source_unavailable` warning naming `path`.
 fn names_unavailable(warnings: &[Value], path: &str) -> bool {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     warnings
         .iter()
         .any(|warning| warning["code"] == "source_unavailable" && warning["unit"] == unit)

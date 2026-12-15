@@ -353,20 +353,15 @@ mod tests {
         let mut unknown = valid.clone();
         unknown["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<SearchCandidateInputs>(unknown).is_err());
-        for identity in [
-            String::new(),
-            "x".repeat(rift_ranking::IDENTITY_BYTES_MAX + 1),
-        ] {
-            let mut invalid = valid.clone();
-            invalid["precise"] = serde_json::json!([{
-                "kind": "identifier", "order": [{
-                    "ranked": {"identity": identity, "fields": ["name"]},
-                    "hit": {"hit": {"target": "symbol", "symbol": {
-                        "language": "toml", "name": "lib", "kind": "table"
-                    }}, "path": "Cargo.toml", "range": {"start": 0, "end": 4}}
-                }]
-            }]);
-            assert!(serde_json::from_value::<SearchCandidateInputs>(invalid).is_err());
-        }
+        let mut invalid = valid;
+        invalid["precise"] = serde_json::json!([{
+            "kind": "identifier", "order": [{
+                "ranked": {"identity": "", "fields": ["name"]},
+                "hit": {"hit": {"target": "symbol", "symbol": {
+                    "language": "toml", "name": "lib", "kind": "table"
+                }}, "path": "Cargo.toml", "range": {"start": 0, "end": 4}}
+            }]
+        }]);
+        assert!(serde_json::from_value::<SearchCandidateInputs>(invalid).is_err());
     }
 }
