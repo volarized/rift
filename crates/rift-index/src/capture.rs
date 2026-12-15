@@ -529,8 +529,8 @@ impl CapturedPath {
 pub(crate) struct CapturedFile;
 
 impl CapturedFile {
-    /// Reads the file at `path` under the stat its open handle reports first and compares
-    /// its stat with `held`. The file is left out when the index leaves it out: past
+    /// Reads an unproven file as changed under the stat its open handle reports first.
+    /// The file is left out when the index leaves it out: past
     /// `file_bytes_max`, holding a NUL byte, or not UTF-8.
     fn read(
         path: &Path,
@@ -543,8 +543,6 @@ impl CapturedFile {
         let verdict = if !within_bound || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
         {
             Verdict::LeftOut
-        } else if held.as_ref().is_some_and(|record| record.holds(stat)) {
-            Verdict::Held
         } else {
             Verdict::Differs
         };

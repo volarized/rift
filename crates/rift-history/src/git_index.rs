@@ -114,13 +114,18 @@ impl GitIndexSnapshot {
             return None;
         }
         let stat = Stat::from_fs(&metadata).ok()?;
-        let mut options = self.options;
+        let options = self.options;
         #[cfg(unix)]
-        if options.check_stat && metadata.dev() == self.device {
+        let options = if options.check_stat && metadata.dev() == self.device {
             // File and index share a clock: retain nanoseconds for the racy test.
             // Git's checkStat and trustctime policy still governs stat matching.
-            options.use_nsec = true;
-        }
+            gix::index::entry::stat::Options {
+                use_nsec: true,
+                ..options
+            }
+        } else {
+            options
+        };
         if !entry.stat.matches(&stat, options)
             || entry.stat.is_racy(self.index.timestamp(), options)
         {
