@@ -8,6 +8,7 @@ import { exportBuild, engines, collectBuild } from "./web.mjs";
 import { collect as collectCalls } from "./javascript.mjs";
 
 const engine = engines(process.env.RIFT_WEB_ENGINES);
+const fileIdentity = version => ({ Released: { release: "fixture", version, path: "entry.ts" } });
 async function fixture(files, selections, build = "light", revision = 1) {
   const root = await mkdtemp(join(tmpdir(), "rift-web-"));
   const sources = [];
@@ -18,7 +19,7 @@ async function fixture(files, selections, build = "light", revision = 1) {
     sources.push({ unit, filename, path: filename, selected: Boolean(selections[filename]) && selections[filename].selected !== false });
     if (selections[filename]) selected[unit] = selections[filename];
   }
-  const manifest = { producer: "web.compiler", revision: "a".repeat(64), context: "b".repeat(64), category: "references", sources };
+  const manifest = { producer: "web.compiler", revision: 1, context: { build }, category: "references", sources };
   const exported = await exportBuild(engine, manifest, { id: build, revision, producer_revision: "1", files: selected }, root);
   return { root, exported, sources };
 }
@@ -72,10 +73,10 @@ test("real Tailwind builds select the same TSX utility and variant occurrence in
       const rows = JSON.parse(output.stdout).batch.occurrences;
       assert.deepEqual(rows.map(row => row.target), entries.map(entry => entry.target));
       assert.ok(rows.every(row => row.provider_revision === 1 && row.target.scope.includes("&key=")));
-      const request = { source: { unit: f.sources[0].unit, identity: Array(32).fill(1) }, category: "references" };
-      assert.equal((await collectBuild(f.exported, request, unit => ({ unit, identity: Array(32).fill(2) }))).observations.length, 3);
+      const request = { source: { unit: f.sources[0].unit, identity: fileIdentity("1") }, category: "references" };
+      assert.equal((await collectBuild(f.exported, request, unit => ({ unit, identity: fileIdentity("2") }))).observations.length, 3);
       await writeFile(join(f.root, "theme.css"), "@utility changed{color:red}");
-      await assert.rejects(collectBuild(f.exported, request, unit => ({unit, identity: Array(32).fill(2)})), /inputs changed/);
+      await assert.rejects(collectBuild(f.exported, request, unit => ({unit, identity: fileIdentity("2")})), /inputs changed/);
     } finally { await rm(f.root, { recursive: true }); }
   }
   assert.equal(targets[0].owner, targets[1].owner);
@@ -137,7 +138,7 @@ test("selected CSS Module imports bind TSX properties to each stylesheet export"
     }
     assert.equal(record.observations.filter(row => row.category === "imports").length, 3);
     const read = [];
-    await collectBuild(f.exported, {source:{unit:f.sources[0].unit,identity:Array(32).fill(1)},category:"references"}, unit => {read.push(unit);return {unit,identity:Array(32).fill(2)};});
+    await collectBuild(f.exported, {source:{unit:f.sources[0].unit,identity:fileIdentity("1")},category:"references"}, unit => {read.push(unit);return {unit,identity:fileIdentity("2")};});
     assert.deepEqual(read.sort(), f.sources.slice(1).map(source => source.unit).sort());
     const manifest = join(f.root, "manifest.json"), facts = join(f.root, "facts.json");
     await writeFile(manifest, JSON.stringify(f.exported.manifest)); await writeFile(facts, JSON.stringify(f.exported));
@@ -203,8 +204,8 @@ test("Tailwind retains dynamic class expressions unresolved and resolves complet
   const text = '<><p className={"beacon"}/><p className={`beacon ${tone}`}/><p className={on ? "beacon" : "other"}/></>';
   const f = await fixture({"Panel.tsx":text,"theme.css":"@utility beacon {color:red}"}, {"Panel.tsx":{language:"typescript",tailwind:"rift://source?namespace=local&path=theme.css"}});
   try {
-    const request = {source:{unit:f.sources[0].unit,identity:Array(32).fill(1)},category:"references"};
-    const batch = await collectBuild(f.exported,request,unit => ({unit,identity:Array(32).fill(2)}));
+    const request = {source:{unit:f.sources[0].unit,identity:fileIdentity("1")},category:"references"};
+    const batch = await collectBuild(f.exported,request,unit => ({unit,identity:fileIdentity("2")}));
     const unresolved = batch.observations.filter(row => row.evidence === "unresolved");
     assert.deepEqual(unresolved.map(row => Buffer.from(text).subarray(row.occurrence.start,row.occurrence.end).toString()), ['{`beacon ${tone}`}','{on ? "beacon" : "other"}']);
     const resolved = batch.observations.filter(row => row.evidence === "resolution");
@@ -220,8 +221,8 @@ for (const specifier of ["./base.module.css", "@base"]) test(`CSS Modules compos
   const text = `.card { composes: base from "${specifier}"; color:red }`;
   const f = await fixture({"style.module.css":text,"base.module.css":".\\62 ase{color:blue}"}, {"style.module.css":{language:"css",modules:true,scope:"style",imports:{"@base":"rift://source?namespace=local&path=base.module.css"},modulesOptions:{generateScopedName:"[name]__[local]"}},"base.module.css":{selected:false,language:"css",modules:true,scope:"base"}});
   try {
-    const request = {source:{unit:f.sources[0].unit,identity:Array(32).fill(1)},category:"references"};
-    const batch = await collectBuild(f.exported,request,unit => ({unit,identity:Array(32).fill(2)}));
+    const request = {source:{unit:f.sources[0].unit,identity:fileIdentity("1")},category:"references"};
+    const batch = await collectBuild(f.exported,request,unit => ({unit,identity:fileIdentity("2")}));
     assert.equal(batch.observations.length,1);
     const use = batch.observations[0];
     assert.equal(Buffer.from(text).subarray(use.occurrence.start,use.occurrence.end).toString(),"base");
@@ -328,10 +329,10 @@ test("retained compiler publication returns every selected observation", async (
 test("injected TypeScript AST retains its captured file identity", () => {
   const text = "function f() {} f();";
   const source = engine.ts.createSourceFile("entry.ts", text, engine.ts.ScriptTarget.ES2022, true);
-  const identity = Array(32).fill(1);
+  const identity = fileIdentity("1");
   const request = { category: "calls", source: { filename: "entry.ts", text, unit: "rift://source?namespace=local&path=entry.ts", identity } };
-  const result = collectCalls(engine.ts, request, { source, identity });
+  const result = collectCalls(engine.ts, request, { source, identity: structuredClone(identity) });
   assert.equal(result.observations.length, 1);
   assert.deepEqual(result.observations[0].target.identity, identity);
-  assert.throws(() => collectCalls(engine.ts, request, { source, identity: Array(32).fill(2) }), /AST does not describe/);
+  assert.throws(() => collectCalls(engine.ts, request, { source, identity: fileIdentity("2") }), /AST does not describe/);
 });

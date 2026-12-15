@@ -318,6 +318,10 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
             vec!["lamp", "light"],
         ),
         ("pub fn beacon() {}", vec!["beacon"]),
+        (
+            "pub mod lamp {\r\n    pub fn light() -> u8 { 1 + 2 }\r\n}\r\n",
+            vec!["lamp", "light"],
+        ),
     ] {
         let root = tempfile::tempdir()?;
         fs::write(
@@ -325,6 +329,10 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
             "[package]\nname='probe'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
         )?;
         fs::write(root.path().join("lib.rs"), text)?;
+        fs::File::options()
+            .write(true)
+            .open(root.path().join("lib.rs"))?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
         let reads = crate::ReadService::build_with_languages(
             root.path(),
             WorkspaceIndexLimits::default(),

@@ -3196,6 +3196,10 @@ mod source_syntax_tests {
                 vec!["lamp", "light"],
             ),
             ("pub fn beacon() {}", vec!["beacon"]),
+            (
+                "pub mod lamp {\r\n    pub fn light() -> u8 { 1 + 2 }\r\n}\r\n",
+                vec!["lamp", "light"],
+            ),
         ] {
             let root = tempfile::tempdir()?;
             std::fs::write(
@@ -3203,6 +3207,10 @@ mod source_syntax_tests {
                 "[package]\nname='probe'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
             )?;
             std::fs::write(root.path().join("lib.rs"), text)?;
+            std::fs::File::options()
+                .write(true)
+                .open(root.path().join("lib.rs"))?
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
             let reads = static_reads(root.path())?;
             let mut request = ReadSourceParams::bytes(SourceAddress::parse(
                 "rift://source?namespace=local&path=lib.rs",

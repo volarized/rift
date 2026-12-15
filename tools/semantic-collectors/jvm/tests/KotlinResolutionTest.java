@@ -81,7 +81,8 @@ public final class KotlinResolutionTest {
         var locations = new java.util.HashMap<String, Path>();
         for (Path path : kotlinPaths) {
             String unit = JvmResolutionTest.unit(path);
-            inputs.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), java.util.Collections.nCopies(32, 0), Files.readString(path), path.getFileName().toString()));
+            var identity = CollectorProtocol.JSON.toJsonTree(java.util.Map.of("Released", java.util.Map.of("release", "fixture", "version", "1", "path", path.getFileName().toString()))).getAsJsonObject();
+            inputs.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), identity, Files.readString(path), path.getFileName().toString()));
             locations.put(unit, path);
         }
         int[] compilations = {0};

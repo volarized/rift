@@ -48,8 +48,8 @@ def gradle_inputs(environment: dict[str, str]) -> None:
             json.dumps(
                 {
                     "producer": "fixture.calls",
-                    "revision": "a" * 64,
-                    "context": "b" * 64,
+                    "revision": 1,
+                    "context": {"build": "fixture"},
                     "category": "calls",
                     "sources": [
                         {

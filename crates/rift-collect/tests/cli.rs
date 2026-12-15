@@ -190,7 +190,7 @@ cat artifact.json > "$RIFT_GRADLE_CONTEXT"
         &artifact,
         json!({"build_inputs": [wrapper, root.join("build.gradle"), root.join("gradle/libs.versions.toml"), root.join("gradle/wrapper/gradle-wrapper.properties")]}).to_string(),
     )
-    .expect("artifact digest");
+    .expect("build input report");
 
     let cold = run(host(root, &path, "complete", "", Some(root))).await;
     assert!(
@@ -387,7 +387,7 @@ async fn jvm_cli_publishes_compiler_targets_with_candidate_bindings() {
     let selected = batch.bindings.as_mut().expect("emitted bindings");
     let declarations = std::mem::take(&mut selected.declarations);
     selected.provider_revision = 4;
-    metadata["context"] = json!("c".repeat(64));
+    metadata["context"]["selection"] = json!(4);
     std::fs::write(&manifest, metadata.to_string()).expect("changed resolver selection");
     let unresolved = run(launch(&batch)).await;
     assert!(unresolved.status.success(), "{:?}", unresolved.stderr);
@@ -398,7 +398,7 @@ async fn jvm_cli_publishes_compiler_targets_with_candidate_bindings() {
     let selected = batch.bindings.as_mut().expect("emitted bindings");
     selected.declarations = declarations;
     selected.provider_revision = 5;
-    metadata["context"] = json!("d".repeat(64));
+    metadata["context"]["selection"] = json!(5);
     std::fs::write(&manifest, metadata.to_string()).expect("resolved selection");
     let resolved = run(launch(&batch)).await;
     assert!(resolved.status.success(), "{:?}", resolved.stderr);
