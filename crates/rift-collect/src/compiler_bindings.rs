@@ -88,11 +88,16 @@ impl CompilerPublication {
     /// Indexes one compiler invocation without inferring membership from symbol addresses.
     ///
     /// # Errors
-    /// Refuses excessive declarations, duplicate physical selections, or invalid source ownership.
+    /// Refuses duplicate physical selections or invalid source ownership.
     pub fn new(compilation: CompilationBindings) -> Result<Self, CollectionError> {
         let unit = rift_core::SourceUnitId::parse(&compilation.unit)
             .map_err(|error| invalid(error.to_string()))?;
-        let source_matches = matches!(compilation.source.target(), SourceTarget::Path(path) if path == unit.key().as_str());
+        let address = unit.address();
+        let source_matches = compilation.source.namespace() == address.namespace()
+            && compilation.source.target() == address.target()
+            && address
+                .selectors()
+                .all(|(key, value)| compilation.source.selector(key) == Some(value.as_str()));
         if compilation.provider_revision == 0
             || !source_matches
             || compilation.source.range().is_some()
@@ -132,6 +137,7 @@ impl CompilerPublication {
                 ));
             }
             targets.insert(target_key(&OccurrenceTarget {
+                revision: None,
                 candidate: owner.candidate.clone(),
                 symbol: owner.symbol.clone(),
                 source: Some(owner.source.clone()),

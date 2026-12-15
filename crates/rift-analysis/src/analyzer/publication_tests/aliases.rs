@@ -49,9 +49,9 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
     PackageAnalyzer::analyze(input, 1).expect("normalized entry declarations")
 }
 
-fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolFqdn {
-    let identity = rift_protocol::identity::SymbolFqdn::new(
-        owner.clone(),
+fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolAddress {
+    let identity = crate::PackageAnalyzer::symbol_address(
+        &(owner.clone()),
         &Language::from_identity_segment("javascript").expect("language"),
         &rift_protocol::identity::SymbolPath::module_specifier(
             names.first().expect("fixture module"),
@@ -59,7 +59,7 @@ fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolFqdn {
         ),
     )
     .expect("logical defining identity");
-    SymbolFqdn::parse(identity.as_str()).expect("canonical wire identity")
+    SymbolAddress::parse(identity.as_str()).expect("canonical wire identity")
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn assert_reexport_binding(
     name: &str,
     path: &str,
     written: &str,
-    target: &SymbolFqdn,
+    target: &SymbolAddress,
 ) {
     let alias = identity(&publication.namespace, &[module, name]);
     let unit = publication
@@ -629,7 +629,7 @@ fn alias_names(publication: &PackagePublication, module: &str) -> BTreeSet<Strin
         .filter(|object| object.kinds.contains(&SymbolKind::Alias))
         .filter(|object| {
             object.fqdn.as_ref().is_some_and(|fqdn| {
-                rift_protocol::identity::SymbolFqdn::parse(fqdn.as_str())
+                rift_protocol::identity::SymbolAddress::parse(fqdn.as_str())
                     .expect("published identity")
                     .path()
                     .specifier()

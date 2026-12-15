@@ -134,7 +134,7 @@ pub(crate) enum SymbolFixture {
     Valid,
     /// Declarations differing only in case, with their original source.
     CasePairs,
-    /// Hits whose symbol FQDNs name another file, which the client refuses.
+    /// Hits whose addresses name another language, which the client refuses.
     InvalidIdentity,
 }
 
@@ -563,7 +563,7 @@ fn package_value((manager, name, version): (&str, &str, &str)) -> Value {
     json!({"manager": manager, "registry": registry, "name": name, "version": version})
 }
 
-fn named_owner(named: &NamedPosition) -> rift_protocol::identity::SymbolNamespace {
+pub(crate) fn named_owner(named: &NamedPosition) -> rift_protocol::identity::SymbolNamespace {
     use rift_protocol::identity::SymbolNamespace;
     let (manager, name, _) = named.package;
     if manager == "stdlib" {
@@ -593,8 +593,7 @@ pub(crate) fn named_unit(named: &NamedPosition) -> String {
 }
 
 pub(crate) fn named_identity(named: &NamedPosition) -> String {
-    use rift_protocol::identity::SymbolFqdn;
-    let owner = named_owner(named);
+    use rift_protocol::identity::SymbolAddress;
     let namespace = named
         .path
         .trim_end_matches(".py")
@@ -603,8 +602,7 @@ pub(crate) fn named_identity(named: &NamedPosition) -> String {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let declarations = named.qualified_name.split('.').map(str::to_owned).collect();
-    SymbolFqdn::new(
-        owner,
+    SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment("python")
             .expect("fixture language is supported"),
         &rift_protocol::identity::SymbolPath::declaration(namespace, declarations),
@@ -622,7 +620,7 @@ pub(crate) fn named_source(named: &NamedPosition) -> rift_protocol::identity::So
     };
     let revision =
         rift_protocol::revision::Revision::parse(&named_release(named)).expect("release");
-    let origin = release_origin(&named_identity(named))
+    let origin = release_origin(&json!(named_release(named)))
         .map(|origin| serde_json::from_value(origin).expect("origin"));
     rift_protocol::source_bytes::selected_source_address(&span, &revision, origin.as_ref())
         .expect("selected source")
@@ -645,8 +643,8 @@ fn declarations(request: &Value) -> Value {
             match named {
                 Some(named) => {
                     let id = named_identity(named);
-                    let identity =
-                        rift_protocol::identity::SymbolFqdn::parse(&id).expect("internal identity");
+                    let identity = rift_protocol::identity::SymbolAddress::parse(&id)
+                        .expect("internal identity");
                     let logical = rift_protocol::identity::SymbolAddress::new(
                         &identity.language(),
                         &identity.path(),
@@ -689,9 +687,10 @@ fn page(items: &[Value], warnings: &Value) -> Value {
 }
 
 fn named_address(named: &NamedPosition) -> Value {
-    let id = rift_protocol::identity::SymbolFqdn::parse(&named_identity(named))
-        .expect("fixture identity");
-    json!(rift_analysis::PackageAnalyzer::owner_address(&id).expect("public address"))
+    json!(
+        rift_protocol::identity::SymbolAddress::parse(&named_identity(named))
+            .expect("fixture identity")
+    )
 }
 
 fn symbols_response(
@@ -700,7 +699,7 @@ fn symbols_response(
     refused: Option<&NamedPosition>,
     body: &Value,
 ) -> Response {
-    use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
+    use rift_protocol::identity::SymbolAddress;
     let mut revision = body["revision"].as_str().map(str::to_owned);
     if refused.is_some_and(|named| {
         requested_ids(&body["fqdn"])
@@ -712,7 +711,7 @@ fn symbols_response(
     }
     let entries=requested_ids(&body["fqdn"]).into_iter().map(|logical| {
         let internal=fixture_declarations(fixture).iter().map(|name|collected_identity(fixture,name)).chain(NAMED_POSITIONS.iter().map(named_identity)).find(|id| {
-            SymbolFqdn::parse(id).ok().and_then(|id|SymbolAddress::new(&id.language(),&id.path()).ok()).is_some_and(|id|json!(id)==logical)
+            SymbolAddress::parse(id).ok().and_then(|id|SymbolAddress::new(&id.language(),&id.path()).ok()).is_some_and(|id|json!(id)==logical)
         });
         let candidates=internal.map(|id| {
             let request=json!({"fqdn":id});let symbol=symbol_metadata(fixture,&id);
@@ -755,23 +754,24 @@ fn symbol_metadata(fixture: SymbolFixture, id: &str) -> Value {
 /// The release revision the global API answers a package or runtime symbol `fqdn` at: the one
 /// release the fixture collected of its owner.
 fn release_revision(id: &str) -> Value {
-    let Ok(identity) = rift_protocol::identity::SymbolFqdn::parse(id) else {
-        return json!("");
-    };
     let (manager, name, version) = COLLECTED;
-    let collected = rift_protocol::identity::SymbolNamespace::Package {
-        manager: manager.to_owned(),
-        registry: "crates.io".to_owned(),
-        name: name.to_owned(),
-    };
-    let release = NAMED_POSITIONS
+    let (owner, version) = NAMED_POSITIONS
         .iter()
-        .map(|named| (named_owner(named), named.package.2))
-        .chain(std::iter::once((collected, version)))
-        .find(|(owner, _)| identity.matches_namespace(owner))
-        .and_then(|(owner, version)| {
-            rift_protocol::revision::Revision::release(&owner, version).ok()
-        });
+        .find(|named| named_identity(named) == id)
+        .map_or_else(
+            || {
+                (
+                    rift_protocol::identity::SymbolNamespace::Package {
+                        manager: manager.to_owned(),
+                        registry: "crates.io".to_owned(),
+                        name: name.to_owned(),
+                    },
+                    version,
+                )
+            },
+            |named| (named_owner(named), named.package.2),
+        );
+    let release = rift_protocol::revision::Revision::release(&owner, version).ok();
     json!(
         release
             .map(|revision| revision.to_string())
@@ -984,15 +984,16 @@ fn syntax_fixture_page(id: &str, revision: &Value, syntax: &[Value]) -> Value {
         "source":{"span":span,"text":root["source"]},
         "syntax":syntax
     }]});
-    if let Some(origin) = release_origin(id) {
+    if let Some(origin) = release_origin(revision) {
         answer["origin"] = origin;
     }
     answer
 }
 
-fn release_origin(id: &str) -> Option<Value> {
-    use rift_protocol::identity::{Registry, SymbolFqdn, SymbolNamespace};
-    let SymbolNamespace::Package { manager, .. } = SymbolFqdn::parse(id).ok()?.namespace() else {
+fn release_origin(revision: &Value) -> Option<Value> {
+    use rift_protocol::identity::{Registry, SymbolNamespace};
+    let revision = rift_protocol::revision::Revision::parse(revision.as_str()?).ok()?;
+    let SymbolNamespace::Package { manager, .. } = revision.owner()? else {
         return None;
     };
     let endpoint = Registry::default_for(&manager)?;
@@ -1241,26 +1242,17 @@ const fn class_wire(class: IdentifierMatchClass) -> (&'static str, &'static str)
 }
 
 pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> String {
-    let (manager, name, _) = COLLECTED;
-    let root = if matches!(fixture, SymbolFixture::InvalidIdentity) {
-        "other"
+    let (_, name, _) = COLLECTED;
+    let language = if matches!(fixture, SymbolFixture::InvalidIdentity) {
+        "python"
     } else {
-        name
+        "rust"
     };
-    rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Package {
-            manager: manager.to_owned(),
-            registry: "crates.io".to_owned(),
-            name: if matches!(fixture, SymbolFixture::InvalidIdentity) {
-                "other".to_owned()
-            } else {
-                name.to_owned()
-            },
-        },
-        &rift_protocol::read::Language::from_identity_segment("rust")
+    rift_protocol::identity::SymbolAddress::new(
+        &rift_protocol::read::Language::from_identity_segment(language)
             .expect("fixture language is supported"),
         &rift_protocol::identity::SymbolPath::declaration(
-            vec![root.into()],
+            vec![name.into()],
             vec![declaration.into()],
         ),
     )

@@ -27,6 +27,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -52,9 +53,8 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
         );
     }
     let input = published.reads.local_search_view_input()?;
-    assert!(!input.semantic_seeds()?.is_empty());
     let (seeds, coverage) = input.inventory_seeds()?;
-    assert!(!seeds.is_empty());
+    assert_eq!(input.semantic_seeds()?, seeds);
     assert_eq!(coverage, rift_server::InventoryCoverage::Complete);
     Ok(())
 }
@@ -73,6 +73,7 @@ async fn edge_inventory_aggregates_keep_captured_facts() -> TestResult {
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -94,6 +95,7 @@ async fn edge_inventory_aggregates_keep_captured_facts() -> TestResult {
 async fn assert_unestablished_capture(server: &RiftMcp) -> TestResult {
     let broken = server
         .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?s { ?s a :Symbol; :name 'Broken' }".to_owned(),
             ..Default::default()
         })

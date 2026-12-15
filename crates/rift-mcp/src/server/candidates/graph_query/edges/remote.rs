@@ -9,13 +9,13 @@ use rift_protocol::{
         EdgeOccurrence, EdgeRecord, EdgeRecordId, EdgeRecordIdentity, QueryOccurrence, QuerySymbol,
     },
     identity::{
-        Registry, SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn, SymbolNamespace,
+        Registry, SourceAddress, SourceNamespace, SourceTarget, SymbolAddress, SymbolNamespace,
     },
     mcp_edges::{CandidateEdge, EdgesParams, SymbolEdgesResult},
     mcp_symbol::SymbolsParams,
     read::{Edge, ReadWarning, SourceUnitSpan, TraversalDirection},
     revision::Revision,
-    symbol_read::{SymbolAddresses, SymbolCandidate, SymbolCandidatesResult, SymbolContribution},
+    symbol_read::{SymbolCandidate, SymbolCandidatesResult, SymbolContribution, SymbolFqdns},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,7 +28,7 @@ pub(super) struct RemotePage {
 }
 #[derive(serde::Serialize)]
 pub(super) struct RemoteGroup {
-    pub seed: SymbolFqdn,
+    pub seed: SymbolAddress,
     pub edges: Vec<EdgeRecord>,
     pub occurrences: Vec<EdgeOccurrence>,
 }
@@ -40,7 +40,7 @@ pub(super) struct RemoteSource {
 
 pub(super) async fn acquire(
     client: &GlobalClient,
-    seeds: &[SymbolFqdn],
+    seeds: &[SymbolAddress],
     step: AdjacencyStep,
     revision: &Revision,
     source: bool,
@@ -48,10 +48,7 @@ pub(super) async fn acquire(
 ) -> Result<RemotePage, RiftError> {
     let direction = step.direction;
     let kind = step.kind;
-    let addresses = seeds
-        .iter()
-        .map(rift_analysis::PackageAnalyzer::owner_address)
-        .collect::<Result<Vec<_>, _>>()?;
+    let addresses = seeds.to_vec();
     let max_results = client.capabilities().await?.bounds.page_limit_max;
     let request: EdgesParams = serde_json::from_value(serde_json::json!({"fqdn":addresses,"revision":revision,"direction":direction,"include":{"providers":true},"max_results":max_results})).map_err(|_|coverage_failure())?;
     let mut answer = client.edges_with_evidence(&request).await?;
@@ -66,7 +63,7 @@ pub(super) async fn acquire(
             next_cursor,
         } = result;
         let mut selected = request.clone();
-        selected.fqdn = SymbolAddresses::new(vec![fqdn.clone()]).map_err(|_| coverage_failure())?;
+        selected.fqdn = SymbolFqdns::new(vec![fqdn.clone()]).map_err(|_| coverage_failure())?;
         loop {
             if let Some(cursor) = next_cursor.take() {
                 selected.edge_cursor = Some(cursor);
@@ -152,7 +149,8 @@ async fn metadata(
     let mut candidates = BTreeMap::new();
     for address in wanted {
         let params = SymbolsParams {
-            fqdn: SymbolAddresses::new(vec![address]).map_err(|_| coverage_failure())?,
+            context: rift_protocol::identity::SymbolNamespace::Local,
+            fqdn: SymbolFqdns::new(vec![address]).map_err(|_| coverage_failure())?,
             revision: None,
             source: None,
             binding: None,
@@ -176,7 +174,7 @@ async fn metadata(
 
 fn append(
     group: &mut RemoteGroup,
-    seed: &SymbolFqdn,
+    seed: &SymbolAddress,
     edge: &CandidateEdge,
     direction: TraversalDirection,
     candidates: &BTreeMap<rift_protocol::identity::SymbolAddress, Vec<SymbolCandidate>>,
@@ -186,12 +184,18 @@ fn append(
         TraversalDirection::Out => seed.clone(),
         TraversalDirection::In => {
             let address = edge.from_symbol.as_ref().ok_or_else(coverage_failure)?;
-            SymbolFqdn::new(owner(&edge.from)?, &address.language(), &address.path())?
+            {
+                owner(&edge.from)?;
+                address.clone()
+            }
         }
     };
     for entry in &edge.entries {
         let to = if let Some(uri) = &entry.target_source {
-            SymbolFqdn::new(owner(uri)?, &edge.to.language(), &edge.to.path())?
+            {
+                owner(uri)?;
+                edge.to.clone()
+            }
         } else {
             let selected = candidates.get(&edge.to).ok_or_else(coverage_failure)?;
             let [candidate] = selected.as_slice() else {
@@ -356,10 +360,11 @@ fn owner(source: &SourceAddress) -> Result<SymbolNamespace, RiftError> {
     }
 }
 fn unit(source: &SourceAddress) -> Result<SourceAddress, RiftError> {
-    let SourceTarget::Path(path) = source.target() else {
+    let SourceTarget::Path(_) = source.target() else {
         return Err(coverage_failure());
     };
-    SourceAddress::released_file(&owner(source)?, path)
+    owner(source)?;
+    Ok(source.without_range())
 }
 fn span(source: &SourceAddress) -> Result<SourceUnitSpan, RiftError> {
     Ok(SourceUnitSpan {
@@ -459,7 +464,7 @@ mod tests {
             endpoint: format!("http://{endpoint}/api"),
             ..Default::default()
         })?;
-        let root = SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#root")?;
+        let root = SymbolAddress::parse("rift://symbol/rust/demo#root")?;
         let mut agreement = PublicationAgreement::default();
         let page = acquire(
             &client,

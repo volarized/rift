@@ -593,12 +593,7 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: identity }) = row.get("symbol") else {
         return Err("captured canonical identity".into());
     };
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "fixture owner: {answer}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity.as_str());
     assert_eq!(parsed.language().name, "rust", "{answer}");
     assert!(
@@ -608,7 +603,11 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: revision }) = row.get("revision") else {
         return Err("captured revision".into());
     };
-    let mut request = crate::workspace_client::symbol_source_request(identity, "lib.rs")?;
+    let mut request = crate::workspace_client::symbol_source_request(
+        identity,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     request["revision"] = serde_json::json!(revision);
     let lookup = harness::proxied_result(client, "symbols", &request)
         .await?
@@ -639,7 +638,10 @@ async fn repository_beacon(
         };
         assert_eq!(actual, value.parse::<u64>()?, "{lookup}");
     }
-    let Some(RdfTerm::Literal { value: source, .. }) = row.get("source") else {
+    let Some(RdfTerm::Literal {
+        value: expected, ..
+    }) = row.get("source")
+    else {
         return Err("captured source bytes".into());
     };
     let resource = client
@@ -650,7 +652,7 @@ async fn repository_beacon(
     else {
         return Err(format!("text bytes at {uri}").into());
     };
-    assert_eq!(text, source, "{uri}");
+    assert_eq!(text, expected, "{uri}");
     Ok(())
 }
 

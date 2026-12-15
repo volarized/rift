@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use rift_protocol::context::{CONTEXT_SELECTIONS_MAX, ResolverInput, ResolverInputs};
+use rift_protocol::context::{ResolverInput, ResolverInputs};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 use rift_protocol::read::ProjectPath;
 
@@ -47,10 +47,6 @@ impl<'input> ObservedInputs<'input> {
         };
         let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         let path = ProjectPath(relative.clone());
-        if self.paths.len() >= CONTEXT_SELECTIONS_MAX && !self.paths.contains(&path) {
-            self.complete = false;
-            return;
-        }
         self.paths.insert(path);
         let Ok(source) =
             SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(relative)).build()

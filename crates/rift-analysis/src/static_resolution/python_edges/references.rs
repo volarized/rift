@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
 use rift_syntax::{ByteRange, StaticReference};
@@ -40,9 +40,7 @@ impl<'source> Index<'source> {
                 names.push(*reference);
                 continue;
             }
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let target = if reference.role == ReferenceRole::Type {
                 self.python_type(file, reference.target, work)
             } else {
@@ -71,9 +69,7 @@ impl<'source> Index<'source> {
             if symbol.is_package_binding() {
                 continue;
             }
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if symbol.qualified_name == "." {
                 continue;
             }
@@ -101,7 +97,7 @@ impl<'source> Index<'source> {
             }
         }
         self.named_type_references(file, work, result);
-        (!work.exhausted && !names.is_empty()).then_some(PythonNameSites { names, path_starts })
+        (!names.is_empty()).then_some(PythonNameSites { names, path_starts })
     }
 
     /// Resolve plain names and retain suppressed module qualifier sites for later.
@@ -114,9 +110,7 @@ impl<'source> Index<'source> {
     ) -> Vec<(ByteRange, bool)> {
         let mut qualifiers = Vec::new();
         for reference in sites.names {
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let name = reference.target;
             if reference.role == ReferenceRole::Write {
                 self.python_name_write(file, name, work, result);
@@ -142,9 +136,7 @@ impl<'source> Index<'source> {
     ) {
         let mut written = BTreeSet::new();
         for import in imports {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if !written.contains(&import.module)
                 && let Some(occurrence) = self.python_import_qualifier(file, import)
             {
@@ -153,9 +145,7 @@ impl<'source> Index<'source> {
             }
         }
         for (name, call) in names {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if call {
                 self.python_value_qualifier(file, name, work, result);
             } else if let Some(occurrence) = self.python_member_module_qualifier(file, name, work) {
@@ -215,9 +205,7 @@ impl<'source> Index<'source> {
             let Some(module) = AnnotationModule::Direct.module_range(file, range) else {
                 continue;
             };
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             if !added.insert((known.binding.unit(), range)) {
                 continue;
             }
@@ -254,8 +242,8 @@ impl<'source> Index<'source> {
                 .filter(|reference| reference.role == ReferenceRole::Type)
             {
                 let module = path.module_range(file, reference.target);
-                if (path == AnnotationModule::Nested || module.is_some()) && !work.charge() {
-                    return;
+                if path == AnnotationModule::Nested || module.is_some() {
+                    work.charge();
                 }
                 if let Some(root) = module
                     && let Some(qualifier) = self.python_member_module_qualifier(file, root, work)
@@ -321,9 +309,7 @@ impl<'source> Index<'source> {
         let module = self.files.get(self.edge_python.path(&name)?)?;
         let mut declaration: Option<Target<'source>> = None;
         for binding in module.by_name.get(member.trim())? {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !module.python_module_binding(binding) {
                 continue;
             }
@@ -343,7 +329,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         target: Target<'source>,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         let occurrence = self.occurrence(file, range, range, ReferenceRole::Read, target)?;
         match occurrence.target {
             NormalizedTarget::Symbol(symbol) => Some(symbol),
@@ -392,7 +378,7 @@ impl AnnotationModule {
 
 /// The callees whose calls in one file have a target, with the declaration each call names
 /// in the selection.
-fn established_callees(result: &StaticResolution) -> BTreeMap<ByteRange, Option<SymbolFqdn>> {
+fn established_callees(result: &StaticResolution) -> BTreeMap<ByteRange, Option<SymbolAddress>> {
     let external = result.external.iter();
     let mut callees = external
         .filter(|call| call.role == ReferenceRole::Call)
@@ -412,7 +398,7 @@ fn established_callees(result: &StaticResolution) -> BTreeMap<ByteRange, Option<
 /// callee that is read through another name, such as an attribute that holds the called
 /// class, is a fact of its own.
 fn names_callee(
-    callees: &BTreeMap<ByteRange, Option<SymbolFqdn>>,
+    callees: &BTreeMap<ByteRange, Option<SymbolAddress>>,
     reference: &StaticReference,
     occurrence: Option<&StaticOccurrence>,
 ) -> bool {

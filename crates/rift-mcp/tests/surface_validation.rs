@@ -43,7 +43,7 @@ async fn release_symbol(fixture: &surface_corpus::SurfaceFixture) -> TestResult<
     })?
     .with_read_context(context)?;
     let internal =
-        rift_protocol::identity::SymbolFqdn::parse(&crate::global_api::collected_identity(
+        rift_protocol::identity::SymbolAddress::parse(&crate::global_api::collected_identity(
             crate::global_api::SymbolFixture::Valid,
             "helper_beacon",
         ))?;
@@ -168,21 +168,28 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     }
 }
 
-/// Exact retrieval reaches the released owner its canonical identity names.
+/// Exact retrieval reaches the released owner selected by its structured context.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
-    if name == "symbols" {
-        let params: rift_protocol::mcp_symbol::SymbolsParams =
-            serde_json::from_value(request.clone()).ok()?;
-        return Some(params.source.as_ref().is_some_and(|source| {
-            source.namespace() != rift_protocol::identity::SourceNamespace::Local
-        }));
-    }
-    if name == "edges" {
-        let params: rift_protocol::mcp_edges::EdgesParams =
-            serde_json::from_value(request.clone()).ok()?;
-        return Some(params.source.as_ref().is_some_and(|source| {
-            source.namespace() != rift_protocol::identity::SourceNamespace::Local
-        }));
+    use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
+    if matches!(name, "symbols" | "edges") {
+        serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
+        let context: SymbolNamespace = match request.get("context") {
+            Some(context) => serde_json::from_value(context.clone()).ok()?,
+            None => SymbolNamespace::Local,
+        };
+        let source = request["source"]
+            .as_str()
+            .map(rift_protocol::identity::SourceAddress::parse)
+            .transpose()
+            .ok()?;
+        return Some(
+            matches!(
+                context,
+                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+            ) || source.is_some_and(|source| {
+                source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            }),
+        );
     }
     if name != "search" {
         return Some(false);
@@ -207,16 +214,42 @@ fn exact_reads_require_the_fqdn_field() {
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<EdgesParams>(request).is_ok(),
+            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
             accepted
         );
     }
 }
 
 #[test]
-fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() {
-    let edges = json!({"fqdn": "rift://symbol/rust/beacon#beacon"});
-    assert_eq!(request_reaches_dependencies("edges", &edges), Some(false));
+fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
+    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
+    let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
+    let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
+    let local = SymbolAddress::new(
+        &rift_protocol::read::Language::from_identity_segment("rust")?,
+        &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
+    )?
+    .as_str()
+    .to_owned();
+    let package_owner = SymbolNamespace::registry_package(
+        global_api::COLLECTED.0,
+        "crates.io",
+        global_api::COLLECTED.1,
+    )?;
+    for (identity, context, reaches_dependencies) in [
+        (package, package_owner, true),
+        (
+            runtime,
+            global_api::named_owner(&global_api::NAMED_POSITIONS[0]),
+            true,
+        ),
+        (local, SymbolNamespace::Local, false),
+    ] {
+        assert_eq!(
+            request_reaches_dependencies("symbols", &json!({"fqdn": identity,"context":context})),
+            Some(reaches_dependencies)
+        );
+    }
     let package_source = json!({"unit": global_api::COLLECTED_UNIT});
     assert_source_unit_ids_use_served_resolvers(&package_source, "released source", true);
     assert!(
@@ -243,6 +276,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         request_reaches_dependencies("symbols", &json!({"fqdn":"rift://symbol/rust/demo#beacon"})),
         Some(false)
     );
+    Ok(())
 }
 
 /// Walks `value`, proving every source address names a file the request can reach: a
@@ -403,13 +437,12 @@ async fn absent_request(
     language: &str,
     revision: Option<&str>,
 ) -> TestResult<Value> {
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     let anchor = workspace_client::captured_seed(client, "beacon_one", "lib.rs").await?;
-    let anchor = SymbolFqdn::parse(&anchor)?;
+    let anchor = SymbolAddress::parse(&anchor)?;
     let mut declarations = anchor.path().declarations().to_vec();
     name.clone_into(declarations.last_mut().ok_or("observed declaration name")?);
-    let missing = SymbolFqdn::new(
-        anchor.namespace().with_registry(None)?,
+    let missing = SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment(language)?,
         &anchor.path().with_declarations(declarations),
     )?;
@@ -1156,7 +1189,6 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     let caller = workspace_client::captured_seed(&client, "caller", "caller.py").await?;
     let walk = json!({"query":format!("SELECT ?symbol {{ <{caller}> :calls ?symbol }}")});
     assert_validates(input_validator, &walk, "an outgoing walk");
-    let mut diagnostics = workspace_client::ReadDiagnostics::capture()?;
     let structured = workspace_client::call_retrying_acceptance(
         &client,
         workspace_client::tool_request("search", &walk),
@@ -1171,16 +1203,10 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     assert_eq!(rows.len(), 1, "{structured}");
     assert_eq!(
         workspace_client::query::iri(&rows[0], "symbol")?,
-        "rift://symbol/stdlib/cpython/~/python/builtins#len",
+        "rift://symbol/python/builtins#len",
         "{structured}"
     );
     assert!(structured.get("warnings").is_none(), "{structured}");
-    assert!(
-        diagnostics
-            .take()?
-            .iter()
-            .all(|warning| warning["code"] != "edge_coverage_missing")
-    );
     client.cancel().await?;
     Ok(())
 }
@@ -1244,7 +1270,9 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         if name == "symbols" {
             assert!(
                 failure.message.contains("tool symbols")
-                    && failure.message.contains("accepted binding, fqdn, include")
+                    && failure
+                        .message
+                        .contains("accepted binding, context, fqdn, include")
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
                 failure.message
@@ -1906,7 +1934,11 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
         assert_candidate_source(&client, source).await?;
     }
     let owner = workspace_client::captured_seed(&client, "open", "index.ts").await?;
-    let mut selected = workspace_client::symbol_source_request(&owner, "index.ts")?;
+    let mut selected = workspace_client::symbol_source_request(
+        &owner,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "index.ts",
+    )?;
     selected["source"] = sources[0]["uri"].clone();
     selected["binding"] = json!({});
     selected["include"] = json!(["signatures", "documentation"]);

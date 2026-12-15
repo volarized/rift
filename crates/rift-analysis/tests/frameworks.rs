@@ -15,10 +15,7 @@ use rift_syntax::{
     ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxNames, SyntaxSource,
 };
 
-fn sources<'a>(
-    paths: &'a [ProjectPath],
-    files: &'a [(&str, &'static str)],
-) -> Vec<PackageSource<'a>> {
+fn sources<'a>(paths: &'a [ProjectPath], files: &'a [(&str, &str)]) -> Vec<PackageSource<'a>> {
     paths
         .iter()
         .zip(files)
@@ -28,7 +25,7 @@ fn sources<'a>(
         .collect()
 }
 
-fn paths(files: &[(&str, &'static str)]) -> Vec<ProjectPath> {
+fn paths(files: &[(&str, &str)]) -> Vec<ProjectPath> {
     files
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture path"))
@@ -67,8 +64,9 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
     ];
     let paths = paths(&files);
     let sources = sources(&paths, &files);
-    let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
-        .expect("component context");
+    let context =
+        FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false, &|_| None)
+            .expect("component context");
     assert!(context.for_path(&paths[2]).expect("owned template").angular);
     assert_eq!(
         context
@@ -106,7 +104,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
             .analyze(source, SyntaxLimits::default())
             .expect("raw syntax");
         let (document, _, _) = context
-            .apply(source, SyntaxLimits::default(), raw)
+            .apply(source, None, SyntaxLimits::default(), raw)
             .expect("component syntax");
         assert_eq!(
             document.source_identity(),
@@ -142,23 +140,36 @@ fn explicit_angular_context_detects_conflicting_selections() {
         include: vec![PathPattern("view.html".to_owned())],
         angular: true,
     }];
-    let explicit =
-        FrameworkContext::resolve(&sources, &selections, SyntaxLimits::default(), &|| false)
-            .expect("explicit context");
+    let explicit = FrameworkContext::resolve(
+        &sources,
+        &selections,
+        SyntaxLimits::default(),
+        &|| false,
+        &|_| None,
+    )
+    .expect("explicit context");
     let context = explicit.for_path(&paths[0]).expect("selected source");
     assert!(context.angular);
     let conflict = [selections[0].clone(), selections[0].clone()];
-    let conflicted =
-        FrameworkContext::resolve(&sources, &conflict, SyntaxLimits::default(), &|| false)
-            .expect("conflicting context warning");
+    let conflicted = FrameworkContext::resolve(
+        &sources,
+        &conflict,
+        SyntaxLimits::default(),
+        &|| false,
+        &|_| None,
+    )
+    .expect("conflicting context warning");
     assert!(conflicted.for_path(&paths[0]).is_none());
     assert!(has_warning(conflicted.warnings(), SyntaxFramework::Angular));
-    assert!(FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| true).is_err());
+    assert!(
+        FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| true, &|_| None)
+            .is_err()
+    );
 }
 
 fn analyze_package(
-    files: &[(&str, &'static str)],
-    metadata: &[(&str, &'static str)],
+    files: &[(&str, &str)],
+    metadata: &[(&str, &str)],
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
 ) -> PackageAnalysis {
     let package = PackageIdentity {
@@ -303,7 +314,7 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
         angular: true,
     }];
     let limits = SyntaxLimits::default();
-    let context = FrameworkContext::resolve(&sources, &explicit, limits, &|| false)
+    let context = FrameworkContext::resolve(&sources, &explicit, limits, &|| false, &|_| None)
         .expect("explicit context");
     let provider = rift_syntax::registry::provider_for_extension("html").expect("HTML provider");
     let source = SyntaxSource {
@@ -318,18 +329,29 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
         limits.syntax_depth_max(),
     )
     .expect("source bound");
-    assert!(context.apply(source, limited, raw).is_err());
+    assert!(context.apply(source, None, limited, raw).is_err());
     let changed = SyntaxSource {
         path: &paths[0],
         text: "<p>{{other}}</p>",
-        identity: Some(rift_core::FileDigest::from_bytes([1; 32])),
+        identity: Some(FileDigest::of_identity(rift_core::FileIdentity::Blob {
+            id: rift_core::GitBlobId::from_bytes([1; 20]),
+            length: 16,
+        })),
     };
     let changed_raw = provider
         .analyze(changed, limits)
         .expect("changed raw syntax");
     let changed_facts = changed_raw.facts().clone();
     let (unchanged, warnings, _) = context
-        .apply(changed, limits, changed_raw)
+        .apply(
+            changed,
+            Some(rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes([1; 20]),
+                length: 16,
+            }),
+            limits,
+            changed_raw,
+        )
         .expect("stale context retains source");
     assert_eq!(unchanged.facts(), &changed_facts);
     assert!(has_warning(&warnings, SyntaxFramework::Angular));
@@ -413,13 +435,10 @@ fn framework_selection_uses_captured_git_and_stat_identities() {
             &explicit,
             SyntaxLimits::default(),
             &|| false,
+            &|_| Some(identity),
         )
         .expect("context");
-        assert!(context.for_source(&path, &digest).is_some());
-        assert!(
-            context
-                .for_source(&path, &FileDigest::of_identity(changed))
-                .is_none()
-        );
+        assert!(context.for_source(&path, Some(identity)).is_some());
+        assert!(context.for_source(&path, Some(changed)).is_none());
     }
 }

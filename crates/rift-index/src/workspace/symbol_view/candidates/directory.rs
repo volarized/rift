@@ -3,7 +3,6 @@
 //! that segment, so a publication builds a directory over only the records it added.
 
 use rift_core::SymbolRecord;
-use rift_error::RiftError;
 use rift_protocol::identity::SymbolAddress;
 use rift_provider::NormalizedGraph;
 use std::{
@@ -17,11 +16,10 @@ thread_local! {
     pub(super) static PROJECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Record offsets by public address, and the owners, by language, that have none.
+/// Record offsets by public address.
 #[derive(Debug, Default)]
 pub(super) struct Directory {
     offsets: BTreeMap<SymbolAddress, Vec<usize>>,
-    failures: BTreeMap<String, Vec<(usize, RiftError)>>,
 }
 
 impl Directory {
@@ -33,16 +31,11 @@ impl Directory {
             let Some(owner) = record.identity() else {
                 continue;
             };
-            match rift_analysis::PackageAnalyzer::owner_address(owner) {
-                Ok(address) => directory.offsets.entry(address).or_default().push(offset),
-                // A document key names no public symbol, so no read can select it.
-                Err(_) if !rift_analysis::PackageAnalyzer::has_public_address(owner) => {}
-                Err(error) => directory
-                    .failures
-                    .entry(owner.language().name)
-                    .or_default()
-                    .push((offset, error)),
-            }
+            directory
+                .offsets
+                .entry(owner.clone())
+                .or_default()
+                .push(offset);
         }
         directory
     }
@@ -99,30 +92,17 @@ impl CandidateReads {
     }
 
     /// Current positions of the records `address` names, in position order.
-    ///
-    /// # Errors
-    /// Returns the failure of a current owner in the address's language that has no
-    /// public address.
     pub(in crate::workspace) fn positions(
         &self,
         graph: &NormalizedGraph,
         address: &SymbolAddress,
-    ) -> Result<Vec<usize>, RiftError> {
+    ) -> Vec<usize> {
         let directories = graph
             .record_segments()
             .iter()
             .zip(self.directories(graph))
             .map(|(records, directory)| directory.get_or_init(|| Directory::of(records)))
             .collect::<Vec<_>>();
-        let language = address.language().name;
-        for (segment, directory) in directories.iter().enumerate() {
-            let failures = directory.failures.get(&language).into_iter().flatten();
-            for (offset, error) in failures {
-                if graph.record_position(segment, *offset).is_some() {
-                    return Err(error.clone());
-                }
-            }
-        }
         let mut positions = directories
             .iter()
             .enumerate()
@@ -132,6 +112,6 @@ impl CandidateReads {
             })
             .collect::<Vec<_>>();
         positions.sort_unstable();
-        Ok(positions)
+        positions
     }
 }

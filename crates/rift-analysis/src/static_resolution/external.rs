@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
 use rift_dependency::StandardLibrary;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{
     ByteRange, PythonKeyword, PythonModule, StaticBinding, StaticBindingKind, StaticCall,
@@ -63,6 +63,20 @@ const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [
     EcmaScriptExtension::Cts,
 ];
 
+/// A resolved address with its selected publication owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalTarget {
+    pub(super) owner: SymbolNamespace,
+    pub(super) address: SymbolAddress,
+}
+
+impl std::ops::Deref for ExternalTarget {
+    type Target = SymbolAddress;
+    fn deref(&self) -> &Self::Target {
+        &self.address
+    }
+}
+
 /// One source occurrence whose target is owned by a dependency or a standard library.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +84,8 @@ pub(crate) struct ExternalOccurrence {
     #[serde(with = "super::replay::codec::binding")]
     pub(crate) binding: rift_core::DeclarationBinding,
     #[serde(with = "super::replay::codec::symbol")]
-    pub(crate) target: SymbolFqdn,
+    pub(crate) target: SymbolAddress,
+    pub(crate) target_owner: SymbolNamespace,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -84,7 +99,7 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     #[serde(with = "super::replay::codec::optional_symbol")]
-    pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
+    pub(crate) edge_from: Option<rift_protocol::identity::SymbolAddress>,
     pub(crate) edge_kind: Option<EdgeKind>,
     /// Whether an admitted dependency publication declares the target.
     pub(crate) declared: bool,
@@ -142,9 +157,7 @@ impl<'source> Owners<'source> {
         let mut workspace = Vec::new();
         let mut inherited = Vec::new();
         for source in namespace.files().iter().chain(namespace.context_sources()) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let path = source.path().as_str();
             let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
             match name {
@@ -153,7 +166,7 @@ impl<'source> Owners<'source> {
                         continue;
                     };
                     let (direct, pending) =
-                        cargo_dependencies(&manifest, &mut workspace, directory, work)?;
+                        cargo_dependencies(&manifest, &mut workspace, directory, work);
                     inherited.push((owners.cargo.len(), pending));
                     owners.cargo.push((directory.to_owned(), direct));
                 }
@@ -171,13 +184,11 @@ impl<'source> Owners<'source> {
                     let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
                         continue;
                     };
-                    pypi_dependencies(&manifest, &mut owners, work)?;
+                    pypi_dependencies(&manifest, &mut owners, work);
                 }
                 "METADATA" | "PKG-INFO" => {
                     for line in source.text().lines() {
-                        if !work.charge() {
-                            return None;
-                        }
+                        work.charge();
                         if line.is_empty() {
                             break;
                         }
@@ -191,9 +202,7 @@ impl<'source> Owners<'source> {
         }
         for (index, pending) in inherited {
             for name in pending {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let directory = owners.cargo.get(index)?.0.clone();
                 let Some(package) =
                     nearest(&workspace, &directory).and_then(|rows| rows.get(&name))
@@ -233,7 +242,7 @@ impl<'source> Owners<'source> {
         self.npm_languages
             .entry(root.trim_end_matches('/').to_owned())
             .or_default()
-            .insert(name.to_owned(), npm_entry_language(manifest, work)?);
+            .insert(name.to_owned(), npm_entry_language(manifest, work));
         Some(())
     }
 
@@ -336,7 +345,7 @@ impl<'source> Owners<'source> {
         prelude: bool,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if spelled.len() == 1 {
             return self.identity(owner, language, &SymbolPath::from_module(spelled));
         }
@@ -357,34 +366,30 @@ impl<'source> Owners<'source> {
                 &SymbolPath::declaration(namespace.to_vec(), declarations.to_vec()),
             );
         }
-        let maximum = work.budget.remaining();
         let mut spent = 0usize;
         let mut found = None;
         let mut ambiguous = false;
         for dependency in self.dependencies {
             spent = spent.saturating_add(1);
-            if spent > maximum {
-                break;
-            }
             if dependency.publication().namespace != owner {
                 continue;
             }
             let mut path = spelled.clone();
             dependency.name().clone_into(path.first_mut()?);
-            if let Some((target, _, _)) = dependency.target(&path, language, &mut spent, maximum)
-                && found.replace(target).is_some()
+            if let Some((target, _, _)) = dependency.target(&path, language, &mut spent)
+                && found
+                    .replace(ExternalTarget {
+                        owner: owner.clone(),
+                        address: target,
+                    })
+                    .is_some()
             {
                 ambiguous = true;
                 break;
             }
         }
-        for _ in 0..spent.min(maximum) {
-            if !work.charge() {
-                return None;
-            }
-        }
-        work.exhausted |= spent > maximum;
-        if work.exhausted || ambiguous {
+        work.used = work.used.saturating_add(spent);
+        if ambiguous {
             return None;
         }
         found.or_else(|| {
@@ -406,11 +411,14 @@ impl<'source> Owners<'source> {
         owner: SymbolNamespace,
         language: &Language,
         path: &SymbolPath,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if owner == self.owner {
             return None;
         }
-        SymbolFqdn::new(owner, language, path).ok()
+        Some(ExternalTarget {
+            address: crate::PackageAnalyzer::symbol_address(&owner, language, path).ok()?,
+            owner,
+        })
     }
 }
 
@@ -472,7 +480,7 @@ fn cargo_dependencies(
     workspace: &mut Vec<(String, BTreeMap<String, String>)>,
     directory: &str,
     work: &mut Work,
-) -> Option<CargoRows> {
+) -> CargoRows {
     let mut direct = BTreeMap::new();
     let mut inherited = Vec::new();
     let targets = manifest
@@ -487,9 +495,7 @@ fn cargo_dependencies(
                 continue;
             };
             for (name, entry) in entries {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let inherits = entry
                     .get("workspace")
                     .and_then(toml::Value::as_bool)
@@ -509,16 +515,14 @@ fn cargo_dependencies(
     if let Some(entries) = shared {
         let mut rows = BTreeMap::new();
         for (name, entry) in entries {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if let Some(package) = cargo_package(name, entry) {
                 rows.insert(name.clone(), package);
             }
         }
         workspace.push((directory.to_owned(), rows));
     }
-    Some((direct, inherited))
+    (direct, inherited)
 }
 
 fn npm_dependencies(
@@ -531,9 +535,7 @@ fn npm_dependencies(
             continue;
         };
         for (name, selector) in entries {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let Some(selector) = selector.as_str() else {
                 continue;
             };
@@ -560,15 +562,13 @@ fn npm_dependencies(
 ///
 /// Declaration files and the `types` condition describe types alone; they never decide
 /// what a call runs.
-fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&'static str> {
+fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> &'static str {
     let mut pending = [PackageFileField::Main.name(), "module", "exports"]
         .iter()
         .filter_map(|key| manifest.get(key))
         .collect::<Vec<_>>();
     while let Some(entry) = pending.pop() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         match entry {
             serde_json::Value::String(path)
                 if !super::is_declaration_file(path)
@@ -576,7 +576,7 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
                         .iter()
                         .any(|suffix| path.ends_with(suffix.as_str())) =>
             {
-                return Some(ShippedLanguage::TypeScript.name());
+                return ShippedLanguage::TypeScript.name();
             }
             serde_json::Value::Array(entries) => pending.extend(entries),
             serde_json::Value::Object(entries) => pending.extend(
@@ -591,10 +591,10 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
             _ => {}
         }
     }
-    Some(ShippedLanguage::JavaScript.name())
+    ShippedLanguage::JavaScript.name()
 }
 
-fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) -> Option<()> {
+fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) {
     let project = manifest.get("project").and_then(toml::Value::as_table);
     let direct = project
         .and_then(|project| project.get("dependencies"))
@@ -611,9 +611,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .filter_map(toml::Value::as_array);
     for requirements in direct.into_iter().chain(grouped) {
         for requirement in requirements {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             owners
                 .pypi
                 .extend(requirement.as_str().and_then(requirement_name));
@@ -625,9 +623,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .and_then(|uv| uv.get("sources"))
         .and_then(toml::Value::as_table);
     for name in sources.into_iter().flat_map(toml::Table::keys) {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         owners.pypi_foreign.insert(normalized_distribution(name));
     }
     let poetry = tools
@@ -635,9 +631,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .and_then(|poetry| poetry.get("dependencies"))
         .and_then(toml::Value::as_table);
     for (name, selector) in poetry.into_iter().flatten() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         // One dependency can list several constraints, each with its own source.
         let constraints = selector
             .as_array()
@@ -658,7 +652,6 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
             owners.pypi.insert(normalized_distribution(name));
         }
     }
-    Some(())
 }
 
 /// The normalized distribution a requirement names, or nothing for a direct reference.
@@ -701,9 +694,7 @@ fn without_generic_arguments(text: &str, work: &mut Work) -> Option<String> {
     let mut path = String::with_capacity(text.len());
     let mut depth = 0usize;
     for character in text.chars() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         match character {
             '<' => depth = depth.checked_add(1)?,
             '>' => depth = depth.checked_sub(1)?,
@@ -717,9 +708,7 @@ fn without_generic_arguments(text: &str, work: &mut Work) -> Option<String> {
 fn identifier_path(text: &str, separator: &str, work: &mut Work) -> Option<Vec<String>> {
     let mut path = Vec::new();
     for part in text.split(separator) {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let part = part.trim();
         let mut characters = part.chars();
         if !characters
@@ -742,8 +731,8 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        if file.blocked(call.range.start, work) {
+    ) -> Option<ExternalTarget> {
+        if file.blocked(call.range.start) {
             return None;
         }
         let position = call.range.start;
@@ -771,15 +760,15 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         binding: &StaticBinding,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        let blocked = file.blocked(binding.name.start, work);
+    ) -> Option<ExternalTarget> {
+        let blocked = file.blocked(binding.name.start);
         let written_wildcard = matches!(
             binding.kind,
             StaticBindingKind::PythonImport { export: None, .. }
         ) && file
             .text(binding.name)
             .is_some_and(|text| PythonKeyword::Star.matches(text));
-        if blocked && (work.exhausted || !written_wildcard) {
+        if blocked && (!written_wildcard) {
             return None;
         }
         match binding.kind {
@@ -806,8 +795,8 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         path: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
-        if file.blocked(path.start, work) {
+    ) -> Option<ExternalTarget> {
+        if file.blocked(path.start) {
             return None;
         }
         let parts = self.rust().spelled_use(file, path, work)?;
@@ -815,7 +804,7 @@ impl<'source> Index<'source> {
     }
 
     /// The identity of one absolute Python path whose root no selected source declares.
-    fn python_target(&self, file: &File<'source>, path: &SymbolPath) -> Option<SymbolFqdn> {
+    fn python_target(&self, file: &File<'source>, path: &SymbolPath) -> Option<ExternalTarget> {
         let root = path.module().first()?;
         if self.edge_python.declares_root(root) {
             return None;
@@ -831,8 +820,8 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        if file.blocked(range.start, work) {
+    ) -> Option<ExternalTarget> {
+        if file.blocked(range.start) {
             return None;
         }
         match file.language {
@@ -856,7 +845,7 @@ impl<'source> Index<'source> {
         position: u64,
         value: bool,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if super::rust::replaced_item_use(file, range) {
             return None;
         }
@@ -879,7 +868,7 @@ impl<'source> Index<'source> {
         parts: &[String],
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let (owner, spelled) = self.owners.rust(file.document.path.as_str(), parts)?;
         let prelude = owner == StandardLibrary::Rust.symbol_namespace()
             && parts.first().is_some_and(|head| {
@@ -905,7 +894,7 @@ impl<'source> Index<'source> {
         text: &str,
         position: u64,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
         if file.javascript_reassigned(head, None) {
@@ -991,7 +980,7 @@ impl<'source> Index<'source> {
         text: &str,
         position: u64,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
         if file.javascript_reassigned(head, tail.first().map(String::as_str)) {
@@ -1074,7 +1063,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         specifier: &str,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         self.javascript_import_target(file, (specifier, None), &[])
     }
 
@@ -1083,7 +1072,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         (specifier, export): (&str, Option<&str>),
         tail: &[String],
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let (owner, module) = self
             .owners
             .javascript(file.document.path.as_str(), specifier)?;
@@ -1186,15 +1175,13 @@ fn python_imports_module(
         end,
     };
     for candidate in file.bindings_around(head, around) {
-        if !work.charge() {
-            break;
-        }
+        work.charge();
         if candidate.scope == binding.scope
             && candidate.available_from <= position
             && let StaticBindingKind::PythonModule { module: imported } = candidate.kind
             && let Some(imported) = file.text(imported)
             && imported.split('.').eq(module.iter().copied())
-            && file.python_guard_available(candidate, position, work)
+            && file.python_guard_available(candidate, position)
         {
             return true;
         }
@@ -1222,10 +1209,10 @@ fn python_repeated_import(
             }
             bindings.push(binding);
         },
-    )?;
+    );
     let mut spelled: Option<SymbolPath> = None;
     for binding in bindings {
-        if !work.charge() || binding.available_from > position {
+        if binding.available_from > position {
             return None;
         }
         let path = python_binding_path(file, binding, work)?;
@@ -1242,18 +1229,17 @@ fn python_repeated_import(
 pub(super) fn admit_declared(
     namespace: &ModulePlacementInput<'_>,
     occurrences: &mut [ExternalOccurrence],
-    work_max: usize,
 ) {
     if namespace.dependencies().is_empty() {
         return;
     }
     let mut work = 0usize;
     for occurrence in occurrences {
-        let Ok(identity) = SymbolFqdn::parse(occurrence.target.as_str()) else {
+        let Ok(identity) = SymbolAddress::parse(occurrence.target.as_str()) else {
             continue;
         };
         for dependency in namespace.dependencies() {
-            if !identity.matches_namespace(&dependency.publication().namespace) {
+            if occurrence.target_owner != dependency.publication().namespace {
                 continue;
             }
             let mut path = identity.qualified_path();
@@ -1261,16 +1247,16 @@ pub(super) fn admit_declared(
                 dependency.name().clone_into(root);
             }
             let Some((target, contribution, _)) =
-                dependency.target(&path, &identity.language(), &mut work, work_max)
+                dependency.target(&path, &identity.language(), &mut work)
             else {
                 continue;
             };
-            let defining = dependency.defining(target.clone(), &mut work, work_max);
+            let defining = dependency.defining(target.clone(), &mut work);
             let contribution = if defining == target {
                 Some(contribution)
             } else {
                 dependency
-                    .declaration(&defining, &mut work, work_max)
+                    .declaration(&defining, &mut work)
                     .map(|(contribution, _)| contribution)
             };
             occurrence.target_binding = contribution.and_then(|contribution| {
@@ -1281,7 +1267,7 @@ pub(super) fn admit_declared(
             });
             let revision = &dependency.publication().revision;
             occurrence.target_revision = revision
-                .answers_for_symbol(&defining)
+                .answers_for(&dependency.publication().namespace)
                 .then(|| revision.clone());
             occurrence.target = defining;
             occurrence.declared = true;

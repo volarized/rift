@@ -18,8 +18,10 @@ const HIT_FIELDS: &[&str] = &["path", "unit", "start", "end", "line"];
 /// Exact published declaration facts, independent of retrieval ranking readiness.
 pub(crate) fn declaration(name: &str, path: &str) -> QueryParams {
     let name = Literal::from(name);
-    let unit = rift_protocol::identity::SourceAddress::local_file(path);
+    let unit =
+        rift_protocol::identity::SourceAddress::local_file(path).expect("query fixture file");
     QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
             "SELECT ?symbol ?name ?kind ?language ?unit ?source ?start ?end {{ ?symbol a :Symbol; :name {name}; :name ?name; :kind ?kind; :language ?language . ?syntax_element :of ?symbol; :index 0; :source ?source; :range [ :unit <{unit}>; :unit ?unit; :start ?start; :end ?end ] }}"
@@ -85,6 +87,7 @@ pub(crate) fn projected_retrieval(
     projected.push_str(projection);
     let query = format!("SELECT {projected} {{ SERVICE :search {{ {group} }} }} ORDER BY ?index");
     Ok(QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query,
         language: QueryLanguage::Sparql,
@@ -115,6 +118,7 @@ pub(crate) fn result_page(
 pub(crate) fn path(seed: &str, expression: &str) -> TestResult<QueryParams> {
     let seed = NamedNodeRef::new(seed)?;
     Ok(QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
             "SELECT DISTINCT ?symbol {{ {seed} {expression} ?symbol }} ORDER BY ?symbol"

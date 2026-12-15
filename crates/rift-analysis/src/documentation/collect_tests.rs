@@ -1,7 +1,7 @@
 use super::*;
 use rift_protocol::documentation::*;
 use rift_protocol::read::{
-    Digest, Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin,
+    Digest, Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin,
     TextRange,
 };
 use rift_syntax::{
@@ -13,10 +13,10 @@ pub(super) fn canonical_symbol(
     language: &str,
     namespace: &str,
     qualified_name: &str,
-) -> SymbolFqdn {
+) -> SymbolAddress {
     let language = Language::from_identity_segment(language).expect("fixture language");
-    let identity = rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Local,
+    let identity = crate::PackageAnalyzer::symbol_address(
+        &(rift_protocol::identity::SymbolNamespace::Local),
         &language,
         &rift_protocol::identity::SymbolPath::declaration(
             vec![namespace.to_owned()],
@@ -24,7 +24,7 @@ pub(super) fn canonical_symbol(
         ),
     )
     .expect("fixture identity");
-    SymbolFqdn::parse(identity.as_str()).expect("canonical fixture symbol")
+    SymbolAddress::parse(identity.as_str()).expect("canonical fixture symbol")
 }
 
 fn source(path: &str, text: &str) -> DocumentationSource {
@@ -558,7 +558,7 @@ fn package_input_at<'a>(
         .expect("package source chunks")
 }
 
-fn compass_collection(text: &str) -> (DocumentationCollection, rift_protocol::read::SymbolFqdn) {
+fn compass_collection(text: &str) -> (DocumentationCollection, rift_protocol::read::SymbolAddress) {
     let symbol = canonical_symbol("rust", "lib.rs", "Compass");
     let owner = source("lib.rs", "pub struct Compass;").identity;
     let language = rift_protocol::read::Language::from_identity_segment("rust").expect("language");
@@ -678,29 +678,32 @@ fn context_returns_whole_excerpts_and_reports_missing_source() {
     let whole = documentation_context(&collection, &symbol, |_| Some(text));
     assert_eq!(whole.references[0].excerpt.as_deref(), Some(text));
     assert!(whole.warnings.is_empty());
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .capture("warn")
+        .install()
+        .expect("warning recorder");
     let missing = documentation_context(&collection, &symbol, |_| None);
     assert_eq!(missing.references.len(), 1);
-    assert_eq!(
-        missing.warnings[0].kind,
-        DocumentationWarningKind::SourceUnavailable
+    assert!(missing.references[0].excerpt.is_none());
+    let records = drain.queued_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.operation() == "documentation.excerpt"
+                && record.fields().contains("SourceUnavailable")),
+        "{records:?}"
     );
     validate_documentation_context(&whole, &symbol).expect("valid context");
     validate_documentation_context(&missing, &symbol).expect("valid missing-source context");
 }
 
 #[test]
-fn context_coalesces_source_unavailable_warnings_per_source() {
+fn context_retains_references_when_source_is_unavailable() {
     let text = "See `Compass` first.\n\nSee `Compass` second.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| None);
 
     assert_eq!(context.references.len(), 2);
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::SourceUnavailable
-    );
-    assert_eq!(context.warnings[0].count, 2);
 }
 
 #[test]
@@ -711,11 +714,6 @@ fn context_names_source_unavailable_before_block_range() {
 
     assert_eq!(context.references.len(), 1);
     assert!(context.references[0].excerpt.is_none());
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::SourceUnavailable
-    );
 }
 
 #[test]

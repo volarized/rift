@@ -13,7 +13,7 @@ use rift_index::{
     DatabasePool, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp, PathChanges,
     WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits, capture_changes,
 };
-use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::{
     configuration::HistoryConfiguration, map::WorkspaceMap, read::MAX_RESULTS_DEFAULT,
     symbol_read::SymbolCandidatesParams,
@@ -77,7 +77,7 @@ fn updated(previous: &ReadService, root: &Path) -> TestResult<ReadService> {
     Ok(previous.rebuilt(&changes)?)
 }
 
-fn symbol_facts(root: &Path) -> TestResult<BTreeSet<SymbolFqdn>> {
+fn symbol_facts(root: &Path) -> TestResult<BTreeSet<SymbolAddress>> {
     let index = WorkspaceIndex::build(
         root,
         WorkspaceIndexLimits::default(),
@@ -114,18 +114,14 @@ fn case_source_paths(root: &Path) -> TestResult<BTreeSet<String>> {
         .collect())
 }
 
-fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BTreeSet<EdgeRow>> {
-    let edges = service.edges();
-    if !edges.is_complete() || edges.dropped_edges() != 0 {
-        return Err(format!(
-            "edge store incomplete: dropped_edges={}",
-            edges.dropped_edges()
-        )
-        .into());
-    }
+fn edge_rows(
+    service: &ReadService,
+    ids: &BTreeSet<SymbolAddress>,
+) -> TestResult<BTreeSet<EdgeRow>> {
+    let edges = service.edges()?;
     let mut rows = BTreeSet::new();
     for id in ids {
-        for edge in edges.outgoing(id).iter().chain(edges.incoming(id)) {
+        for edge in edges.outgoing(id).into_iter().chain(edges.incoming(id)) {
             let occurrence = edge.occurrence();
             let range = occurrence.range();
             rows.insert((
@@ -143,7 +139,7 @@ fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BT
 
 /// Every candidate read of `fqdns`, serialized, or the refusal slug of one the service
 /// does not answer.
-fn symbol_rows(service: &ReadService, fqdns: &BTreeSet<SymbolFqdn>) -> TestResult<Vec<String>> {
+fn symbol_rows(service: &ReadService, fqdns: &BTreeSet<SymbolAddress>) -> TestResult<Vec<String>> {
     let context = service.local_context()?;
     fqdns
         .iter()
@@ -172,7 +168,7 @@ fn symbol_rows(service: &ReadService, fqdns: &BTreeSet<SymbolFqdn>) -> TestResul
 fn assert_matches_cold(
     incremental: &ReadService,
     root: &Path,
-    symbol_fqdns: &BTreeSet<SymbolFqdn>,
+    symbol_fqdns: &BTreeSet<SymbolAddress>,
 ) -> TestResult {
     let cold = build(root)?;
     assert_eq!(

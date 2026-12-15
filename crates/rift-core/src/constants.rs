@@ -2,8 +2,6 @@
 
 /// Maximum ASCII bytes in one source-resolver identity.
 pub const SOURCE_RESOLVER_ID_BYTES_MAX: usize = 128;
-/// Maximum bytes in one canonical source file address.
-pub const SOURCE_UNIT_ID_BYTES_MAX: usize = 8_192;
 pub use rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 /// Canonical prefix for symbol FQDNs.
 pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";

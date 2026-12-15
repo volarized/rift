@@ -74,6 +74,7 @@ impl LanguageMembers {
     fn visit(&self, position: usize) -> OccurrenceTarget {
         let contribution = &self.shared.contributions()[position];
         OccurrenceTarget {
+            revision: None,
             candidate: OccurrenceCandidate::from(contribution.identity()),
             symbol: contribution.address().clone(),
             source: Some(contribution.source().uri.clone()),
@@ -321,6 +322,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         Ok(selected
             .into_iter()
             .map(|contribution| OccurrenceTarget {
+                revision: None,
                 candidate: OccurrenceCandidate::from(contribution.identity()),
                 symbol: contribution.address().clone(),
                 source: Some(contribution.source().uri.clone()),
@@ -335,7 +337,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     /// Refuses unreadable candidate metadata of the language of `fqdn`.
     pub fn fqdn_visits(
         &mut self,
-        fqdn: &rift_protocol::identity::SymbolFqdn,
+        fqdn: &rift_protocol::identity::SymbolAddress,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
         let language = fqdn.language();
         let members = self.members(&language)?;

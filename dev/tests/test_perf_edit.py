@@ -58,16 +58,15 @@ def syntax(page: int) -> dict:
 
 
 def source() -> dict:
-    address = edit.symbol_address(SYMBOL)
     return {
         "revision": REVISION,
         "symbols": [
             {
-                "fqdn": address,
+                "fqdn": SYMBOL,
                 "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1},
                 "candidates": [
                     {
-                        "symbol": {"fqdn": address, "name": MARKER, "kind": "function"},
+                        "symbol": {"fqdn": SYMBOL, "name": MARKER, "kind": "function"},
                         "sources": [
                             {
                                 "uri": f"rift://source?namespace=local&project=local&worktree=local&path={PATH}#{START}-{END}",
@@ -547,7 +546,7 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(
             calls[0].args,
-            ("symbols", {"fqdn": edit.symbol_address(SYMBOL), "max_results": 10}),
+            ("symbols", {"fqdn": SYMBOL, "max_results": 10}),
         )
         self.assertEqual(
             [call.args[0] for call in calls], ["symbols", "symbols", "search", "search"]
@@ -601,7 +600,7 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
             elif name in ("coverage", "preparing"):
                 answer["symbols"] = [
                     {
-                        "fqdn": edit.symbol_address(SYMBOL),
+                        "fqdn": SYMBOL,
                         "outcome": "unavailable",
                         "reason": "no_results_found",
                     }

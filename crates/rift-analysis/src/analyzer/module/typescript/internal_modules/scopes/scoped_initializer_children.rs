@@ -4,7 +4,7 @@ use rift_protocol::language::ShippedLanguage;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{ByteRange, ScopedIdentityAnchors, StaticBindingKind, SyntaxSymbol};
 
 use super::{FileScopes, SelectedFile, literal_property_identity, ordinary_private_property};
@@ -15,7 +15,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         if ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript) {
@@ -35,7 +35,7 @@ impl<'source> FileScopes<'source> {
             .filter(|b| b.kind == StaticBindingKind::Local)
             .map(|b| (b.name, b.scope))
             .collect::<BTreeSet<_>>();
-        let mut holders = BTreeMap::<ByteRange, (&SyntaxSymbol, ByteRange, SymbolFqdn)>::new();
+        let mut holders = BTreeMap::<ByteRange, (&SyntaxSymbol, ByteRange, SymbolAddress)>::new();
         for symbol in file.syntax.symbols() {
             if symbol.kind != EcmaScriptSymbolKind::Variable.as_str()
                 || symbol.syntax_element_kind
@@ -56,7 +56,7 @@ impl<'source> FileScopes<'source> {
             else {
                 continue;
             };
-            let Ok(identity) = SymbolFqdn::parse(physical.as_str()) else {
+            let Ok(identity) = SymbolAddress::parse(physical.as_str()) else {
                 continue;
             };
             if scope.encloses(symbol.item_range)

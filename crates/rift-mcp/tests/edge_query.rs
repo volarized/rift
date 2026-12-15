@@ -8,6 +8,50 @@ use std::fmt::Write as _;
 use workspace_client::{TestResult, captured_seed, query_after_population, served_workspace};
 
 #[tokio::test]
+async fn public_symbol_constants_join_and_replay_through_symbols() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[(
+            "entry.ts",
+            "export function leaf() {}\nexport function root() { leaf(); }\n",
+        )],
+        None,
+    )
+    .await?;
+    let answer = query_after_population(
+        &client,
+        &QueryParams {
+            query: "SELECT ?symbol { ?symbol a :Symbol; :name 'root' }".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    let address = workspace_client::query::iri(&rows[0], "symbol")?;
+    rift_protocol::identity::SymbolAddress::parse(address)?;
+    let answer = query_after_population(&client, &QueryParams {
+        query: format!("SELECT ?name {{ <{address}> :calls ?callee . ?callee :name ?name FILTER(sameTerm(<{address}>, <{address}>)) }}"),
+        ..Default::default()
+    }).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    assert_eq!(rows.len(), 1, "{answer}");
+    assert_eq!(workspace_client::query::literal(&rows[0], "name")?, "leaf");
+    let request = workspace_client::symbol_request(address)?;
+    let answer = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("symbols", &request),
+    )
+    .await?;
+    assert_eq!(answer["symbols"][0]["fqdn"], address);
+    assert_eq!(
+        answer["symbols"][0]["candidates"][0]["symbol"]["name"],
+        "root"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_typescript_deferred_calls_and_declared_receivers_are_queryable() -> TestResult {
     let (_directory, client, task) = served_workspace(
         &[
@@ -17,6 +61,7 @@ async fn test_typescript_deferred_calls_and_declared_receivers_are_queryable() -
         None,
     ).await?;
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT ?name { ?source :calls ?target . ?target :name ?name } ORDER BY ?name"
             .into(),
         ..QueryParams::default()
@@ -29,6 +74,7 @@ async fn test_typescript_deferred_calls_and_declared_receivers_are_queryable() -
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(names, ["later", "run"], "{answer}");
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT (COUNT(*) AS ?n) { ?source :writes ?target }".into(),
         ..QueryParams::default()
     };
@@ -36,6 +82,7 @@ async fn test_typescript_deferred_calls_and_declared_receivers_are_queryable() -
     let rows = workspace_client::query::rows(&answer)?;
     assert_eq!(workspace_client::query::literal(&rows[0], "n")?, "1");
     let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT (COUNT(DISTINCT ?target) AS ?n) { ?source :calls ?target . ?edge a :Edge; :from ?source; :to ?target; :kinds :calls; :provider 'static' }".into(),
         ..QueryParams::default()
     };
@@ -62,6 +109,7 @@ async fn test_static_usage_records_keep_kind_and_enclosing_symbol_together() -> 
     )
     .await?;
     let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT ?source ?kind { ?target :usages ?usage . ?usage :of ?source; :kind ?kind } ORDER BY ?source ?kind".into(),
         ..QueryParams::default()
     };
@@ -69,16 +117,14 @@ async fn test_static_usage_records_keep_kind_and_enclosing_symbol_together() -> 
     let rows = workspace_client::query::rows(&answer)?;
     assert_eq!(rows.len(), 2, "{answer}");
     for (row, (source, kind)) in rows.iter().zip([
-        ("rift://symbol/local/~/typescript/@file/entry.ts", "imports"),
-        (
-            "rift://symbol/local/~/typescript/@file/entry.ts#tools",
-            "aliases",
-        ),
+        ("rift://symbol/typescript/entry", "imports"),
+        ("rift://symbol/typescript/entry#tools", "aliases"),
     ]) {
         assert_eq!(workspace_client::query::iri(row, "source")?, source);
         assert_eq!(workspace_client::query::literal(row, "kind")?, kind);
     }
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT (COUNT(?usage) AS ?n) { ?target :usages ?usage }".into(),
         ..QueryParams::default()
     };
@@ -106,6 +152,7 @@ async fn test_static_inventory_projects_every_repeated_occurrence() -> TestResul
     // Each invocation contributes a call occurrence and a callee read.
     for (predicate, expected) in [("calls", 1), ("references", 1), ("usages", 2 * count)] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: format!("SELECT (COUNT(*) AS ?count) {{ ?s :{predicate} ?t }}"),
             ..QueryParams::default()
         };
@@ -152,6 +199,7 @@ async fn test_typescript_static_facts_are_read_through_sparql() -> TestResult {
         "ASK { ?alias :name 'leaf'; :aliases ?target . ?target :name 'leaf' }".into(),
     ] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query,
             language: QueryLanguage::Sparql,
             page: 1,
@@ -185,6 +233,7 @@ async fn test_edge_static_calls_agree_in_both_directions_and_with_flows() -> Tes
         ),
     ] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
             query: text,
             language: QueryLanguage::Sparql,
@@ -225,6 +274,7 @@ async fn test_edge_heritage_imports_aliases_and_outgoing_references_are_queryabl
         "ASK { ?alias :aliases ?target }".to_owned(),
     ] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
             query: text,
             language: QueryLanguage::Sparql,
@@ -289,6 +339,7 @@ async fn test_edge_readiness_deadline_fails_with_engine_progress_for_calls_and_s
         format!("SELECT ?usage {{ <{worker}> :usages ?usage }}"),
     ] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
             query: text,
             language: QueryLanguage::Sparql,
@@ -382,6 +433,7 @@ async fn test_edge_inventory_reads_cut_at_their_deadline_keep_the_engine() -> Te
     ];
     let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
         language: QueryLanguage::Sparql,
         page: 1,
@@ -479,6 +531,7 @@ async fn test_edge_inventory_reads_dropped_mid_write_do_not_spend_the_restart_bu
     ];
     let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
         language: QueryLanguage::Sparql,
         page: 1,
@@ -585,6 +638,7 @@ async fn test_edge_reference_locations_in_unopened_documents_are_resolved() -> T
     let beacon = captured_seed(&client, "beacon", "lib.rs").await?;
     let user = captured_seed(&client, "user", "user.rs").await?;
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: format!(
             "SELECT ?s ?p {{ ?s :references <{beacon}> . ?e a :Edge; :from ?s; :to <{beacon}>; \
                  :kinds :references; :provider ?p }}"
@@ -651,6 +705,7 @@ async fn test_edge_rust_struct_usages_and_call_directions_agree_on_the_same_engi
     let worker = captured_seed(&client, "Worker", "lib.rs").await?;
     let run = captured_seed(&client, "run", "lib.rs").await?;
     let usages = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!("SELECT ?usage ?kind {{ <{worker}> :usages ?usage . ?usage :kind ?kind }}"),
         language: QueryLanguage::Sparql,
@@ -664,6 +719,7 @@ async fn test_edge_rust_struct_usages_and_call_directions_agree_on_the_same_engi
         "{usages}"
     );
     let outgoing = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!("SELECT ?target {{ <{run}> :calls ?target }}"),
         language: QueryLanguage::Sparql,
@@ -677,6 +733,7 @@ async fn test_edge_rust_struct_usages_and_call_directions_agree_on_the_same_engi
     for row in targets {
         let target = workspace_client::query::iri(row, "target")?;
         let incoming = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
             query: format!("SELECT ?caller {{ ?caller :calls <{target}> }}"),
             language: QueryLanguage::Sparql,
@@ -695,6 +752,7 @@ async fn test_edge_rust_struct_usages_and_call_directions_agree_on_the_same_engi
     }
     let trait_area = worker.replace("/Worker", "/Task/area");
     let incoming = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!("SELECT ?caller {{ ?caller :calls <{trait_area}> }}"),
         language: QueryLanguage::Sparql,
@@ -825,6 +883,7 @@ async fn test_edge_cold_calls_wait_and_reference_answers_need_no_declaration_mar
         let answer = query_after_population(
             &client,
             &QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 include: rift_protocol::query::QueryInclude::default(),
                 query: query.clone(),
                 language: QueryLanguage::Sparql,
@@ -857,6 +916,7 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
     let (_directory, client, task) = served_workspace(&[("entry.mjs", source)], None).await?;
     let root = captured_seed(&client, "root", "entry.mjs").await?;
     let mut params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!("SELECT ?target {{ <{root}> :calls ?target }} ORDER BY ?target"),
         language: QueryLanguage::Sparql,
@@ -911,11 +971,12 @@ async fn test_python_reexports_keep_imports_and_aliases() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for query in [
-        "ASK { <rift://symbol/local/~/python/pkg> :imports <rift://symbol/local/~/python/pkg/models#Value> }",
-        "ASK { <rift://symbol/local/~/python/pkg#Value> :aliases <rift://symbol/local/~/python/pkg/models#Value> }",
-        "ASK { <rift://symbol/local/~/python/main#build> :calls <rift://symbol/local/~/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/python/pkg> :imports <rift://symbol/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/python/pkg#Value> :aliases <rift://symbol/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/python/main#build> :calls <rift://symbol/python/pkg/models#Value> }",
     ] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: query.to_owned(),
             language: QueryLanguage::Sparql,
             ..Default::default()
@@ -937,10 +998,11 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
     let source = "shared = 0\ndef root():\n    active = False\n    def finish():\n        nonlocal active\n        active = True\n    def publish():\n        global shared\n        shared = 1\n";
     let (_directory, client, task) = served_workspace(&[("main.py", source)], None).await?;
     for expected in [
-        "rift://symbol/local/~/python/main#root/active",
-        "rift://symbol/local/~/python/main#shared",
+        "rift://symbol/python/main#root/active",
+        "rift://symbol/python/main#shared",
     ] {
         let query = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: format!("ASK {{ <{expected}> a :Symbol }}"),
             language: QueryLanguage::Sparql,
             ..Default::default()
@@ -968,15 +1030,15 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
         );
     }
     let params = QueryParams {
-        query: "ASK { <rift://symbol/local/~/python/main#root/finish/active> a :Symbol }"
-            .to_owned(),
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: "ASK { <rift://symbol/python/main#root/finish/active> a :Symbol }".to_owned(),
         language: QueryLanguage::Sparql,
         ..Default::default()
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(
-        answer["answer"],
-        json!({"result":"boolean", "value":false}),
+        answer,
+        json!({"outcome":"unavailable", "reason":"no_results_found"}),
         "{answer}"
     );
     client.cancel().await?;
@@ -997,23 +1059,24 @@ async fn test_python_static_member_edges_are_read_through_sparql() -> TestResult
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "Child", "main.py").await?;
     for query in [
-        "ASK { <rift://symbol/local/~/python/main#alias> :writes <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#alias> :reads <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#alias> :writes <rift://symbol/local/~/python/models#current> }",
-        "ASK { <rift://symbol/local/~/python/main#checked> :writes <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :calls <rift://symbol/local/~/python/models#Value/run> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :reads <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :writes <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :writes <rift://symbol/local/~/python/models#current> }",
-        "ASK { <rift://symbol/local/~/python/main> :contains <rift://symbol/local/~/python/main#Child> }",
-        "ASK { <rift://symbol/local/~/python/main#Child> :contains <rift://symbol/local/~/python/main#Child/run> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :overrides <rift://symbol/local/~/python/main#Base/run> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :reads <rift://symbol/local/~/python/models#current> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :writes <rift://symbol/local/~/python/main#Base/value> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :hasType <rift://symbol/local/~/python/models#Value> }",
-        "ASK { <rift://symbol/local/~/python/main> :imports <rift://symbol/local/~/python/models> }",
+        "ASK { <rift://symbol/python/main#alias> :writes <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#alias> :reads <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#alias> :writes <rift://symbol/python/models#current> }",
+        "ASK { <rift://symbol/python/main#checked> :writes <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#typed> :calls <rift://symbol/python/models#Value/run> }",
+        "ASK { <rift://symbol/python/main#typed> :reads <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#typed> :writes <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#typed> :writes <rift://symbol/python/models#current> }",
+        "ASK { <rift://symbol/python/main> :contains <rift://symbol/python/main#Child> }",
+        "ASK { <rift://symbol/python/main#Child> :contains <rift://symbol/python/main#Child/run> }",
+        "ASK { <rift://symbol/python/main#Child/run> :overrides <rift://symbol/python/main#Base/run> }",
+        "ASK { <rift://symbol/python/main#Child/run> :reads <rift://symbol/python/models#current> }",
+        "ASK { <rift://symbol/python/main#Child/run> :writes <rift://symbol/python/main#Base/value> }",
+        "ASK { <rift://symbol/python/main#Child/run> :hasType <rift://symbol/python/models#Value> }",
+        "ASK { <rift://symbol/python/main> :imports <rift://symbol/python/models> }",
     ] {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: query.to_owned(),
             language: QueryLanguage::Sparql,
             ..Default::default()
@@ -1040,7 +1103,8 @@ async fn test_python_static_inventory_survives_dependency_context_and_many_symbo
         let (_directory, client, task) = served_workspace(&[("main.py", &source)], context).await?;
         captured_seed(&client, "leaf", "main.py").await?;
         for predicate in ["calls", "references"] {
-            let params = QueryParams { query: format!("SELECT ?from ?to {{ ?from :{predicate} ?to }}"), language: QueryLanguage::Sparql, ..Default::default() };
+            let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local, query: format!("SELECT ?from ?to {{ ?from :{predicate} ?to }}"), language: QueryLanguage::Sparql, ..Default::default() };
             let answer = query_after_population(&client, &params).await?;
             assert_eq!(answer["pagination"]["total"], json!(70), "{predicate}: {answer}");
         }
@@ -1068,18 +1132,19 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
         (
             "Item",
             "docs_src/tutorial.py",
-            "rift://symbol/local/~/python/docs_src/tutorial#Item",
+            "rift://symbol/python/docs_src/tutorial#Item",
         ),
         (
             "visited",
             "docs_src/tutorial.py",
-            "rift://symbol/local/~/python/docs_src/tutorial#build/visited",
+            "rift://symbol/python/docs_src/tutorial#build/visited",
         ),
     ] {
         assert_eq!(captured_seed(&client, name, path).await?, identity);
     }
     let params = QueryParams {
-        query: "ASK { <rift://symbol/local/~/python/pkg/empty> a :Symbol }".to_owned(),
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: "ASK { <rift://symbol/python/pkg/empty> a :Symbol }".to_owned(),
         language: QueryLanguage::Sparql,
         page: 1,
         max_results: 10,
@@ -1090,7 +1155,7 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
     let request = workspace_client::tool_request(
         "symbols",
-        &workspace_client::symbol_request("rift://symbol/local/~/python/pkg/empty")?,
+        &workspace_client::symbol_request("rift://symbol/python/pkg/empty")?,
     );
     let read = workspace_client::call_retrying_acceptance(&client, request).await?;
     let read = &read["symbols"][0];
@@ -1122,6 +1187,7 @@ async fn test_python_local_initializer_calls_start_at_the_enclosing_callable() -
     let root = captured_seed(&client, "root", "main.py").await?;
     let leaf = captured_seed(&client, "leaf", "main.py").await?;
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: format!("ASK {{ <{root}> :calls <{leaf}> }}"),
         language: QueryLanguage::Sparql,
         page: 1,
@@ -1173,6 +1239,7 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
         let answer = query_after_population(
             &client,
             &QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: format!("ASK {{ ?source :{predicate} ?target }}"),
                 ..Default::default()
             },
@@ -1187,15 +1254,17 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
     let answer = query_after_population(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: format!("SELECT ?target {{ <{seed}> :calls ?target }}"),
             ..Default::default()
         },
     )
     .await?;
-    assert!(answer.get("answer").is_some(), "{answer}");
+    assert_eq!(answer["answer"]["bindings"], json!([]), "{answer}");
     let absence = query_after_population(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "ASK { FILTER NOT EXISTS { ?source :calls ?target } }".to_owned(),
             ..Default::default()
         },
@@ -1205,6 +1274,52 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
         absence["answer"],
         json!({"result":"boolean","value":false}),
         "{absence}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// A type and a value declared at one address are two candidates. A row answer merges the
+/// rows of both resolutions; an aggregate is the count the resolutions agree on.
+#[tokio::test]
+async fn test_candidates_of_one_address_merge_rows_and_count_per_resolution() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[(
+            "entry.ts",
+            "export type Unit = number; export const Unit = 1; export function typed(a: Unit) { return a; } export function valued() { return Unit; }",
+        )],
+        None,
+    )
+    .await?;
+    let unit = "rift://symbol/typescript/entry#Unit";
+    let params = QueryParams {
+        query: format!("SELECT ?source {{ ?source :references <{unit}> }} ORDER BY ?source"),
+        ..QueryParams::default()
+    };
+    let answer = query_after_population(&client, &params).await?;
+    let sources = workspace_client::query::rows(&answer)?
+        .iter()
+        .map(|row| workspace_client::query::iri(row, "source"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        sources,
+        [
+            "rift://symbol/typescript/entry#typed",
+            "rift://symbol/typescript/entry#valued",
+        ],
+        "{answer}"
+    );
+    let params = QueryParams {
+        query: format!("SELECT (COUNT(?s) AS ?n) {{ ?s :references ?t . FILTER(?t = <{unit}>) }}"),
+        ..QueryParams::default()
+    };
+    let answer = query_after_population(&client, &params).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    assert_eq!(
+        workspace_client::query::literal(&rows[0], "n")?,
+        "1",
+        "{answer}"
     );
     client.cancel().await?;
     task.await?;

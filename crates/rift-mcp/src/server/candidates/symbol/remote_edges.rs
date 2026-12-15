@@ -6,7 +6,7 @@ use rift_cloud_client::GlobalClient;
 use rift_error::{RiftError, errors};
 use rift_protocol::{
     context::PublicationAgreement,
-    identity::{Registry, SourceAddress, SourceNamespace, SymbolFqdn, SymbolNamespace},
+    identity::{Registry, SourceAddress, SourceNamespace, SymbolAddress, SymbolNamespace},
     mcp_edges::{CandidateEdges, EdgesParams, EdgesResult, SymbolEdgesResult},
     mcp_symbol::{SymbolsParams, SymbolsResult},
     revision::Revision,
@@ -16,7 +16,7 @@ use rift_protocol::{
 use super::{RiftMcp, read_failure, within_deadline};
 use crate::server::{RequestDeadline, ResolvedWorkspace, ToolFailure};
 
-type Member = (usize, usize, SymbolFqdn);
+type Member = (usize, usize, SymbolAddress);
 
 struct ReleaseGroup {
     revision: Revision,
@@ -42,6 +42,7 @@ pub(super) async fn read(
         )
         .map_err(read_failure)?;
     let request = SymbolsParams {
+        context: params.context.clone(),
         fqdn: params.fqdn.clone(),
         revision: params.revision.clone(),
         source: params.source.clone(),
@@ -212,7 +213,7 @@ fn source_owner(source: &SourceAddress) -> Result<SymbolNamespace, RiftError> {
 
 fn release_group(
     candidate: &SymbolCandidate,
-) -> Result<((String, String), ReleaseGroup, SymbolFqdn), RiftError> {
+) -> Result<((String, String), ReleaseGroup, SymbolAddress), RiftError> {
     let source = candidate.sources.first().ok_or_else(invalid)?;
     let package = source.origin.package.clone();
     let runtime = source.origin.runtime.clone();
@@ -221,11 +222,7 @@ fn release_group(
         (None, Some(runtime)) => (runtime.namespace()?, runtime.release()?),
         _ => return Err(invalid()),
     };
-    let id = SymbolFqdn::new(
-        owner.clone(),
-        &candidate.symbol.fqdn.language(),
-        &candidate.symbol.fqdn.path(),
-    )?;
+    let id = candidate.symbol.fqdn.clone();
     let key = (owner.namespace_iri()?, revision.to_string());
     Ok((
         key,
@@ -269,15 +266,14 @@ async fn acquire(
     let ids = group
         .members
         .iter()
-        .map(|(_, _, id)| rift_analysis::PackageAnalyzer::owner_address(id))
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(read_failure)?
+        .map(|(_, _, id)| id.clone())
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
     let mut answers = Vec::new();
     for ids in ids.chunks(ids_max) {
         let mut request = params.clone();
-        request.fqdn = rift_protocol::symbol_read::SymbolAddresses::new(ids.to_vec())
+        request.fqdn = rift_protocol::symbol_read::SymbolFqdns::new(ids.to_vec())
             .map_err(|_| read_failure(SymbolUnavailableReason::ResultBound.read_error("edges")))?;
         request.revision = Some(group.revision.clone());
         let answer =

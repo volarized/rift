@@ -484,7 +484,7 @@ mod tests {
                         "value": "1.0E0",
                         "datatype": "http://www.w3.org/2001/XMLSchema#double"
                     },
-                    "symbol": { "type": "iri", "value": "rift://symbol/local/~/rust/app/retry" }
+                    "symbol": { "type": "iri", "value": "rift://symbol/rust/app/retry" }
                 }]
             }
         }))?;
@@ -492,9 +492,9 @@ mod tests {
             text,
             concat!(
                 "row 1 | page 1/1\n\n",
-                "| ?source             | ?rank               | ?symbol                                |\n",
-                "| ------------------- | ------------------- | -------------------------------------- |\n",
-                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/local/~/rust/app/retry> |\n",
+                "| ?source             | ?rank               | ?symbol                        |\n",
+                "| ------------------- | ------------------- | ------------------------------ |\n",
+                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/rust/app/retry> |\n",
             )
         );
         Ok(())

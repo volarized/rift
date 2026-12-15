@@ -1,3 +1,4 @@
+use super::{PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX};
 use super::{PackageArtifact, WheelTag, python_identifier_is_valid};
 use crate::identity::SourceDigest;
 
@@ -100,12 +101,12 @@ fn published_compressed_tags_expand_past_64() {
     let filename = format!("beacon-1.0.0-{python}-{abi}-{platform}.whl");
     let digest = SourceDigest::parse(&"f".repeat(64)).expect("artifact digest");
     assert!(PackageArtifact::new(&filename, digest, &tags).is_ok());
-    let python = (0..2_000)
+    let python = (0..500)
         .map(|number| format!("py{number}"))
         .collect::<Vec<_>>()
         .join(".");
     let tags = WheelTag::parse(&format!("{python}-none.abi3-any")).expect("every expanded tag");
-    assert_eq!(tags.len(), 4_000);
+    assert_eq!(tags.len(), 1_000);
 }
 
 #[test]
@@ -216,10 +217,30 @@ fn artifact_factories_refuse_invalid_fields() {
             "{filename}"
         );
     }
+    let filename = "a".repeat(4097);
     assert_eq!(
-        PackageArtifact::new(&"a".repeat(4097), digest.clone(), &[])
+        PackageArtifact::new(&filename, digest.clone(), &[])
+            .expect("valid basename")
+            .filename()
+            .0
+            .as_str(),
+        filename
+    );
+    assert_eq!(
+        PackageArtifact::new(
+            "six.whl",
+            digest.clone(),
+            &vec![tags[0].clone(); PACKAGE_ARTIFACT_TAGS_MAX + 1]
+        )
+        .map_err(|error| error_violation(&error)),
+        Err("Length".to_owned())
+    );
+    let large_tag = WheelTag::new("py3", &"a".repeat(PACKAGE_ARTIFACT_BYTES_MAX - 6), "any")
+        .expect("tag at bound");
+    assert_eq!(
+        PackageArtifact::new("six.whl", digest, &[large_tag])
             .map_err(|error| error_violation(&error)),
-        Err("Path".to_owned())
+        Err("Length".to_owned())
     );
     assert!(
         serde_json::from_value::<PackageArtifact>(

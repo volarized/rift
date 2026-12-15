@@ -746,10 +746,8 @@ impl GlobalClient {
     }
 
     async fn contextual_body(&self, body: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, RiftError> {
-        let body = if self.read_context == ReadContext::default() {
-            body
-        } else {
-            body.map(|body| {
+        let body = body
+            .map(|body| {
                 let mut value: serde_json::Value =
                     serde_json::from_slice(&body).map_err(|error| {
                         failure::request_invalid_source(
@@ -759,29 +757,70 @@ impl GlobalClient {
                             error,
                         )
                     })?;
-                let selected = serde_json::to_value(&self.read_context).map_err(|error| {
-                    failure::request_invalid_source(
-                        "read context",
-                        "context",
-                        "invalid context JSON",
-                        error,
-                    )
-                })?;
+                let mut context = self.read_context.clone();
                 if value
                     .get("context")
-                    .is_some_and(|context| !context.is_null() && context != &selected)
+                    .is_some_and(|context| context.get("kind").is_some())
                 {
-                    return Err(failure::request_invalid(
-                        "read context",
-                        "context",
-                        "conflicting owner selections",
-                    ));
+                    let owner =
+                        serde_json::from_value(value["context"].clone()).map_err(|error| {
+                            failure::request_invalid_source(
+                                "read context",
+                                "context",
+                                "invalid namespace",
+                                error,
+                            )
+                        })?;
+                    let revision = value
+                        .get("revision")
+                        .filter(|revision| !revision.is_null())
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|error| {
+                            failure::request_invalid_source(
+                                "read context",
+                                "revision",
+                                "invalid revision",
+                                error,
+                            )
+                        })?;
+                    context = context.select_namespace(&owner, revision.as_ref())?;
+                    value
+                        .as_object_mut()
+                        .ok_or_else(|| {
+                            failure::request_invalid(
+                                "read context",
+                                "context",
+                                "request must be an object",
+                            )
+                        })?
+                        .remove("context");
                 }
-                value["context"] = selected;
+                if context != ReadContext::default() {
+                    let selected = serde_json::to_value(&context).map_err(|error| {
+                        failure::request_invalid_source(
+                            "read context",
+                            "context",
+                            "invalid context JSON",
+                            error,
+                        )
+                    })?;
+                    if value
+                        .get("context")
+                        .is_some_and(|context| !context.is_null() && context != &selected)
+                    {
+                        return Err(failure::request_invalid(
+                            "read context",
+                            "context",
+                            "conflicting owner selections",
+                        ));
+                    }
+                    value["context"] = selected;
+                }
                 serialize_body(&value, self.inner.config.max_request)
             })
-            .transpose()?
-        };
+            .transpose()?;
         if let Some(body) = &body
             && let Some(capabilities) = self.fresh_capabilities().await
         {
@@ -1445,7 +1484,7 @@ fn validate_search_traversal_request(request: &PackageSearchRequest) -> Result<(
         ("traversal.to", traversal.to.as_deref()),
     ] {
         let Some(value) = value else { continue };
-        let identity = rift_protocol::identity::SymbolFqdn::parse(value).map_err(|source| {
+        rift_protocol::identity::SymbolAddress::parse(value).map_err(|source| {
             failure::request_invalid_source(
                 "validate_search_request",
                 field,
@@ -1453,17 +1492,6 @@ fn validate_search_traversal_request(request: &PackageSearchRequest) -> Result<(
                 source,
             )
         })?;
-        if !matches!(
-            identity.namespace(),
-            rift_protocol::identity::SymbolNamespace::Package { .. }
-                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
-        ) {
-            return Err(failure::request_invalid(
-                "validate_search_request",
-                field,
-                "field failed validation",
-            ));
-        }
     }
     Ok(())
 }

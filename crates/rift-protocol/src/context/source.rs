@@ -66,7 +66,7 @@ impl GlobalContext {
                     failure = SelectionUnavailable::NoResultsFound;
                 }
                 Ok(()) if exact.is_some_and(|held| held != entry) => {
-                    return Err(SelectionUnavailable::Ambiguous);
+                    return Err(SelectionUnavailable::NoResultsFound);
                 }
                 Ok(()) => exact = Some(entry),
                 Err(SelectionUnavailable::NoResultsFound) => {

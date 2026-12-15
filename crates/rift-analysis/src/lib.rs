@@ -8,8 +8,6 @@ pub use analyzer::module::{build_paths, module_context_paths};
 pub mod archive;
 mod chunk;
 pub mod documentation;
-#[cfg(feature = "collector")]
-mod edge;
 mod enclosing;
 #[cfg(feature = "collector")]
 mod framework;
@@ -28,12 +26,10 @@ mod static_resolution;
 
 #[cfg(feature = "collector")]
 pub use analyzer::{
-    AnalyzedFile, PackageAnalysis, PackageAnalyzer, PackageLanguage, StubForm, edge_kind,
+    AnalyzedFile, PackageAnalysis, PackageAnalyzer, PackageLanguage, StubForm,
     public_qualified_names,
 };
 pub use chunk::{TextChunk, text_chunks};
-#[cfg(feature = "collector")]
-pub use edge::{EDGES_MAX, Edge, EdgeStore};
 pub use enclosing::EnclosingDefinitions;
 #[cfg(feature = "collector")]
 pub use framework::{FrameworkContext, ResolvedFramework};
@@ -56,11 +52,13 @@ pub use selection::{
 };
 #[cfg(feature = "collector")]
 pub use semantic::{
-    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
-    StaticUse, WorkspaceSemantics,
+    BuiltSemantics, FileModuleUse, PlacedDocument, PreparedProjectSemantics, PreparedSemantics,
+    StaticUsage, StaticUse, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
-pub use source::{FileDigest, IndexedFile};
+pub use source::{
+    FileDigest, IndexedFile, StaticReplayArtifact, StaticReplayContext, StaticReplaySource,
+};
 
 #[cfg(feature = "collector")]
 mod package_syntax;
@@ -71,3 +69,6 @@ pub use package_syntax::{
 
 #[cfg(all(test, feature = "collector"))]
 mod test_capture;
+
+#[cfg(feature = "collector")]
+pub use static_resolution::edge_kind;

@@ -7,7 +7,7 @@ use rift_protocol::documentation::{
     DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
     DocumentationSource, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{Digest, Language, SymbolFqdn};
+use rift_protocol::read::{Digest, Language, SymbolAddress};
 
 use super::identity::canonical_digest;
 use super::links::DocumentationFragment;
@@ -95,7 +95,7 @@ struct LanguageKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DependencyState {
     Target(TargetState),
-    DirectSymbol(Option<SymbolFqdn>),
+    DirectSymbol(Option<SymbolAddress>),
     Qualified(NameState),
     Reference(ReferenceState),
 }
@@ -122,14 +122,14 @@ enum FragmentState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum NameState {
-    Symbol(SymbolFqdn),
+    Symbol(SymbolAddress),
     Missing,
     Ambiguous,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ReferenceState {
-    Match(SymbolFqdn, DocumentationReferenceEvidence),
+    Match(SymbolAddress, DocumentationReferenceEvidence),
     Missing,
     Ambiguous,
 }
@@ -1003,7 +1003,8 @@ mod tests {
         DocumentationSourceFormat, DocumentationSourceIdentity, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+        Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin,
+        TextRange,
     };
 
     use super::super::DocumentationInput;
@@ -1072,8 +1073,8 @@ mod tests {
 
     fn ambiguous_declarations<'a>(
         owner: &DocumentationContentIdentity,
-        rust_symbol: &'a SymbolFqdn,
-        python_symbol: &'a SymbolFqdn,
+        rust_symbol: &'a SymbolAddress,
+        python_symbol: &'a SymbolAddress,
         rust: &'a Language,
         python: &'a Language,
     ) -> [DocumentationDeclaration<'a>; 2] {
@@ -1435,8 +1436,8 @@ mod tests {
         candidates: [DocumentationReferenceCandidate; 6],
         rust_source: DocumentationContentIdentity,
         python_source: DocumentationContentIdentity,
-        rust_symbol: SymbolFqdn,
-        python_symbol: SymbolFqdn,
+        rust_symbol: SymbolAddress,
+        python_symbol: SymbolAddress,
         rust: Language,
         python: Language,
     }

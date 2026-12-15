@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
 
 use super::{CapturedViewId, SymbolCandidatesParams, SymbolCandidatesResult, SymbolContribution};
-use crate::read::{Symbol, SymbolFqdn, SymbolHistory};
+use crate::read::{Symbol, SymbolAddress, SymbolHistory};
 
-const ID: &str = "rift://symbol/local/~/rust/app/parser/parse";
+const ID: &str = "rift://symbol/rust/app/parser#parse";
 const VIEW: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
 
@@ -202,7 +202,7 @@ fn candidate_answers_keep_empty_selection_and_validate_page_bounds() {
     }
 }
 
-const PACKAGE_ID: &str = "rift://symbol/cargo/demo/~/rust/demo#run";
+const PACKAGE_ID: &str = "rift://symbol/rust/demo#run";
 
 /// A package history listing three release edges, newest release first.
 fn released_history() -> Value {
@@ -218,7 +218,7 @@ fn released_history() -> Value {
 
 #[test]
 fn release_history_round_trips_with_its_recorded_edges() {
-    let requested = SymbolFqdn::parse(PACKAGE_ID).expect("valid fixture");
+    let requested = SymbolAddress::parse(PACKAGE_ID).expect("valid fixture");
     let found = released_history();
     let schema = serde_json::to_value(schemars::schema_for!(SymbolHistory)).expect("schema");
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
@@ -236,12 +236,15 @@ fn release_history_round_trips_with_its_recorded_edges() {
 
 #[test]
 fn release_history_answers_only_for_its_package_owner() {
-    let requested = SymbolFqdn::parse(PACKAGE_ID).expect("valid fixture");
+    let requested = SymbolAddress::parse(PACKAGE_ID).expect("valid fixture");
+    let owner = crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "demo")
+        .expect("package owner")
+        .address_namespace();
     let altered = |member: &str, value: Value| {
         let mut altered = released_history();
         altered[member] = value;
         serde_json::from_value::<SymbolHistory>(altered)
-            .map(|result| result.is_valid_for(&requested))
+            .map(|result| result.is_valid_in(&requested, &owner))
     };
     let other_owner =
         json!([{"edge": "introduced_in_release", "revision": "rift://revision/cargo/other@1.0.0"}]);
@@ -260,8 +263,7 @@ fn release_history_answers_only_for_its_package_owner() {
         "a commit edge for a package"
     );
     assert!(
-        !altered("symbol", json!("rift://symbol/cargo/demo/~/rust/demo#stop"))
-            .expect("valid fixture"),
+        !altered("symbol", json!("rift://symbol/rust/demo#stop")).expect("valid fixture"),
         "a history of another symbol"
     );
     let commit_form = json!([{"edge": "introduced_in_release", "revision": COMMIT_REVISION}]);
@@ -278,19 +280,19 @@ fn release_history_answers_only_for_its_package_owner() {
 
 #[test]
 fn a_project_history_carries_no_release_edge() {
-    let project = SymbolFqdn::parse(ID).expect("valid fixture");
+    let project = SymbolAddress::parse(ID).expect("valid fixture");
     let mut local = released_history();
     local["symbol"] = json!(ID);
     assert!(
         !serde_json::from_value::<SymbolHistory>(local.clone())
             .expect("valid fixture")
-            .is_valid_for(&project)
+            .is_valid_in(&project, &crate::identity::SymbolNamespace::Local)
     );
     local["edges"] = json!([]);
     assert!(
         serde_json::from_value::<SymbolHistory>(local.clone())
             .expect("valid fixture")
-            .is_valid_for(&project)
+            .is_valid_in(&project, &crate::identity::SymbolNamespace::Local)
     );
 }
 
@@ -304,7 +306,7 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
         fqdn: SymbolFqdns,
     }
 
-    const ID: &str = "rift://symbol/local/~/rust/app/parser#parse";
+    const ID: &str = "rift://symbol/rust/app/parser#parse";
     let refusal = |value: Value| {
         let refused = serde_path_to_error::deserialize::<_, Selection>(value)
             .expect_err("the selection is refused");
@@ -341,7 +343,7 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
         text.starts_with(&SymbolFqdnsViolation::TooMany.to_string()),
         "{text}"
     );
-    let id = SymbolFqdn::parse(ID).expect("a symbol FQDN");
+    let id = SymbolAddress::parse(ID).expect("a symbol FQDN");
     assert_eq!(
         SymbolFqdns::new(vec![id.clone(), id]),
         Err(SymbolFqdnsViolation::Repeated)

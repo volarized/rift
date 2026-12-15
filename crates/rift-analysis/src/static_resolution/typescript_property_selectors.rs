@@ -32,7 +32,7 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         let provider = TypeScriptDialect::TypeScript.provider();
         let mut keyof = KeyofRequests::default();
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             let document = file.document;
             let facts = document.facts;
             if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
@@ -42,9 +42,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let Some(limits) = facts.syntax_limits() else {
                 continue;
             };
@@ -61,9 +59,7 @@ impl<'source> Index<'source> {
                     .push((file, selector));
                     continue;
                 }
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 result.record(self.checked_property_selector(file, selector, work));
             }
         }
@@ -95,7 +91,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        'requests: for (using, selector) in requests {
+        for (using, selector) in requests {
             let CheckedPropertySelector::KeyofIndexedAccess {
                 owner,
                 bound,
@@ -108,9 +104,7 @@ impl<'source> Index<'source> {
             else {
                 continue;
             };
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             if !self.type_parameter_matches(using, key, parameter, work)
                 || matches!(proof, CheckedKeyofBound::TrueBranch { key: test }
                     if !self.type_parameter_matches(using, test, parameter, work))
@@ -134,9 +128,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             for &target in targets.iter() {
-                if !work.charge() {
-                    break 'requests;
-                }
+                work.charge();
                 let occurrence = self
                     .occurrence(using, selector, selector, ReferenceRole::Unknown, target)
                     .filter(|occurrence| matches!(occurrence.target, NormalizedTarget::Symbol(_)));
@@ -204,9 +196,7 @@ impl<'source> Index<'source> {
         ranges
             .into_iter()
             .map(|range| {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let target = file.target_at(range)?;
                 target.admitted_path()?;
                 Some(target)

@@ -121,18 +121,16 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
             "{source}"
         );
     }
-    let symbol_schema = &package_schema["$defs"]["SymbolFqdn"];
+    let symbol_schema = &package_schema["$defs"]["SymbolAddress"];
     assert!(
         symbol_schema.is_object(),
         "the publication defines symbol FQDNs"
     );
     let symbol_validator = jsonschema::validator_for(symbol_schema)?;
     assert!(symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope%40name/member"
+        "rift://symbol/python/scope%40name/member"
     )));
-    assert!(!symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope//member"
-    )));
+    assert!(!symbol_validator.is_valid(&serde_json::json!("rift://symbol/python/scope//member")));
     Ok(())
 }
 

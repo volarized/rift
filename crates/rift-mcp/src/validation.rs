@@ -1042,12 +1042,10 @@ impl ConfigurationState {
         let files_max = usize::try_from(source.files).unwrap_or(usize::MAX);
         let workspace_bytes_max =
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
-        let edges_max = usize::try_from(source.edges).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
         let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max)
-            .and_then(|limits| limits.with_edges(edges_max))
             .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| limits.with_syntax_configuration(&syntax))
             .map(|limits| limits.with_large_files(large_files))
@@ -14998,14 +14996,7 @@ pub(crate) mod tests {
             symbol_reads.insert(name.clone(), pages);
         }
 
-        let store = reads.edges();
-        if !store.is_complete() || store.dropped_edges() != 0 {
-            return Err(format!(
-                "edge store is incomplete: dropped_edges={}",
-                store.dropped_edges()
-            )
-            .into());
-        }
+        let store = reads.edges()?;
         let mut edges = BTreeSet::new();
         for edge in store.edges() {
             if !ids.contains(edge.from()) || !ids.contains(edge.to()) {

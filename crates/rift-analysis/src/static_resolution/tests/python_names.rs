@@ -1,13 +1,13 @@
 //! Python names read and written as values.
 
-use super::{ReferenceRole, StaticResolution, WORK_MAX, resolution, source_of, target};
+use super::{ReferenceRole, StaticResolution, resolution, source_of, target};
 use rift_protocol::read::EdgeKind;
 
 /// The accesses of `main.py` that spell a plain name, as `from role name -> to`.
 fn accesses(sources: &[(&str, &str)]) -> (Vec<String>, StaticResolution) {
-    let result = resolution("python", sources, &[], WORK_MAX);
-    assert!(!result.exhausted);
-    let prefix = "rift://symbol/local/~/python/";
+    let result = resolution("python", sources, &[]);
+
+    let prefix = "rift://symbol/python/";
     let short = |identity: &str| identity.trim_start_matches(prefix).to_owned();
     let source = sources[0].1;
     let mut found = result
@@ -132,7 +132,6 @@ fn test_python_direct_local_read_work_keeps_older_edges() {
             "python",
             &[("main.py", source), ("other.py", "def leaf(): pass\n")],
             &[],
-            1_000,
         )
     };
     let edges = |result: &StaticResolution| {
@@ -155,9 +154,7 @@ fn test_python_direct_local_read_work_keeps_older_edges() {
     };
     let baseline = resolve(&control);
     let found = resolve(&source);
-    assert!(!baseline.ended);
-    assert!(found.ended);
-    assert!(!found.exhausted);
+
     assert_eq!(edges(&found), edges(&baseline));
     assert_eq!(found.omitted, baseline.omitted);
     assert_eq!(
@@ -188,10 +185,8 @@ fn test_python_name_budget_keeps_other_facts_in_every_file() {
             ("other.py", "def leaf(): pass\ndef run(): leaf()\n"),
         ],
         &[],
-        200_000,
     );
-    assert!(result.ended, "plain name lookup spends the pass budget");
-    assert!(!result.exhausted, "the other facts finish on their budget");
+
     assert_eq!(result.analyzed_sources, 2);
     assert!(
         result

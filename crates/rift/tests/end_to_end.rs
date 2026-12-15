@@ -121,27 +121,75 @@ async fn search_reaches_the_mdx_file_and_the_extensionless_justfile() -> TestRes
     Ok(())
 }
 
-const DECLARATION_READS: &[(&str, &str)] = &[
-    ("rust/rift_live_fixture#Point/x", "field_declaration"),
-    ("rust/rift_live_fixture#Bits", "union_item"),
-    ("rust/rift_live_fixture#Shape/Unit", "associated_type"),
-    ("rust/rift_live_fixture#a/inner", "function"),
-    ("rust/rift_live_fixture#b/inner", "function"),
-    ("rust/rift_live_fixture#Round", "export"),
-    ("javascript/@file/main.js#outer/local", "variable"),
-    ("javascript/@file/main.js#obj/method", "method"),
-    ("javascript/@file/main.js#default/anon", "method"),
-    ("javascript/@file/main.js#Widget/count", "property"),
-    ("javascript/@file/main.js#major", "variable"),
-    ("javascript/@file/main.js#mi", "variable"),
-    ("python/pkg", "module"),
-    ("python/pkg#Model", "export"),
-    ("python/pkg/models#A", "variable"),
-    ("python/pkg/models#B", "variable"),
-    ("python/pkg/models#Pair", "type_alias"),
-    ("python/pkg/models#FLAG", "variable"),
-    ("python/pkg/models#Model/save", "method"),
-    ("python/pkg/models#Model/name", "variable"),
+const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
+    (
+        "rust/rift_live_fixture#Point/x",
+        "field_declaration",
+        Some("rust/rift_live_fixture#Point"),
+    ),
+    ("rust/rift_live_fixture#Bits", "union_item", None),
+    (
+        "rust/rift_live_fixture#Shape/Unit",
+        "associated_type",
+        Some("rust/rift_live_fixture#Shape"),
+    ),
+    (
+        "rust/rift_live_fixture#a/inner",
+        "function",
+        Some("rust/rift_live_fixture#a"),
+    ),
+    (
+        "rust/rift_live_fixture#b/inner",
+        "function",
+        Some("rust/rift_live_fixture#b"),
+    ),
+    ("rust/rift_live_fixture#Round", "export", None),
+    (
+        "javascript/main#outer/local",
+        "variable",
+        Some("javascript/main#outer"),
+    ),
+    (
+        "javascript/main#obj/method",
+        "method",
+        Some("javascript/main#obj"),
+    ),
+    (
+        "javascript/main#default/anon",
+        "method",
+        Some("javascript/main#default"),
+    ),
+    (
+        "javascript/main#Widget/count",
+        "property",
+        Some("javascript/main#Widget"),
+    ),
+    ("javascript/main#major", "variable", Some("javascript/main")),
+    ("javascript/main#mi", "variable", Some("javascript/main")),
+    ("python/pkg", "module", None),
+    ("python/pkg#Model", "export", None),
+    ("python/pkg/models#A", "variable", Some("python/pkg/models")),
+    ("python/pkg/models#B", "variable", Some("python/pkg/models")),
+    (
+        "python/pkg/models#Pair",
+        "type_alias",
+        Some("python/pkg/models"),
+    ),
+    (
+        "python/pkg/models#FLAG",
+        "variable",
+        Some("python/pkg/models"),
+    ),
+    (
+        "python/pkg/models#Model/save",
+        "method",
+        Some("python/pkg/models#Model"),
+    ),
+    (
+        "python/pkg/models#Model/name",
+        "variable",
+        Some("python/pkg/models#Model"),
+    ),
 ];
 
 /// The served map once the dependency context is read. The prepared files are served
@@ -191,7 +239,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
                 "A, B = 1, 2\ntype Pair = tuple[int, int]\nif True:\n    FLAG = 1\nclass Model:\n    def __init__(self):\n        self.name = 'x'\n    def save(self):\n        pass\n",
             ),
         ],
-        "",
+        "[global]\nenabled = false\n",
         &assigned_port_key()?,
     )?;
     let root = directory.path();
@@ -222,19 +270,40 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         rust["version"], version,
         "the server probed this machine's own toolchain: {map:#}"
     );
-    for &(path, kind) in DECLARATION_READS {
-        let id = format!("rift://symbol/local/~/{path}");
-        let mut request = crate::workspace_client::symbol_request(&id)?;
-        request["page"] = json!(1);
-        request["max_results"] = json!(10);
+    let context = rift_protocol::identity::SymbolNamespace::Local;
+    for &(path, kind, container) in DECLARATION_READS {
+        let id = format!("rift://symbol/{path}");
+        let source_path = match path {
+            value if value.starts_with("rust/") => "lib.rs",
+            value if value.starts_with("javascript/") => "main.js",
+            "python/pkg" | "python/pkg#Model" => "pkg/__init__.py",
+            _ => "pkg/models.py",
+        };
+        let request = crate::workspace_client::symbol_source_request(&id, &context, source_path)?;
         let answer = proxied_call(&client, "symbols", &request).await?;
-        assert_eq!(answer["fqdn"], request["fqdn"], "{answer}");
-        let candidates = answer["candidates"].as_array().ok_or("symbol candidates")?;
-        assert_eq!(candidates.len(), 1, "{answer}");
-        assert_eq!(candidates[0]["symbol"]["kind"], kind, "{answer}");
+        let candidate = &answer["candidates"][0];
+        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{answer}");
+        assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
+        let expected = container.map(|path| format!("rift://symbol/{path}"));
+        let enclosing = proxied_call(
+            &client,
+            "search",
+            &json!({"query":format!("SELECT ?container {{ ?container :contains <{id}> }}")}),
+        )
+        .await?;
+        let rows = crate::workspace_client::query::rows(&enclosing)?;
+        let actual = rows
+            .iter()
+            .map(|row| crate::workspace_client::query::iri(row, "container"))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            actual,
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{enclosing}"
+        );
         if kind != "export" {
             assert_eq!(
-                candidates[0]["sources"].as_array().map(Vec::len),
+                candidate["sources"].as_array().map(Vec::len),
                 Some(1),
                 "{answer}"
             );
@@ -252,8 +321,12 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
-    let mut request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
+    let id = "rift://symbol/rust/rift_live_fixture#Point/x";
+    let mut request = crate::workspace_client::symbol_source_request(
+        id,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     request["max_results"] = json!(1);
     let symbol = harness::proxied_result(client, "symbols", &request)
         .await?
@@ -319,7 +392,9 @@ async fn declaration_pages(
             selected["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
-        assert_eq!(answer["revision"], revision);
+        if tool == "search" {
+            assert_eq!(answer["revision"], revision);
+        }
     }
 
     Ok(())

@@ -38,7 +38,7 @@ mod tests {
 
     fn runtime_hit() -> Value {
         json!({"hit": {"target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/stdlib/node/~/javascript/fs/readFile",
+            "fqdn": "rift://symbol/javascript/fs/readFile",
             "language": "javascript", "name": "readFile", "kind": "function",
             "origin": {"location": "stdlib", "source_kind": "authored",
                 "runtime": {"runtime": "node", "version": "26.11.1"}}
@@ -61,7 +61,7 @@ mod tests {
         assert!(symbol.origin.package.is_none());
         assert_eq!(
             symbol.fqdn.expect("canonical identity").as_str().to_owned(),
-            "rift://symbol/stdlib/node/~/javascript/fs/readFile"
+            "rift://symbol/javascript/fs/readFile"
         );
     }
 
@@ -72,8 +72,8 @@ mod tests {
         value["traversal_path"] = json!([{
             "direction": "out",
             "edge": {
-                "from": "rift://symbol/stdlib/node/~/javascript/fs/open",
-                "to": "rift://symbol/stdlib/node/~/javascript/fs/readFile",
+                "from": "rift://symbol/javascript/fs/open",
+                "to": "rift://symbol/javascript/fs/readFile",
                 "kind": "call", "kinds": ["calls"], "providers": ["static"], "derivation": "resolution"
             }
         }]);

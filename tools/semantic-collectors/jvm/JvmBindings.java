@@ -23,9 +23,8 @@ final class JvmBindings {
         for (char character : "!$&'()*+,;=:@~".toCharArray()) value = value.replace(String.format("%%%02X", (int) character), Character.toString(character));
         return value;
     }
-    private static String source(CollectorProtocol.Source source, Facts.Range range) throws IOException {
-        if (source.key() == null) throw new IOException("missing admitted source key");
-        return "rift://source?namespace=local&path=" + segments(source.key(), "/")
+    private static String source(CollectorProtocol.Source source, Facts.Range range) {
+        return source.unit()
             + (range == null ? "" : "#" + range.start() + "-" + range.end());
     }
     static JsonObject emit(Facts facts, List<CollectorProtocol.Source> sources, List<SourceOffsets> offsets,
@@ -106,7 +105,7 @@ final class JvmBindings {
             var target = implementation.deepCopy();
             target.addProperty("symbol", "rift://symbol/" + path);
             var candidate = target.getAsJsonObject("candidate");
-            if (!module.isEmpty()) candidate.addProperty("owner", "rift://symbol/local/~/" + path);
+            candidate.addProperty("owner", "rift://symbol/" + path);
             candidate.addProperty("member", descriptor);
             candidate.getAsJsonObject("binding").addProperty(DESCRIPTOR_FACT, descriptor);
             String scope = "rift://source?namespace=local&key=" + key(GENERATED_SCOPE + selected.unit() + "/" + descriptor);
@@ -144,8 +143,7 @@ final class JvmBindings {
         }
         var range = offsets.get(anchor.source()).bytes(anchor.range());
         String physical = source(source, range);
-        String owned = language + "/" + (packagePath.isEmpty() ? "@file/" + symbol(segments(source.key(), "/")) : symbol(packagePath)) + "#" + symbol(member);
-        var candidate = Map.of("owner", "rift://symbol/local/~/" + owned, "binding", binding,
+        var candidate = Map.of("owner", "rift://symbol/" + path, "binding", binding,
             "provider", "jvm", "member", declaration.member() + "@" + range.start() + "-" + range.end());
         return Map.of("candidate", candidate, "symbol", "rift://symbol/" + path, "source", physical, "scope", physical);
     }

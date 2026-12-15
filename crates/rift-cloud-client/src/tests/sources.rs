@@ -538,4 +538,30 @@ async fn source_reads_send_importer_package_repository_and_runtime_selections() 
         .contextual_body(Some(conflict))
         .await
         .expect_err("conflicting contexts are refused");
+    for (owner, expected) in [
+        (
+            rift_protocol::identity::SymbolNamespace::registry_package(
+                "cargo",
+                "crates.io",
+                "demo",
+            )
+            .expect("package owner"),
+            json!({"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]}),
+        ),
+        (
+            rift_protocol::identity::SymbolNamespace::Runtime {
+                runtime: "cpython".into(),
+            },
+            json!({"runtimes":[{"runtime":"cpython","version":"3.12.9"}]}),
+        ),
+    ] {
+        let request = serde_json::to_vec(&json!({"context":owner})).expect("selected namespace");
+        let body = selected
+            .contextual_body(Some(request))
+            .await
+            .expect("namespace projection")
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("HTTP owner context");
+        assert_eq!(body["context"], expected);
+    }
 }

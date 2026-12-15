@@ -43,10 +43,8 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for call in file.facts.rust_root_macro_calls() {
-            if !work.charge() {
-                return;
-            }
-            if file.conditional(call.range, work) {
+            work.charge();
+            if file.conditional(call.range) {
                 continue;
             }
             let occurrence = file.text(call.name).and_then(|name| {
@@ -69,24 +67,20 @@ impl<'source> Index<'source> {
         }
         let mut definitions = BTreeMap::<&str, Vec<StaticRustMacroDefinition>>::new();
         for definition in file.facts.rust_macro_definitions() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(name) = file.text(definition.name) {
                 definitions.entry(name).or_default().push(*definition);
             }
         }
         for call in file.facts.rust_textual_macro_calls() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let Some(name) = file.text(call.name) else {
                 continue;
             };
             let Some(definitions) = definitions.get(name) else {
                 continue;
             };
-            if file.conditional(call.range, work) {
+            if file.conditional(call.range) {
                 continue;
             }
             let occurrence = self
@@ -107,8 +101,7 @@ impl<'source> Index<'source> {
     ) {
         let found = self.rust_macro_import_rows(file, sites, work);
         if let Some(left) = admit_macro_imports(result, found) {
-            work.budget = rift_core::LoopBudget::new(left);
-            work.exhausted = false;
+            work.used = left;
         }
     }
 
@@ -122,18 +115,14 @@ impl<'source> Index<'source> {
     ) -> Vec<(StaticOccurrence, usize)> {
         let mut found = Vec::new();
         for &site in sites {
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let occurrence = self
                 .rust()
                 .macro_import_target(file, site, work)
                 .and_then(|target| self.rust_import_occurrence(file, site, target, work));
-            if work.exhausted {
-                break;
-            }
+
             if let Some(occurrence) = occurrence {
-                found.push((occurrence, work.budget.remaining()));
+                found.push((occurrence, work.used));
             }
         }
         found
@@ -162,29 +151,26 @@ impl<'source> Namespaces<'source> {
         };
         let mut selected = None;
         for definition in definitions {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if definition.scope.encloses(site)
                 && definition.item.end <= position
                 && file.text(definition.name) == Some(name)
-                && !file.inactive(definition.item, work)
+                && !file.inactive(definition.item)
                 && selected.is_none_or(|current| rank(definition) > rank(current))
             {
                 selected = Some(definition);
             }
         }
         let definition = selected?;
-        if file.conditional(definition.item, work) {
+        if file.conditional(definition.item) {
             return None;
         }
         self.module(file, definition.item.start, work)?;
         for &StaticRustMacroBarrier { item, scope, .. } in file.facts.rust_macro_barriers() {
-            if !work.charge()
-                || (scope.encloses(site)
-                    && item.start < position
-                    && item.end > definition.item.start
-                    && !file.inactive(item, work))
+            if scope.encloses(site)
+                && item.start < position
+                && item.end > definition.item.start
+                && !file.inactive(item)
             {
                 return None;
             }
@@ -202,7 +188,7 @@ impl<'source> Namespaces<'source> {
         written: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.conditional(written, work) || file.blocked(written.start, work) {
+        if file.conditional(written) || file.blocked(written.start) {
             return None;
         }
         let parts = file.use_parts(written, work)?;
@@ -226,7 +212,7 @@ impl<'source> Namespaces<'source> {
         path.extend(parts.into_iter().skip(1));
         let reexport = self.imports.named.get(&path)?.as_ref()?;
         if !namespace_visible(source, &reexport.module, reexport.visibility.as_deref())
-            || !self.module_path_visible(source, &reexport.module, work)
+            || !self.module_path_visible(source, &reexport.module)
         {
             return None;
         }
@@ -251,8 +237,8 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Target<'source>> {
         if file.document.facts.has_errors()
             || file.text(written) != Some(name)
-            || file.conditional(written, work)
-            || file.blocked(written.start, work)
+            || file.conditional(written)
+            || file.blocked(written.start)
         {
             return None;
         }

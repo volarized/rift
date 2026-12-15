@@ -11,7 +11,7 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::read::{
     CommitAuthor, PackageIdentity, ProjectPath, Signature, SourceAddress, SourceKind,
-    SourceLocationKind, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
+    SourceLocationKind, Symbol, SymbolAddress, SymbolKind, SymbolOrigin,
 };
 use serde::Serialize;
 
@@ -217,7 +217,7 @@ pub(super) struct Block<'a> {
     /// The headings of the block joined by a greater-than sign, empty without headings.
     pub(super) headings: String,
     /// The symbol an attached comment documents.
-    pub(super) symbol: Option<&'a SymbolFqdn>,
+    pub(super) symbol: Option<&'a SymbolAddress>,
 }
 
 /// The place, headings, and symbol of `block`.
@@ -263,7 +263,7 @@ pub(super) struct Described<'a> {
     /// The signature display with visibility, or the visibility, kind, and name.
     pub(super) declaration: String,
     /// The symbol FQDN, when the symbol has one.
-    pub(super) id: Option<&'a SymbolFqdn>,
+    pub(super) id: Option<&'a SymbolAddress>,
     /// The first non-empty line of the first documentation text.
     pub(super) summary: Option<&'a str>,
     /// Origin, generation, deprecation, test, and document-local facts that hold.

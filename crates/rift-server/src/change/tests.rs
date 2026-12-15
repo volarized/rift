@@ -2301,3 +2301,49 @@ fn local_change_pages_the_full_comparison() -> TestResult {
     assert_eq!(sources.len(), 2);
     Ok(())
 }
+
+#[test]
+fn change_retains_every_matching_declaration() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[("src/lib.rs", "pub fn kept() {}\n")],
+        &[("src/added.rs", "pub fn first() {}\npub fn second() {}\n")],
+        &[],
+    )?
+    .under(WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?);
+    let current = published(fixture.directory.path())?;
+    let answer = local_change(
+        fixture.directory.path(),
+        &ChangeParams {
+            from: LocalState {
+                revision: Some("baseline".into()),
+                ..Default::default()
+            },
+            to: LocalState {
+                revision: Some("HEAD".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &current,
+        fixture.limits,
+    )?;
+    let ranges = answer
+        .changes
+        .iter()
+        .filter_map(|change| change.after.as_ref())
+        .map(|identity| {
+            identity
+                .source
+                .range()
+                .map(|range| (range.start, range.end))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ranges, [Some((0, 17)), Some((18, 36))], "{answer:?}");
+    assert!(
+        answer
+            .changes
+            .iter()
+            .all(|change| change.kind == ChangeKind::Added)
+    );
+    Ok(())
+}

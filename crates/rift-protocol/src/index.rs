@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 
 mod artifact;
 mod record_form;
-pub use artifact::{PackageArtifact, WheelTag, python_identifier_is_valid};
+pub use artifact::{
+    PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX, PackageArtifact, WheelTag,
+    python_identifier_is_valid,
+};
 pub use record_form::{
     NamespaceSymbolPath, PackageDeclarationRecord, PackageDocumentRecord, PackageEdgeRecord,
     PackageObjectRecord, PackageOccurrenceRecord, PackageRecordCounts, PackageRecordFile,
@@ -29,7 +32,7 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
 use crate::producer::FactProducer;
 use crate::read::{
-    Digest, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin, TextRange,
+    Digest, Language, ProjectPath, SourceAddress, Symbol, SymbolAddress, SymbolOrigin, TextRange,
 };
 use crate::revision::Revision;
 
@@ -113,7 +116,7 @@ pub struct PackagePublication {
 #[serde(deny_unknown_fields)]
 pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The unit carrying the occurrence.
     pub unit: SourceAddress,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
@@ -164,7 +167,7 @@ pub struct PackageSourceUnit {
 #[serde(deny_unknown_fields)]
 pub struct PackageSymbol {
     /// The declaration's identity.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.

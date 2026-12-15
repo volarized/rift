@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::{
-    identity::{SourceAddress, SymbolAddress, SymbolFqdn},
+    identity::{SourceAddress, SymbolAddress},
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind},
     search::TraversalDirection,
@@ -35,7 +35,7 @@ fn candidate(
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect::<BTreeMap<_, _>>();
     Ok(OccurrenceCandidate {
-        owner: SymbolFqdn::parse(&format!("rift://symbol/local/~/typescript/app#{name}"))?,
+        owner: SymbolAddress::parse(&format!("rift://symbol/typescript/app#{name}"))?,
         binding: SymbolBinding::new(facts)?,
         provider: "syntax".to_owned(),
         member: name.to_owned(),
@@ -60,6 +60,7 @@ fn bound_visit(
     end: u64,
 ) -> Result<OccurrenceTarget, Box<dyn std::error::Error>> {
     Ok(OccurrenceTarget {
+        revision: None,
         candidate: candidate(name, binding)?,
         symbol: SymbolAddress::parse(&format!("rift://symbol/typescript/app#{name}"))?,
         source: Some(source(path, start, end)?),
@@ -89,6 +90,7 @@ fn claim(
             source: owner_source,
         }),
         target: OccurrenceTarget {
+            revision: None,
             candidate: target.candidate.clone(),
             symbol: target.symbol.clone(),
             source: target.source.clone(),

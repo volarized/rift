@@ -12,7 +12,7 @@ use rift_core::{Contribution, ProviderId, SymbolRecord};
 use rift_dependency::DependencyContext;
 use rift_index::WorkspaceIndex;
 use rift_protocol::map::{MapHub, MapLanguage, MapModule, MapModuleEdge, WorkspaceMap};
-use rift_protocol::read::{Language, ProjectPath, SymbolFqdn, SymbolKind, TreeRevision};
+use rift_protocol::read::{Language, ProjectPath, SymbolAddress, SymbolKind, TreeRevision};
 use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
 use rift_syntax::ShippedLanguage;
 
@@ -136,7 +136,7 @@ fn record_home_path<'a>(
 
 /// Every graph record that established an identity, keyed by it. Both rankings need this
 /// index, so it is built once and lent to each.
-fn records_by_identity(graph: &NormalizedGraph) -> BTreeMap<&SymbolFqdn, &SymbolRecord> {
+fn records_by_identity(graph: &NormalizedGraph) -> BTreeMap<&SymbolAddress, &SymbolRecord> {
     graph
         .records()
         .iter()
@@ -165,7 +165,7 @@ fn owning_module(path: &CoreProjectPath) -> Option<ProjectPath> {
 fn module_edges(
     graph: &NormalizedGraph,
     unit_paths: &BTreeMap<CoreSourceUnitId, CoreProjectPath>,
-    records_by_identity: &BTreeMap<&SymbolFqdn, &SymbolRecord>,
+    records_by_identity: &BTreeMap<&SymbolAddress, &SymbolRecord>,
 ) -> Vec<MapModuleEdge> {
     let mut counts: BTreeMap<(ProjectPath, ProjectPath), u64> = BTreeMap::new();
     for reference in graph.references() {
@@ -263,8 +263,8 @@ fn module_syntax_element(
 
 /// Symbols carrying the [`SymbolKind::Entrypoint`] contribution, in identity order. The identity string files a symbol under its language then its
 /// declaring path, so sorting it orders entries by path within each language.
-fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
-    let mut ids: Vec<SymbolFqdn> = graph
+fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolAddress> {
+    let mut ids: Vec<SymbolAddress> = graph
         .records()
         .iter()
         .filter_map(|record| {
@@ -276,7 +276,7 @@ fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
                 .filter_map(Contribution::facts)
                 .any(|facts| facts.symbol_kinds().contains(&SymbolKind::Entrypoint));
             is_entrypoint
-                .then(|| SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"))
+                .then(|| SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"))
         })
         .collect();
     ids.sort();
@@ -291,9 +291,9 @@ fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
 /// candidate, bounded by the established records and reference graph the tally walks once.
 fn hubs(
     graph: &NormalizedGraph,
-    records_by_identity: &BTreeMap<&SymbolFqdn, &SymbolRecord>,
+    records_by_identity: &BTreeMap<&SymbolAddress, &SymbolRecord>,
 ) -> Vec<MapHub> {
-    let mut reference_counts: BTreeMap<SymbolFqdn, u64> = records_by_identity
+    let mut reference_counts: BTreeMap<SymbolAddress, u64> = records_by_identity
         .keys()
         .map(|identity| ((*identity).clone(), 0))
         .collect();
@@ -304,7 +304,7 @@ fn hubs(
             }
         }
     }
-    let mut ranked: Vec<(SymbolFqdn, u64)> = reference_counts.into_iter().collect();
+    let mut ranked: Vec<(SymbolAddress, u64)> = reference_counts.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
 
     let precedence = [syntax_provider_id()];
@@ -319,7 +319,7 @@ fn hubs(
             continue;
         };
         hubs.push(MapHub {
-            symbol: SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"),
+            symbol: SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"),
             kind,
             references,
         });
@@ -364,7 +364,7 @@ mod tests {
     };
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_protocol::map::{MapModuleEdge, WorkspaceMap};
     use rift_protocol::read::ProjectPath;
     use rift_provider::{
@@ -501,7 +501,7 @@ mod tests {
                 Ok(
                     Contribution::builder(key, applicability()?, facts, origin()?)
                         .source(binding(path, *range)?)
-                        .identity_anchor(SymbolFqdn::parse(&graph_identity(symbol))?)
+                        .identity_anchor(SymbolAddress::parse(&graph_identity(symbol))?)
                         .build()?,
                 )
             })
@@ -517,7 +517,7 @@ mod tests {
                 let key = contribution_key(symbol)?;
                 Ok(Contribution::fact_builder(key, applicability()?, origin()?)
                     .source(binding(path, *range)?)
-                    .identity_anchor(SymbolFqdn::parse(&graph_identity(symbol))?)
+                    .identity_anchor(SymbolAddress::parse(&graph_identity(symbol))?)
                     .build()?)
             })
             .collect()
@@ -623,7 +623,7 @@ mod tests {
 
     /// Every identity a graph's references resolve to. A test expecting no edge checks
     /// this first: an empty answer over a graph that resolves nothing proves nothing.
-    fn resolved_targets(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
+    fn resolved_targets(graph: &NormalizedGraph) -> Vec<SymbolAddress> {
         graph
             .references()
             .iter()
@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(
             map.entry_points
                 .iter()
-                .map(rift_protocol::identity::SymbolFqdn::as_str)
+                .map(rift_protocol::identity::SymbolAddress::as_str)
                 .collect::<Vec<_>>(),
             [graph_identity("main").as_str()]
         );
@@ -940,11 +940,7 @@ mod tests {
             .hubs
             .iter()
             .map(|hub| {
-                let identity = rift_protocol::identity::SymbolFqdn::parse(hub.symbol.as_str())?;
-                assert_eq!(
-                    identity.namespace(),
-                    rift_protocol::identity::SymbolNamespace::Local
-                );
+                let identity = rift_protocol::identity::SymbolAddress::parse(hub.symbol.as_str())?;
                 Ok(identity.qualified_path().last().cloned())
             })
             .collect::<TestResult<Vec<_>>>()?;
@@ -1006,7 +1002,7 @@ mod tests {
     #[test]
     fn hubs_skip_a_resolved_target_whose_record_carries_no_portable_facts() -> TestResult {
         let graph = fact_less_target_graph()?;
-        let ghost = SymbolFqdn::parse(&graph_identity("ghost"))?;
+        let ghost = SymbolAddress::parse(&graph_identity("ghost"))?;
         assert!(
             resolved_targets(&graph).contains(&ghost),
             "the ghost target must resolve to an established identity so the skip arm runs"

@@ -5,8 +5,7 @@ use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
 use rift_index::ProviderClaims;
-#[cfg(test)]
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
@@ -22,13 +21,8 @@ impl RiftMcp {
         mut params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         self.under_one_deadline(Box::pin(async {
-            let owner = params
-                .source
-                .as_ref()
-                .map(release::release_owner)
-                .transpose()
-                .map_err(read_failure)?
-                .flatten();
+            let owner = release::selected_owner(&params.context, params.source.as_ref())
+                .map_err(read_failure)?;
             if let Some(owner) = owner {
                 return Box::pin(self.release_symbols(&owner, params)).await;
             }
@@ -73,12 +67,15 @@ impl RiftMcp {
         owner: &rift_protocol::identity::SymbolAddressNamespace,
         mut params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
-        let Some(source) = params.source.as_ref() else {
-            return Err(unavailable_release());
-        };
-        let (mut registry, mut revision) =
-            release::source_release(owner, source, params.revision.as_ref())
-                .map_err(read_failure)?;
+        let (mut registry, mut revision) = params
+            .source
+            .as_ref()
+            .map(|source| release::source_release(owner, source, params.revision.as_ref()))
+            .transpose()
+            .map_err(read_failure)?
+            .unwrap_or_else(|| (None, params.revision.clone()));
+        registry =
+            release::select_registry(registry, params.context.registry()).map_err(read_failure)?;
         let deadline = self.request_deadline().await;
         let resolved = self
             .published_workspace(
@@ -107,14 +104,54 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
+    /// Reads candidate owners through the same complete release pages as `symbols`.
+    pub(in crate::server::candidates) async fn graph_release_candidates(
+        &self,
+        owner: &rift_protocol::identity::SymbolAddressNamespace,
+        source: &rift_protocol::identity::SourceAddress,
+        address: &rift_protocol::identity::SymbolAddress,
+        requested: Option<&rift_protocol::revision::Revision>,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<Vec<SymbolAddress>, super::ToolFailure> {
+        let (registry, revision) =
+            release::source_release(owner, source, requested).map_err(read_failure)?;
+        let context = owner
+            .with_registry(registry.as_ref())
+            .map_err(read_failure)?;
+        let params: SymbolsParams = serde_json::from_value(serde_json::json!({
+            "fqdn": address, "revision": revision, "context": context
+        }))
+        .map_err(|error| {
+            read_failure(
+                errors::server::read_invalid()
+                    .field("fqdn")
+                    .violation(error.to_string())
+                    .error(),
+            )
+        })?;
+        let Json(answer) = self.release_symbols(owner, params).await?;
+        let _ = deadline;
+        Ok(answer
+            .symbols
+            .into_iter()
+            .flat_map(|entry| {
+                entry
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.symbol.fqdn)
+            })
+            .collect())
+    }
+
     async fn symbols_in_publication(
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
-        let remote = params.source.as_ref().is_some_and(|source| {
-            source.namespace() != rift_protocol::identity::SourceNamespace::Local
-        });
+        let remote = !params.context.is_local()
+            || params.source.as_ref().is_some_and(|source| {
+                source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            });
         if remote {
             let configuration = resolved.published.configuration.global_configuration();
             let client = self
@@ -205,6 +242,8 @@ impl RiftMcp {
         &self,
         mut params: FlowsToolParams,
     ) -> Result<Json<FlowsToolResult>, super::ToolFailure> {
+        params.context.validate().map_err(read_failure)?;
+        release::validate_flow_registries(&params).map_err(read_failure)?;
         if !(1..=FLOWS_MAX_RESULTS).contains(&params.max_results) {
             return Err(read_failure(
                 errors::server::read_invalid()
@@ -214,11 +253,13 @@ impl RiftMcp {
             ));
         }
         self.under_one_deadline(Box::pin(async {
-            if [&params.from, &params.to].iter().any(|endpoint| {
-                endpoint.source().is_some_and(|source| {
-                    source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            if !params.context.is_local()
+                || [&params.from, &params.to].iter().any(|endpoint| {
+                    endpoint.source().is_some_and(|source| {
+                        source.namespace() != rift_protocol::identity::SourceNamespace::Local
+                    })
                 })
-            }) {
+            {
                 let deadline = self.request_deadline().await;
                 let resolved = self
                     .published_workspace(
@@ -567,7 +608,6 @@ mod tests {
         use rift_protocol::configuration::RegistryConfiguration;
         use rift_protocol::identity::Registry;
 
-        let package = SymbolFqdn::parse("rift://symbol/npm/example/~/typescript/example#parse")?;
         let context = rift_dependency::DependencyContext::default();
         let configured = Registry::parse("registry.example/team")?;
         let explicit = Registry::parse("npmjs.org")?;
@@ -580,7 +620,11 @@ mod tests {
             select_package_release(
                 &defaults,
                 &context,
-                &package.namespace(),
+                &rift_protocol::identity::SymbolNamespace::Package {
+                    manager: "npm".into(),
+                    registry: (),
+                    name: "example".into(),
+                },
                 &mut registry,
                 &mut revision,
             )?;
@@ -912,7 +956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_direction_lists_every_neighbour_and_empty_adjacency_keeps_its_candidate()
+    async fn each_direction_lists_every_neighbour_and_an_unused_symbol_keeps_its_module()
     -> TestResult {
         use rift_protocol::read::TraversalDirection;
         use std::fmt::Write as _;
@@ -961,7 +1005,16 @@ mod tests {
         }
         let lonely = read_edges_of(&server, "lonely").await?;
         let candidate = only_candidate(&lonely, "lonely")?;
-        assert!(candidate.edges.is_empty());
+        let owners = candidate
+            .edges
+            .iter()
+            .map(|edge| edge.from_symbol.as_ref().map(ToString::to_string))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            owners,
+            [Some("rift://symbol/typescript/index".to_owned())],
+            "only its module reaches an unused symbol: {candidate:#?}"
+        );
         assert_eq!(candidate.sources.len(), 1);
         Ok(())
     }
@@ -996,7 +1049,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_calls_stay_distinct_and_ownerless_calls_establish_no_edge() -> TestResult {
+    async fn nested_calls_stay_distinct_and_module_scope_calls_belong_to_the_module() -> TestResult
+    {
         let body = "export function f(x?: number) { return 1; }\nexport function g() { return f(f()); }\nf();\n";
         let (_directory, server) = edge_server(body).await?;
         let outgoing = read_edges_of(&server, "g").await?;
@@ -1017,19 +1071,22 @@ mod tests {
         assert_eq!((outer, inner), ("f(f())", "f()"));
         let incoming = read_edges_of(&server, "f").await?;
         let candidate = only_candidate(&incoming, "f")?;
-        assert!(
-            candidate.edges.iter().all(|edge| edge
-                .from_symbol
-                .as_ref()
-                .is_some_and(|from| from.as_str().ends_with("#g"))),
-            "a module-scope call has no owning contribution: {candidate:#?}"
-        );
+        let callers = calls(candidate)
+            .iter()
+            .map(|edge| {
+                (
+                    edge.from_symbol.as_ref().map(ToString::to_string),
+                    edge.entries.len(),
+                )
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            calls(candidate)
-                .iter()
-                .map(|edge| edge.entries.len())
-                .sum::<usize>(),
-            2
+            callers,
+            [
+                (Some("rift://symbol/typescript/index".to_owned()), 1),
+                (Some("rift://symbol/typescript/index#g".to_owned()), 2)
+            ],
+            "the module owns its module-scope call: {candidate:#?}"
         );
         Ok(())
     }

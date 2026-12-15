@@ -447,7 +447,7 @@ async fn assert_document_question(
                         symbol
                             .fqdn
                             .as_ref()
-                            .map(rift_protocol::identity::SymbolFqdn::as_str),
+                            .map(rift_protocol::identity::SymbolAddress::as_str),
                         Some(
                             crate::read::tests::local_identity(
                                 "markdown",

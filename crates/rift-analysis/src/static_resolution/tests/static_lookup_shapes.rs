@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{WORK_MAX, calls, resolution, source_of, target, target_path_ends_with};
+use super::{calls, resolution, source_of, target, target_path_ends_with};
 
 #[test]
 fn a_lexical_alias_chain_resolves_only_within_the_lookup_depth() {
@@ -12,7 +12,7 @@ fn a_lexical_alias_chain_resolves_only_within_the_lookup_depth() {
             .expect("a string accepts formatted text");
     }
     source.push_str("export function run() { alias3(); alias19(); }\n");
-    let result = resolution("javascript", &[("main.mjs", &source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.mjs", &source)], &[]);
     let found = calls(&result, "main.mjs")
         .map(|call| (source_of(call, &source), call))
         .collect::<Vec<_>>();
@@ -40,7 +40,7 @@ fn a_computed_member_write_with_a_nested_subscript_keeps_the_declared_method() {
              const names = [0];\nconst slots = [\"a\"];\n{write}\n\
              export function run(widget: Widget) {{ widget.render(); }}\n"
         );
-        let result = resolution("typescript", &[("main.ts", &source)], &[], WORK_MAX);
+        let result = resolution("typescript", &[("main.ts", &source)], &[]);
         assert_eq!(
             calls(&result, "main.ts").any(|call| source_of(call, &source) == "widget.render()"
                 && target_path_ends_with(call, &["Widget", "render"])),
@@ -66,13 +66,12 @@ fn a_name_bound_in_many_scopes_skips_a_later_binding_of_the_calling_scope() {
         "rust",
         &[("src/lib.rs", &source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
-    assert!(!result.exhausted);
+
     let found = calls(&result, "src/lib.rs")
         .filter(|call| source_of(call, &source) == "helper()")
         .map(target)
         .collect::<Vec<_>>();
     // The `let` after the call is not yet bound there, so the module function answers.
-    assert_eq!(found, ["rift://symbol/local/~/rust/fixture#helper"]);
+    assert_eq!(found, ["rift://symbol/rust/fixture#helper"]);
 }

@@ -2,11 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use rift_core::LoopBudget;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind};
 
-use super::super::{FILE_WORK_FLOOR, File, Index, Target, Work};
+use super::super::{File, Index, Target, Work};
 use super::Value;
 
 pub(in crate::static_resolution) type ModuleAliases<'source> =
@@ -30,9 +29,7 @@ impl<'source> ClassAliases<'source> {
         while let Some((alias, mut target)) = links.pop_first() {
             let mut path = vec![alias];
             let class = loop {
-                if !work.charge() {
-                    return classes;
-                }
+                work.charge();
                 if target.symbol.kinds.contains(&SymbolKind::Constructible) {
                     break Some(target);
                 }
@@ -67,21 +64,13 @@ impl<'source> Index<'source> {
         candidates: ModuleAliases<'source>,
         work: &mut Work,
     ) -> ClassAliases<'source> {
-        let remaining = work.budget.remaining();
-        // Preparation spends at most one file's minimum share and leaves at least one
-        // minimum share available for resolution.
-        let limit = remaining
-            .saturating_sub(FILE_WORK_FLOOR)
-            .min(FILE_WORK_FLOOR);
-        if candidates.len() < 2 || limit == 0 {
+        if candidates.len() < 2 {
             return ClassAliases::default();
         }
-        let mut preparation = Work::new(limit);
+        let mut preparation = Work::new();
         let mut links = Links::new();
         for (path, binding) in candidates {
-            if !preparation.charge() {
-                break;
-            }
+            preparation.charge();
             let Some(file) = self.files.get(path) else {
                 continue;
             };
@@ -90,8 +79,8 @@ impl<'source> Index<'source> {
             }
         }
         let classes = ClassAliases::compress(links, &mut preparation);
-        let used = limit - preparation.budget.remaining();
-        work.budget = LoopBudget::new(remaining - used);
+        let used = preparation.used;
+        work.used = work.used.saturating_add(used);
         classes
     }
 

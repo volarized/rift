@@ -256,7 +256,7 @@ fn a_chain_of_container_elements_ends() {
         .partition(|edge| edge.kinds == [EdgeKind::Reads]);
     assert_edges(&edge_pairs(&original), 1005, &["module#C -> module#C/m"]);
 
-    let owner = "rift://symbol/pypi/beacon/~/python/module#f";
+    let owner = "rift://symbol/python/module#f";
     let mut actual = reads
         .iter()
         .map(|edge| {

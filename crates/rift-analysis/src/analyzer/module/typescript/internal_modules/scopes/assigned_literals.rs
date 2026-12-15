@@ -3,7 +3,7 @@
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptToken};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticFacts, StaticMember, SyntaxSymbol,
 };
@@ -14,7 +14,7 @@ use crate::EnclosingDefinitions;
 pub(super) fn array_owners<'source>(
     file: &SelectedFile<'source>,
     facts: &'source StaticFacts,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     declarations: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
     callables: &EnclosingDefinitions<(ByteRange, Option<&'source SyntaxSymbol>)>,
 ) -> BTreeMap<ByteRange, &'source str> {
@@ -109,7 +109,7 @@ pub(super) fn array_owners<'source>(
 pub(super) fn local_assignment_owners<'source>(
     file: &SelectedFile<'source>,
     facts: &'source StaticFacts,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     declarations: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
     callables: &EnclosingDefinitions<(ByteRange, Option<&'source SyntaxSymbol>)>,
 ) -> BTreeMap<ByteRange, &'source str> {

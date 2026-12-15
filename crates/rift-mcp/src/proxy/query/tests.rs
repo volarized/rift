@@ -31,6 +31,7 @@ struct RecordingUpstream {
     root: String,
     publications: Vec<&'static str>,
     empty: bool,
+    symbol: Option<String>,
 }
 
 impl RecordingUpstream {
@@ -81,8 +82,8 @@ impl RecordingUpstream {
             {
                 if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &mut item.hit.hit {
                     symbol.fqdn = Some(
-                        rift_protocol::identity::SymbolFqdn::parse(
-                            "rift://symbol/cargo/beacon/~/rust/app/beacon",
+                        rift_protocol::identity::SymbolAddress::parse(
+                            "rift://symbol/rust/beacon#beacon",
                         )
                         .expect("package identity"),
                     );
@@ -160,7 +161,7 @@ impl rmcp::ServerHandler for RecordingUpstream {
         };
         let mut retrieval = json!({
             "results": [{"hit":{"target":"symbol", "symbol":{
-                "fqdn":"rift://symbol/local/~/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
+                "fqdn":"rift://symbol/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
             }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });
@@ -168,6 +169,9 @@ impl rmcp::ServerHandler for RecordingUpstream {
             retrieval["results"] = json!([]);
             retrieval["pagination"]["pages"] = json!(0);
             retrieval["pagination"]["total"] = json!(0);
+        }
+        if let Some(symbol) = &self.symbol {
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] = json!(symbol);
         }
         if let Some(revision) = &self.revision {
             retrieval["revision"] = json!(revision);
@@ -368,6 +372,7 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
         revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
@@ -614,14 +619,17 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                             reason: rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext, ..
                         })), "pattern={pattern}, empty={empty}: {result:?}");
                 } else {
+                    // Both projects hold the same local address, one fact each, so each
+                    // service binds it twice and the join pairs all four; the candidate
+                    // read adds the raw fact without an address.
                     assert_eq!(
                         binding_count(answer)?,
                         if empty {
                             0
                         } else if pattern {
-                            2
+                            4
                         } else {
-                            3
+                            5
                         }
                     );
                 }

@@ -96,15 +96,19 @@ async fn identity(
     assert_eq!(row["hit"]["symbol"]["kind"], "function");
     let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
-        .ok_or("the declaration has an established identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    assert!(matches!(
-        identity.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local
-    ));
+        .ok_or("travelled has an established identity")?;
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.as_str(), id);
     let request = workspace_client::symbol_request(id)?;
     let candidates = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
+    let source = candidates["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+        .as_str()
+        .ok_or("local source identity")?;
+    assert_eq!(
+        rift_protocol::identity::SourceAddress::parse(source)?.namespace(),
+        rift_protocol::identity::SourceNamespace::Local
+    );
+
     assert_eq!(
         candidates["symbols"][0]["candidates"][0]["symbol"]["name"],
         name

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use rift_error::errors;
 use rift_index::{IndexedFile, OccurrenceFlowEvidence, PathMatcher, SymbolMatch, WorkspaceIndex};
-use rift_protocol::identity::{SourceAddress, SourceTarget, SymbolFqdn};
+use rift_protocol::identity::{SourceAddress, SymbolAddress};
 use rift_protocol::read::{
     Edge, EdgeKind, Extensions, GraphHop, HopDirection, MatchedField, SEARCH_TRAVERSAL_DEPTH_MAX,
     SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget,
@@ -71,7 +71,7 @@ pub(crate) fn collect_traversal_hits(
     reads: &ReadService,
     matcher: Option<&PathMatcher>,
     root: &Path,
-    (traversal, seed): (&SearchTraversal, &SymbolFqdn),
+    (traversal, seed): (&SearchTraversal, &SymbolAddress),
     references: &EngineReferences,
     payloads: HitPayloads,
     results: &mut Vec<SearchHit>,
@@ -107,7 +107,7 @@ pub(crate) fn collect_traversal_hits(
 #[derive(Debug, Default)]
 pub(crate) struct SymbolReach {
     /// Reached symbols other than the seed, nearest first.
-    pub(crate) discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
+    pub(crate) discovered: Vec<(SymbolAddress, Vec<GraphHop>)>,
     /// Whether the seed selected an admitted candidate.
     pub(crate) seeded: bool,
 }
@@ -122,7 +122,7 @@ pub(crate) struct SymbolReach {
 /// Returns a context failure and claims that cannot be read.
 pub(crate) fn reach_symbols(
     reads: &ReadService,
-    seed: &SymbolFqdn,
+    seed: &SymbolAddress,
     traversal: &SearchTraversal,
     references: &EngineReferences,
 ) -> Result<SymbolReach, RiftError> {
@@ -181,11 +181,11 @@ pub(crate) fn reach_symbols(
 /// Adds the package declarations an engine call from the seed or a reached symbol ends at,
 /// one hop past that symbol's path, within the depth.
 fn package_ends(
-    seed: &SymbolFqdn,
+    seed: &SymbolAddress,
     (traversal, depth): (&SearchTraversal, usize),
     references: &EngineReferences,
-    known: &mut BTreeSet<SymbolFqdn>,
-    discovered: &mut Vec<(SymbolFqdn, Vec<GraphHop>)>,
+    known: &mut BTreeSet<SymbolAddress>,
+    discovered: &mut Vec<(SymbolAddress, Vec<GraphHop>)>,
 ) {
     let mut ends = vec![(seed.clone(), Vec::new())];
     ends.extend(
@@ -256,14 +256,11 @@ fn graph_hop(step: &ReachedStep, direction: TraversalDirection) -> GraphHop {
     }
 }
 
-/// The project unit span of a local source address with a range.
+/// The canonical source unit and range of a physical occurrence.
 fn unit_span(source: &SourceAddress) -> Option<SourceUnitSpan> {
-    let (SourceTarget::Path(path), Some(range)) = (source.target(), source.range()) else {
-        return None;
-    };
     Some(SourceUnitSpan {
-        unit: SourceAddress::local_file(path.as_str()),
-        range: range.clone(),
+        unit: source.without_range(),
+        range: source.range()?.clone(),
     })
 }
 
@@ -274,7 +271,7 @@ fn unit_span(source: &SourceAddress) -> Option<SourceUnitSpan> {
 pub(crate) struct WalkMerge<'merge> {
     pub(crate) matcher: Option<&'merge PathMatcher>,
     pub(crate) root: &'merge Path,
-    pub(crate) to: Option<&'merge SymbolFqdn>,
+    pub(crate) to: Option<&'merge SymbolAddress>,
     pub(crate) payloads: HitPayloads,
     pub(crate) references: &'merge EngineReferences,
 }
@@ -292,7 +289,7 @@ pub(crate) struct WalkMerge<'merge> {
 /// Returns [`RiftError`] when a reached declaration cannot be assembled into a hit.
 pub(crate) fn merge_walk_hits(
     reads: &ReadService,
-    discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
+    discovered: Vec<(SymbolAddress, Vec<GraphHop>)>,
     merge: WalkMerge<'_>,
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
@@ -312,9 +309,16 @@ pub(crate) fn merge_walk_hits(
             // `merge_symbol_hit` makes for a ranked unit whose declaration is likewise gone.
             continue;
         }
-        for (file, symbol) in bindings {
-            if includes(merge.matcher, merge.root, file.path()) {
-                merge_traversal_hit(reads.index(), results, file, symbol, path.clone(), merge)?;
+        for binding in bindings {
+            if includes(merge.matcher, merge.root, binding.file.path()) {
+                merge_traversal_hit(
+                    reads.index(),
+                    results,
+                    binding.file,
+                    binding.symbol,
+                    path.clone(),
+                    merge,
+                )?;
             }
         }
     }
@@ -330,20 +334,33 @@ pub(crate) fn engine_kind(direction: TraversalDirection) -> EdgeKind {
     }
 }
 
-/// Every binding of a graph identity in the captured canonical declaration inventory, in
-/// inventory order.
+/// Every captured declaration bound to one graph identity, in inventory order.
 ///
 /// # Errors
-/// Returns [`RiftError`] when captured declarations cannot be assembled.
-pub(crate) fn graph_bindings<'a>(
-    index: &'a WorkspaceIndex,
-    identity: &SymbolFqdn,
-) -> Result<Vec<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
-    let (matches, _) = index.symbols_by_identity_page(identity, 0, usize::MAX)?;
-    Ok(matches
-        .into_iter()
-        .map(|matched| (matched.file, matched.symbol))
-        .collect())
+/// Refuses a binding page that disagrees with the captured declaration inventory.
+pub(crate) fn graph_bindings<'read>(
+    index: &'read WorkspaceIndex,
+    identity: &SymbolAddress,
+) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
+    let limit = usize::MAX;
+    let (mut declarations, total) = index.symbols_by_identity_page(identity, 0, limit)?;
+    if declarations.len() != total.min(limit) {
+        return Err(errors::server::search_coverage_unavailable()
+            .operation("graph bindings")
+            .error());
+    }
+    while declarations.len() < total {
+        let remaining = total - declarations.len();
+        let (page, _) =
+            index.symbols_by_identity_page(identity, declarations.len(), remaining.min(limit))?;
+        if page.len() != remaining.min(limit) {
+            return Err(errors::server::search_coverage_unavailable()
+                .operation("graph bindings")
+                .error());
+        }
+        declarations.extend(page);
+    }
+    Ok(declarations)
 }
 
 /// A reached symbol's `relevance` score: a closer hit (`distance` 1) scores higher than a
@@ -443,15 +460,14 @@ pub(crate) mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::{Edge, EngineReferences, GraphHop, SymbolFqdn};
+    use super::{Edge, EngineReferences, GraphHop, SymbolAddress};
     use crate::read::ReadService;
     use crate::search::StoreAnswer;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
     pub(crate) fn graph_identity(name: &str) -> String {
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("fixture language"),
             &rift_protocol::identity::SymbolPath::declaration(
@@ -477,10 +493,11 @@ pub(crate) mod tests {
                 target_source: None,
                 target_revision: None,
                 producer: None,
-                from: rift_protocol::read::SymbolFqdn::parse(from).expect("canonical symbol FQDN"),
+                from: rift_protocol::read::SymbolAddress::parse(from)
+                    .expect("canonical symbol FQDN"),
                 kind: ExactKind(EdgeKind::References.as_ref().to_owned()),
                 kinds: vec![EdgeKind::References],
-                to: rift_protocol::read::SymbolFqdn::parse(to).expect("canonical symbol FQDN"),
+                to: rift_protocol::read::SymbolAddress::parse(to).expect("canonical symbol FQDN"),
                 occurrence: None,
                 providers: std::collections::BTreeSet::from([
                     rift_protocol::read::EdgeProvider::Static,
@@ -536,7 +553,7 @@ pub(crate) mod tests {
         let symbol = graph_identity;
         let entry = |name: &str, callers: &[&str]| {
             Ok::<_, Box<dyn Error>>((
-                SymbolFqdn::parse(&symbol(name))?,
+                SymbolAddress::parse(&symbol(name))?,
                 callers
                     .iter()
                     .map(|caller| engine_hop(&symbol(caller), &symbol(name)))
@@ -569,6 +586,52 @@ pub(crate) mod tests {
             rift_protocol::dependencies::DependenciesConfiguration::default(),
         )?;
         Ok((directory, service))
+    }
+
+    #[test]
+    fn traversal_hits_include_a_later_binding_selected_by_path() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"beacon","version":"1.0.0","main":"index.js","types":"index.d.ts"}"#,
+        )?;
+        fs::write(
+            directory.path().join("index.js"),
+            "export function open(path) {}\n",
+        )?;
+        fs::write(
+            directory.path().join("index.d.ts"),
+            "export declare function open(path: string): void;\n",
+        )?;
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let identity = SymbolAddress::parse("rift://symbol/javascript/beacon#open")?;
+        let caller = SymbolAddress::parse("rift://symbol/javascript/beacon#caller")?;
+        let matcher =
+            rift_index::PathMatcher::build(directory.path(), &["index.js".to_owned()], &[])?;
+        let references = EngineReferences::default();
+        let merge = super::WalkMerge {
+            matcher: Some(&matcher),
+            root: directory.path(),
+            to: None,
+            payloads: crate::search::HitPayloads::default(),
+            references: &references,
+        };
+        let path = vec![engine_hop(identity.as_str(), caller.as_str())];
+        let mut hits = Vec::new();
+        super::merge_walk_hits(&service, vec![(identity, path.clone())], merge, &mut hits)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].path.as_ref().map(|path| path.0.as_str()),
+            Some("index.js")
+        );
+        assert_eq!(hits[0].traversal_path.as_ref(), Some(&path));
+        Ok(())
     }
 
     #[test]
@@ -888,8 +951,8 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let caller = SymbolFqdn::parse(&graph_identity("caller"))?;
-        let target = SymbolFqdn::parse(&graph_identity("target"))?;
+        let caller = SymbolAddress::parse(&graph_identity("caller"))?;
+        let target = SymbolAddress::parse(&graph_identity("target"))?;
         for (seed, reached, direction) in [
             (&caller, &target, TraversalDirection::Out),
             (&target, &caller, TraversalDirection::In),

@@ -50,7 +50,7 @@ fn row(
         SourceRange::new(start, start + 1).expect("range"),
     ));
     if let Some(anchor) = anchor {
-        row = row.identity_anchor(SymbolFqdn::parse(anchor).expect("identity"));
+        row = row.identity_anchor(SymbolAddress::parse(anchor).expect("identity"));
     }
     if let Some(target) = target {
         row = row.edges(vec![ContributionEdge::new(
@@ -147,7 +147,7 @@ fn checked_caller<'a>(
 
 #[test]
 fn carried_source_blocks_resolve_new_targets_without_rebinding_unread_rows() {
-    let id = "rift://symbol/local/~/rust/app#Marker";
+    let id = "rift://symbol/rust/app#Marker";
     let a = |rev| {
         block(
             "a.rs",
@@ -240,7 +240,7 @@ fn carried_source_blocks_resolve_new_targets_without_rebinding_unread_rows() {
 
 #[test]
 fn unchanged_source_claimants_still_join_new_anchors_or_physical_bindings() {
-    let id = "rift://symbol/local/~/rust/app#Shared";
+    let id = "rift://symbol/rust/app#Shared";
     for same_anchor in [false, true] {
         let root = set(
             1,
@@ -324,8 +324,8 @@ fn new_or_overlapping_blocks_keep_publication_bounds_and_duplicate_checks() {
 
 #[test]
 fn formatting_merges_and_splits_exact_groups_without_rebinding_other_units() {
-    const LEFT: &str = "rift://symbol/local/~/rust/app#Left";
-    const RIGHT: &str = "rift://symbol/local/~/rust/app#Right";
+    const LEFT: &str = "rift://symbol/rust/app#Left";
+    const RIGHT: &str = "rift://symbol/rust/app#Right";
     let dirty = |revision, joined| {
         block(
             "changed.rs",
@@ -450,9 +450,9 @@ fn carried_before_changed(
 /// carried one. The warm graph equals the cold one.
 #[test]
 fn a_changed_last_unit_regroups_after_every_carried_unit() {
-    const ALPHA: &str = "rift://symbol/local/~/rust/app#Alpha";
-    const MIKE: &str = "rift://symbol/local/~/rust/app#Mike";
-    const ZULU: &str = "rift://symbol/local/~/rust/app#Zulu";
+    const ALPHA: &str = "rift://symbol/rust/app#Alpha";
+    const MIKE: &str = "rift://symbol/rust/app#Mike";
+    const ZULU: &str = "rift://symbol/rust/app#Zulu";
     let changed = |rev, joined| {
         block(
             "z.rs",
@@ -547,8 +547,8 @@ fn a_changed_unit_past_the_regroup_row_bound_rebuilds_every_record() {
 
 #[test]
 fn changing_one_binding_class_preserves_other_conflict_candidates() {
-    const LEFT: &str = "rift://symbol/local/~/rust/app#Left";
-    const RIGHT: &str = "rift://symbol/local/~/rust/app#Right";
+    const LEFT: &str = "rift://symbol/rust/app#Left";
+    const RIGHT: &str = "rift://symbol/rust/app#Right";
     let changed = |rev, extra| {
         let mut rows = vec![row("changed.rs", rev, "a", 0, None, None)];
         if extra {
@@ -608,7 +608,7 @@ fn changing_one_binding_class_preserves_other_conflict_candidates() {
 
 #[test]
 fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
-    const ANCHOR: &str = "rift://symbol/local/~/rust/app#Shared";
+    const ANCHOR: &str = "rift://symbol/rust/app#Shared";
     let rows = |revision| {
         block(
             "a.rs",
@@ -622,8 +622,8 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     let root = set(1, vec![rows(1)], None);
     let before = graph(&root, 1, None);
     let held = before.syntax_unit(0..2, &unit("a.rs")).expect("whole unit");
-    let digest = held.fingerprint().expect("normalized fingerprint");
-    let receipt = held.receipt().expect("live receipt");
+    let key = held.key().expect("normalized key");
+    let receipt = held.receipt(&key).expect("live receipt");
     assert!(held.verify_receipt(&receipt).is_some());
     let old = root.provider(&provider()).expect("prior syntax");
     let scope1 = scope(1);
@@ -637,7 +637,7 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
         .syntax_unit(1..3, &unit("a.rs"))
         .expect("new current ordinals");
     assert!(current.verify_receipt(&receipt).is_none());
-    assert_eq!(current.carry(&receipt), Some(digest));
+    assert_eq!(current.carry(&receipt), Some(key.clone()));
     assert_eq!(
         next.provider(&provider())
             .expect("provider")
@@ -646,12 +646,12 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
             .range(),
         1..3
     );
-    let verified = current.verify(digest).expect("portable unit");
+    let verified = current.verify(&key).expect("portable unit");
     let (a, established, binding) = verified.positive(0).expect("established");
     assert_eq!(a.symbol().as_str(), "first");
     assert_eq!(
         established,
-        NormalizedTarget::Symbol(SymbolFqdn::parse(ANCHOR).expect("canonical FQDN"))
+        NormalizedTarget::Symbol(SymbolAddress::parse(ANCHOR).expect("canonical FQDN"))
     );
     assert_eq!(binding.range().start(), 1);
     let (b, unresolved, _) = verified.positive(1).expect("bound unresolved");
@@ -672,10 +672,10 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     let cold = graph(&next, 2, None);
     let cold_unit = cold.syntax_unit(1..3, &unit("a.rs")).expect("cold unit");
     assert_eq!(cold_unit.carry(&receipt), None);
-    assert_eq!(cold_unit.fingerprint(), Some(digest));
+    assert_eq!(cold_unit.key(), Some(key.clone()));
     assert_eq!(
         cold_unit
-            .verify(digest)
+            .verify(&key)
             .expect("cold verification")
             .positive(0),
         verified.positive(0)
@@ -685,7 +685,7 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     let wrong = independent
         .syntax_unit(0..2, &unit("a.rs"))
         .expect("equal-revision fork")
-        .receipt()
+        .receipt(&key)
         .expect("fork receipt");
     assert!(held.verify_receipt(&wrong).is_none());
     assert_eq!(current.carry(&wrong), None);
@@ -709,11 +709,11 @@ fn portable_unit_rejects_reordering_and_changed_physical_ranges() {
         graph(&held, 7, None)
     };
     let old = build(["ab", "c"], 0);
-    let fingerprint = old
+    let key = old
         .syntax_unit(0..2, &unit("u.rs"))
         .expect("old unit")
-        .fingerprint()
-        .expect("fingerprint");
+        .key()
+        .expect("key");
     for changed in [
         build(["c", "ab"], 0),
         build(["a", "bc"], 0),
@@ -722,14 +722,14 @@ fn portable_unit_rejects_reordering_and_changed_physical_ranges() {
         let rows = changed
             .syntax_unit(0..2, &unit("u.rs"))
             .expect("updated unit");
-        assert!(rows.verify(fingerprint).is_none());
+        assert!(rows.verify(&key).is_none());
     }
 }
 
 #[test]
 fn portable_unit_rejects_another_sources_conflicting_claim() {
-    const LEFT: &str = "rift://symbol/local/~/rust/app#Left";
-    const RIGHT: &str = "rift://symbol/local/~/rust/app#Right";
+    const LEFT: &str = "rift://symbol/rust/app#Left";
+    const RIGHT: &str = "rift://symbol/rust/app#Right";
     let scope1 = scope(1);
     let target = Contribution::fact_builder(
         ContributionKey::new(provider(), scope1.0, symbol("target")),
@@ -776,9 +776,9 @@ fn portable_unit_rejects_another_sources_conflicting_claim() {
     let old = before
         .syntax_unit(0..1, &unit("u.rs"))
         .expect("observed unit");
-    let digest = old.fingerprint().expect("old fingerprint");
+    let key = old.key().expect("old key");
     assert!(
-        old.verify(digest)
+        old.verify(&key)
             .expect("observed result")
             .positive(0)
             .is_some()
@@ -796,11 +796,14 @@ fn portable_unit_rejects_another_sources_conflicting_claim() {
     let now = after
         .syntax_unit(0..1, &unit("u.rs"))
         .expect("same physical unit");
-    assert!(now.carry(&old.receipt().expect("old receipt")).is_none());
-    assert!(now.verify(digest).is_none());
-    let changed = now.fingerprint().expect("current fingerprint");
     assert!(
-        now.verify(changed)
+        now.carry(&old.receipt(&key).expect("old receipt"))
+            .is_none()
+    );
+    assert!(now.verify(&key).is_none());
+    let changed = now.key().expect("current key");
+    assert!(
+        now.verify(&changed)
             .expect("current receipt")
             .positive(0)
             .is_none()

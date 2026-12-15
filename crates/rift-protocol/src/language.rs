@@ -68,10 +68,27 @@ impl ShippedLanguage {
     /// The shipped variant `language` spells, if this build ships it.
     #[must_use]
     pub fn of(language: &Language) -> Option<Self> {
-        Self::VARIANTS.iter().copied().find(|variant| {
-            let (name, dialect) = variant.spelling();
-            language.name == name && language.dialect.as_deref() == dialect
-        })
+        Self::from_parts(&language.name, language.dialect.as_deref())
+    }
+
+    /// The closed identity of borrowed wire language and dialect fields.
+    #[must_use]
+    pub fn from_parts(name: &str, dialect: Option<&str>) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|variant| variant.spelling() == (name, dialect))
+    }
+
+    /// The language identity shared by this variant's dialects.
+    #[must_use]
+    pub const fn without_dialect(self) -> Self {
+        match self {
+            Self::TypeScriptTsx => Self::TypeScript,
+            Self::HtmlAngular => Self::Html,
+            Self::KotlinScript => Self::Kotlin,
+            language => language,
+        }
     }
 
     /// Recognizes a shipped identity segment from configuration or an engine.

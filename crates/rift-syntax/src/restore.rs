@@ -172,9 +172,7 @@ impl SyntaxNames {
     /// Selects the shipped grammar for an exact language and dialect.
     #[must_use]
     pub fn new(language: &Language) -> Option<Self> {
-        let shipped = crate::registry::shipped_languages()
-            .find(|(_, provider)| provider.language() == language)
-            .map(|(definition, _)| definition.shipped())?;
+        let shipped = ShippedLanguage::of(language)?;
         let grammar = grammar(shipped);
         Some(Self { shipped, grammar })
     }
@@ -852,6 +850,7 @@ impl SyntaxFacts {
         limits: SyntaxLimits,
         parts: SyntaxFactsParts,
     ) -> Result<Self, RiftError> {
+        let language = ShippedLanguage::of(&parts.language);
         if parts.variance_errors_only
             && (!parts.has_errors
                 || !ShippedLanguage::of(&parts.language)
@@ -864,16 +863,16 @@ impl SyntaxFacts {
         validate_macro_invocations(source, limits, &parts)?;
         validate_scope(source, limits, &parts)?;
         if let Some(facts) = &parts.static_facts {
-            if ![
-                ShippedLanguage::Rust,
-                ShippedLanguage::JavaScript,
-                ShippedLanguage::TypeScript,
-                ShippedLanguage::TypeScriptTsx,
-                ShippedLanguage::Python,
-            ]
-            .into_iter()
-            .any(|language| parts.language == language.language())
-            {
+            if !matches!(
+                language,
+                Some(
+                    ShippedLanguage::Rust
+                        | ShippedLanguage::JavaScript
+                        | ShippedLanguage::TypeScript
+                        | ShippedLanguage::TypeScriptTsx
+                        | ShippedLanguage::Python
+                )
+            ) {
                 return errors::syntax::facts_structure_invalid().fail();
             }
             if ShippedLanguage::of(&parts.language) != Some(ShippedLanguage::JavaScript)
@@ -889,7 +888,7 @@ impl SyntaxFacts {
             if let Some(export) = facts.commonjs_export() {
                 let witnessed = match export.literal {
                     Some(literal) => {
-                        parts.language == ShippedLanguage::JavaScript.language()
+                        language == Some(ShippedLanguage::JavaScript)
                             && crate::ecmascript::EcmaScriptKinds::checked_commonjs_literal(
                                 source,
                                 limits,
@@ -915,11 +914,11 @@ impl SyntaxFacts {
             }
         }
         if let Some(markdown) = &parts.markdown_facts {
-            if parts.language != ShippedLanguage::Markdown.language() {
+            if language != Some(ShippedLanguage::Markdown) {
                 return Err(errors::syntax::facts_structure_invalid().error());
             }
             validate_markdown(source, &parts.symbols, limits, markdown.view())?;
-        } else if parts.language == ShippedLanguage::Markdown.language() {
+        } else if language == Some(ShippedLanguage::Markdown) {
             return Err(errors::syntax::facts_structure_invalid().error());
         }
         Ok(Self::restored(parts, limits))

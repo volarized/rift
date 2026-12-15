@@ -841,7 +841,7 @@ fn package_json(name: &str) -> serde_json::Value {
 
 fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
-        "fqdn":format!("rift://symbol/cargo/{package}/~/rust/{package}/{suffix}#demo"),
+        "fqdn":format!("rift://symbol/rust/{package}/{suffix}#demo"),
         "kind":"function",
         "language":"rust",
         "registry":"crates.io",
@@ -2156,7 +2156,7 @@ fn traversal_request() -> PackageSearchRequest {
         target: None,
         view: None,
         traversal: Some(SearchTraversal {
-            seed: Some("rift://symbol/stdlib/node/~/javascript/fs/readFile".to_owned()),
+            seed: Some("rift://symbol/javascript/fs/readFile".to_owned()),
             to: None,
             depth: Some(1),
             direction: None,
@@ -2175,24 +2175,20 @@ fn traversal_request_preserves_runtime_seed_without_lexical_fields() {
     }
     assert_eq!(
         value["traversal"]["seed"],
-        "rift://symbol/stdlib/node/~/javascript/fs/readFile"
+        "rift://symbol/javascript/fs/readFile"
     );
 }
 
 #[test]
-fn traversal_request_refuses_missing_seed_local_owner_and_excess_depth() {
+fn traversal_request_refuses_missing_seed_invalid_address_and_excess_depth() {
     for (seed, depth, field) in [
         (None, 1, "traversal.seed"),
         (
-            Some("rift://symbol/local/~/rust/demo/beacon"),
+            Some("rift://symbol/rust/demo%2fbeacon"),
             1,
             "traversal.seed",
         ),
-        (
-            Some("rift://symbol/stdlib/node/~/javascript/fs/readFile"),
-            3,
-            "traversal",
-        ),
+        (Some("rift://symbol/javascript/fs/readFile"), 3, "traversal"),
     ] {
         let mut request = traversal_request();
         let traversal = request.traversal.as_mut().expect("traversal");
@@ -2619,7 +2615,7 @@ async fn test_fixture_rejects_invalid_origin_and_source() {
     let cases = [
         (OperationFixture::InvalidOrigin, "origin"),
         (OperationFixture::InvalidSource, "source"),
-        (OperationFixture::InvalidSourceIdentity, "source_identity"),
+        (OperationFixture::InvalidSourceIdentity, "symbol.origin"),
     ];
     for (mode, field) in cases {
         let (_server, client) = operation_client(mode).await;
@@ -2668,24 +2664,26 @@ async fn test_hits_accept_the_symbol_fqdn_package_analysis_mints() {
         value["hit"]["symbol"]["fqdn"] = serde_json::json!(id);
         serde_json::from_value::<SearchHit>(value).expect("search hit fixture")
     };
-    let minted = "rift://symbol/cargo/demo/~/rust/demo/surface/demo";
+    let minted = "rift://symbol/rust/demo/surface#demo";
     let candidate = domain::search_hit_identity(&hit(minted));
     assert!(candidate.is_ok(), "{minted}: {candidate:?}");
-    for (id, field) in [
-        ("rift://symbol/local/~/rust/demo/demo", "symbol.fqdn"),
-        (
-            "rift://symbol/cargo/other/~/rust/demo/demo",
-            "symbol.origin",
-        ),
-        ("rift://symbol/npm/demo/~/typescript/demo/demo", "symbol"),
-        ("rift://symbol/cargo/demo/~/python/demo/demo", "symbol"),
+    for id in [
+        "rift://symbol/typescript/demo/surface#demo",
+        "rift://symbol/python/demo/surface#demo",
     ] {
-        let error = domain::search_hit_identity(&hit(id)).expect_err("identity refusal");
-        assert_registered_field(&error, "rift.client.response_invalid", field);
+        let error = domain::search_hit_identity(&hit(id)).expect_err("language refusal");
+        assert_registered_field(&error, "rift.client.response_invalid", "symbol");
     }
+    let mut wrong_owner = search_hit_json("demo", "first");
+    wrong_owner["hit"]["symbol"]["origin"]["package"]["name"] = json!("other");
+    let wrong_owner: SearchHit = serde_json::from_value(wrong_owner).expect("source owner fixture");
+    assert_registered_field(
+        &domain::search_hit_identity(&wrong_owner).expect_err("source owner refusal"),
+        "rift.client.response_invalid",
+        "symbol.origin",
+    );
     let mut malformed = search_hit_json("demo", "first");
-    malformed["hit"]["symbol"]["fqdn"] =
-        serde_json::json!("rift://symbol/rust/cargo/demo/src/first.rs/demo");
+    malformed["hit"]["symbol"]["fqdn"] = serde_json::json!("not-a-symbol");
     assert!(serde_json::from_value::<SearchHit>(malformed).is_err());
 }
 

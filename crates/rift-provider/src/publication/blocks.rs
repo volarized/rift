@@ -9,7 +9,7 @@ use rift_core::{
     TreeRevision,
 };
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 
 type Scope = (ProviderRevision, SourceRevision, TreeRevision);
 
@@ -21,7 +21,7 @@ struct Source {
     rows: Box<[Contribution]>,
     relations: Box<[usize]>,
     key_bytes: usize,
-    anchors: Option<(SymbolFqdn, SymbolFqdn)>,
+    anchors: Option<(SymbolAddress, SymbolAddress)>,
     equivalence_free: bool,
 }
 
@@ -29,13 +29,13 @@ pub(crate) struct SourcePart<'a> {
     pub(crate) start: usize,
     pub(crate) unit: &'a SourceUnitId,
     pub(crate) rows: &'a [Contribution],
-    pub(crate) anchors: Option<&'a (SymbolFqdn, SymbolFqdn)>,
+    pub(crate) anchors: Option<&'a (SymbolAddress, SymbolAddress)>,
 }
 
 pub(crate) struct SharedSource<'a> {
     pub(crate) len: usize,
     pub(crate) unit: &'a SourceUnitId,
-    pub(crate) anchors: Option<(&'a SymbolFqdn, &'a SymbolFqdn)>,
+    pub(crate) anchors: Option<(&'a SymbolAddress, &'a SymbolAddress)>,
 }
 
 /// Provider-local references and physical bindings of one admitted source block.
@@ -90,8 +90,8 @@ impl SourceBlock {
         rows: Vec<Contribution>,
     ) -> Result<Self, RiftError> {
         let mut relations = Vec::new();
-        let mut minimum: Option<&SymbolFqdn> = None;
-        let mut maximum: Option<&SymbolFqdn> = None;
+        let mut minimum: Option<&SymbolAddress> = None;
+        let mut maximum: Option<&SymbolAddress> = None;
         let mut equivalence_free = true;
         let mut key_bytes = 0usize;
         for (ordinal, row) in rows.iter().enumerate() {

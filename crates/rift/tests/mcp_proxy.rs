@@ -335,7 +335,11 @@ async fn repository_workspace_reads(
         "{search}"
     );
     let symbol_fqdn = workspace_client::captured_seed(client, name, "lib.rs").await?;
-    let request = workspace_client::symbol_source_request(&symbol_fqdn, "lib.rs")?;
+    let request = workspace_client::symbol_source_request(
+        &symbol_fqdn,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     let candidates = proxied_call(client, "symbols", &request)
         .await
         .map_err(|error| format!("candidates: {error:?}"))?;
@@ -1919,7 +1923,11 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
                 .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
-    let request = workspace_client::symbol_source_request(caller, "caller.rs")?;
+    let request = workspace_client::symbol_source_request(
+        caller,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "caller.rs",
+    )?;
     let exact = proxied_call(&client, "symbols", &request).await?;
     let (uri, start, end) = caller_source_range(&exact)?;
     let resource = client
@@ -2017,7 +2025,11 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         .get(start..end)
         .ok_or("original syntax element range")?;
     assert_eq!(query::literal(syntax_element, "source")?, source);
-    let candidate_request = workspace_client::symbol_source_request(symbol, "lib.rs")?;
+    let candidate_request = workspace_client::symbol_source_request(
+        symbol,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
     let exact = proxied_call(&client, "symbols", &candidate_request).await?;
     assert_eq!(exact["fqdn"], candidate_request["fqdn"]);
     let uri = exact["candidates"][0]["sources"][0]["uri"]

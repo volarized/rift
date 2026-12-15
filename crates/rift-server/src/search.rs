@@ -40,7 +40,7 @@ use rift_index::{
 use rift_protocol::read::{
     MatchedField, PathPattern, PathSelector, ProjectPath as WireProjectPath, ReadWarning,
     ResultOrder, SOURCE_WARNINGS_MAX, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget,
-    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
@@ -1221,7 +1221,7 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
+    let mut symbols: BTreeMap<SymbolAddress, usize> = results
         .iter()
         .enumerate()
         .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
@@ -1321,7 +1321,7 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
 /// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolFqdn, usize>,
+    symbols: &mut BTreeMap<SymbolAddress, usize>,
     hit: SearchHit,
 ) {
     if let Some(identity) = hit_symbol_fqdn(&hit) {
@@ -1761,7 +1761,7 @@ pub(crate) fn find_symbol_hit_mut<'a>(
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
@@ -4947,6 +4947,95 @@ impl Tower {
                     .any(|(key, value)| key == "violation" && value == CURRENT_TREE_ALONE)
             );
         }
+        Ok(())
+    }
+    #[test]
+    fn search_keeps_distinct_files_after_collapsing_chunks() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("guide.txt"), "word ".repeat(1000))?;
+        fs::write(directory.path().join("notes.txt"), "word marker")?;
+        // The smallest accepted chunk bound against a several-kilobyte guide forces the
+        // file into more than one document, each of which the query matches.
+        let text_inclusion = rift_core::TextFileInclusion::new(vec!["**".to_owned()], 1_024);
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::new(10, 65_536, 131_072, 8)?,
+            &SourceVisibility::default(),
+            &text_inclusion,
+            HistoryConfiguration::default(),
+        )?;
+        let documents = service.index_documents();
+        let mut order: Vec<(DocumentIdentity, FieldSet)> = documents
+            .iter()
+            .filter(|document| document.identity().as_str().starts_with("guide.txt#"))
+            .map(|document| {
+                (
+                    document.identity().clone(),
+                    FieldSet::of(SearchableField::FileContent),
+                )
+            })
+            .collect();
+        assert!(
+            order.len() > 1,
+            "the oversized guide must split into more than one document: {order:?}"
+        );
+        order.truncate(2);
+        order.push((
+            DocumentIdentity::new("notes.txt")?,
+            FieldSet::of(SearchableField::FileContent),
+        ));
+        let store = StoreAnswer::new(vec![lexical_input(order)], Vec::new(), configured_weights());
+        let params: SearchParams = serde_json::from_value(json!({
+            "query": "word",
+            "target": "file",
+            "max_results": 10
+        }))?;
+        let result = service.search(&params, &store)?;
+        assert_eq!(
+            hit_identities(&result),
+            ["guide.txt", "notes.txt"],
+            "{result:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn search_pool_pages_every_matching_declaration() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        captured_rust_library(directory.path(), "lib.rs")?;
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_alpha() {}\npub fn beacon_beta() {}\npub fn beacon_gamma() {}\n",
+        )?;
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let mut params: SearchParams = serde_json::from_value(json!({
+            "query": "beacon",
+            "target": "symbol",
+            "max_results": 1
+        }))?;
+        let mut identities = Vec::new();
+        for page in 1..=3 {
+            params.page = page;
+            let result = service.search(&params, &StoreAnswer::identifier_only())?;
+            assert_eq!(result.pagination.total, 3);
+            assert_eq!(result.pagination.pages, 3);
+            assert_eq!(result.results.len(), 1);
+            identities.extend(hit_identities(&result));
+        }
+        assert_eq!(
+            identities,
+            [
+                local_identity("rust", &["beacon", "beacon_alpha"]),
+                local_identity("rust", &["beacon", "beacon_beta"]),
+                local_identity("rust", &["beacon", "beacon_gamma"]),
+            ]
+        );
         Ok(())
     }
 }

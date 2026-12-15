@@ -2,7 +2,7 @@
 
 use crate::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceAddress, SourceUnitSpan,
-    SymbolFqdn,
+    SymbolAddress,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[schemars(transform = crate::schema::declare_edge_empty_defaults)]
 pub struct StoredEdge {
     /// The symbol the edge starts at.
-    pub from: SymbolFqdn,
+    pub from: SymbolAddress,
     /// What the edge is in this provider's vocabulary, such as `import`, `use`, or
     /// `implements`.
     pub kind: ExactKind,
@@ -23,7 +23,7 @@ pub struct StoredEdge {
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at. One Rift cannot read carries the `external` origin;
     /// the edge is the same either way.
-    pub to: SymbolFqdn,
+    pub to: SymbolAddress,
     /// Exact physical occurrence when this edge was read from source, independent of
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,9 +119,9 @@ mod tests {
     #[test]
     fn a_stored_row_keeps_its_single_provider() {
         let stored: StoredEdge = serde_json::from_value(json!({
-            "from": "rift://symbol/local/~/rust/app/caller",
+            "from": "rift://symbol/rust/app/caller",
             "kind": "calls", "kinds": ["calls"],
-            "to": "rift://symbol/local/~/rust/app/callee",
+            "to": "rift://symbol/rust/app/callee",
             "occurrence": {"unit": "rift://source?namespace=local&path=src/lib.rs", "range": {"start": 10, "end": 16}},
             "provider": "lsp", "derivation": "resolution"
         }))

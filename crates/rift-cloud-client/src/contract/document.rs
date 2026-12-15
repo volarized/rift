@@ -626,7 +626,7 @@ fn bounds_value() -> Value {
 fn search_200_valid_value_items_1() -> Value {
     json!({
         "hit": { "target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "fqdn": "rift://symbol/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Buffer",
@@ -667,7 +667,7 @@ fn search_200_valid_value_items_1() -> Value {
 fn search_200_valid_value_items_2() -> Value {
     json!({
         "hit": { "target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
+            "fqdn": "rift://symbol/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
             "name": "format",
@@ -683,7 +683,7 @@ fn search_200_valid_value_items_2() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "container": "rift://symbol/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -720,7 +720,7 @@ fn search_200_valid_value_items_2() -> Value {
 fn search_200_valid_value_items_3() -> Value {
     json!({
         "hit": { "target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/new",
+            "fqdn": "rift://symbol/rust/itoa#Buffer/new",
             "registry": "crates.io",
             "language": "rust",
             "name": "new",
@@ -736,7 +736,7 @@ fn search_200_valid_value_items_3() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "container": "rift://symbol/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -773,7 +773,7 @@ fn search_200_valid_value_items_3() -> Value {
 fn search_200_valid_value_items_4() -> Value {
     json!({
         "hit": { "target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed/write",
+            "fqdn": "rift://symbol/rust/itoa/private#Sealed/write",
             "registry": "crates.io",
             "language": "rust",
             "name": "write",
@@ -789,7 +789,7 @@ fn search_200_valid_value_items_4() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
+            "container": "rift://symbol/rust/itoa/private#Sealed",
             "modifiers": [],
             "visibility": "private",
             "types": [],
@@ -821,7 +821,7 @@ fn search_200_valid_value_items_4() -> Value {
 fn search_200_valid_value_items_5() -> Value {
     json!({
         "hit": { "target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
+            "fqdn": "rift://symbol/rust/itoa#Integer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Integer",
@@ -862,7 +862,7 @@ fn search_200_valid_value_items_5() -> Value {
 fn search_200_valid_value_items_6() -> Value {
     json!({
         "hit": { "target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
+            "fqdn": "rift://symbol/rust/itoa/private#Sealed",
             "registry": "crates.io",
             "language": "rust",
             "name": "Sealed",
@@ -878,7 +878,7 @@ fn search_200_valid_value_items_6() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa/private",
+            "container": "rift://symbol/rust/itoa/private",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -1035,7 +1035,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
                     },
                 },
             ],
-            "symbol": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
+            "symbol": "rift://symbol/rust/itoa#Integer",
         },
         "source": {
             "identity": {
@@ -1096,7 +1096,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
                     },
                 },
             ],
-            "symbol": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "symbol": "rift://symbol/rust/itoa#Buffer",
         },
         "source": {
             "identity": {
@@ -1193,7 +1193,7 @@ fn symbols_200_exact() -> Value {
 fn patterns_200_valid_value_items_1_declaration() -> Value {
     let mut value = json!({
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
+            "fqdn": "rift://symbol/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
             "name": "format",
@@ -1209,7 +1209,7 @@ fn patterns_200_valid_value_items_1_declaration() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "container": "rift://symbol/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],

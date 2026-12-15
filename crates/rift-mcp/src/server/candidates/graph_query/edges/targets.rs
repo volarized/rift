@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rift_error::RiftError;
-use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn};
+use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolAddress};
 use rift_protocol::read::{EdgeKind, ReadWarning, SourceUnitSpan, SymbolKind};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
@@ -15,7 +15,7 @@ use super::{
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
-    pub(super) id: SymbolFqdn,
+    pub(super) id: SymbolAddress,
     pub(super) contribution: Option<SourceUnitSpan>,
     pub(super) revision: Revision,
 }
@@ -129,7 +129,7 @@ impl AdjacencyWalk<'_> {
                 .as_ref()
                 .and_then(ReleaseOrigin::registry);
             if let CalleePackage::Installed(package) = callee.package()
-                && declaration.id.matches_namespace(&package.namespace()?)
+                && declaration.revision.answers_for(&package.namespace()?)
                 && registry.map(Registry::as_str) != Some(package.registry.as_str())
             {
                 named.push(None);
@@ -145,7 +145,7 @@ impl AdjacencyWalk<'_> {
             if (lookup_details || type_target(kind)) && held.is_none() {
                 let answer = candidate_pages(
                     &client,
-                    &candidate_request(&declaration.id, &declaration.revision, registry)?,
+                    &candidate_request(&declaration.id, &declaration.revision, registry),
                     &mut self.acquired.publication,
                 )
                 .await?;
@@ -298,22 +298,22 @@ fn type_target(kind: EdgeKind) -> bool {
 
 fn release_matches(
     callee: &PackageCallee,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
     revision: &Revision,
     context: &rift_dependency::DependencyContext,
 ) -> Result<bool, RiftError> {
-    let identity = SymbolFqdn::parse(identity.as_str())?;
+    SymbolAddress::parse(identity.as_str())?;
+    let Some(owner) = revision.owner() else {
+        return Ok(false);
+    };
     let observed = match callee.package() {
-        CalleePackage::Installed(package) if identity.matches_namespace(&package.namespace()?) => {
+        CalleePackage::Installed(package) if revision.answers_for(&package.namespace()?) => {
             Some(package.release()?)
         }
-        CalleePackage::Runtime(runtime) if identity.matches_namespace(&runtime.namespace()?) => {
+        CalleePackage::Runtime(runtime) if revision.answers_for(&runtime.namespace()?) => {
             Some(runtime.release()?)
         }
-        _ => context
-            .select_release(&identity.namespace(), None)
-            .ok()
-            .flatten(),
+        _ => context.select_release(&owner, None).ok().flatten(),
     };
     Ok(observed.as_ref() == Some(revision))
 }

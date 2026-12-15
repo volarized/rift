@@ -3,6 +3,9 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 /// The statements that create the repository generation tables, in order. `SQLite`
 /// stores each as written, so a store of another layout compares unequal at open.
 const LAYOUT: &[&str] = &[
+    "CREATE TABLE repo_seed_scopes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, inputs BLOB NOT NULL UNIQUE
+    )",
     "CREATE TABLE repo_generations(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         scope BLOB NOT NULL,
@@ -26,8 +29,14 @@ const LAYOUT: &[&str] = &[
     "CREATE TABLE repo_payloads(
         digest BLOB PRIMARY KEY, bytes BLOB NOT NULL
     ) WITHOUT ROWID",
+    "CREATE TABLE repo_semantic_contexts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope BLOB NOT NULL, language TEXT NOT NULL, bytes BLOB NOT NULL,
+        UNIQUE(scope,language,bytes)
+    )",
     "CREATE TABLE repo_semantic(
-        id INTEGER PRIMARY KEY, bytes BLOB NOT NULL
+        id INTEGER PRIMARY KEY, bytes BLOB NOT NULL,
+        context INTEGER NOT NULL REFERENCES repo_semantic_contexts
     )",
     "CREATE TABLE repo_paths(
         generation INTEGER NOT NULL REFERENCES repo_generations ON DELETE CASCADE,
@@ -110,6 +119,9 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
         );
         DELETE FROM repo_semantic WHERE id NOT IN (
             SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
+        );
+        DELETE FROM repo_semantic_contexts WHERE id NOT IN (
+            SELECT context FROM repo_semantic
         );",
     )?;
     crate::repository_lexical::release_unreferenced(tx)

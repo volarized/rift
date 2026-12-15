@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
 use sha2::{Digest as _, Sha256};
 
@@ -106,7 +106,7 @@ impl LocalSymbolViewInput {
     ///
     /// # Errors
     /// Returns the captured failure to build the declaration directory.
-    pub fn has_multiple_contributions(&self, id: &SymbolFqdn) -> Result<bool, RiftError> {
+    pub fn has_multiple_contributions(&self, id: &SymbolAddress) -> Result<bool, RiftError> {
         let (_, total) = self.material.index.symbols_by_identity_page(id, 0, 1)?;
         Ok(total > 1)
     }
@@ -123,9 +123,9 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<(), RiftError> {
-        use rift_search::sparql::SymbolAddress;
+        use rift_search::sparql::SymbolNode;
 
-        if self.project_symbols(selection, dataset, cancellation, deadline)?
+        if self.project_symbols(reads, selection, dataset, cancellation, deadline)?
             == InventoryCoverage::Partial
         {
             return errors::server::search_coverage_unavailable()
@@ -148,10 +148,10 @@ impl LocalSymbolViewInput {
         let mut timelines = reads.symbol_timelines()?;
         for (identity, symbol) in self.material.index.objects() {
             check_graph_projection(cancellation, deadline)?;
-            let id = SymbolFqdn::parse(identity.as_str())?;
+            let id = SymbolAddress::parse(identity.as_str())?;
             if !matches_symbol(
                 selection,
-                SymbolAddress::Established(&id),
+                SymbolNode::Established(&id),
                 symbol?.facts().name(),
             ) {
                 continue;
@@ -235,7 +235,13 @@ impl LocalSymbolViewInput {
     /// Reads the exact bytes of a physical occurrence in this publication.
     #[must_use]
     pub fn occurrence_source(&self, source: &rift_protocol::read::SourceUnitSpan) -> Option<&str> {
-        let path = rift_core::ProjectPath::new(source.unit.local_path()?).ok()?;
+        use rift_protocol::identity::{SourceNamespace, SourceTarget};
+        let (SourceNamespace::Local, SourceTarget::Path(path)) =
+            (source.unit.namespace(), source.unit.target())
+        else {
+            return None;
+        };
+        let path = rift_core::ProjectPath::new(path).ok()?;
         let start = usize::try_from(source.range.start).ok()?;
         let end = usize::try_from(source.range.end).ok()?;
         self.material.index.file(&path)?.source().get(start..end)
@@ -245,7 +251,7 @@ impl LocalSymbolViewInput {
     ///
     /// # Errors
     /// Refuses incomplete source coverage.
-    pub fn semantic_seeds(&self) -> Result<Vec<rift_protocol::read::SymbolFqdn>, RiftError> {
+    pub fn semantic_seeds(&self) -> Result<Vec<rift_protocol::read::SymbolAddress>, RiftError> {
         let index = &self.material.index;
         if !index.objects_complete() {
             return errors::server::search_coverage_unavailable()
@@ -278,7 +284,7 @@ impl LocalSymbolViewInput {
     /// Returns the captured publication failure.
     pub fn inventory_seeds(
         &self,
-    ) -> Result<(Vec<rift_protocol::read::SymbolFqdn>, InventoryCoverage), RiftError> {
+    ) -> Result<(Vec<rift_protocol::read::SymbolAddress>, InventoryCoverage), RiftError> {
         let index = &self.material.index;
         let coverage = if index.objects_complete() {
             InventoryCoverage::Complete
@@ -288,7 +294,7 @@ impl LocalSymbolViewInput {
         let mut seeds = Vec::new();
         for (id, object) in index.objects() {
             object?;
-            seeds.push(SymbolFqdn::parse(id.as_str())?);
+            seeds.push(SymbolAddress::parse(id.as_str())?);
         }
         Ok((seeds, coverage))
     }
@@ -304,21 +310,40 @@ impl LocalSymbolViewInput {
     /// Returns the captured publication failure or a graph admission refusal.
     pub fn project_symbols(
         &self,
+        reads: &ReadService,
         selection: rift_search::sparql::SymbolSelection<'_>,
         dataset: &mut rift_search::sparql::GraphDatasetBuilder,
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_search::sparql::{GraphFact, RevisionIri, SymbolAddress, SymbolSelection};
+        use rift_search::sparql::{GraphFact, RevisionIri, SymbolNode, SymbolSelection};
 
         let metadata: CapturedMetadata = serde_json::from_slice(&self.material.metadata)
             .map_err(|error| material_error("decode captured metadata", &error))?;
         let revision = RevisionIri::parse(&metadata.revision.to_string())?;
         let index = &self.material.index;
         let check = || check_graph_projection(cancellation, deadline);
-        let mut write = |symbol: &rift_index::ReadableSymbol, address: SymbolAddress<'_>| {
+        let mut write = |symbol: &rift_index::ReadableSymbol, address: SymbolNode<'_>| {
             let facts = symbol.facts();
             if !matches_symbol(selection, address, facts.name()) {
+                return Ok(());
+            }
+            if let SymbolNode::Established(id) = address {
+                for contribution in symbol_contributions(reads, id)?.contributions() {
+                    let candidate = rift_protocol::occurrence::OccurrenceCandidate::from(
+                        contribution.identity(),
+                    );
+                    let facts = contribution.symbol();
+                    dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
+                        dataset.insert(GraphFact::SymbolDetails {
+                            address: SymbolNode::Established(contribution.identity().owner()),
+                            name: &facts.name,
+                            kind: &facts.kind.0,
+                            language: &contribution.source().language,
+                            revision: &revision,
+                        })
+                    })?;
+                }
                 return Ok(());
             }
             dataset.insert(GraphFact::SymbolDetails {
@@ -331,14 +356,9 @@ impl LocalSymbolViewInput {
         };
 
         if let SymbolSelection::Identified(selected) = selection {
-            let identity = rift_protocol::identity::SymbolFqdn::parse(selected)?;
-            if !identity.matches_namespace(self.namespace()) {
-                return errors::server::search_coverage_unavailable()
-                    .operation("graph symbol acquisition")
-                    .fail();
-            }
+            let identity = rift_protocol::identity::SymbolAddress::parse(selected)?;
             if let Some(symbol) = index.object_by_identity(&identity)? {
-                write(&symbol, SymbolAddress::Established(&identity))?;
+                write(&symbol, SymbolNode::Established(&identity))?;
             } else if !index.exact_coverage_complete(&identity) {
                 return errors::server::search_coverage_unavailable()
                     .operation("graph symbol acquisition")
@@ -354,7 +374,7 @@ impl LocalSymbolViewInput {
         };
         for (identity, symbol) in index.objects() {
             check()?;
-            write(symbol?, SymbolAddress::Established(identity))?;
+            write(symbol?, SymbolNode::Established(identity))?;
         }
         for symbol in index.unestablished_objects() {
             check()?;
@@ -364,10 +384,7 @@ impl LocalSymbolViewInput {
                     .operation("graph query acquisition")
                     .error()
             })?;
-            write(
-                &symbol,
-                SymbolAddress::Unestablished(contribution.reference()),
-            )?;
+            write(&symbol, SymbolNode::Unestablished(contribution.reference()))?;
         }
         check()?;
         Ok(coverage)
@@ -387,58 +404,94 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
+        use rift_protocol::identity::SourceTarget;
+        use rift_protocol::occurrence::OccurrenceCandidate;
         use rift_protocol::read::TextRange;
-        use rift_search::sparql::{RevisionIri, SymbolAddress, SyntaxLocation};
+        use rift_search::sparql::{RevisionIri, SyntaxLocation};
 
-        let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
-        let index = &self.material.index;
+        let coverage =
+            self.project_symbols(reads, selection.symbols, dataset, cancellation, deadline)?;
         let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
-        for (id, symbol) in index.objects() {
+        let context = reads.local_context()?;
+        let mut files = BTreeMap::<
+            rift_core::ProjectPath,
+            Vec<(&SymbolAddress, TextRange, OccurrenceCandidate)>,
+        >::new();
+        let symbols = self.syntax_symbols(selection.symbols)?;
+        for id in &symbols {
+            let catalog = symbol_contributions(reads, id)?;
+            if !catalog.is_complete() {
+                return Err(
+                    rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound
+                        .read_error("source syntax"),
+                );
+            }
+            for contribution in catalog.contributions() {
+                let source = context
+                    .qualify_source(&contribution.source().uri)
+                    .map_err(|_| {
+                        errors::server::read_unavailable()
+                            .operation("source syntax")
+                            .detail("selected source context is unavailable")
+                            .error()
+                    })?;
+                if let (SourceTarget::Path(path), Some(range)) = (source.target(), source.range()) {
+                    files
+                        .entry(rift_core::ProjectPath::new(path)?)
+                        .or_default()
+                        .push((
+                            id,
+                            range.clone(),
+                            OccurrenceCandidate::from(contribution.identity()),
+                        ));
+                }
+            }
+        }
+        for (path, contributions) in &files {
             check_graph_projection(cancellation, deadline)?;
-            if !matches_symbol(
-                selection.symbols,
-                SymbolAddress::Established(id),
-                symbol?.facts().name(),
-            ) {
-                continue;
-            }
-            let batches = if rift_analysis::PackageAnalyzer::has_public_address(id) {
-                candidate_sources(reads, id, cancellation, deadline)?
-            } else {
-                vec![file_scoped_sources(index, id)?]
-            };
-            let mut files = BTreeMap::<rift_core::ProjectPath, Vec<TextRange>>::new();
-            for source in batches.into_iter().flatten() {
-                let range = source.range().cloned().ok_or_else(|| {
-                    material_error("source syntax", &"candidate source has no range")
-                })?;
-                files
-                    .entry(super::source_bytes::publication_path(&source)?)
-                    .or_default()
-                    .push(range);
-            }
-            for (path, ranges) in files {
-                check_graph_projection(cancellation, deadline)?;
-                let Some(covering) = ranges.iter().cloned().reduce(|covering, range| TextRange {
-                    start: covering.start.min(range.start),
-                    end: covering.end.max(range.end),
-                }) else {
-                    continue;
-                };
-                let read = reads.publication_source(&path, covering)?;
-                let unit = super::file_id(&path);
-                for range in &ranges {
+            let unit = super::file_id(path);
+            let ranges = contributions.iter().map(|(_, range, _)| range.clone());
+            for ((id, range, candidate), read) in contributions
+                .iter()
+                .zip(reads.publication_sources(path, ranges)?)
+            {
+                dataset.insert_under(BTreeSet::from([candidate.clone()]), |dataset| {
                     dataset.insert_contribution_syntax(
                         id,
                         &revision,
                         SyntaxLocation { unit: &unit, range },
                         &read,
                         selection.source,
-                    )?;
-                }
+                    )
+                })?;
             }
         }
         Ok(coverage)
+    }
+
+    /// The established symbols a syntax projection reads: the identified symbol by direct
+    /// lookup, or every captured symbol a name or whole inventory selects.
+    fn syntax_symbols(
+        &self,
+        selection: rift_search::sparql::SymbolSelection<'_>,
+    ) -> Result<Vec<SymbolAddress>, RiftError> {
+        use rift_search::sparql::{SymbolNode, SymbolSelection};
+        let index = &self.material.index;
+        if let SymbolSelection::Identified(selected) = selection {
+            let identity = SymbolAddress::parse(selected)?;
+            return Ok(vec![identity]);
+        }
+        let mut selected = Vec::new();
+        for (id, symbol) in index.objects() {
+            if matches_symbol(
+                selection,
+                SymbolNode::Established(id),
+                symbol?.facts().name(),
+            ) {
+                selected.push(id.clone());
+            }
+        }
+        Ok(selected)
     }
 
     /// Root of the immutable publication admitted by this input.
@@ -454,76 +507,20 @@ impl LocalSymbolViewInput {
     }
 }
 
-/// The candidate sources of `id`'s public address, one batch per candidate page.
-fn candidate_sources(
+/// Every admitted contribution of the address, with original candidate membership.
+fn symbol_contributions(
     reads: &ReadService,
-    id: &SymbolFqdn,
-    cancellation: &rift_search::sparql::QueryCancellation,
-    deadline: std::time::Instant,
-) -> Result<Vec<Vec<rift_protocol::identity::SourceAddress>>, RiftError> {
-    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
-    let mut request = SymbolCandidatesParams {
-        fqdn: rift_analysis::PackageAnalyzer::owner_address(id)?,
+    id: &SymbolAddress,
+) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
+    reads.symbol_candidate_catalog(&rift_protocol::symbol_read::SymbolCandidatesParams {
+        fqdn: id.clone(),
         revision: Some(reads.served_revision()?),
         source: None,
         binding: None,
-        include: BTreeSet::default(),
+        include: BTreeSet::new(),
         page: 1,
-        max_results: rift_protocol::read::MAX_RESULTS_DEFAULT,
-    };
-    let context = reads.local_context()?;
-    let mut batches = Vec::new();
-    loop {
-        check_graph_projection(cancellation, deadline)?;
-        let SymbolCandidatesResult {
-            candidates,
-            pagination,
-            ..
-        } = reads.symbol_candidates(&request, &context)?;
-        batches.push(
-            candidates
-                .into_iter()
-                .flat_map(|candidate| candidate.sources)
-                .map(|source| (source.uri.to_string(), source.uri))
-                .collect::<BTreeMap<_, _>>()
-                .into_values()
-                .collect(),
-        );
-        if request.page >= pagination.pages {
-            return Ok(batches);
-        }
-        request.page += 1;
-    }
-}
-
-/// The local sources declaring `id`, a file-scoped document key with no public address.
-fn file_scoped_sources(
-    index: &rift_index::WorkspaceSymbolView,
-    id: &SymbolFqdn,
-) -> Result<Vec<rift_protocol::identity::SourceAddress>, RiftError> {
-    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
-    let mut sources = Vec::new();
-    loop {
-        let (page, total) = index.symbols_by_identity_page(id, sources.len(), usize::MAX)?;
-        if page.is_empty() {
-            return Ok(sources);
-        }
-        for matched in page {
-            let path = SourceTarget::Path(matched.file.path().as_str().to_owned());
-            let range = matched.symbol.item_range;
-            sources.push(
-                SourceAddress::builder(SourceNamespace::Local, path)
-                    .range(rift_protocol::read::TextRange {
-                        start: range.start,
-                        end: range.end,
-                    })
-                    .build()?,
-            );
-        }
-        if sources.len() >= total {
-            return Ok(sources);
-        }
-    }
+        max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+    })
 }
 
 #[derive(Debug)]
@@ -1140,15 +1137,15 @@ fn invalid(field: &'static str, violation: &'static str) -> RiftError {
 
 fn matches_symbol(
     selection: rift_search::sparql::SymbolSelection<'_>,
-    address: rift_search::sparql::SymbolAddress<'_>,
+    address: rift_search::sparql::SymbolNode<'_>,
     name: &str,
 ) -> bool {
-    use rift_search::sparql::{SymbolAddress, SymbolSelection};
+    use rift_search::sparql::{SymbolNode, SymbolSelection};
     match selection {
         SymbolSelection::All => true,
         SymbolSelection::Named(selected) => selected == name,
         SymbolSelection::Identified(selected) => {
-            matches!(address, SymbolAddress::Established(id) if selected == id.as_str())
+            matches!(address, SymbolNode::Established(id) if selected == id.as_str())
         }
     }
 }

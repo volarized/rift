@@ -16,7 +16,7 @@ use rift_syntax::{ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, 
 fn analyze(
     version: &str,
     shipped: ShippedLanguage,
-    files: &[(&str, &'static str)],
+    files: &[(&str, &str)],
     limits: SyntaxLimits,
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
 ) -> Result<PackageAnalysis, RiftError> {
@@ -26,7 +26,7 @@ fn analyze(
 fn analyze_with_library(
     version: &str,
     shipped: ShippedLanguage,
-    files: &[(&str, &'static str)],
+    files: &[(&str, &str)],
     limits: SyntaxLimits,
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
     library: Option<&str>,
@@ -535,7 +535,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("root object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon#open"
+        "rift://symbol/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -544,7 +544,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("module object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon/changed#close"
+        "rift://symbol/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
@@ -552,9 +552,10 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
-                .expect("canonical declaration")
-                .matches_namespace(&reused.publication().namespace),
+            reused
+                .publication()
+                .revision
+                .answers_for(&reused.publication().namespace),
             "{}",
             symbol.symbol.as_str().to_owned()
         );
@@ -1004,13 +1005,11 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
         let text = format!(
             "export const o = {{ '{control}a': 1, '{control}b'() {{ return o; }}, kept: 2 }};\n"
         );
-        let text: &'static str = Box::leak(text.into_boxed_str());
-
         let mut retained = Vec::new();
         let analysis = analyze(
             "1.0.0",
             ShippedLanguage::TypeScript,
-            &[("index.js", text)],
+            &[("index.js", &text)],
             SyntaxLimits::default(),
             |source| capture(source, &mut retained),
         )
@@ -1032,7 +1031,7 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
         );
 
         for syntax in &retained {
-            checked_restored(syntax, text);
+            checked_restored(syntax, &text);
         }
     }
 }

@@ -94,6 +94,7 @@ async fn refused_search(client: &RunningService<RoleClient, ()>) -> TestResult<T
 /// Confirms the accepted configuration serves the workspace declaration through search.
 async fn served_search(client: &RunningService<RoleClient, ()>) -> TestResult {
     let query = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: BEACON_QUERY.to_owned(),
         language: QueryLanguage::Sparql,

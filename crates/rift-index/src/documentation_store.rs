@@ -1308,7 +1308,7 @@ mod tests {
             DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
         };
         use rift_protocol::read::{
-            Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin,
+            Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin,
             TextRange,
         };
 
@@ -1321,8 +1321,7 @@ mod tests {
         let language = Language::from_identity_segment("rust")?;
         let names = ["Compass", "Apex"];
         let symbols = names.map(|name| {
-            let identity = rift_protocol::identity::SymbolFqdn::new(
-                rift_protocol::identity::SymbolNamespace::Local,
+            let identity = rift_protocol::identity::SymbolAddress::new(
                 &language,
                 &rift_protocol::identity::SymbolPath::declaration(
                     vec!["fixture".into()],
@@ -1330,7 +1329,7 @@ mod tests {
                 ),
             )
             .expect("canonical fixture identity");
-            SymbolFqdn::parse(identity.as_str()).expect("accepted fixture identity")
+            SymbolAddress::parse(identity.as_str()).expect("accepted fixture identity")
         });
         let mut declarations = Vec::new();
         for (symbol, name) in symbols.iter().zip(names) {

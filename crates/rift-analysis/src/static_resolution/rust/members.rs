@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use get_size2::{GetSize, GetSizeTracker};
-use rift_core::{LoopBudget, ProjectPath};
+use rift_core::ProjectPath;
 use rift_protocol::{retained_arc_material, retained_map_material};
 
 use super::{File, Namespaces, Target, Work};
@@ -112,12 +112,11 @@ impl PreparedMembers {
         previous: Option<&Arc<Self>>,
         capture: bool,
     ) -> Option<(Option<Arc<Self>>, bool)> {
-        let before = work.budget.remaining();
-        if let Some(previous) =
-            previous.filter(|previous| !work.exhausted && previous.used <= before)
+        let before = work.used;
+        if let Some(previous) = previous
             && previous.restore(namespaces, files)
         {
-            work.budget = LoopBudget::new(before.saturating_sub(previous.used));
+            work.used = work.used.saturating_add(previous.used);
             return Some((Some(Arc::clone(previous)), true));
         }
 
@@ -125,9 +124,9 @@ impl PreparedMembers {
         namespaces.index_members(files, work, relocations.as_mut().map(|steps| &mut steps.0))?;
         namespaces.index_methods(files, work, relocations.as_mut().map(|steps| &mut steps.1))?;
         namespaces.index_field_types(files, work)?;
-        let used = before.saturating_sub(work.budget.remaining());
+        let used = work.used.saturating_sub(before);
         let saved = relocations
-            .filter(|_| used > 0 && !work.exhausted)
+            .filter(|_| used > 0)
             .and_then(|(members, methods)| Self::capture(members, methods, namespaces, used))
             .map(Arc::new);
         Some((saved, false))

@@ -73,6 +73,7 @@ const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
 fn sparql(query: String) -> QueryParams {
     QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         max_results: 10,
         query,
@@ -404,6 +405,7 @@ async fn static_rust_reads_steps_across_pages() -> TestResult {
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
     let finish = captured_seed(&client, "finish", RUST_PATH).await?;
     let parameters = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         max_results: 2,
         ..flows("")

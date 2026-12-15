@@ -34,7 +34,6 @@ fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
         view.normalized_graph(),
         index.normalized_graph()
     ));
-    assert!(std::ptr::eq(view.edges(), index.edges()));
     assert_eq!(view.index_documents().len(), index.index_documents().len());
     assert_eq!(
         view.object_by_identity(&identity)
@@ -198,23 +197,29 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
 fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
-    let blob = |byte| {
-        rift_core::FileDigest::of_identity(rift_core::FileIdentity::Blob {
-            id: rift_core::GitBlobId::from_bytes([byte; 20]),
-            length: text.len() as u64,
-        })
+    let sources = [rift_analysis::PackageSource::new(&path, text)];
+    let identity = rift_core::FileIdentity::Blob {
+        id: rift_core::GitBlobId::from_bytes([0; 20]),
+        length: text.len() as u64,
     };
-    let identity = blob(0);
-    let sources = [rift_analysis::PackageSource::new(&path, text).with_identity(identity)];
+    let file = super::super::TextSourceFile::from_identity(
+        path.clone(),
+        text.into(),
+        identity,
+        false,
+        None,
+    );
+    assert_eq!(file.identity, Some(identity));
     let context = rift_analysis::FrameworkContext::resolve(
         &sources,
         &[],
         rift_syntax::SyntaxLimits::default(),
         &|| false,
+        &|_| Some(identity),
     )
     .expect("framework context");
     let retained = context
-        .for_source(&path, &identity)
+        .for_source(&path, Some(identity))
         .expect("checked source");
     assert_eq!(retained.templates.len(), 1);
     let (heap, _) = retained.get_heap_size_with_tracker(StandardTracker::default());
@@ -222,7 +227,17 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
         heap,
         retained.templates.capacity() * std::mem::size_of::<rift_syntax::ByteRange>()
     );
-    assert!(context.for_source(&path, &blob(1)).is_none());
+    assert!(
+        context
+            .for_source(
+                &path,
+                Some(rift_core::FileIdentity::Blob {
+                    id: rift_core::GitBlobId::from_bytes([1; 20]),
+                    length: text.len() as u64
+                })
+            )
+            .is_none()
+    );
     let empty = rift_analysis::ResolvedFramework::default();
     assert_eq!(
         empty

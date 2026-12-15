@@ -30,9 +30,7 @@ impl<'source> Index<'source> {
             .into_iter()
             .flatten()
             .all(|&(path, range)| {
-                if !work.charge() {
-                    return false;
-                }
+                work.charge();
                 // A writer static lookup cannot resolve is not attributed to this module.
                 !matches!(
                     self.python_written_receiver(path, range, work),
@@ -68,9 +66,7 @@ impl<'source> Index<'source> {
             .into_iter()
             .flatten()
             .all(|&(path, range)| {
-                if !work.charge() {
-                    return false;
-                }
+                work.charge();
                 let (written, instance_write) = match self
                     .python_written_receiver(path, range, work)
                 {
@@ -104,13 +100,12 @@ impl<'source> Index<'source> {
                 .into_iter()
                 .flatten()
                 .all(|&(path, range)| {
-                    work.charge()
-                        && !matches!(
-                            self.python_written_receiver(path, range, work),
-                            Some(Value::Symbol(written))
-                                if written.file.path == class.file.path
-                                    && written.symbol.item_range == class.symbol.item_range
-                        )
+                    !matches!(
+                        self.python_written_receiver(path, range, work),
+                        Some(Value::Symbol(written))
+                            if written.file.path == class.file.path
+                                && written.symbol.item_range == class.symbol.item_range
+                    )
                 })
     }
 }

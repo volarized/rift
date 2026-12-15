@@ -16,7 +16,7 @@ use rift_index::SymbolMatch;
 use rift_protocol::change::ChangeKind;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{
-    HistoryCommit, HistoryEdge, ProjectPath as WireProjectPath, RevisionId, SymbolFqdn,
+    HistoryCommit, HistoryEdge, ProjectPath as WireProjectPath, RevisionId, SymbolAddress,
     SymbolHistory,
 };
 use rift_protocol::revision::Revision;
@@ -269,7 +269,7 @@ impl SymbolTimelines {
     pub(crate) fn symbol_timeline(
         &mut self,
         bindings: &[SymbolMatch<'_>],
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
     ) -> Result<SymbolHistory, RiftError> {
         let mut composed = BTreeSet::new();
         let mut merged = PathTimeline::complete();
@@ -290,7 +290,7 @@ impl SymbolTimelines {
     /// first, then the `co_changes` edges the store's listed commits answer.
     fn answer(
         &self,
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
         timeline: PathTimeline,
     ) -> Result<SymbolHistory, RiftError> {
         let PathTimeline {
@@ -298,6 +298,13 @@ impl SymbolTimelines {
             touched,
             complete,
         } = timeline;
+        if !complete {
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.timeline",
+                "history store has not reached the start of the selected history"
+            );
+        }
         edges.sort_by_cached_key(|edge| {
             std::cmp::Reverse(
                 edge_commit(edge)
@@ -400,7 +407,7 @@ impl StoredTimelines {
     fn timeline(
         &self,
         matched: SymbolMatch<'_>,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
     ) -> Result<PathTimeline, RiftError> {
         let mut timeline = PathTimeline {
             edges: Vec::new(),
@@ -586,10 +593,10 @@ pub(crate) mod tests {
     fn timeline_identity(
         service: &ReadService,
         matched: rift_index::SymbolMatch<'_>,
-    ) -> TestResult<rift_protocol::read::SymbolFqdn> {
+    ) -> TestResult<rift_protocol::read::SymbolAddress> {
         let assembled = service.index().assembled_symbol(matched)?;
         let identity = assembled.identity().ok_or("fixture identity absent")?;
-        Ok(SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"))
+        Ok(SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"))
     }
 
     /// Each edge as one line: its wire tag and the path its commit names, or
@@ -674,7 +681,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn timeline_over_a_whole_history_is_complete() -> TestResult {
+    fn timeline_over_a_whole_history_classifies_each_change() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let timeline =
             beacon_timeline(directory.path(), &service, &HistoryConfiguration::default())?;
@@ -842,14 +849,11 @@ pub(crate) mod tests {
                 "changed_in lib.rs".to_owned(),
                 "introduced_in lib.rs".to_owned(),
                 format!("co_changes {} 2", beacon_two.as_str()),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 1".to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 1"
-                    .to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1".to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1"
-                    .to_owned(),
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1"
-                    .to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#lib 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#package 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1".to_owned(),
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1".to_owned(),
             ],
             "both commits changed both declarations, and a walk holds no store"
         );
@@ -905,7 +909,7 @@ pub(crate) mod tests {
     /// The timeline of the symbol `id` binds, absent when no declaration binds it.
     fn read_timeline(
         service: &ReadService,
-        id: rift_protocol::read::SymbolFqdn,
+        id: rift_protocol::read::SymbolAddress,
     ) -> TestResult<Option<rift_protocol::read::SymbolHistory>> {
         let index = service.index();
         let (bindings, _) = index.symbols_by_identity_page(&id, 0, usize::MAX)?;
@@ -953,17 +957,16 @@ pub(crate) mod tests {
             [
                 "changed_in lib.rs",
                 "introduced_in lib.rs",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1",
+                "co_changes rift://symbol/toml/Cargo.toml#lib 1",
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1",
             ]
         );
         assert!(history.is_valid_for(&history.symbol));
-        let absent =
-            rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#absent")
-                .expect("canonical symbol FQDN");
+        let absent = rift_protocol::read::SymbolAddress::parse("rift://symbol/rust/beacon#absent")
+            .expect("canonical symbol FQDN");
         assert!(
             read_timeline(&service, absent)?.is_none(),
             "a symbol no declaration binds reads no timeline"
@@ -1072,11 +1075,11 @@ pub(crate) mod tests {
                 "renamed_from after.rs from before.rs",
                 "changed_in before.rs",
                 "introduced_in before.rs",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 2",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 2",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1",
+                "co_changes rift://symbol/toml/Cargo.toml#lib 2",
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 2",
+                "co_changes rift://symbol/toml/Cargo.toml#package 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1",
             ]
         );
         assert!(timeline.is_valid_for(&timeline.symbol));
@@ -1142,13 +1145,13 @@ pub(crate) mod tests {
             [
                 "renamed_from to.rs from from.rs",
                 "introduced_in from.rs",
-                "co_changes rift://symbol/local/~/rust/beacon#stays 2",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib 2",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#lib%20%3E%20path 2",
-                "co_changes rift://symbol/local/~/rust/beacon#arrived 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20name 1",
-                "co_changes rift://symbol/local/~/toml/@file/Cargo.toml#package%20%3E%20version 1",
+                "co_changes rift://symbol/rust/beacon#stays 2",
+                "co_changes rift://symbol/toml/Cargo.toml#lib 2",
+                "co_changes rift://symbol/toml/Cargo.toml#lib%20%3E%20path 2",
+                "co_changes rift://symbol/rust/beacon#arrived 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20name 1",
+                "co_changes rift://symbol/toml/Cargo.toml#package%20%3E%20version 1",
             ],
             "the move introduced `arrived` beside it; the removed `stays` binds no served symbol"
         );

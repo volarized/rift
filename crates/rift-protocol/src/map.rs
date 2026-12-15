@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::configuration::CONFIGURATION_PATTERNS_MAX;
 use crate::dependencies::PackageContextEntry;
 use crate::read::{
-    Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolFqdn, TreeRevision,
+    Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolAddress, TreeRevision,
 };
 use crate::schema;
 use crate::search::PathPattern;
@@ -46,7 +46,7 @@ pub struct WorkspaceMap {
     pub hubs: Vec<MapHub>,
     /// Symbols carrying the `entrypoint` contribution, in identity order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub entry_points: Vec<SymbolFqdn>,
+    pub entry_points: Vec<SymbolAddress>,
     /// Markdown-language files, in path order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docs: Vec<ProjectPath>,
@@ -220,7 +220,7 @@ pub struct MapModule {
 #[serde(deny_unknown_fields)]
 pub struct MapHub {
     /// The referenced symbol.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// What the symbol is in its provider's vocabulary, such as `trait` or `function`.
     pub kind: ExactKind,
     /// References this symbol's declaration received across the workspace.
@@ -257,15 +257,13 @@ mod tests {
                 }],
             }],
             hubs: vec![MapHub {
-                symbol: SymbolFqdn::parse(
-                    "rift://symbol/local/~/rust/rift_server/read#ReadService",
-                )
-                .expect("canonical symbol FQDN"),
+                symbol: SymbolAddress::parse("rift://symbol/rust/rift_server/read#ReadService")
+                    .expect("canonical symbol FQDN"),
                 kind: ExactKind("struct".to_owned()),
                 references: 87,
             }],
             entry_points: vec![
-                SymbolFqdn::parse("rift://symbol/local/~/rust/rift#main")
+                SymbolAddress::parse("rift://symbol/rust/rift#main")
                     .expect("canonical symbol FQDN"),
             ],
             docs: vec![ProjectPath("README.md".to_owned())],
@@ -338,12 +336,12 @@ mod tests {
         );
         assert_eq!(
             value["hubs"][0]["symbol"],
-            json!("rift://symbol/local/~/rust/rift_server/read#ReadService")
+            json!("rift://symbol/rust/rift_server/read#ReadService")
         );
         assert_eq!(value["hubs"][0]["kind"], json!("struct"));
         assert_eq!(
             value["entry_points"][0],
-            json!("rift://symbol/local/~/rust/rift#main")
+            json!("rift://symbol/rust/rift#main")
         );
         assert_eq!(value["docs"][0], json!("README.md"));
         assert_eq!(

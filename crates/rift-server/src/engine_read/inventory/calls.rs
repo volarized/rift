@@ -2,16 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use rift_protocol::read::{SourceUnitSpan, SymbolFqdn};
+use rift_protocol::read::{SourceUnitSpan, SymbolAddress};
 
 use super::GraphCalls;
 
 /// Keeps authored spans for calls both operations resolved, and adds native-only calls.
 pub(super) fn merge_calls(
-    hierarchy: Vec<(SymbolFqdn, GraphCalls)>,
-    definitions: Vec<(SymbolFqdn, GraphCalls)>,
-    locations: Vec<(SymbolFqdn, SourceUnitSpan, u64)>,
-) -> Vec<(SymbolFqdn, GraphCalls)> {
+    hierarchy: Vec<(SymbolAddress, GraphCalls)>,
+    definitions: Vec<(SymbolAddress, GraphCalls)>,
+    locations: Vec<(SymbolAddress, SourceUnitSpan, u64)>,
+) -> Vec<(SymbolAddress, GraphCalls)> {
     let mut authored = BTreeMap::<_, BTreeMap<_, _>>::new();
     for (caller, source, at) in locations {
         authored.entry(caller).or_default().insert(
@@ -126,11 +126,11 @@ mod tests {
 
     #[test]
     fn native_calls_inside_arguments_survive_a_resolved_outer_call() {
-        let caller = SymbolFqdn::parse("rift://symbol/local/~/rust/test/caller")
-            .expect("canonical symbol FQDN");
-        let outer = SymbolFqdn::parse("rift://symbol/local/~/rust/test/outer")
-            .expect("canonical symbol FQDN");
-        let expanded = SymbolFqdn::parse("rift://symbol/local/~/rust/test/expanded")
+        let caller =
+            SymbolAddress::parse("rift://symbol/rust/test/caller").expect("canonical symbol FQDN");
+        let outer =
+            SymbolAddress::parse("rift://symbol/rust/test/outer").expect("canonical symbol FQDN");
+        let expanded = SymbolAddress::parse("rift://symbol/rust/test/expanded")
             .expect("canonical symbol FQDN");
         let definition = GraphCalls {
             local: vec![(outer.clone(), vec![span(10, 30)])],
@@ -156,11 +156,11 @@ mod tests {
 
     #[test]
     fn definition_target_replaces_a_different_hierarchy_target_at_the_same_site() {
-        let caller = SymbolFqdn::parse("rift://symbol/local/~/typescript/test/caller")
+        let caller = SymbolAddress::parse("rift://symbol/typescript/test/caller")
             .expect("canonical symbol FQDN");
-        let local = SymbolFqdn::parse("rift://symbol/local/~/typescript/test/local")
+        let local = SymbolAddress::parse("rift://symbol/typescript/test/local")
             .expect("canonical symbol FQDN");
-        let helper = SymbolFqdn::parse("rift://symbol/local/~/typescript/test/helper")
+        let helper = SymbolAddress::parse("rift://symbol/typescript/test/helper")
             .expect("canonical symbol FQDN");
         let mut definition = GraphCalls {
             complete: true,
@@ -200,10 +200,10 @@ mod tests {
 
     #[test]
     fn authored_calls_keep_nested_sites_and_add_native_macro_sites() {
-        let caller = SymbolFqdn::parse("rift://symbol/local/~/rust/test/caller")
-            .expect("canonical symbol FQDN");
-        let target = SymbolFqdn::parse("rift://symbol/local/~/rust/test/target")
-            .expect("canonical symbol FQDN");
+        let caller =
+            SymbolAddress::parse("rift://symbol/rust/test/caller").expect("canonical symbol FQDN");
+        let target =
+            SymbolAddress::parse("rift://symbol/rust/test/target").expect("canonical symbol FQDN");
         let defined = GraphCalls {
             local: vec![(target.clone(), vec![span(10, 30), span(15, 20)])],
             complete: true,

@@ -9,7 +9,7 @@ const ENTRY: &str = "export { outer } from './worker.mjs';";
 const CALL: &str = "keep([{ tag: 1 }, /* second slot */ { tag: 2 }])";
 const KEEP: &str = "function keep(items) { return items; }\n";
 
-fn collect(worker: &str, edge_limit: usize) -> PackageAnalysis {
+fn collect(worker: &str) -> PackageAnalysis {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
@@ -24,9 +24,7 @@ fn collect(worker: &str, edge_limit: usize) -> PackageAnalysis {
         PackageSource::new(&source, worker),
     ];
     let context = [PackageSource::new(&manifest, MANIFEST)];
-    let limits = ExactPackageLimits::new(3, 4096)
-        .with_edges(edge_limit)
-        .expect("edge limit");
+    let limits = ExactPackageLimits::new(3, 4096);
     let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
         .expect("checked sources")
         .with_framework_context(&context, &[])
@@ -38,7 +36,7 @@ fn collect(worker: &str, edge_limit: usize) -> PackageAnalysis {
 fn assigned_immediate_javascript_initializers_keep_separate_call_array_properties() {
     for function in ["function ()", "() =>"] {
         let source = format!("{KEEP}export const outer = ({function} {{ {CALL}; return 1; }})();");
-        let analysis = collect(&source, 4096);
+        let analysis = collect(&source);
         let graph = analysis.publication();
         graph.validate_facts().expect("checked initializer facts");
         let unit = graph
@@ -89,15 +87,6 @@ fn assigned_immediate_javascript_initializers_keep_separate_call_array_propertie
                         && usize::try_from(site.range.start).ok() == source.find(CALL)
                 })
         }));
-        let limited = collect(&source, 1);
-        assert_eq!(limited.publication().declarations, graph.declarations);
-        assert!(
-            limited
-                .publication()
-                .edges
-                .iter()
-                .all(|edge| graph.edges.contains(edge))
-        );
     }
 }
 
@@ -112,7 +101,7 @@ fn immediate_initializer_properties_require_a_placed_stable_owner_and_direct_arg
     ];
     for (index, form) in forms.into_iter().enumerate() {
         let source = format!("{KEEP}{form}");
-        let result = collect(&source, 4096);
+        let result = collect(&source);
         let rows = result
             .publication()
             .declarations

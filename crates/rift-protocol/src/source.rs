@@ -20,10 +20,6 @@ pub const SOURCE_WORKSPACE_BYTES_DEFAULT: u64 = 512 << 20;
 pub const SOURCE_WORKSPACE_BYTES_MIN: u64 = 16 << 20;
 /// Bytes every indexed file may hold together, at most: 64 GiB.
 pub const SOURCE_WORKSPACE_BYTES_MAX: u64 = 64 << 30;
-/// Default adjacency capacity for source edges.
-pub const SOURCE_EDGES_DEFAULT: u64 = 10_000_000;
-/// Supported adjacency capacity for source edges.
-pub const SOURCE_EDGES_MAX: u64 = 500_000_000;
 /// Directory depth the index scans below the root, by default.
 pub const SOURCE_DIRECTORY_DEPTH_DEFAULT: u64 = 64;
 /// Directory depth the index scans below the root, at least.
@@ -71,9 +67,6 @@ pub struct SourceConfiguration {
     /// refuses its rebuild naming this key.
     #[serde(default = "default_source_workspace_size")]
     pub workspace_size: ByteSize,
-    /// Most edges held together, 1 to 500000000.
-    #[schemars(range(min = 1, max = 500_000_000))]
-    pub edges: u64,
     /// Most directory levels scanned below the workspace root, 1 to 4096.
     /// A deeper directory refuses the rebuild naming this key.
     #[schemars(range(min = 1, max = 4_096))]
@@ -90,7 +83,6 @@ impl Default for SourceConfiguration {
             respect_gitignore: true,
             files: default_source_files(),
             workspace_size: default_source_workspace_size(),
-            edges: SOURCE_EDGES_DEFAULT,
             directory_depth: default_source_directory_depth(),
         }
     }
@@ -125,7 +117,6 @@ impl SourceConfiguration {
                 SOURCE_WORKSPACE_BYTES_MIN,
                 SOURCE_WORKSPACE_BYTES_MAX,
             ),
-            ("source.edges", self.edges, 1, SOURCE_EDGES_MAX),
             (
                 SOURCE_DIRECTORY_DEPTH_FIELD,
                 self.directory_depth,

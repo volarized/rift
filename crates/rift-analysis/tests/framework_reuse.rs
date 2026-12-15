@@ -34,7 +34,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
         PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
     ];
     let limits = SyntaxLimits::default();
-    let context = FrameworkContext::resolve(&sources, &[], limits, &|| false)
+    let context = FrameworkContext::resolve(&sources, &[], limits, &|| false, &|_| None)
         .expect("owned component context");
     let source = SyntaxSource {
         path: &path,
@@ -46,7 +46,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
         .analyze(source, limits)
         .expect("raw TypeScript");
     let (enriched, _, _) = context
-        .apply(source, limits, raw)
+        .apply(source, None, limits, raw)
         .expect("Angular template syntax elements");
     assert!(
         enriched

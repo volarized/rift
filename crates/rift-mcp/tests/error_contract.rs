@@ -132,7 +132,7 @@ async fn observed_symbol_call(
     )?;
     let (client, server_task) = workspace_client::served_root(root).await?;
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
-    let internal = rift_protocol::identity::SymbolFqdn::parse(&id)?;
+    let internal = rift_protocol::identity::SymbolAddress::parse(&id)?;
     request["fqdn"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
         &internal.language(),
         &internal.path(),

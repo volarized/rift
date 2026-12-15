@@ -187,7 +187,7 @@ impl ModulePair {
 /// Each current established identity and its last implementation form in source order.
 fn bound_names(
     implementation: &AnalyzedFile,
-) -> BTreeMap<&rift_protocol::identity::SymbolFqdn, &SyntaxSymbol> {
+) -> BTreeMap<&rift_protocol::identity::SymbolAddress, &SyntaxSymbol> {
     implementation
         .file
         .syntax()
@@ -205,8 +205,8 @@ fn bound_names(
 /// Stub forms grouped only by current established canonical identity.
 fn stub_forms_by_name(
     stub: &AnalyzedFile,
-) -> BTreeMap<&rift_protocol::identity::SymbolFqdn, Vec<&SyntaxSymbol>> {
-    let mut forms: BTreeMap<&rift_protocol::identity::SymbolFqdn, Vec<&SyntaxSymbol>> =
+) -> BTreeMap<&rift_protocol::identity::SymbolAddress, Vec<&SyntaxSymbol>> {
+    let mut forms: BTreeMap<&rift_protocol::identity::SymbolAddress, Vec<&SyntaxSymbol>> =
         BTreeMap::new();
     for symbol in stub.file.syntax().symbols() {
         if let Some(identity) = stub.placement.logical_identity(&symbol.qualified_name) {

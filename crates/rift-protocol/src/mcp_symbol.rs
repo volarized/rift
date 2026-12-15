@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::identity::SymbolAddress;
 use crate::read::{MAX_RESULTS_DEFAULT, PAGE_DEFAULT};
 use crate::revision::Revision;
-use crate::symbol_read::{self, SYMBOL_MAX_RESULTS, SymbolAddresses};
+use crate::symbol_read::{self, SYMBOL_MAX_RESULTS, SymbolFqdns};
 
 /// Reads independent candidates for each public symbol address in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -19,8 +19,17 @@ use crate::symbol_read::{self, SYMBOL_MAX_RESULTS, SymbolAddresses};
     {"fqdn": "rift://symbol/typescript/app/parser#parse", "include": ["signatures", "documentation"]}
 ]))]
 pub struct SymbolsParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(
+        default,
+        deserialize_with = "crate::identity::deserialize_mcp_context",
+        skip_serializing_if = "crate::identity::SymbolNamespace::is_local"
+    )]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    #[schemars(extend("default" = {"kind": "local"}))]
+    pub context: crate::identity::SymbolNamespace,
     /// Public symbol address, or a bounded list of distinct addresses.
-    pub fqdn: SymbolAddresses,
+    pub fqdn: SymbolFqdns,
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
@@ -161,9 +170,9 @@ mod tests {
             json!(one.fqdn.as_slice()[0])
         );
         let id = one.fqdn.as_slice()[0].clone();
-        assert!(SymbolAddresses::new(Vec::new()).is_err());
-        assert!(SymbolAddresses::new(vec![id.clone(), id.clone()]).is_err());
-        assert!(SymbolAddresses::new(vec![id; symbol_read::SYMBOL_FQDNS_MAX + 1]).is_err());
+        assert!(SymbolFqdns::new(Vec::new()).is_err());
+        assert!(SymbolFqdns::new(vec![id.clone(), id.clone()]).is_err());
+        assert!(SymbolFqdns::new(vec![id; symbol_read::SYMBOL_FQDNS_MAX + 1]).is_err());
     }
 
     #[test]

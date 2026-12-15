@@ -1,18 +1,18 @@
 //! Python methods defined under compound statements of a class body.
 
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 fn close_callers(source: &str) -> Vec<String> {
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, source) == "self.close()"
-                && target(edge) == "rift://symbol/local/~/python/main#Conn/close"
+                && target(edge) == "rift://symbol/python/main#Conn/close"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
             from.as_str()
-                .trim_start_matches("rift://symbol/local/~/python/main#")
+                .trim_start_matches("rift://symbol/python/main#")
                 .to_owned()
         })
         .collect()

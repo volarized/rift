@@ -22,6 +22,7 @@ fn file(path: &str, text: &str) -> IndexedFile {
         path,
         Arc::new(text.to_owned()),
         FileDigest::of(text.as_bytes()),
+        None,
         false,
         facts,
     )
@@ -85,7 +86,7 @@ fn cached_scope_prefix_requires_the_exact_anchor_map() {
     let first = current.values().next().expect("first symbol");
     let scope = namespace.common_scope(current).expect("relative namespace");
     assert_eq!(Some(scope), scope_prefix(first));
-    assert!(scope.ends_with("/@file/src/nested/a.ts"));
+    assert!(scope.ends_with("/src/nested/a"));
 
     let replacement = Arc::new(current.as_ref().clone());
     assert!(namespace.common_scope(&replacement).is_none());
@@ -137,6 +138,7 @@ fn local_files_follow_exact_source_facts_path_and_owner_across_edits() {
             a.path().clone(),
             Arc::new(text.to_owned()),
             a.digest(),
+            None,
             false,
             Arc::clone(a.syntax_facts()),
         )
@@ -211,10 +213,7 @@ fn files_without_local_named_exports_keep_unresolved_external_bindings() {
 #[test]
 fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
     let id = |name| {
-        SymbolFqdn::parse(&format!(
-            "rift://symbol/local/~/typescript/@file/file.ts#{name}"
-        ))
-        .expect("FQDN")
+        SymbolAddress::parse(&format!("rift://symbol/typescript/file.ts#{name}")).expect("FQDN")
     };
     let anchor = id("original");
     let private = id("physical");
@@ -298,7 +297,7 @@ fn scoped_identities_are_carried_with_their_file_and_counted_once() {
         .values()
         .flat_map(BTreeMap::values)
         .chain(namespace.anchors.values())
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .collect::<std::collections::BTreeSet<_>>();
     let text = identities
         .iter()

@@ -57,7 +57,6 @@ pub struct ExactPackageLimits {
     bytes_max: u64,
     retained_source: Option<RetainedSourceLimits>,
     publication: Option<rift_protocol::configuration::PackageConfiguration>,
-    edges_max: Option<usize>,
     #[cfg(feature = "collector")]
     syntax: Option<SyntaxLimits>,
 }
@@ -71,7 +70,6 @@ impl ExactPackageLimits {
             bytes_max,
             retained_source: None,
             publication: None,
-            edges_max: None,
             #[cfg(feature = "collector")]
             syntax: None,
         }
@@ -153,7 +151,6 @@ impl ExactPackageLimits {
         let syntax = SyntaxLimits::from_configuration(&configuration.providers.syntax)?;
         Self::new(source.files as u32, source.workspace_size.bytes())
             .with_syntax(syntax)
-            .with_edges(source.edges as usize)?
             .with_publication(configuration.package)
     }
 
@@ -189,36 +186,6 @@ impl ExactPackageLimits {
         self.publication.unwrap_or_default()
     }
 
-    /// Sets the edge edge capacity used by semantic assembly.
-    ///
-    /// # Errors
-    /// Returns a configuration error for zero or capacity above the supported range.
-    pub fn with_edges(self, maximum: usize) -> Result<Self, RiftError> {
-        let source = rift_protocol::source::SourceConfiguration {
-            edges: maximum as u64,
-            ..rift_protocol::source::SourceConfiguration::default()
-        };
-        let configuration = rift_protocol::configuration::WorkspaceConfiguration {
-            source,
-            ..rift_protocol::configuration::WorkspaceConfiguration::default()
-        };
-        configuration
-            .validate()
-            .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
-        Ok(Self {
-            edges_max: Some(maximum),
-            ..self
-        })
-    }
-
-    #[cfg(feature = "collector")]
-    pub(crate) fn edges_max(self) -> usize {
-        self.edges_max.unwrap_or_else(|| {
-            usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
-                .expect("default edge count fits usize")
-        })
-    }
-
     /// Syntax bounds every source parses under: the caller's, or the default bounds.
     #[cfg(feature = "collector")]
     #[must_use]
@@ -246,6 +213,7 @@ pub struct PackageSource<'source> {
     text: &'source str,
     physical: Option<(&'source SourceUnitId, &'source ContributionOrigin)>,
     identity: Option<rift_core::FileDigest>,
+    capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
 }
 
 impl<'source> PackageSource<'source> {
@@ -257,6 +225,7 @@ impl<'source> PackageSource<'source> {
             text,
             physical: None,
             identity: None,
+            capture_identity: None,
         }
     }
 
@@ -266,6 +235,22 @@ impl<'source> PackageSource<'source> {
     pub const fn with_identity(mut self, identity: rift_core::FileDigest) -> Self {
         self.identity = Some(identity);
         self
+    }
+
+    /// Retains the Git or proven stat identity of this captured input.
+    #[must_use]
+    pub const fn with_capture_identity(
+        mut self,
+        identity: Option<rift_protocol::file_identity::FileIdentity>,
+    ) -> Self {
+        self.capture_identity = identity;
+        self
+    }
+
+    /// The file identity supplied by capture, independently of parser admission witnesses.
+    #[must_use]
+    pub const fn capture_identity(self) -> Option<rift_protocol::file_identity::FileIdentity> {
+        self.capture_identity
     }
 
     /// Retains a released physical source unit and its origin beside the analysis path.
@@ -1498,11 +1483,14 @@ mod tests {
         .expect("registry selection is independent of the source address length");
 
         let encoded_path = "é".repeat(1_000);
-        let error = rift_protocol::identity::SourceAddress::released_file(
+        let address = rift_protocol::identity::SourceAddress::released_file(
             &long_owner.address_namespace(),
             &encoded_path,
         )
-        .expect_err("the package name and percent-encoded path exceed the source address bound");
-        assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
+        .expect("long released source address");
+        assert_eq!(
+            rift_protocol::identity::SourceAddress::parse(address.as_str()).expect("replay"),
+            address
+        );
     }
 }

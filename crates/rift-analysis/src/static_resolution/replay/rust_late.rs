@@ -62,11 +62,7 @@ pub(in crate::static_resolution) struct RustLate {
     unit_omitted: Vec<(SourceUnitId, EdgeKind, u64)>,
     unresolved_sites: usize,
     starts: Starts,
-    /// The work left when the passes started.
-    start: usize,
     used: usize,
-    /// Whether the passes ended on the work budget.
-    exhausted: bool,
 }
 
 /// The resolution counts before the late Rust passes add to them.
@@ -74,21 +70,21 @@ pub(in crate::static_resolution) struct Before {
     inputs: Inputs,
     occurrences: usize,
     external: usize,
-    budget: usize,
+    used: usize,
 }
 
 impl Before {
     /// Seals the earlier rows so the late Rust rows form one chunk of their own.
     pub(in crate::static_resolution) fn capture(
         resolution: &mut StaticResolution,
-        budget: usize,
+        used: usize,
     ) -> Self {
         resolution.occurrences.seal();
         Self {
             inputs: Inputs::of(resolution),
             occurrences: resolution.occurrences.len(),
             external: resolution.external.len(),
-            budget,
+            used,
         }
     }
 }
@@ -152,7 +148,7 @@ impl RustLate {
         before: Before,
         after_extern: &AfterExtern,
         recovered: Recovered,
-        (remaining, exhausted): (usize, bool),
+        used: usize,
     ) -> Option<Arc<Self>> {
         let relative = |start: Option<usize>| -> Option<Option<usize>> {
             match start {
@@ -209,36 +205,22 @@ impl RustLate {
             unit_omitted,
             unresolved_sites,
             starts,
-            start: before.budget,
-            used: before.budget.checked_sub(remaining)?,
-            exhausted,
+            used: used.checked_sub(before.used)?,
         }))
     }
 
-    /// Whether the passes run again on `resolution` from `work` would charge and add the
-    /// same, given the same Rust selection. The call parent sites and extern candidates
-    /// they read must be equal. A complete run repeats under any budget that covers its
-    /// work. A run that ended on the budget repeats only from the same work left, where
-    /// it ends at the same charge.
+    /// Whether the same Rust selection supplies the parent sites and extern candidates
+    /// the held passes read.
     pub(in crate::static_resolution) fn repeats_under(
         &self,
         resolution: &StaticResolution,
-        work: &Work,
     ) -> bool {
-        let remaining = work.budget.remaining();
-        !work.exhausted
-            && self.inputs.hold(resolution)
-            && if self.exhausted {
-                remaining == self.start
-            } else {
-                self.used <= remaining
-            }
+        self.inputs.hold(resolution)
     }
 
-    /// Charges the held work and ends the budget where the recorded run ended it.
+    /// Counts the work performed by the held passes.
     pub(in crate::static_resolution) fn charge(&self, work: &mut Work) {
-        work.budget = rift_core::LoopBudget::new(work.budget.remaining() - self.used);
-        work.exhausted = self.exhausted;
+        work.used = work.used.saturating_add(self.used);
     }
 
     /// Adds the held output in the order the passes produced it.

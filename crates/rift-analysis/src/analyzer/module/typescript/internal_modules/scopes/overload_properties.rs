@@ -2,7 +2,7 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, Scope, ScopedIdentityAnchors, SelectedFile,
-    SymbolFqdn, SyntaxSymbol, conflicting_assignment_name, local_group_identity,
+    SymbolAddress, SyntaxSymbol, conflicting_assignment_name, local_group_identity,
 };
 use crate::analyzer::module::typescript::assignment_name_is_literal;
 use rift_protocol::language::ShippedLanguage;
@@ -13,7 +13,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         earlier: &ScopedIdentityAnchors,
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {

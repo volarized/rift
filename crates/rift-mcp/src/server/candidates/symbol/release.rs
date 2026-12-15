@@ -40,6 +40,46 @@ pub(super) fn release_owner(
     }))
 }
 
+/// The release owner selected by the request context and optional source.
+pub(super) fn selected_owner(
+    context: &SymbolNamespace,
+    source: Option<&SourceAddress>,
+) -> Result<Option<SymbolAddressNamespace>, RiftError> {
+    let source = source.map(release_owner).transpose()?.flatten();
+    let selected = matches!(
+        context,
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+    )
+    .then(|| context.address_namespace());
+    if selected
+        .as_ref()
+        .zip(source.as_ref())
+        .is_some_and(|(selected, source)| selected != source)
+    {
+        return Err(source_invalid(
+            "the context and source select different owners",
+        ));
+    }
+    Ok(selected.or(source))
+}
+
+/// Selects one registry after checking that source and context agree.
+pub(super) fn select_registry(
+    source: Option<Registry>,
+    context: Option<Registry>,
+) -> Result<Option<Registry>, RiftError> {
+    if source
+        .as_ref()
+        .zip(context.as_ref())
+        .is_some_and(|(source, context)| source != context)
+    {
+        return Err(source_invalid(
+            "the context and source select different registries",
+        ));
+    }
+    Ok(source.or(context))
+}
+
 /// The registry and release `source` pins for `owner`, before the workspace's defaults and
 /// dependency pins fill what it leaves open. A request `revision` must agree with the
 /// source's version.
@@ -85,4 +125,46 @@ fn source_invalid(violation: &str) -> RiftError {
         .field("source")
         .violation(violation)
         .error()
+}
+
+/// Checks registry selectors for the flow's selected owner; other endpoint owners keep their
+/// own registries.
+pub(super) fn validate_flow_registries(
+    params: &rift_protocol::mcp_flows::FlowsToolParams,
+) -> Result<(), RiftError> {
+    let context = select_registry(params.registry.map(Into::into), params.context.registry())?;
+    for source in [&params.from, &params.to]
+        .into_iter()
+        .filter_map(|endpoint| endpoint.source())
+    {
+        if release_owner(source)?.is_some_and(|owner| owner == params.context.address_namespace())
+            || params.context.is_local()
+        {
+            let registry = source
+                .selector("registry")
+                .map(Registry::parse)
+                .transpose()?;
+            select_registry(registry, context.clone())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_flow_source_and_context_registries_must_agree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (registry, accepted) in [("crates.io", true), ("registry.example", false)] {
+            let request = serde_json::from_value(serde_json::json!({
+                "context": SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
+                "from": {"fqdn": "rift://symbol/rust/demo#parse", "source": format!("rift://source?namespace=cargo&registry={registry}&package=demo&revision=1.0.0&artifact=demo.crate&path=src/lib.rs")},
+                "to": "rift://symbol/rust/demo#entry"
+            }))?;
+            assert_eq!(validate_flow_registries(&request).is_ok(), accepted);
+        }
+        Ok(())
+    }
 }

@@ -74,6 +74,19 @@ pub struct FlowSelection {
     {"from": {"fqdn": "rift://symbol/typescript/@acme/ui/src/Button#Button"}, "to": "rift://symbol/tailwind/src/theme#beacon"}
 ]))]
 pub struct FlowsToolParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(
+        default,
+        deserialize_with = "crate::identity::deserialize_mcp_context",
+        skip_serializing_if = "crate::identity::SymbolNamespace::is_local"
+    )]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    #[schemars(extend("default" = {"kind": "local"}))]
+    pub context: crate::identity::SymbolNamespace,
+
+    /// Selects the defining registry of a package pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::KnownRegistry>,
     /// Where each flow starts: a symbol address, a source address, or an endpoint object.
     pub from: FlowEndpoint,
     /// Where each flow ends. An exact source filters established paths.
@@ -240,7 +253,23 @@ impl FlowsToolResult {
     /// Checks that an answer echoes the requested endpoints and lists flows within its bounds.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &FlowsToolParams) -> bool {
-        let echoed = self.endpoints() == (&request.from, &request.to);
+        let (Self::Unavailable { revision, .. } | Self::Flows { revision, .. }) = self;
+        let echoed = self.endpoints() == (&request.from, &request.to)
+            && (revision.answers_for(&request.context)
+                || (request.context.is_local()
+                    && request.from.source().is_some_and(|source| {
+                        source.namespace() != crate::identity::SourceNamespace::Local
+                    })))
+            && request.revision.as_ref().is_none_or(|requested| {
+                requested == revision
+                    || matches!(
+                        (requested.point(), revision.point()),
+                        (
+                            crate::revision::RevisionPoint::Reference(_),
+                            crate::revision::RevisionPoint::Commit(_)
+                        )
+                    )
+            });
         let Self::Flows { flows, .. } = self else {
             return echoed;
         };
@@ -285,6 +314,44 @@ mod tests {
     const FROM: &str = "rift://symbol/rust/app#main";
     const TO: &str = "rift://symbol/rust/app/parser#parse";
     const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
+
+    #[test]
+    fn selected_context_and_revision_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let owner =
+            crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "demo")?;
+        let revision = crate::revision::Revision::release(&owner, "1.0.0")?;
+        let mut request: FlowsToolParams = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "context": owner, "revision": revision
+        }))?;
+        let answer: FlowsToolResult = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": revision,
+            "flows": [{"steps": [{"symbol":FROM},{"symbol":TO,"kind":"calls"}]}]
+        }))?;
+        assert!(answer.is_valid_for_request(&request));
+        request.context =
+            crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "other")?;
+        assert!(!answer.is_valid_for_request(&request));
+        assert_eq!(answer.endpoints(), (&request.from, &request.to));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_requests_accept_resolved_commits() -> Result<(), Box<dyn std::error::Error>> {
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": "rift://revision/git/main"
+        }))?;
+        let mut answer: FlowsToolResult = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": format!("rift://revision/git/{}", "a".repeat(40)), "flows": []
+        }))?;
+        assert!(answer.is_valid_for_request(&request));
+        let FlowsToolResult::Flows { revision, .. } = &mut answer else {
+            return Err("flow answer".into());
+        };
+        *revision = Revision::parse(TREE)?;
+        assert!(!answer.is_valid_for_request(&request));
+        Ok(())
+    }
 
     #[test]
     fn flows_join_the_requested_pair_shortest_first() -> Result<(), Box<dyn std::error::Error>> {

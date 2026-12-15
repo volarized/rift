@@ -251,19 +251,23 @@ mod tests {
         let owner = SymbolNamespace::Local;
         let language = rift_syntax::ShippedLanguage::Rust.language();
         let file = PackageSource::new(&path, "pub fn open() {}\n");
-        let source = |identity| {
+        let source = |key| {
             PackageSyntaxSource::new(
-                file.with_identity(identity),
+                file.with_identity(rift_core::FileDigest::from_bytes([key; 32]))
+                    .with_capture_identity(Some(rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([key; 20]),
+                        length: file.text().len() as u64,
+                    })),
                 &owner,
                 "0.0.0",
                 &language,
                 SyntaxLimits::default(),
             )
         };
-        let first = source(crate::test_capture::digest(file.text()));
+        let first = source(1);
         let syntax = first.parse()?;
         assert!(first.accepts(&syntax));
-        assert!(!source(crate::test_capture::digest("pub fn moved() {}\n")).accepts(&syntax));
+        assert!(!source(2).accepts(&syntax));
         Ok(())
     }
 }

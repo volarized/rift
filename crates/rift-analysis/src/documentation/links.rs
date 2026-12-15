@@ -101,17 +101,17 @@ pub(super) type Fragments<'a> =
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg(feature = "collector")]
 pub(super) enum DeclarationLinkMatch {
-    Symbol(rift_protocol::read::SymbolFqdn),
+    Symbol(rift_protocol::read::SymbolAddress),
     Ambiguous,
     Missing,
 }
 
 #[cfg(feature = "collector")]
 pub(super) struct DeclarationLinkNames<'declaration> {
-    symbols: BTreeMap<&'declaration str, &'declaration rift_protocol::read::SymbolFqdn>,
+    symbols: BTreeMap<&'declaration str, &'declaration rift_protocol::read::SymbolAddress>,
     qualified: BTreeMap<
         (&'declaration DocumentationContentIdentity, String),
-        Option<&'declaration rift_protocol::read::SymbolFqdn>,
+        Option<&'declaration rift_protocol::read::SymbolAddress>,
     >,
 }
 
@@ -150,7 +150,7 @@ impl<'declaration> DeclarationLinkNames<'declaration> {
     pub(super) fn direct(
         &self,
         authored: &str,
-    ) -> Option<&'declaration rift_protocol::read::SymbolFqdn> {
+    ) -> Option<&'declaration rift_protocol::read::SymbolAddress> {
         self.symbols.get(authored).copied()
     }
 

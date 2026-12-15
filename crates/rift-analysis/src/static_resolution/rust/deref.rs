@@ -35,9 +35,7 @@ pub(super) fn trait_headers<'source>(
         return Some(traits);
     }
     for edge in file.facts.heritage_edges() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let name = file.text(edge.target)?.rsplit("::").next()?.trim();
         let mutable = match name {
             text if RustStdName::Deref.matches(text) => false,
@@ -143,7 +141,7 @@ impl<'source> Namespaces<'source> {
             {
                 return None;
             }
-            Some(deref_target(file, target.symbol, &arguments, work)?)
+            Some(deref_target(file, target.symbol, &arguments)?)
         } else {
             None
         };
@@ -203,7 +201,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         let parameter = matched_return_parameter(callee, returned, selected, work)?;
-        let argument = typed_argument(file, callee, call, parameter, work)?;
+        let argument = typed_argument(file, callee, call, parameter)?;
         let ReceiverOwner::Target(target) =
             self.receiver_owner_at_depth(file, argument, work, depth)?
         else {
@@ -242,10 +240,8 @@ fn deref_target<'source>(
     file: &File<'source>,
     symbol: &SyntaxSymbol,
     arguments: &[&'source str],
-    work: &mut Work,
 ) -> Option<&'source str> {
-    if !RustSymbolKind::TypeAlias.matches(symbol.kind) || file.conditional(symbol.item_range, work)
-    {
+    if !RustSymbolKind::TypeAlias.matches(symbol.kind) || file.conditional(symbol.item_range) {
         return None;
     }
     let (declaration, value) = file
@@ -266,8 +262,7 @@ fn deref_target<'source>(
         .references()
         .iter()
         .any(|reference| {
-            work.charge()
-                && reference.role == ReferenceRole::Type
+            reference.role == ReferenceRole::Type
                 && symbol.item_range.encloses(reference.target)
                 && file.text(reference.target) == Some(target)
         })
@@ -353,7 +348,6 @@ fn typed_argument(
     callee: Target<'_>,
     call: &StaticCall,
     parameter: &str,
-    work: &mut Work,
 ) -> Option<ByteRange> {
     let parameters = callee_parameters(callee, false)?;
     let mut positions = parameters
@@ -372,7 +366,7 @@ fn typed_argument(
         .facts
         .closure_calls()
         .iter()
-        .find(|(range, _)| work.charge() && *range == call.range)?;
+        .find(|(range, _)| *range == call.range)?;
     let first = arguments.first()?;
     if arguments.len() != parameters.len()
         || between(file.document.source, call.callee_range.end, first.start)?.trim()

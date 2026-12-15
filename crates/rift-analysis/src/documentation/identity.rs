@@ -20,8 +20,7 @@ use rift_error::{RiftError, errors};
 ///
 /// # Errors
 ///
-/// Returns a typed refusal when identity is invalid, encoding fails, or the ranking identity
-/// bound is exceeded.
+/// Returns a typed refusal when identity is invalid or encoding fails.
 pub fn content_owner_identity(
     identity: &DocumentationContentIdentity,
 ) -> Result<String, RiftError> {
@@ -40,36 +39,23 @@ pub fn content_owner_identity(
     })?;
     let encoded = utf8_percent_encode(&serialized, NON_ALPHANUMERIC);
     let owner = format!("\u{1f}documentation-cell/{encoded}");
-    rift_ranking::DocumentIdentity::new(owner.clone()).map_err(|error| {
-        errors::analysis::documentation_limit_exceeded()
-            .field("owner_identity")
-            .source(error)
-            .error()
-    })?;
     Ok(owner)
 }
 
-/// Returns one bounded baseline chunk identity for a content owner.
+/// Returns one baseline chunk identity for a content owner.
 ///
 /// Chunk ordinals follow source order. The notebook owner namespace keeps these identities
 /// apart from regular file and source-unit identities.
 ///
 /// # Errors
 ///
-/// Returns a typed refusal when owner identity is invalid or the ranking identity bound is
-/// exceeded.
+/// Returns a typed refusal when owner identity is invalid.
 pub fn content_chunk_identity(
     identity: &DocumentationContentIdentity,
     ordinal: u32,
 ) -> Result<String, RiftError> {
     let owner = content_owner_identity(identity)?;
     let chunk = format!("{owner}#chunk/{ordinal}");
-    rift_ranking::DocumentIdentity::new(chunk.clone()).map_err(|error| {
-        errors::analysis::documentation_limit_exceeded()
-            .field("chunk_identity")
-            .source(error)
-            .error()
-    })?;
     Ok(chunk)
 }
 

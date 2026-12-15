@@ -10,7 +10,7 @@ fn request() -> SymbolCandidatesParams {
 }
 fn identity(owner: &str, member: &str, binding: &[(&str, &str)]) -> SymbolCandidateIdentity {
     SymbolCandidateIdentity::new(
-        SymbolFqdn::parse(owner).expect("owner"),
+        SymbolAddress::parse(owner).expect("owner"),
         SymbolBinding::new(
             binding
                 .iter()
@@ -52,7 +52,7 @@ fn source(
         &ContributionOrigin::new(None, SourceKind::Synthetic).expect("origin"),
     )
 }
-const OWNER: &str = "rift://symbol/local/~/typescript/demo#open";
+const OWNER: &str = "rift://symbol/typescript/demo#open";
 const URI: &str = "rift://source?namespace=local&path=index.ts#0-12";
 
 #[test]
@@ -202,14 +202,10 @@ fn established_overloads_group_and_keep_each_sources_metadata() {
     );
 }
 #[test]
-fn identical_addresses_and_bytes_keep_full_bindings_and_internal_owners() {
+fn identical_addresses_and_bytes_keep_full_bindings_and_provider_members() {
     let left = identity(OWNER, "open", &[("module", "reader"), ("graph", "one")]);
     let right = identity(OWNER, "open", &[("module", "reader"), ("graph", "two")]);
-    let other = identity(
-        "rift://symbol/local@other/~/typescript/demo#open",
-        "open",
-        &[],
-    );
+    let other = identity(OWNER, "other.open", &[]);
     let catalog = SymbolCandidateCatalog::new(
         vec![
             source(left.clone(), URI, "typescript", "open()"),
@@ -353,7 +349,7 @@ fn java_overloads_and_jpms_modules_keep_separate_candidate_identities() {
     ] {
         let mut row = source(
             identity(
-                "rift://symbol/local/~/java/com/acme#Parser/parse",
+                "rift://symbol/java/com/acme#Parser/parse",
                 signature,
                 &[("module", module), ("graph", "one")],
             ),

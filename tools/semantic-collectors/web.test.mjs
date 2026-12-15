@@ -14,7 +14,7 @@ async function fixture(files, selections, build = "light", revision = 1) {
   const selected = {};
   for (const [filename, text] of Object.entries(files)) {
     await writeFile(join(root, filename), text);
-    const unit = `rift://source/project/${filename}`;
+    const unit = `rift://source?namespace=local&path=${filename}`;
     sources.push({ unit, filename, path: filename, selected: Boolean(selections[filename]) && selections[filename].selected !== false });
     if (selections[filename]) selected[unit] = selections[filename];
   }
@@ -58,7 +58,7 @@ test("real Tailwind builds select the same TSX utility and variant occurrence in
   const targets = [];
   for (const build of ["light", "dark"]) {
     const text = "export const Panel = <p className=\"picked:beacon nonexistent:beacon\"/>;";
-    const f = await fixture({ "Panel.tsx": text, "theme.css": `@utility beacon { color: ${build === "light" ? "red" : "blue"}; } @custom-variant picked (&:hover);` }, { "Panel.tsx": { language: "typescript", tailwind: "rift://source/project/theme.css" } }, build);
+    const f = await fixture({ "Panel.tsx": text, "theme.css": `@utility beacon { color: ${build === "light" ? "red" : "blue"}; } @custom-variant picked (&:hover);` }, { "Panel.tsx": { language: "typescript", tailwind: "rift://source?namespace=local&path=theme.css" } }, build);
     try {
       const entries = f.sources[0].bindings.declarations;
       assert.deepEqual(entries.map(entry => entry.target.candidate.member), ["picked", "beacon"]);
@@ -119,7 +119,7 @@ test("Vue CSS Module and scoped selector references retain their own bindings", 
 test("selected CSS Module imports bind TSX properties to each stylesheet export", async () => {
   const text = 'import styles from "@theme"; import other from "./other.module.css"; import again from "@theme"; const view = <p className={styles.card + other.card + again.card}/>; function shadow(styles: {card: string}) { return styles.card; }';
   const f = await fixture({"Panel.tsx": text, "theme.module.css": ".\\63 ard{color:red}", "other.module.css": ".card{color:blue}"}, {
-    "Panel.tsx": {language:"typescript", imports:{"@theme":"rift://source/project/theme.module.css", "./other.module.css":"rift://source/project/other.module.css"}},
+    "Panel.tsx": {language:"typescript", imports:{"@theme":"rift://source?namespace=local&path=theme.module.css", "./other.module.css":"rift://source?namespace=local&path=other.module.css"}},
     "theme.module.css": {selected:false, language:"css", modules:true, scope:"theme", modulesOptions:{generateScopedName:"[name]__[local]"}},
     "other.module.css": {selected:false, language:"css", modules:true, scope:"other", modulesOptions:{generateScopedName:"[name]__[local]"}},
   });
@@ -171,7 +171,7 @@ for (const language of ["vue", "svelte"]) test(`${language} compiler resolves ar
 
 test("Tailwind compiler separates same-named utility and variant under its selected prefix", async () => {
   const text = '<p className="tw:beam:beam"/>';
-  const f = await fixture({"Panel.tsx":text,"theme.css":"@theme prefix(tw) { --color-custom: red; } @utility beam {color:red} @custom-variant beam (&:hover);"}, {"Panel.tsx":{language:"typescript",tailwind:"rift://source/project/theme.css"}});
+  const f = await fixture({"Panel.tsx":text,"theme.css":"@theme prefix(tw) { --color-custom: red; } @utility beam {color:red} @custom-variant beam (&:hover);"}, {"Panel.tsx":{language:"typescript",tailwind:"rift://source?namespace=local&path=theme.css"}});
   try {
     const record = f.exported.records[f.sources[0].unit];
     assert.deepEqual(record.observations.map(row => Buffer.from(text).subarray(row.occurrence.start,row.occurrence.end).toString()), ["beam", "beam"]);
@@ -201,7 +201,7 @@ test("Vue template-only components retain compiler-generated default scopes and 
 
 test("Tailwind retains dynamic class expressions unresolved and resolves complete literal values", async () => {
   const text = '<><p className={"beacon"}/><p className={`beacon ${tone}`}/><p className={on ? "beacon" : "other"}/></>';
-  const f = await fixture({"Panel.tsx":text,"theme.css":"@utility beacon {color:red}"}, {"Panel.tsx":{language:"typescript",tailwind:"rift://source/project/theme.css"}});
+  const f = await fixture({"Panel.tsx":text,"theme.css":"@utility beacon {color:red}"}, {"Panel.tsx":{language:"typescript",tailwind:"rift://source?namespace=local&path=theme.css"}});
   try {
     const request = {source:{unit:f.sources[0].unit,identity:Array(32).fill(1)},category:"references"};
     const batch = await collectBuild(f.exported,request,unit => ({unit,identity:Array(32).fill(2)}));
@@ -218,7 +218,7 @@ test("Tailwind retains dynamic class expressions unresolved and resolves complet
 
 for (const specifier of ["./base.module.css", "@base"]) test(`CSS Modules composes uses compiler-loaded exports for ${specifier}`, async () => {
   const text = `.card { composes: base from "${specifier}"; color:red }`;
-  const f = await fixture({"style.module.css":text,"base.module.css":".\\62 ase{color:blue}"}, {"style.module.css":{language:"css",modules:true,scope:"style",imports:{"@base":"rift://source/project/base.module.css"},modulesOptions:{generateScopedName:"[name]__[local]"}},"base.module.css":{selected:false,language:"css",modules:true,scope:"base"}});
+  const f = await fixture({"style.module.css":text,"base.module.css":".\\62 ase{color:blue}"}, {"style.module.css":{language:"css",modules:true,scope:"style",imports:{"@base":"rift://source?namespace=local&path=base.module.css"},modulesOptions:{generateScopedName:"[name]__[local]"}},"base.module.css":{selected:false,language:"css",modules:true,scope:"base"}});
   try {
     const request = {source:{unit:f.sources[0].unit,identity:Array(32).fill(1)},category:"references"};
     const batch = await collectBuild(f.exported,request,unit => ({unit,identity:Array(32).fill(2)}));
@@ -273,7 +273,7 @@ for (const language of ["vue", "svelte"]) test(`${language} publishes compiler-g
 for (const request of [String.raw`'./b\61se.css'`, "url(./base.css)", "url( './base.css' )", "'@styles/base' layer(theme) supports(display:grid) screen"]) test(`CSS import selects its build dependency: ${request}`, async () => {
   const text = `@import ${request}; .local{color:red}`;
   const f = await fixture({ "style.css": text, "base.css": ".base{color:red}" }, {
-    "style.css": { language: "css", scope: "caller", imports: { "@styles/base": "rift://source/project/base.css" } },
+    "style.css": { language: "css", scope: "caller", imports: { "@styles/base": "rift://source?namespace=local&path=base.css" } },
     "base.css": { language: "css", scope: "dependency" }
   });
   try {
@@ -313,7 +313,7 @@ test("Vue instance callable and module default member retain distinct containers
 
 
 test("retained compiler publication returns every selected observation", async () => {
-  const unit = "rift://source/project/entry.tsx";
+  const unit = "rift://source?namespace=local&path=entry.tsx";
   const observations = Array.from({ length: 20_000 }, (_, index) => ({
     id: String(index), category: "references", occurrence: { start: 0, end: 1 },
     target: null, evidence: "unresolved",
@@ -329,7 +329,7 @@ test("injected TypeScript AST retains its captured file identity", () => {
   const text = "function f() {} f();";
   const source = engine.ts.createSourceFile("entry.ts", text, engine.ts.ScriptTarget.ES2022, true);
   const identity = Array(32).fill(1);
-  const request = { category: "calls", source: { filename: "entry.ts", text, unit: "rift://source/project/entry.ts", identity } };
+  const request = { category: "calls", source: { filename: "entry.ts", text, unit: "rift://source?namespace=local&path=entry.ts", identity } };
   const result = collectCalls(engine.ts, request, { source, identity });
   assert.equal(result.observations.length, 1);
   assert.deepEqual(result.observations[0].target.identity, identity);

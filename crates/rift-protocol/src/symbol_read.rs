@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    identity::SymbolFqdn,
+    identity::SymbolAddress,
     read::{ProjectPath, SourceAddress, Symbol, SymbolOrigin, TextRange},
 };
 
@@ -144,18 +144,12 @@ impl std::error::Error for SymbolFqdnsViolation {}
 /// One symbol FQDN or a list of distinct symbol FQDNs, at most [`SYMBOL_FQDNS_MAX`]. A single FQDN
 /// and a one-element list name the same request; it serializes as the single FQDN.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SymbolList<A>(Vec<A>);
+pub struct SymbolFqdns(Vec<SymbolAddress>);
 
-/// Owner-qualified symbol FQDNs one edge or syntax request names.
-pub type SymbolFqdns = SymbolList<SymbolFqdn>;
-
-/// Public symbol addresses one candidate request names.
-pub type SymbolAddresses = SymbolList<crate::identity::SymbolAddress>;
-
-impl<A: Ord> SymbolList<A> {
+impl SymbolFqdns {
     /// Selects one symbol.
     #[must_use]
-    pub fn one(fqdn: A) -> Self {
+    pub fn one(fqdn: SymbolAddress) -> Self {
         Self(vec![fqdn])
     }
 
@@ -164,7 +158,7 @@ impl<A: Ord> SymbolList<A> {
     /// # Errors
     ///
     /// Returns the [`SymbolFqdnsViolation`] `fqdns` breaks.
-    pub fn new(fqdns: Vec<A>) -> Result<Self, SymbolFqdnsViolation> {
+    pub fn new(fqdns: Vec<SymbolAddress>) -> Result<Self, SymbolFqdnsViolation> {
         if fqdns.is_empty() {
             return Err(SymbolFqdnsViolation::Empty);
         }
@@ -180,26 +174,26 @@ impl<A: Ord> SymbolList<A> {
 
     /// The selected FQDNs in request order.
     #[must_use]
-    pub fn as_slice(&self) -> &[A] {
+    pub fn as_slice(&self) -> &[SymbolAddress] {
         &self.0
     }
 
     /// The selected FQDNs in request order.
-    pub fn iter(&self) -> std::slice::Iter<'_, A> {
+    pub fn iter(&self) -> std::slice::Iter<'_, SymbolAddress> {
         self.0.iter()
     }
 }
 
-impl<'a, A> IntoIterator for &'a SymbolList<A> {
-    type Item = &'a A;
-    type IntoIter = std::slice::Iter<'a, A>;
+impl<'a> IntoIterator for &'a SymbolFqdns {
+    type Item = &'a SymbolAddress;
+    type IntoIter = std::slice::Iter<'a, SymbolAddress>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
 
-impl<A: Serialize> Serialize for SymbolList<A> {
+impl Serialize for SymbolFqdns {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.as_slice() {
             [one] => one.serialize(serializer),
@@ -208,71 +202,74 @@ impl<A: Serialize> Serialize for SymbolList<A> {
     }
 }
 
-/// One symbol inside a list.
-struct Listed<A>(A);
+/// One canonical symbol FQDN inside a list.
+struct ListedSymbolAddress(SymbolAddress);
 
-impl<'de, A: Deserialize<'de>> Deserialize<'de> for Listed<A> {
+impl<'de> Deserialize<'de> for ListedSymbolAddress {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor<A>(std::marker::PhantomData<A>);
-        impl<'de, A: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<A> {
-            type Value = Listed<A>;
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ListedSymbolAddress;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a symbol FQDN")
             }
 
-            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<Listed<A>, E> {
-                A::deserialize(serde::de::value::StrDeserializer::<E>::new(fqdn)).map(Listed)
+            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<ListedSymbolAddress, E> {
+                SymbolAddress::parse(fqdn)
+                    .map(ListedSymbolAddress)
+                    .map_err(E::custom)
             }
         }
-        deserializer.deserialize_str(Visitor(std::marker::PhantomData))
+        deserializer.deserialize_str(Visitor)
     }
 }
 
-impl<'de, A: Ord + Deserialize<'de>> Deserialize<'de> for SymbolList<A> {
+impl<'de> Deserialize<'de> for SymbolFqdns {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor<A>(std::marker::PhantomData<A>);
-        impl<'de, A: Ord + Deserialize<'de>> serde::de::Visitor<'de> for Visitor<A> {
-            type Value = SymbolList<A>;
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SymbolFqdns;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a symbol FQDN or a list of distinct symbol FQDNs")
             }
 
-            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<SymbolList<A>, E> {
-                A::deserialize(serde::de::value::StrDeserializer::<E>::new(fqdn))
-                    .map(SymbolList::one)
+            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<SymbolFqdns, E> {
+                SymbolAddress::parse(fqdn)
+                    .map(SymbolFqdns::one)
+                    .map_err(E::custom)
             }
 
-            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
-                mut listed: S,
-            ) -> Result<SymbolList<A>, S::Error> {
+                mut listed: A,
+            ) -> Result<SymbolFqdns, A::Error> {
                 let mut fqdns = Vec::new();
-                while let Some(Listed(fqdn)) = listed.next_element::<Listed<A>>()? {
+                while let Some(ListedSymbolAddress(fqdn)) = listed.next_element()? {
                     if fqdns.len() == SYMBOL_FQDNS_MAX {
                         return Err(serde::de::Error::custom(SymbolFqdnsViolation::TooMany));
                     }
                     fqdns.push(fqdn);
                 }
-                SymbolList::new(fqdns).map_err(serde::de::Error::custom)
+                SymbolFqdns::new(fqdns).map_err(serde::de::Error::custom)
             }
         }
-        deserializer.deserialize_any(Visitor(std::marker::PhantomData))
+        deserializer.deserialize_any(Visitor)
     }
 }
 
-impl<A: JsonSchema> JsonSchema for SymbolList<A> {
+impl JsonSchema for SymbolFqdns {
     fn inline_schema() -> bool {
         true
     }
 
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        format!("SymbolList_{}", A::schema_name()).into()
+        "SymbolFqdns".into()
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let fqdn = generator.subschema_for::<A>();
+        let fqdn = generator.subschema_for::<SymbolAddress>();
         schemars::json_schema!({
             "oneOf": [
                 fqdn,
@@ -327,7 +324,7 @@ impl SymbolContribution {
     #[must_use]
     pub fn span(&self) -> Option<crate::read::SourceUnitSpan> {
         let unit = match (&self.path, &self.unit) {
-            (Some(path), None) => SourceAddress::local_file(path.0.clone()),
+            (Some(path), None) => SourceAddress::local_file(path.0.clone()).ok()?,
             (None, Some(unit)) => unit.clone(),
             _ => return None,
         };
@@ -369,7 +366,7 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// The read found nothing it can answer for this exact selection.
+    /// The selected read has no answer.
     NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,

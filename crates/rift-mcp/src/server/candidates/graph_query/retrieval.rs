@@ -181,7 +181,7 @@ mod tests {
                 serde_json::json!({"query": "load_config", "max_results": 1}),
             )
             .expect("selection");
-            let (held, _) = super::collect_retrieval(
+            let held = super::collect_retrieval(
                 request,
                 |error| error.to_string(),
                 |params| async move {
@@ -192,11 +192,41 @@ mod tests {
                 },
             )
             .await
-            .expect("acquisition")
-            .expect("producer rows");
+            .expect("read")
+            .expect("available")
+            .0;
             assert_eq!(
                 held.results.len(),
                 usize::try_from(pages).expect("pages") * 3
+            );
+        }
+    }
+    #[tokio::test]
+    async fn collection_reads_every_published_page() {
+        for (pages, rows) in [(2_u64, 1001_usize), (65, 1), (256, 1)] {
+            let request =
+                serde_json::from_value(serde_json::json!({"query":"load_config"})).expect("search");
+            let result = super::collect_retrieval(
+                request,
+                |error| error,
+                |params| async move {
+                    Ok((
+                        super::SearchReadResult::Results(Box::new(page_of(
+                            rows,
+                            params.page,
+                            pages,
+                        ))),
+                        super::PublicationAgreement::Unread,
+                    ))
+                },
+            )
+            .await
+            .expect("read")
+            .expect("available")
+            .0;
+            assert_eq!(
+                result.results.len(),
+                usize::try_from(pages).expect("pages") * rows
             );
         }
     }

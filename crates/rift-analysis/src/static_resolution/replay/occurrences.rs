@@ -5,7 +5,7 @@ use get_size2::{GetSize, GetSizeTracker};
 use rift_core::{
     ContributionReference, DeclarationBinding, FileDigest, ReferenceRole, SourceRange, SourceUnitId,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::ByteRange;
@@ -36,7 +36,7 @@ struct Occurrence {
     target: u32,
     role: ReferenceRole,
     #[serde(with = "super::codec::optional_symbol")]
-    edge_from: Option<SymbolFqdn>,
+    edge_from: Option<SymbolAddress>,
     edge_kind: Option<EdgeKind>,
 }
 
@@ -64,7 +64,7 @@ impl Occurrence {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TargetIdentity<'a> {
-    Symbol(&'a SymbolFqdn),
+    Symbol(&'a SymbolAddress),
     Contribution(&'a ContributionReference),
 }
 
@@ -292,10 +292,10 @@ mod tests {
     use std::sync::Arc;
 
     use rift_core::{
-        ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
-        ProviderSymbolId, ReferenceRole, SourceRange, SourceUnitId,
+        ContributionReference, DeclarationBinding, ProjectPath, ProviderId, ProviderSymbolId,
+        ReferenceRole, SourceRange, SourceUnitId,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_provider::NormalizedTarget;
     use rift_syntax::ByteRange;
 
@@ -306,11 +306,10 @@ mod tests {
         let path = ProjectPath::new("entry.ts").expect("project path");
         let unit = SourceUnitId::for_project(&path).expect("project unit");
         let source = "abc";
-        let digest = FileDigest::of(source.as_bytes());
+        let digest = rift_core::FileDigest::of(source.as_bytes());
         let source_range = SourceRange::new(0, 1).expect("source range");
         let identity = NormalizedTarget::Symbol(
-            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/entry.ts#leaf")
-                .expect("symbol FQDN"),
+            SymbolAddress::parse("rift://symbol/typescript/entry.ts#leaf").expect("symbol FQDN"),
         );
         let binding = DeclarationBinding::new(unit.clone(), source_range);
         let other = DeclarationBinding::new(
@@ -395,15 +394,15 @@ mod tests {
                 )),
             ),
         ];
-        assert_tail_remapping(&expected, &unit, digest, &probes);
+        assert_tail_remapping(&expected, &unit, &probes);
     }
 
     fn assert_tail_remapping(
         expected: &[StaticOccurrence],
         unit: &SourceUnitId,
-        digest: FileDigest,
         probes: &[Arc<GraphRead>],
     ) {
+        let digest = expected[0].source_identity;
         let supplemental = std::slice::from_ref(&expected[1]);
         let mut mixed =
             Occurrences::capture([expected, supplemental, &[], &[]], unit, digest, probes)

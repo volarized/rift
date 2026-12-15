@@ -52,13 +52,10 @@ fn component_module_and_instance_names_keep_distinct_scopes() {
             ]
         );
         let encoded = document.facts().encode().expect("component facts");
-        let restored = rift_syntax::SyntaxFacts::decode(
-            text,
-            rift_core::FileDigest::of(text.as_bytes()),
-            SyntaxLimits::default(),
-            &encoded,
-        )
-        .expect("component scopes restore");
+        let identity = *document.source_identity().expect("captured identity");
+        let restored =
+            rift_syntax::SyntaxFacts::decode(text, identity, SyntaxLimits::default(), &encoded)
+                .expect("component scopes restore");
         assert_eq!(restored.symbols(), document.symbols());
         for symbol in document.symbols().iter().skip(1) {
             assert!(

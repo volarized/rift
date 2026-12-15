@@ -42,7 +42,9 @@ impl ReadService {
             && self.index.root() == source.root()
             && self.index.holds_source(&path, source.identity())
         {
-            self.source_syntax(&path, &file, &range)?
+            self.file_syntax(&path)?
+                .map(|syntax| syntax.within(&file, &range))
+                .transpose()?
         } else {
             None
         };
@@ -52,17 +54,15 @@ impl ReadService {
         }))
     }
 
-    /// Reads `range` of the file this publication holds at `path`, with its syntax, for
-    /// projections of the publication itself.
+    /// Reads publication ranges, parsing and placing each file once.
     ///
     /// # Errors
-    /// Refuses a file this publication does not hold, a range outside it or above the source
-    /// byte bound.
-    pub(crate) fn publication_source(
+    /// Refuses unavailable bytes, invalid ranges or a range above the source read bound.
+    pub(crate) fn publication_sources(
         &self,
         path: &rift_core::ProjectPath,
-        range: rift_protocol::read::TextRange,
-    ) -> Result<SourceRead, RiftError> {
+        ranges: impl Iterator<Item = rift_protocol::read::TextRange>,
+    ) -> Result<Vec<SourceRead>, RiftError> {
         let unavailable = || {
             errors::server::search_coverage_unavailable()
                 .operation("source syntax")
@@ -73,39 +73,61 @@ impl ReadService {
             .file(path)
             .map(rift_index::IndexedFile::source)
             .ok_or_else(unavailable)?;
-        if range.end.saturating_sub(range.start) > rift_protocol::read::SOURCE_READ_BYTES_MAX {
-            return Err(unavailable());
-        }
-        let bytes = usize::try_from(range.start)
-            .ok()
-            .zip(usize::try_from(range.end).ok())
-            .and_then(|(start, end)| text.as_bytes().get(start..end))
-            .ok_or_else(unavailable)?;
         let file = SourceAddress::builder(
             SourceNamespace::Local,
             SourceTarget::Path(path.as_str().to_owned()),
         )
         .build()?;
-        let syntax = self.source_syntax(path, &file, &range)?;
-        Ok(SourceRead {
-            contents: vec![source_content(file.with_range(range)?, bytes)],
-            syntax,
-        })
+        let syntax = self.file_syntax(path)?;
+        ranges
+            .map(|range| {
+                if range.end.saturating_sub(range.start)
+                    > rift_protocol::read::SOURCE_READ_BYTES_MAX
+                {
+                    return Err(unavailable());
+                }
+                let bytes = usize::try_from(range.start)
+                    .ok()
+                    .zip(usize::try_from(range.end).ok())
+                    .and_then(|(start, end)| text.as_bytes().get(start..end))
+                    .ok_or_else(unavailable)?;
+                Ok(SourceRead {
+                    contents: vec![source_content(file.with_range(range.clone())?, bytes)],
+                    syntax: syntax
+                        .as_ref()
+                        .map(|syntax| syntax.within(&file, &range))
+                        .transpose()?,
+                })
+            })
+            .collect()
     }
 
-    fn source_syntax(
-        &self,
-        path: &rift_core::ProjectPath,
-        file: &SourceAddress,
-        range: &rift_protocol::read::TextRange,
-    ) -> Result<Option<Vec<SourceSyntaxElement>>, RiftError> {
+    fn file_syntax(&self, path: &rift_core::ProjectPath) -> Result<Option<FileSyntax>, RiftError> {
         let Some(document) = self.index.syntax(path)? else {
             return Ok(None);
         };
-        let addresses = (0..document.symbols().len())
-            .map(|position| self.index.symbol_fqdn_at(path, position))
-            .collect::<Result<Vec<_>, _>>()?;
-        let places = document.syntax_element_places(|position, _| addresses[position].is_some());
+        let established = (0..document.symbols().len())
+            .map(|position| Ok(self.index.symbol_fqdn_at(path, position)?.is_some()))
+            .collect::<Result<Vec<_>, RiftError>>()?;
+        let places = document.syntax_element_places(|position, _| established[position]);
+        Ok(Some(FileSyntax { document, places }))
+    }
+}
+
+/// One parsed file and the declaration placement of each of its syntax elements.
+struct FileSyntax {
+    document: rift_syntax::SyntaxDocument,
+    places: Vec<rift_syntax::SyntaxPlace>,
+}
+
+impl FileSyntax {
+    /// The syntax elements entirely inside `range`, addressed in `file`.
+    fn within(
+        &self,
+        file: &SourceAddress,
+        range: &rift_protocol::read::TextRange,
+    ) -> Result<Vec<SourceSyntaxElement>, RiftError> {
+        let document = &self.document;
         let mut selected = Vec::new();
         let mut indexes = std::collections::BTreeSet::new();
         for (index, element) in document.syntax_elements().iter().enumerate() {
@@ -118,7 +140,7 @@ impl ReadService {
             indexes.insert(index as u64);
             selected.push(SourceSyntaxElement {
                 unit: file.clone(),
-                contribution: match places[index].holder {
+                contribution: match self.places[index].holder {
                     rift_syntax::SyntaxHolder::Declaration(position) => {
                         Some(file.with_range(super::text_range(
                             document.symbols()[position].item_range,
@@ -135,7 +157,7 @@ impl ReadService {
                 parent: parent.map(|parent| parent as u64),
             });
         }
-        Ok(Some(selected))
+        Ok(selected)
     }
 }
 
@@ -374,6 +396,81 @@ mod tests {
         assert!(
             changed.syntax.is_none(),
             "old publication syntax cannot describe changed saved bytes"
+        );
+        Ok(())
+    }
+    #[test]
+    fn committed_source_reads_the_selected_blob() -> TestResult {
+        let root = tempfile::tempdir()?;
+        rift_history::fixture::init(root.path());
+        std::fs::write(root.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        std::fs::create_dir(root.path().join("hidden"))?;
+        std::fs::write(root.path().join("hidden/inner.rs"), "pub fn inner() {}\n")?;
+        rift_history::fixture::commit_all(root.path(), "introduce beacon");
+        let commit = rift_history::Repository::open(root.path())?
+            .resolve("HEAD")?
+            .commit_id();
+        std::fs::write(root.path().join("lib.rs"), "pub fn beacon(flag: bool) {}\n")?;
+        rift_history::fixture::commit_all(root.path(), "grow beacon");
+        let visibility = SourceVisibility::new(Vec::new(), vec!["hidden/**".to_owned()], false);
+        let reads = ReadService::build(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let policy = reads.source_policy().expect("source policy");
+        let cache = rift_index::WorkspaceContentCache::default();
+        let address = |spelling: &str| SourceAddress::parse(&spelling.replace("COMMIT", &commit));
+        let slice = address("rift://source?namespace=local&revision=COMMIT&path=lib.rs#7-13")?;
+        let ReadSourceResult::Read(read) =
+            reads.read_source(&ReadSourceParams::bytes(slice.clone()), policy, &cache)?
+        else {
+            panic!("committed slice")
+        };
+        assert_eq!(
+            read.contents,
+            vec![SourceContent::Text {
+                uri: slice,
+                mime_type: "text/plain".to_owned(),
+                text: "beacon".to_owned(),
+            }]
+        );
+        for spelling in [
+            "rift://source?namespace=local&revision=COMMIT&path=missing.rs",
+            "rift://source?namespace=local&revision=COMMIT&path=hidden/inner.rs",
+            "rift://source?namespace=local&revision=COMMIT&path=lib.rs#0-99",
+            "rift://source?namespace=local&project=demo&revision=COMMIT&path=lib.rs",
+        ] {
+            let uri = address(spelling)?;
+            assert!(
+                reads
+                    .read_source(&ReadSourceParams::bytes(uri), policy, &cache)
+                    .is_err(),
+                "{spelling}"
+            );
+        }
+        let whole = address("rift://source?namespace=local&revision=COMMIT&path=lib.rs")?;
+        let defaults = WorkspaceIndexLimits::default();
+        let limits = WorkspaceIndexLimits::new(
+            defaults.files_max(),
+            4,
+            rift_core::constants::WORKSPACE_BYTES_MAX_DEFAULT,
+            usize::try_from(rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT)?,
+        )?;
+        let bounded = rift_index::WorkspaceSourcePolicy::for_source(
+            root.path(),
+            limits,
+            &visibility,
+            &TextFileInclusion::default(),
+            "lib.rs",
+        )?;
+        assert!(
+            reads
+                .read_source(&ReadSourceParams::bytes(whole), &bounded, &cache)
+                .is_err(),
+            "a blob past the file byte bound is refused"
         );
         Ok(())
     }

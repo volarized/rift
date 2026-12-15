@@ -36,7 +36,7 @@ public final class JvmResolutionTest {
         var response = worker(paths, List.of("--root-module", "reader"), true, 1);
         String selectedUnit = response.getAsJsonArray("observations").get(0).getAsJsonObject()
             .getAsJsonObject("target").get("unit").getAsString();
-        require(selectedUnit.equals("rift://source/project/" + selected + "/Parser.java"), "worker target retains selected module source");
+        require(selectedUnit.equals("rift://source?namespace=local&path=" + selected + "/Parser.java"), "worker target retains selected module source");
         require(response.getAsJsonArray("observations").get(0).getAsJsonObject().getAsJsonObject("target").getAsJsonObject("range").get("start").getAsInt() == parser.indexOf("public static int load(String"), "worker selects String overload");
         var bindings = response.getAsJsonObject("bindings");
         require(bindings.getAsJsonArray("owners").size() == 1, "worker emits exact callable owner");
@@ -45,9 +45,13 @@ public final class JvmResolutionTest {
     }
 
     static String unit(Path path) {
+        return "rift://source?namespace=local&path=" + sourceKey(path);
+    }
+
+    private static String sourceKey(Path path) {
         Path parent = path.getParent();
         if (parent.getFileName().toString().equals("src")) parent = parent.getParent();
-        return "rift://source/project/" + parent.getFileName() + "/" + path.getFileName();
+        return parent.getFileName() + "/" + path.getFileName();
     }
 
     private static void frame(java.io.OutputStream output, Object message) throws Exception {
@@ -81,7 +85,7 @@ public final class JvmResolutionTest {
         for (int index = 0; index < paths.size(); index++) {
             Path path = paths.get(index);
             String unit = unit(path);
-            sources.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), identities.get(unit), Files.readString(path), java.net.URI.create(unit).getPath().substring("/project/".length())));
+            sources.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), identities.get(unit), Files.readString(path), sourceKey(path)));
             if (modules) {
                 if (index > 0) command.addAll(List.of("--source-unit", unit));
                 command.addAll(List.of("--module-source", unit + "=" + path.getParent().getFileName()));

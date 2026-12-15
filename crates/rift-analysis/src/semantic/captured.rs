@@ -67,7 +67,7 @@ impl AdmittedSources {
         &self,
         owner: &rift_protocol::identity::SymbolNamespace,
         file: &SelectedFile<'_>,
-    ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolFqdn>>> {
+    ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolAddress>>> {
         // An errorful document may need validation under the current syntax limits.
         if file.syntax.has_errors() || self.owner.as_ref() != Some(owner) {
             return None;
@@ -167,6 +167,7 @@ impl SourceAdmission {
             facts: document.syntax(),
             captured,
             placement,
+            replay_identity: document.capture_identity(),
             replay_facts: Some(document.syntax_facts()),
             replay_placement: Some(placement),
             replay_content: Some(document.source_content()),
@@ -190,7 +191,7 @@ pub struct PreparedProjectSemantics<'source> {
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     held_definitions: Option<(
         Weak<rift_provider::PublicationSet>,
-        Arc<crate::edge::UnitDefinitions>,
+        Arc<super::owners::UnitDefinitions>,
     )>,
 }
 
@@ -205,12 +206,8 @@ impl PreparedProjectSemantics<'_> {
     /// # Errors
     ///
     /// Returns a typed error when graph validation fails.
-    pub fn build(
-        self,
-        edges_max: usize,
-        previous: Option<&NormalizedGraph>,
-    ) -> Result<BuiltSemantics, RiftError> {
-        self.build_with(edges_max, previous, true, None)
+    pub fn build(self, previous: Option<&NormalizedGraph>) -> Result<BuiltSemantics, RiftError> {
+        self.build_with(previous, true, None)
     }
 
     /// Builds with reusable per-file facts from a durable repository generation.
@@ -220,11 +217,10 @@ impl PreparedProjectSemantics<'_> {
     /// Returns the same graph validation errors as [`Self::build`].
     pub fn build_with_replay(
         self,
-        edges_max: usize,
         previous: Option<&NormalizedGraph>,
-        artifacts: &(dyn Fn(&rift_core::ProjectPath) -> Option<Arc<[u8]>> + Sync),
+        artifacts: &StaticReplaySource<'_>,
     ) -> Result<BuiltSemantics, RiftError> {
-        self.build_with(edges_max, previous, true, Some(artifacts))
+        self.build_with(previous, true, Some(artifacts))
     }
 
     /// Builds semantic adjacency for a source inventory that is still growing, leaving
@@ -240,15 +236,13 @@ impl PreparedProjectSemantics<'_> {
     /// Returns a typed error when graph validation fails.
     pub fn build_deferring_static(
         self,
-        edges_max: usize,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        self.build_with(edges_max, previous, false, None)
+        self.build_with(previous, false, None)
     }
 
     fn build_with(
         self,
-        edges_max: usize,
         previous: Option<&NormalizedGraph>,
         resolve_static: bool,
         artifacts: Option<&StaticReplaySource<'_>>,
@@ -292,7 +286,7 @@ impl PreparedProjectSemantics<'_> {
                     std::ptr::eq(publication.as_ptr(), previous.publications().as_ref())
                         .then_some(definitions)
                 });
-            prepared.definition_reuse = Some(crate::edge::DefinitionReuse {
+            prepared.definition_reuse = Some(super::owners::DefinitionReuse {
                 previous: known,
                 current: placements
                     .iter()
@@ -306,8 +300,7 @@ impl PreparedProjectSemantics<'_> {
                     .collect(),
             });
         }
-        let mut built =
-            prepared.build_with_external(edges_max, previous, None, static_inputs, artifacts)?;
+        let mut built = prepared.build_with_external(previous, None, static_inputs, artifacts)?;
         built.semantics.outside_modules = self.outside_modules;
         built.semantics.rust_crates = self.rust_crates;
         built.semantics.binding_dependents = self.binding_dependents;
@@ -397,11 +390,10 @@ impl WorkspaceSemantics {
     pub fn build_captured_project_facts(
         input: ModulePlacementInput<'_>,
         documents: &[&IndexedFile],
-        edges_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::prepare_captured_project_facts(input, documents, revision)?.build(edges_max, previous)
+        Self::prepare_captured_project_facts(input, documents, revision)?.build(previous)
     }
 
     /// Admits captured project declarations, including namespace aliases, before graph construction.
@@ -518,11 +510,11 @@ impl WorkspaceSemantics {
             binding_dependents: namespace.binding_dependents,
             rust_module_cache,
             typescript_module_cache,
-            held_definitions: previous.and_then(|prior| {
-                Some((
+            held_definitions: previous.map(|prior| {
+                (
                     Arc::downgrade(prior.graph.publications()),
-                    Arc::clone(prior.definitions.as_ref()?),
-                ))
+                    Arc::clone(&prior.definitions),
+                )
             }),
         })
     }

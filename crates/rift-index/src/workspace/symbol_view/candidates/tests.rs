@@ -94,7 +94,7 @@ fn contribution(
         }
         .expect("origin"),
     )
-    .identity_anchor(SymbolFqdn::parse(owner).expect("owner"))
+    .identity_anchor(SymbolAddress::parse(owner).expect("owner"))
     .candidate_binding(
         SymbolBinding::new(
             binding
@@ -106,7 +106,7 @@ fn contribution(
     );
     match path {
         Some(path) => builder.source(rift_core::DeclarationBinding::new(
-            rift_core::SourceUnitId::for_project(&rift_core::ProjectPath::new(path).expect("path"))
+            rift_core::SourceUnitId::parse(&format!("rift://source?namespace=local&path={path}"))
                 .expect("unit"),
             rift_core::SourceRange::new(0, 1).expect("range"),
         )),
@@ -118,7 +118,7 @@ fn contribution(
 
 #[test]
 fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separate() {
-    let owner = "rift://symbol/local/~/typescript/index#Mode";
+    let owner = "rift://symbol/typescript/index#Mode";
     let mut rows = Vec::new();
     for resolution in ["one", "two"] {
         for (member, kind) in [
@@ -197,7 +197,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
 }
 #[test]
 fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity() {
-    let owner = "rift://symbol/local/~/java/com/acme/util#Parser/parse";
+    let owner = "rift://symbol/java/com/acme/util#Parser/parse";
     let path = "Parser.parse";
     let uri = local(path).to_string();
     let rows = [
@@ -248,7 +248,7 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
 
 #[test]
 fn established_identity_without_presentation_cannot_prove_absence() {
-    let owner = SymbolFqdn::parse("rift://symbol/local/~/python/builtins#parse").expect("owner");
+    let owner = SymbolAddress::parse("rift://symbol/python/builtins#parse").expect("owner");
     let member = Contribution::fact_builder(
         ContributionKey::new(
             ProviderId::new("candidate.tests").expect("provider"),
@@ -295,16 +295,7 @@ fn resolved_typescript_declarations_group_with_javascript_implementation() {
     .expect("index");
     let matched = index.symbols("open").expect("declaration")[0];
     let assembled = index.assembled_symbol(matched).expect("symbol");
-    let owner = assembled.identity().expect("owner");
-    let address = rift_analysis::PackageAnalyzer::symbol_address(
-        &owner
-            .namespace()
-            .with_registry(None)
-            .expect("local namespace"),
-        &owner.language(),
-        &owner.path(),
-    )
-    .expect("address");
+    let address = assembled.identity().expect("address");
     let request: SymbolCandidatesParams = serde_json::from_value(
         serde_json::json!({"fqdn":address,"include":["signatures","documentation"]}),
     )
@@ -582,7 +573,7 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
 /// fail it, while the read that does select it still fails.
 #[test]
 fn a_selected_binding_reads_beside_an_unselected_contribution_without_a_source() {
-    let owner = "rift://symbol/local/~/python/app#parse";
+    let owner = "rift://symbol/python/app#parse";
     let graph = graph(vec![
         row(owner, "app.parse.a", "a", "python", &[("module", "a")]),
         contribution(
@@ -614,14 +605,14 @@ fn a_selected_binding_reads_beside_an_unselected_contribution_without_a_source()
 fn document_keys_leave_addressable_records_of_their_language_readable() {
     let graph = graph(vec![
         row(
-            "rift://symbol/local/~/python/@file/notes.md#Intro",
+            "rift://symbol/python/notes.md#Intro",
             "notes.Intro",
             "notes",
             "python",
             &[],
         ),
         row(
-            "rift://symbol/local/~/python/app#parse",
+            "rift://symbol/python/app#parse",
             "app.parse",
             "app",
             "python",
@@ -642,7 +633,7 @@ fn complete_catalog(
     graph: &NormalizedGraph,
     request: &SymbolCandidatesParams,
 ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
-    let positions = super::CandidateReads::default().positions(graph, &request.fqdn)?;
+    let positions = super::CandidateReads::default().positions(graph, &request.fqdn);
     catalog(graph, request, &positions, true, &BTreeMap::new())
 }
 
@@ -653,9 +644,7 @@ fn unselected(address: &SymbolAddress) -> SymbolCandidatesParams {
 
 /// The candidate contributions a graph-only catalog of `address` holds.
 fn complete_rows(graph: &NormalizedGraph, address: &SymbolAddress) -> Vec<CandidateContribution> {
-    let positions = super::CandidateReads::default()
-        .positions(graph, address)
-        .expect("positions");
+    let positions = super::CandidateReads::default().positions(graph, address);
     contributions(graph, &unselected(address), &positions, &BTreeMap::new())
         .expect("contributions")
         .0
@@ -664,10 +653,7 @@ fn complete_rows(graph: &NormalizedGraph, address: &SymbolAddress) -> Vec<Candid
 /// The candidate contributions `index`'s catalog of `address` holds.
 fn index_rows(index: &WorkspaceIndex, address: &SymbolAddress) -> Vec<CandidateContribution> {
     let graph = index.normalized_graph();
-    let positions = index
-        .candidate_reads
-        .positions(graph, address)
-        .expect("positions");
+    let positions = index.candidate_reads.positions(graph, address);
     contributions(graph, &unselected(address), &positions, &index.files)
         .expect("contributions")
         .0
@@ -754,13 +740,11 @@ fn java_method(
         .expect("origin"),
     )
     .identity_anchor(
-        SymbolFqdn::parse("rift://symbol/local/~/java/com/acme/util#Parser/parse").expect("owner"),
+        SymbolAddress::parse("rift://symbol/java/com/acme/util#Parser/parse").expect("owner"),
     )
     .source(rift_core::DeclarationBinding::new(
-        rift_core::SourceUnitId::for_project(
-            &rift_core::ProjectPath::new("Parser.java").expect("path"),
-        )
-        .expect("unit"),
+        rift_core::SourceUnitId::parse("rift://source?namespace=local&path=Parser.java")
+            .expect("unit"),
         rift_core::SourceRange::new(range.0, range.1).expect("range"),
     ))
     .equivalence(equivalence)
@@ -889,7 +873,7 @@ fn rust_impl_blocks_stay_in_the_candidate_of_their_type() {
 
 #[test]
 fn kotlin_expect_and_actual_declarations_stay_one_candidate() {
-    let owner = "rift://symbol/local/~/kotlin/com/acme#load";
+    let owner = "rift://symbol/kotlin/com/acme#load";
     let paths = [
         "src/commonMain/kotlin/com/acme/Cfg.kt",
         "src/jvmMain/kotlin/com/acme/Cfg.kt",
@@ -930,4 +914,42 @@ fn kotlin_expect_and_actual_declarations_stay_one_candidate() {
         paths.map(local).to_vec()
     );
     assert_eq!(pagination.total, 2);
+}
+
+#[test]
+fn file_module_addresses_retain_each_captured_extension_candidate() {
+    let root = tempfile::tempdir().expect("workspace");
+    for (path, text) in [
+        ("entry.ts", "export const value = 1;"),
+        ("entry.d.ts", "export declare const value: number;"),
+    ] {
+        std::fs::write(root.path().join(path), text).expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    let request = unselected(
+        &SymbolAddress::parse("rift://symbol/typescript/entry").expect("module address"),
+    );
+    let catalog = index.symbol_candidates(&request).expect("catalog");
+    let owners = catalog
+        .contributions()
+        .map(|row| row.identity().owner().clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(owners, BTreeSet::from([request.fqdn.clone()]));
+    assert_eq!(catalog.contributions().count(), 2);
+    let SymbolCandidatesResult { candidates, .. } =
+        catalog.read(&request).expect("module candidates");
+    assert_eq!(candidates.len(), 1);
+    let files = candidates
+        .iter()
+        .flat_map(|candidate| candidate.sources.iter())
+        .map(|source| source.uri.target().clone())
+        .collect::<Vec<_>>();
+    assert!(files.contains(&SourceTarget::Path("entry.ts".into())));
+    assert!(files.contains(&SourceTarget::Path("entry.d.ts".into())));
 }

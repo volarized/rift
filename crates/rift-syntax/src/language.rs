@@ -304,6 +304,11 @@ mod tests {
     fn test_definition_answers_each_variant_with_its_own_entry() {
         for variant in ShippedLanguage::VARIANTS {
             assert_eq!(crate::language::definition(*variant).shipped(), *variant);
+            assert_eq!(ShippedLanguage::of(&variant.language()), Some(*variant));
+            assert_eq!(
+                ShippedLanguage::from_parts(variant.spelling().0, None),
+                Some(variant.without_dialect())
+            );
         }
     }
 

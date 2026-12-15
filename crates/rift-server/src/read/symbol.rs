@@ -1,7 +1,7 @@
 //! Symbol candidate and presence reads at the revision a service serves.
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
@@ -61,6 +61,18 @@ impl ReadService {
         })
     }
 
+    /// Retains every candidate contribution selected by the public address before paging.
+    ///
+    /// # Errors
+    /// Returns revision validation or provider metadata failures.
+    pub fn symbol_candidate_catalog(
+        &self,
+        request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+    ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
+        self.accept_revision(request.revision.as_ref())?;
+        self.index.symbol_candidates(request)
+    }
+
     /// Reads independent symbol candidates from the selected immutable publication, in the
     /// local source context accepted by the owning router.
     ///
@@ -108,7 +120,7 @@ impl ReadService {
     /// index read failure.
     pub fn symbol_presence(
         &self,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
         revision: Option<&Revision>,
     ) -> Result<SymbolPresence, RiftError> {
         self.accept_revision(revision)?;
@@ -128,13 +140,11 @@ impl ReadService {
     }
 }
 
-fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> bool {
+fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) -> bool {
     if !index.exact_coverage_complete(identity) {
         return false;
     }
-    if ShippedLanguage::of(&identity.language()) != Some(ShippedLanguage::JavaScript)
-        || !identity.namespace().is_local()
-    {
+    if ShippedLanguage::of(&identity.language()) != Some(ShippedLanguage::JavaScript) {
         return true;
     }
     if identity.path().is_file() {
@@ -151,6 +161,72 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> 
 }
 
 impl ReadService {
+    /// Every captured use of this snapshot as candidate-bound records, in one pass.
+    ///
+    /// # Errors
+    /// Returns the context failure; unavailable candidate metadata remains a typed outcome.
+    pub fn occurrence_records(
+        &self,
+    ) -> Result<
+        Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason>,
+        RiftError,
+    > {
+        let records = self.index.occurrence_records(&self.local_context()?);
+        Ok(records.and_then(|mut records| {
+            let owners = self
+                .index
+                .static_uses()
+                .filter_map(|row| {
+                    let owner = row.target_owner?;
+                    let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
+                        return None;
+                    };
+                    Some((target, owner.clone()))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let mut releases = std::collections::BTreeMap::new();
+            for record in &mut records {
+                let target = &mut record.target;
+                let Some(owner) = owners.get(&target.candidate.owner) else {
+                    continue;
+                };
+                if target.revision.is_some()
+                    || !matches!(
+                        owner,
+                        rift_protocol::identity::SymbolNamespace::Runtime { .. }
+                    )
+                {
+                    continue;
+                }
+                let selected = match releases.entry(owner.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        self.dependency_context()
+                            .select_release(&owner.address_namespace(), None)
+                            .map_err(|_| SymbolUnavailableReason::Selection)?,
+                    ),
+                };
+                target.revision.clone_from(selected);
+            }
+            Ok(records)
+        }))
+    }
+
+    /// Reads the occurrence records of language engine and server `claims`, one list per
+    /// claim in order.
+    ///
+    /// # Errors
+    /// Returns the context failure; unavailable candidate metadata remains a typed outcome.
+    pub fn claim_records(
+        &self,
+        claims: &[rift_protocol::index::StoredEdge],
+    ) -> Result<
+        Result<Vec<Vec<rift_protocol::occurrence::StoredOccurrence>>, SymbolUnavailableReason>,
+        RiftError,
+    > {
+        Ok(self.index.claim_records(&self.local_context()?, claims))
+    }
+
     /// Reads an admitted occurrence publication through exact selected candidate membership.
     ///
     /// # Errors

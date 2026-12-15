@@ -183,7 +183,7 @@ impl IndexCounts {
         Self {
             revision: reads.tree_revision().to_owned(),
             symbols: u64::try_from(reads.symbol_count()).unwrap_or(u64::MAX),
-            edges: u64::try_from(reads.edges().edges().count()).unwrap_or(u64::MAX),
+            edges: u64::try_from(reads.static_use_count()).unwrap_or(u64::MAX),
         }
     }
 }

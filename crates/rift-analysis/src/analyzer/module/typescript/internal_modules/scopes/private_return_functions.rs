@@ -4,7 +4,7 @@ use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptNodeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ScopedIdentityAnchors, StaticBindingKind, StaticCallee, StaticFunctionContext, SyntaxSymbol,
@@ -20,7 +20,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
     ) -> ScopedIdentityAnchors {
         if withheld.is_empty()
             || ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)

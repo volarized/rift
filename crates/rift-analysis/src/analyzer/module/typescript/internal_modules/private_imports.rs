@@ -95,7 +95,7 @@ fn declaration_modules(
         if !imports.exact.contains_key(name) {
             return None;
         }
-        let target = imports.destination(name, true, false, || true)?;
+        let target = imports.destination(name, true, false, || {})?;
         if is_declaration_file(target.as_str()) {
             Some(target)
         } else {

@@ -9,7 +9,7 @@
 //! # Examples
 //!
 //! ```
-//! use rift_protocol::read::{Language, SymbolFqdn};
+//! use rift_protocol::read::{Language, SymbolAddress};
 //! use rift_search::sparql::{
 //!     GraphAnswer, GraphDataset, GraphFact, GraphLimits, GraphQuery, GraphTerm,
 //!     QueryCancellation, SymbolRelation,
@@ -17,8 +17,8 @@
 //!
 //! let limits = GraphLimits::default();
 //! let rust = Language { name: "rust".to_owned(), dialect: None };
-//! let main = SymbolFqdn::parse("rift://symbol/local/~/rust/app#main").expect("canonical symbol FQDN");
-//! let parse = SymbolFqdn::parse("rift://symbol/local/~/rust/app/parser#parse").expect("canonical symbol FQDN");
+//! let main = SymbolAddress::parse("rift://symbol/rust/app#main").expect("canonical symbol FQDN");
+//! let parse = SymbolAddress::parse("rift://symbol/rust/app/parser#parse").expect("canonical symbol FQDN");
 //! let mut graph = GraphDataset::builder(limits);
 //! graph.insert(GraphFact::Symbol { symbol: &main, kind: "function", language: &rust })?;
 //! graph.insert(GraphFact::Relation {
@@ -29,10 +29,10 @@
 //! let dataset = graph.build();
 //!
 //! let query = GraphQuery::parse("SELECT ?callee { ?caller :kind \"function\" ; :calls ?callee }", &limits)?;
-//! let GraphAnswer::Solutions(table) = dataset.evaluate(&query, &QueryCancellation::new())? else {
+//! let Ok(GraphAnswer::Solutions(table)) = dataset.evaluate(&query, &QueryCancellation::new())? else {
 //!     unreachable!("a SELECT answers solutions");
 //! };
-//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.as_str().to_owned()))]]);
+//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri("rift://symbol/rust/app/parser#parse".to_owned()))]]);
 //! # Ok::<(), rift_error::RiftError>(())
 //! ```
 
@@ -41,12 +41,14 @@ mod dataset;
 mod dispatch;
 mod evaluation;
 mod expression;
+mod identity;
 mod inventory;
 mod limits;
 mod presentation;
 mod query;
 mod query_thread;
 mod requirements;
+mod resolution;
 mod retrieval;
 mod vocabulary;
 
@@ -60,7 +62,8 @@ pub const LOCAL_GRAPH: &str = "urn:rift:graph:local";
 
 pub use dataset::{
     GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows, RevisionIri,
-    SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
+    SymbolNode, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation, occurrence_candidates,
+    occurrence_edge,
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{
@@ -69,8 +72,7 @@ pub use inventory::{
 };
 pub use limits::{
     ALGEBRA_DEPTH_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT, EXPRESSION_BYTES_MAX,
-    GraphLimits, GraphLimitsBuilder, LITERAL_BYTES_MAX, OPERATORS_MAX, PATTERNS_MAX,
-    QUERY_BYTES_MAX, TRIPLES_MAX,
+    GraphLimits, GraphLimitsBuilder, OPERATORS_MAX, PATTERNS_MAX, QUERY_BYTES_MAX,
 };
 pub use presentation::{QueryField, QueryPresentation};
 pub use query::GraphQuery;

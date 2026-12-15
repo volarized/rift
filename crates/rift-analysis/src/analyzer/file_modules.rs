@@ -6,19 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
 
-use crate::{Edge, WorkspaceSemantics};
+use crate::{StaticUse, WorkspaceSemantics};
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     index::{PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageSourceUnit, PackageSymbol},
     read::{Digest, EdgeKind, SymbolKind, TextRange},
 };
 use rift_provider::AssembledSymbol;
 
 use super::{
-    AnalyzedFile, ExactPackageInput, ExactPackageLimits, Records, digest_of,
-    file_module_declarations_retained, javascript_module_source,
-    module::typescript::JavaScriptModulePaths, truncation, wire_path, wire_unit,
+    AnalyzedFile, ExactPackageInput, Records, digest_of, file_module_declarations_retained,
+    javascript_module_source, module::typescript::JavaScriptModulePaths, wire_path, wire_unit,
 };
 
 impl Records {
@@ -28,65 +27,56 @@ impl Records {
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
     ) -> Result<(), RiftError> {
+        let uses = uses_by_owner(semantics);
         let owner = input.namespace();
-        let limits = input.limits();
         let namespace = input.module_placement_input();
         let authored = super::module::typescript::checked_javascript_module_paths(&namespace);
-        let supplemental =
-            self.retain_ecmascript_modules(owner, analyzed, semantics, limits, &authored)?;
-        self.retain_javascript_documented_types(analyzed, semantics, limits.edges_max());
-        self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
+        let supplemental = self.retain_ecmascript_modules(owner, analyzed, semantics, &authored)?;
+        self.retain_javascript_documented_types(analyzed, semantics, &uses);
+        self.retain_javascript_callback_argument_properties(owner, analyzed)?;
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
             self.retain_file_module_candidates(owner, &candidates)?;
-            self.retain_incomplete_local_export_references(semantics, limits.edges_max());
+            self.retain_incomplete_local_export_references(semantics);
         }
-        self.retain_checked_declaration_specifiers(owner, analyzed, semantics, limits)?;
-        self.retain_imported_export_selectors(semantics, limits.edges_max());
-        self.retain_checked_inline_import_type_edges(semantics, limits.edges_max());
-        self.retain_commonjs_argument_imports(semantics, limits.edges_max());
-        self.retain_checked_inline_import_modules(semantics, limits.edges_max());
+        self.retain_checked_declaration_specifiers(owner, analyzed, semantics)?;
+        self.retain_imported_export_selectors(semantics);
+        self.retain_checked_inline_import_type_edges(semantics);
+        self.retain_commonjs_argument_imports(semantics);
+        self.retain_checked_inline_import_modules(semantics);
         let checked_callback_modules =
             if super::module::typescript::checked_commonjs_package(&namespace) {
-                self.retain_checked_commonjs_modules(owner, analyzed, semantics, limits)?
+                self.retain_checked_commonjs_modules(owner, analyzed, semantics, &uses)?
             } else {
                 BTreeSet::new()
             };
-        self.retain_written_callback_argument_properties(owner, analyzed, limits)?;
+        self.retain_written_callback_argument_properties(owner, analyzed)?;
         if !checked_callback_modules.is_empty() {
             self.retain_ecmascript_callback_edges_in(
                 owner,
                 analyzed,
                 semantics,
-                limits,
                 EdgeKind::Reads,
                 Some(&checked_callback_modules),
             )?;
         }
-        self.retain_quoted_callback_argument_properties(owner, analyzed, limits)?;
+        self.retain_quoted_callback_argument_properties(owner, analyzed)?;
         self.retain_module_callback_name_reads(
             owner,
             analyzed,
             semantics,
-            limits,
             &checked_callback_modules,
         )?;
         self.retain_ecmascript_callback_bindings(owner, analyzed)?;
-        self.retain_supplemental_ecmascript_modules(
-            owner,
-            analyzed,
-            semantics,
-            limits,
-            &supplemental,
-        )
+        self.retain_supplemental_ecmascript_modules(owner, analyzed, semantics, &supplemental)
     }
 
-    /// Reads only the selected units' module adjacency; declaration edges are already retained.
+    /// Reads only the selected units' module uses; declaration edges are already retained.
     fn retain_javascript_documented_types(
         &mut self,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        limit: usize,
+        uses: &UsesByOwner<'_>,
     ) {
         let objects = self
             .objects
@@ -99,17 +89,17 @@ impl Records {
                 rift_syntax::ShippedLanguage::of(file.file.syntax().language())
                     == Some(rift_syntax::ShippedLanguage::JavaScript)
             })
-            .filter_map(|file| Some((file, semantics.edges().edge_module(file.placement.unit())?)))
+            .filter_map(|file| Some((file, semantics.unit_module(file.placement.unit())?)))
             .filter(|(_, module)| objects.contains(module))
             .flat_map(|(file, module)| {
-                semantics
-                    .edges()
-                    .outgoing(module)
-                    .iter()
+                uses.get(module)
+                    .into_iter()
+                    .flatten()
                     .filter(move |edge| {
-                        edge.kind() == EdgeKind::HasType
-                            && edge.occurrence().unit() == file.placement.unit()
+                        edge.kind == EdgeKind::HasType
+                            && edge.source.unit() == file.placement.unit()
                     })
+                    .map(move |edge| (module, edge.clone()))
             })
             .collect::<Vec<_>>();
         let mut written = self
@@ -117,18 +107,12 @@ impl Records {
             .iter()
             .map(documented_type_edge_key)
             .collect::<BTreeSet<_>>();
-        for edge in references {
-            let row = edge.to_protocol();
+        for (from, edge) in references {
+            let row = protocol_use((from, edge));
             if !written.insert(documented_type_edge_key(&row)) {
                 continue;
             }
-            if self.edges.len() >= limit {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                ));
-                return;
-            }
+
             self.edges.push(row);
         }
     }
@@ -138,7 +122,6 @@ impl Records {
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        limits: ExactPackageLimits,
         modules: &FileModuleCandidates<'_>,
     ) -> Result<(), RiftError> {
         if modules.is_empty() {
@@ -153,23 +136,20 @@ impl Records {
         if admitted.is_empty() {
             return Ok(());
         }
-        let store = semantics.edges();
-        let new_endpoint = |edge: &&Edge| {
-            store
-                .edge_module(edge.occurrence().unit())
+        let new_endpoint = |(_, edge): &(&SymbolAddress, StaticUse<'_>)| {
+            semantics
+                .unit_module(edge.source.unit())
                 .is_some_and(|module| admitted.contains(module.as_str()))
-                || admitted.contains(edge.to().as_str())
+                || admitted.contains(target(edge).as_str())
         };
         self.retain_file_module_edge_rows(
             ecmascript_file_module_edges(semantics, &[EdgeKind::Imports, EdgeKind::Reads], false)
                 .filter(new_endpoint),
-            limits.edges_max(),
         );
         self.retain_ecmascript_callback_edges_in(
             owner,
             analyzed,
             semantics,
-            limits,
             EdgeKind::Calls,
             Some(&admitted),
         )?;
@@ -181,7 +161,6 @@ impl Records {
                     true,
                 ))
                 .filter(new_endpoint),
-            limits.edges_max(),
         );
         Ok(())
     }
@@ -191,7 +170,7 @@ impl Records {
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        limits: ExactPackageLimits,
+        uses: &UsesByOwner<'_>,
     ) -> Result<BTreeSet<String>, RiftError> {
         let candidates = commonjs_expression_entries(owner, analyzed, &self.units);
         if candidates.values().any(Option::is_some) {
@@ -202,7 +181,7 @@ impl Records {
             return Ok(BTreeSet::new());
         }
         let (loaders, loads) =
-            checked_relative_require_sources(owner, analyzed, &self.units, semantics, &targets);
+            checked_relative_require_sources(owner, analyzed, &self.units, uses, &targets);
         let before = self.declarations.len();
         self.retain_file_module_candidates(owner, &loaders)?;
         let admitted = self.declarations[before..]
@@ -231,44 +210,34 @@ impl Records {
         let loads = loads
             .into_iter()
             .filter_map(|load| {
-                let edge = load.edge;
-                let new_source = admitted.contains(edge.from().as_str());
-                let new_target = admitted.contains(edge.to().as_str());
+                let (from, edge) = load.edge;
+                let new_source = admitted.contains(from.as_str());
+                let new_target = admitted.contains(target(&edge).as_str());
                 let checked = (new_source && (load.target_complete || new_target))
                     || (new_target && load.source_complete);
-                let range = edge.occurrence().range();
+                let range = edge.source.range();
                 (checked
                     && !written.contains(&(
-                        edge.from().as_str(),
-                        edge.to().as_str(),
+                        from.as_str(),
+                        target(&edge).as_str(),
                         range.start(),
                         range.end(),
                     )))
-                .then_some(edge)
+                .then_some((from, edge))
             })
             .collect::<Vec<_>>();
-        self.retain_file_module_edge_rows(loads.into_iter(), limits.edges_max());
+        self.retain_file_module_edge_rows(loads.into_iter());
         if !admitted.is_empty() {
-            self.retain_ecmascript_callback_edges(
-                owner,
-                analyzed,
-                semantics,
-                limits,
-                EdgeKind::Calls,
-            )?;
-            let store = semantics.edges();
-            self.retain_file_module_edge_rows(
-                store.edges().filter(|edge| {
-                    edge.kind() == EdgeKind::Reads
-                        && edge.is_file_module_reference()
-                        && store
-                            .edge_module(edge.occurrence().unit())
-                            .is_some_and(|module| admitted.contains(module.as_str()))
-                }),
-                limits.edges_max(),
-            );
+            self.retain_ecmascript_callback_edges(owner, analyzed, semantics, EdgeKind::Calls)?;
+            self.retain_file_module_edge_rows(owned_uses(semantics).filter(|(_, edge)| {
+                edge.kind == EdgeKind::Reads
+                    && edge.is_file_module_reference()
+                    && semantics
+                        .unit_module(edge.source.unit())
+                        .is_some_and(|module| admitted.contains(module.as_str()))
+            }));
         }
-        self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
+        self.retain_javascript_callback_argument_properties(owner, analyzed)?;
         Ok(admitted)
     }
 
@@ -307,7 +276,6 @@ impl Records {
         owner: &SymbolNamespace,
         analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        limits: ExactPackageLimits,
         authored: &JavaScriptModulePaths<'_>,
     ) -> Result<FileModuleCandidates<'file>, RiftError> {
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
@@ -315,36 +283,13 @@ impl Records {
                 self.retain_ecmascript_file_modules(owner, analyzed, semantics, authored)?;
             self.retain_ecmascript_file_module_edges(
                 semantics,
-                limits.edges_max(),
                 &[EdgeKind::Imports, EdgeKind::Reads],
                 false,
             );
-            self.retain_ecmascript_callback_edges(
-                owner,
-                analyzed,
-                semantics,
-                limits,
-                EdgeKind::Calls,
-            )?;
-            self.retain_ecmascript_file_module_edges(
-                semantics,
-                limits.edges_max(),
-                &[EdgeKind::References],
-                false,
-            );
-            self.retain_ecmascript_callback_edges(
-                owner,
-                analyzed,
-                semantics,
-                limits,
-                EdgeKind::Reads,
-            )?;
-            self.retain_ecmascript_file_module_edges(
-                semantics,
-                limits.edges_max(),
-                &[EdgeKind::Imports],
-                true,
-            );
+            self.retain_ecmascript_callback_edges(owner, analyzed, semantics, EdgeKind::Calls)?;
+            self.retain_ecmascript_file_module_edges(semantics, &[EdgeKind::References], false);
+            self.retain_ecmascript_callback_edges(owner, analyzed, semantics, EdgeKind::Reads)?;
+            self.retain_ecmascript_file_module_edges(semantics, &[EdgeKind::Imports], true);
             return Ok(supplemental);
         }
         Ok(BTreeMap::new())
@@ -355,7 +300,6 @@ impl Records {
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
@@ -368,38 +312,29 @@ impl Records {
             .map(|row| row.symbol.as_str().to_owned())
             .collect::<BTreeSet<_>>();
         if !new_modules.is_empty() {
-            let references = semantics.edges().edges().filter(|edge| {
-                edge.kind() == EdgeKind::Imports
+            let references = owned_uses(semantics).filter(|(from, edge)| {
+                edge.kind == EdgeKind::Imports
                     && edge.is_written_module_specifier()
-                    && (new_modules.contains(edge.from().as_str())
-                        || new_modules.contains(edge.to().as_str()))
+                    && (new_modules.contains(from.as_str())
+                        || new_modules.contains(target(edge).as_str()))
             });
-            self.retain_file_module_edge_rows(references, limits.edges_max());
+            self.retain_file_module_edge_rows(references);
         }
         Ok(())
     }
 
-    pub(super) fn retain_imported_export_selectors(
-        &mut self,
-        semantics: &WorkspaceSemantics,
-        edge_limit: usize,
-    ) {
-        let references = semantics
-            .edges()
-            .edges()
-            .filter(|edge| edge.is_imported_export_selector());
-        self.retain_file_module_edge_rows(references, edge_limit);
+    pub(super) fn retain_imported_export_selectors(&mut self, semantics: &WorkspaceSemantics) {
+        let references =
+            owned_uses(semantics).filter(|(_, edge)| edge.is_imported_export_selector());
+        self.retain_file_module_edge_rows(references);
     }
 
     pub(super) fn retain_checked_inline_import_type_edges(
         &mut self,
         semantics: &WorkspaceSemantics,
-        limit: usize,
     ) {
-        let mut references = semantics
-            .edges()
-            .edges()
-            .filter(|edge| edge.is_inline_import_type_reference())
+        let mut references = owned_uses(semantics)
+            .filter(|(_, edge)| edge.is_inline_import_type_reference())
             .peekable();
         if references.peek().is_none() {
             return;
@@ -420,37 +355,26 @@ impl Records {
             .iter()
             .filter(|row| row.kinds.contains(&SymbolKind::Type))
             .filter_map(|row| row.fqdn.as_ref())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<BTreeSet<_>>();
-        for edge in references {
-            let from = edge.from().as_str();
-            let unit = edge.occurrence().unit().to_string();
+        for (from, edge) in references {
+            let owner = from;
+            let from = owner.as_str();
+            let unit = edge.source.unit().to_string();
             if !complete.contains(unit.as_str())
                 || !declarations.contains(&(from, unit.as_str()))
-                || !types.contains(edge.to().as_str())
+                || !types.contains(target(&edge).as_str())
             {
                 continue;
             }
-            if self.edges.len() >= limit {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                ));
-                return;
-            }
-            self.edges.push(edge.to_protocol());
+
+            self.edges.push(protocol_use((owner, edge)));
         }
     }
 
-    pub(super) fn retain_checked_inline_import_modules(
-        &mut self,
-        semantics: &WorkspaceSemantics,
-        limit: usize,
-    ) {
-        let mut references = semantics
-            .edges()
-            .edges()
-            .filter(|edge| edge.is_inline_import_module())
+    pub(super) fn retain_checked_inline_import_modules(&mut self, semantics: &WorkspaceSemantics) {
+        let mut references = owned_uses(semantics)
+            .filter(|(_, edge)| edge.is_inline_import_module())
             .peekable();
         if references.peek().is_none() {
             return;
@@ -480,38 +404,26 @@ impl Records {
                     .or_insert(Some(row.unit.as_str()));
             }
         }
-        for edge in references {
-            let unit = edge.occurrence().unit().to_string();
-            if complete.get(edge.from().as_str()).copied().flatten() != Some(unit.as_str())
+        for (from, edge) in references {
+            let unit = edge.source.unit().to_string();
+            if complete.get(from.as_str()).copied().flatten() != Some(unit.as_str())
                 || complete
-                    .get(edge.to().as_str())
+                    .get(target(&edge).as_str())
                     .copied()
                     .flatten()
                     .is_none()
             {
                 continue;
             }
-            if self.edges.len() >= limit {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                ));
-                return;
-            }
-            self.edges.push(edge.to_protocol());
+
+            self.edges.push(protocol_use((from, edge)));
         }
     }
 
-    pub(super) fn retain_commonjs_argument_imports(
-        &mut self,
-        semantics: &WorkspaceSemantics,
-        edge_limit: usize,
-    ) {
-        let references = semantics
-            .edges()
-            .edges()
-            .filter(|edge| edge.is_commonjs_argument_import());
-        self.retain_file_module_edge_rows(references, edge_limit);
+    pub(super) fn retain_commonjs_argument_imports(&mut self, semantics: &WorkspaceSemantics) {
+        let references =
+            owned_uses(semantics).filter(|(_, edge)| edge.is_commonjs_argument_import());
+        self.retain_file_module_edge_rows(references);
     }
 
     fn checked_declaration_source_candidates<'file>(
@@ -553,10 +465,8 @@ impl Records {
         analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
     ) -> FileModuleCandidates<'file> {
-        let edges = semantics.edges();
-        let mut selectors = edges
-            .edges()
-            .filter(|edge| edge.is_incomplete_local_export_reference())
+        let mut selectors = owned_uses(semantics)
+            .filter(|(_, edge)| edge.is_incomplete_local_export_reference())
             .peekable();
         if selectors.peek().is_none() {
             return BTreeMap::new();
@@ -567,11 +477,11 @@ impl Records {
             .map(|row| (row.symbol.as_str(), row.unit.as_str()))
             .collect::<BTreeSet<_>>();
         let sources = selectors
-            .filter_map(|edge| {
-                let unit = edge.occurrence().unit();
+            .filter_map(|(from, edge)| {
+                let unit = edge.source.unit();
                 declared
-                    .contains(&(edge.to().as_str(), unit.to_string().as_str()))
-                    .then_some((edge.from(), unit))
+                    .contains(&(target(&edge).as_str(), unit.to_string().as_str()))
+                    .then_some((from, unit))
             })
             .collect::<BTreeSet<_>>();
         let complete = self
@@ -600,39 +510,35 @@ impl Records {
     pub(super) fn retain_incomplete_local_export_references(
         &mut self,
         semantics: &WorkspaceSemantics,
-        edge_limit: usize,
     ) {
-        let references = semantics
-            .edges()
-            .edges()
-            .filter(|edge| edge.is_incomplete_local_export_reference());
-        self.retain_file_module_edge_rows(references, edge_limit);
+        let references =
+            owned_uses(semantics).filter(|(_, edge)| edge.is_incomplete_local_export_reference());
+        self.retain_file_module_edge_rows(references);
     }
 
     /// Adds references with a retained authored module and target.
     fn retain_ecmascript_file_module_edges(
         &mut self,
         semantics: &WorkspaceSemantics,
-        edge_limit: usize,
         kinds: &[EdgeKind],
         deferred_exports: bool,
     ) {
-        self.retain_file_module_edge_rows(
-            ecmascript_file_module_edges(semantics, kinds, deferred_exports),
-            edge_limit,
-        );
+        self.retain_file_module_edge_rows(ecmascript_file_module_edges(
+            semantics,
+            kinds,
+            deferred_exports,
+        ));
     }
 
     fn retain_file_module_edge_rows<'a>(
         &mut self,
-        references: impl Iterator<Item = &'a Edge>,
-        edge_limit: usize,
+        references: impl Iterator<Item = (&'a SymbolAddress, StaticUse<'a>)>,
     ) {
         let mut references = references.peekable();
         let Some(first) = references.peek() else {
             return;
         };
-        let complete_units = first.is_incomplete_local_export_reference().then(|| {
+        let complete_units = first.1.is_incomplete_local_export_reference().then(|| {
             self.units
                 .iter()
                 .filter(|unit| unit.source_complete)
@@ -665,12 +571,13 @@ impl Records {
             .objects
             .iter()
             .filter_map(|object| object.fqdn.as_ref())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<BTreeSet<_>>();
-        for edge in references {
-            let unit = edge.occurrence().unit().to_string();
-            let from = edge.from().as_str();
-            let to = edge.to().as_str();
+        for (from, edge) in references {
+            let unit = edge.source.unit().to_string();
+            let owner = from;
+            let from = owner.as_str();
+            let to = target(&edge).as_str();
             if complete_units
                 .as_ref()
                 .is_some_and(|units| !units.contains(unit.as_str()))
@@ -680,7 +587,7 @@ impl Records {
             {
                 continue;
             }
-            let retained = if edge.kind() == EdgeKind::References {
+            let retained = if edge.kind == EdgeKind::References {
                 declared.get(from).copied() == Some(unit.as_str()) && objects.contains(to)
             } else {
                 let source_matches = if edge.is_commonjs_argument_import() {
@@ -693,14 +600,8 @@ impl Records {
             if !retained {
                 continue;
             }
-            if self.edges.len() >= edge_limit {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(edge_limit).unwrap_or(u64::MAX),
-                ));
-                return;
-            }
-            self.edges.push(edge.to_protocol());
+
+            self.edges.push(protocol_use((owner, edge)));
         }
     }
 
@@ -747,8 +648,8 @@ impl Records {
             }
             let name = module.path().specifier();
             let language = file.file.syntax().language();
-            if !module.matches_namespace(owner)
-                || module.language() != *language
+            if !super::unit_has_owner(file.placement.unit(), owner)
+                || module.language().name != language.name
                 || declared.contains(module)
             {
                 continue;
@@ -817,7 +718,8 @@ impl Records {
     }
 }
 
-type FileModuleCandidates<'file> = BTreeMap<&'file SymbolFqdn, Option<(&'file AnalyzedFile, bool)>>;
+type FileModuleCandidates<'file> =
+    BTreeMap<&'file SymbolAddress, Option<(&'file AnalyzedFile, bool)>>;
 
 fn commonjs_expression_entries<'file>(
     owner: &SymbolNamespace,
@@ -847,7 +749,7 @@ fn commonjs_expression_entries<'file>(
             && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
-            && module.matches_namespace(owner)
+            && super::unit_has_owner(file.placement.unit(), owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == *name
             && syntax.static_facts().is_some_and(|facts| {
@@ -862,7 +764,7 @@ fn commonjs_expression_entries<'file>(
 }
 
 struct CheckedRelativeRequire<'edge> {
-    edge: &'edge Edge,
+    edge: (&'edge SymbolAddress, StaticUse<'edge>),
     source_complete: bool,
     target_complete: bool,
 }
@@ -872,7 +774,7 @@ fn checked_relative_require_sources<'file, 'edge>(
     owner: &SymbolNamespace,
     analyzed: &'file [AnalyzedFile],
     units: &[PackageSourceUnit],
-    semantics: &'edge WorkspaceSemantics,
+    uses: &UsesByOwner<'edge>,
     entries: &BTreeMap<String, Option<String>>,
 ) -> (
     FileModuleCandidates<'file>,
@@ -904,36 +806,45 @@ fn checked_relative_require_sources<'file, 'edge>(
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
-            && module.matches_namespace(owner)
+            && super::unit_has_owner(file.placement.unit(), owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == format!("{name}/{path}");
-        let mut loads = BTreeMap::<_, Option<&Edge>>::new();
+        let mut loads = BTreeMap::<_, Option<(&SymbolAddress, StaticUse<'_>)>>::new();
         if complete_source {
             let ranges = written_relative_require_ranges(file);
-            for load in semantics.edges().outgoing(module) {
-                let site = load.occurrence();
+            for (from, load) in uses
+                .get_key_value(module)
+                .into_iter()
+                .flat_map(|(&from, rows)| rows.iter().map(move |used| (from, used)))
+            {
+                let site = load.source;
                 let range = (site.range().start(), site.range().end());
-                if load.kind() == EdgeKind::Imports
+                if load.kind == EdgeKind::Imports
                     && load.is_file_module_reference()
                     && !load.is_commonjs_argument_import()
                     && site.unit() == unit
-                    && load.to() != module
+                    && target(load) != module
                     && ranges.contains(&range)
                 {
                     loads
                         .entry(range)
                         .and_modify(|edge| *edge = None)
-                        .or_insert(Some(load));
+                        .or_insert(Some((from, load.clone())));
                 }
             }
         }
         let loads = loads
             .into_values()
             .flatten()
-            .map(|edge| CheckedRelativeRequire {
-                edge,
-                source_complete,
-                target_complete: entries.get(edge.to().as_str()).is_some_and(Option::is_some),
+            .map(|(from, edge)| {
+                let target_complete = entries
+                    .get(target(&edge).as_str())
+                    .is_some_and(Option::is_some);
+                CheckedRelativeRequire {
+                    edge: (from, edge),
+                    source_complete,
+                    target_complete,
+                }
             })
             .collect::<Vec<_>>();
         let admit = existing.is_none() && loads.iter().any(|load| load.target_complete);
@@ -1072,30 +983,28 @@ fn ecmascript_file_module_edges<'graph>(
     semantics: &'graph WorkspaceSemantics,
     kinds: &'graph [EdgeKind],
     deferred_exports: bool,
-) -> impl Iterator<Item = &'graph Edge> {
+) -> impl Iterator<Item = (&'graph SymbolAddress, StaticUse<'graph>)> {
     kinds.iter().copied().flat_map(move |kind| {
-        semantics.edges().edges().filter(move |edge| {
+        owned_uses(semantics).filter(move |(_, edge)| {
             edge.is_file_module_reference()
                 && !edge.is_incomplete_local_export_reference()
                 && !edge.is_imported_export_selector()
                 && !edge.is_commonjs_argument_import()
                 && !edge.is_inline_import_module()
-                && edge.kind() == kind
+                && edge.kind == kind
                 && edge.is_deferred_commonjs_export_import() == deferred_exports
         })
     })
 }
 
 fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&CoreSourceUnitId> {
-    let edges = semantics.edges();
-    edges
-        .edges()
-        .filter(|edge| {
+    owned_uses(semantics)
+        .filter(|(_, edge)| {
             edge.is_file_module_reference()
-                && edge.kind() == EdgeKind::Reads
-                && edges.edge_module(edge.occurrence().unit()) == Some(edge.to())
+                && edge.kind == EdgeKind::Reads
+                && semantics.unit_module(edge.source.unit()) == Some(target(edge))
         })
-        .map(|edge| edge.occurrence().unit())
+        .map(|(_, edge)| edge.source.unit())
         .collect()
 }
 
@@ -1103,8 +1012,8 @@ fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&Cor
 fn documented_type_edge_key(
     row: &rift_protocol::index::StoredEdge,
 ) -> (
-    SymbolFqdn,
-    SymbolFqdn,
+    SymbolAddress,
+    SymbolAddress,
     rift_protocol::read::ExactKind,
     Option<rift_protocol::read::SourceUnitSpan>,
 ) {
@@ -1114,6 +1023,54 @@ fn documented_type_edge_key(
         row.kind.clone(),
         row.occurrence.clone(),
     )
+}
+
+pub(super) type UsesByOwner<'a> = BTreeMap<&'a SymbolAddress, Vec<StaticUse<'a>>>;
+
+/// Uses with their owner, in publication order.
+pub(super) fn owned_uses(
+    semantics: &WorkspaceSemantics,
+) -> impl Iterator<Item = (&SymbolAddress, StaticUse<'_>)> {
+    semantics.static_uses().filter_map(|used| {
+        if !matches!(&used.target, rift_provider::NormalizedTarget::Symbol(_)) {
+            return None;
+        }
+        Some((semantics.use_owner(&used)?, used))
+    })
+}
+
+pub(super) fn uses_by_owner(semantics: &WorkspaceSemantics) -> UsesByOwner<'_> {
+    let mut owners = BTreeMap::<_, Vec<_>>::new();
+    for (owner, used) in owned_uses(semantics) {
+        owners.entry(owner).or_default().push(used);
+    }
+    owners
+}
+
+pub(super) fn target<'a>(used: &'a StaticUse<'_>) -> &'a SymbolAddress {
+    let rift_provider::NormalizedTarget::Symbol(target) = &used.target else {
+        unreachable!("owned uses have symbol targets")
+    };
+    target
+}
+
+pub(super) fn protocol_use(
+    (from, used): (&SymbolAddress, StaticUse<'_>),
+) -> rift_protocol::index::StoredEdge {
+    rift_protocol::index::StoredEdge {
+        producer: None,
+        from: from.clone(),
+        to: target(&used).clone(),
+        kind: rift_protocol::read::ExactKind(used.kind.as_ref().to_owned()),
+        kinds: vec![used.kind],
+        occurrence: Some(used.source.into()),
+        target_source: used.target_source.map(Into::into),
+        target_revision: used.target_revision.cloned(),
+        provider: rift_protocol::read::EdgeProvider::Static,
+        derivation: used.derivation,
+        confidence: None,
+        extensions: rift_protocol::read::Extensions::default(),
+    }
 }
 
 #[cfg(test)]
@@ -1130,19 +1087,15 @@ mod documented_type_tests {
             Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"index.js","type":"commonjs","dependencies":{"x":"1.0.0"}}"#)),
         ).expect("JavaScript package");
         let (publication, files, semantics, _) = analysis.into_parts();
-        let candidates = files
+        let modules = files
             .iter()
-            .filter_map(|file| semantics.edges().edge_module(file.placement.unit()))
-            .flat_map(|module| {
-                semantics
-                    .edges()
-                    .outgoing(module)
-                    .iter()
-                    .filter(|edge| edge.kind() == EdgeKind::HasType)
-            })
+            .filter_map(|file| semantics.unit_module(file.placement.unit()))
+            .collect::<BTreeSet<_>>();
+        let candidates = owned_uses(&semantics)
+            .filter(|(owner, used)| modules.contains(owner) && used.kind == EdgeKind::HasType)
             .collect::<Vec<_>>();
         assert_eq!(candidates.len(), 1);
-        let expected = candidates[0].to_protocol();
+        let expected = protocol_use(candidates[0].clone());
         let mut provider_row = expected.clone();
         provider_row.provider = EdgeProvider::Lsp;
         provider_row.derivation = EdgeDerivation::Heuristic;
@@ -1151,10 +1104,10 @@ mod documented_type_tests {
             objects: publication.objects,
             ..Records::default()
         };
-        records.retain_javascript_documented_types(&files, &semantics, 2);
+        records.retain_javascript_documented_types(&files, &semantics, &uses_by_owner(&semantics));
         assert_eq!(records.edges.as_slice(), std::slice::from_ref(&expected));
         records.edges[0] = provider_row.clone();
-        records.retain_javascript_documented_types(&files, &semantics, 2);
+        records.retain_javascript_documented_types(&files, &semantics, &uses_by_owner(&semantics));
         assert_eq!(records.edges, [provider_row]);
         assert_eq!(
             documented_type_edge_key(&records.edges[0]),
@@ -1163,10 +1116,49 @@ mod documented_type_tests {
     }
 
     #[test]
+    fn static_uses_keep_batch_modes_and_incumbent_occurrences() {
+        let analysis = super::super::fixture::package_result_with_metadata(
+            rift_syntax::ShippedLanguage::TypeScript,
+            vec![
+                ("entry.ts", "import { leaf } from './target.js'; export function run() { leaf(); }"),
+                ("target.ts", "export function leaf() {}"),
+            ],
+            None,
+            Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"entry.ts","types":"entry.ts","type":"module"}"#)),
+        ).expect("TypeScript package");
+        let (_, _, view, _) = analysis.into_parts();
+        let uses = view.static_uses().collect::<Vec<_>>();
+        assert!(uses.iter().any(crate::StaticUse::is_file_module_reference));
+        assert_eq!(uses, view.static_uses().collect::<Vec<_>>());
+        let call = owned_uses(&view)
+            .find(|(_, used)| used.kind == EdgeKind::Calls)
+            .expect("captured leaf call");
+        assert!(call.0.as_str().ends_with("#run"));
+        assert!(target(&call.1).as_str().ends_with("#leaf"));
+        assert_eq!(call.1.file_module, crate::FileModuleUse::None);
+        assert_eq!(
+            call.1.callee,
+            Some(rift_syntax::ByteRange { start: 60, end: 64 })
+        );
+        assert_eq!(call.1.source.unit().key().as_str(), "entry.ts");
+        assert_eq!(
+            call.1
+                .target_source
+                .expect("leaf declaration")
+                .unit()
+                .key()
+                .as_str(),
+            "target.ts"
+        );
+        assert!(uses.iter().any(|used| used.is_written_module_specifier()
+            && used.source.unit().key().as_str() == "entry.ts"));
+    }
+
+    #[test]
     fn documented_type_edge_identity_joins_provider_metadata() {
         let first: rift_protocol::index::StoredEdge = serde_json::from_value(serde_json::json!({
-            "from": "rift://symbol/local/~/javascript/@file/main.js",
-            "to": "rift://symbol/npm/x/~/javascript/x#Foo",
+            "from": "rift://symbol/javascript/main.js",
+            "to": "rift://symbol/javascript/x#Foo",
             "kind": "has_type", "kinds": ["has_type"],
             "occurrence": {"unit": "rift://source?namespace=local&path=main.js", "range": {"start": 10, "end": 13}},
             "provider": "static", "derivation": "resolution"

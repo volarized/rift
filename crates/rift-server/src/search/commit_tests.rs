@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
@@ -13,6 +12,7 @@ use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{CommitHit, SearchHitTarget, SearchParams, SearchResult};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 use super::commit::{commit_conflict, commit_hit};
@@ -211,12 +211,11 @@ fn a_long_message_and_many_paths_are_returned_in_full() -> TestResult {
     init(root);
     write(root, "seed.txt", "seed\n")?;
     commit_all(root, "seed");
-    for index in 0..=32 {
+    for index in 0..=40 {
         write(root, &format!("notes/{index:03}.txt"), "note\n")?;
     }
-    // The full message retains a multibyte character past the former prefix length.
     let mut message = "Spread the notes\n\n".to_owned();
-    while message.len() < 4096 - 1 {
+    while message.len() < 8191 {
         message.push('x');
     }
     message.push('\u{e9}');
@@ -231,7 +230,7 @@ fn a_long_message_and_many_paths_are_returned_in_full() -> TestResult {
         return Err(format!("one commit matches: {answer:?}").into());
     };
     assert_eq!(commit.message, message);
-    assert_eq!(commit.paths.len(), 33);
+    assert_eq!(commit.paths.len(), 41);
     assert_eq!(commit.paths[0].0, "notes/000.txt");
     Ok(())
 }

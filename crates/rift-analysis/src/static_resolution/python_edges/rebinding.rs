@@ -18,9 +18,7 @@ pub(super) fn python_class_rebinding<'source>(
     }
     let mut class = None;
     for &binding in bindings {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let statement = file.target_at(binding.name).is_some_and(|target| {
             target.symbol.kinds.contains(&SymbolKind::Constructible)
                 && target.symbol.name_range == Some(binding.name)
@@ -35,9 +33,7 @@ pub(super) fn python_class_rebinding<'source>(
     let class = class?;
     let name = file.text(class.name)?;
     for &binding in bindings {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         if std::ptr::eq(binding, class) {
             continue;
         }
@@ -66,9 +62,7 @@ fn python_call_receives(
     work: &mut Work,
 ) -> Option<bool> {
     for call in file.python_calls.get(&callee.start).into_iter().flatten() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         if call.callee_range != callee {
             continue;
         }

@@ -42,7 +42,18 @@ pub(super) struct Admission {
     pub(super) embedded_patterns: usize,
     pub(super) semantics: Option<SemanticInventory>,
     pub(super) reification: EdgeReification,
+    /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
+    /// patterns under at most an outer slice.
+    pub(super) answer: AnswerRequirement,
     reifier: ReifierReads,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AnswerRequirement {
+    #[default]
+    Rows,
+    Witness,
+    Exact,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +90,8 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         return refused("a FROM or FROM NAMED clause outside the selected local dataset");
     }
     let describes = matches!(query, Query::Describe(_));
+    let selects = matches!(query, Query::Select(_));
+    let asks = matches!(query, Query::Ask(_));
     let describes_namespace = matches!(query, Query::Describe(describe) if matches!(
         &describe.pattern,
         QueryExpression::Extend { expression: Expression::NamedNode(iri), .. }
@@ -108,20 +121,38 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         named_local,
         ..Admission::default()
     };
+    let mut exact = false;
+    let mut outer = true;
     let mut pending = Pending::from(Visit::Pattern(root));
     while let Some(visit) = pending.next(limits)? {
         match visit {
             Visit::Pattern(pattern) => {
+                let outer = std::mem::take(&mut outer);
+                exact |= match pattern {
+                    QueryExpression::Slice { .. } => !outer,
+                    QueryExpression::LeftJoin { .. }
+                    | QueryExpression::Minus { .. }
+                    | QueryExpression::Group { .. } => true,
+                    _ => false,
+                };
                 joined.count(pattern);
                 admit_pattern(pattern, &mut admission, &mut pending)?;
             }
             Visit::Expression(expression) => {
-                admission.embedded_patterns +=
-                    usize::from(matches!(expression, Expression::Exists(_)));
+                let exists = matches!(expression, Expression::Exists(_));
+                exact |= exists;
+                admission.embedded_patterns += usize::from(exists);
                 push_expression_children(expression, &mut pending);
             }
         }
     }
+    admission.answer = if asks && !exact {
+        AnswerRequirement::Witness
+    } else if exact || !selects {
+        AnswerRequirement::Exact
+    } else {
+        AnswerRequirement::Rows
+    };
     joined.admit(limits)?;
     admission.reification = admission
         .reification
@@ -305,8 +336,7 @@ fn admit_pattern<'a>(
             admission.symbol_only &=
                 super::requirements::symbol_patterns(patterns).is_some_and(|selection| {
                     if let super::SymbolSelection::Identified(id) = selection {
-                        rift_protocol::identity::SymbolFqdn::parse(id)
-                            .is_ok_and(|id| id.namespace().is_local())
+                        rift_protocol::identity::SymbolAddress::parse(id).is_ok()
                     } else {
                         true
                     }

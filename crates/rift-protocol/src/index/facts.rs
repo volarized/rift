@@ -54,16 +54,16 @@ impl PackagePublication {
                 return Err(FactViolation::Target.error("edges.target"));
             }
         }
-        let units = self
-            .units
-            .iter()
-            .map(|unit| (&unit.unit, unit))
-            .collect::<BTreeMap<_, _>>();
         for pair in self.occurrences.windows(2) {
             if !pair[0].stored_order(&pair[1]).is_lt() {
                 return Err(FactViolation::Order.error("occurrences"));
             }
         }
+        let units = self
+            .units
+            .iter()
+            .map(|unit| (&unit.unit, unit))
+            .collect::<BTreeMap<_, _>>();
         for occurrence in &self.occurrences {
             let unit = units
                 .get(&occurrence.unit)

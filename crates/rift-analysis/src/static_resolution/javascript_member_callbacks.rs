@@ -22,7 +22,7 @@ impl<'source> Index<'source> {
         let callback = file.text(context.callback)?;
         let mut found = None;
         for asserted in std::iter::once(context.asserted).chain(context.intersection) {
-            if !work.charge() || self.javascript_type_parameter(file, asserted, work) {
+            if self.javascript_type_parameter(file, asserted, work) {
                 return None;
             }
             let owner = self.javascript_declared_type(file, asserted, work)?;
@@ -67,9 +67,7 @@ fn contextual_property<'source>(
     let qualified = format!("{owner}.{member}");
     let mut found = None;
     for symbol in file.named(qualified.as_str()) {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         if !body.encloses(symbol.item_range) {
             continue;
         }

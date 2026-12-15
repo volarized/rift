@@ -4,7 +4,7 @@ use rift_core::{ContributionOrigin, ProjectPath, SourcePath, SourceResolverId, S
 use rift_protocol::read::{SourceKind, SourceLocation};
 use rift_syntax::{PythonSyntaxProvider, SyntaxProvider, SyntaxSource};
 
-fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolFqdn> {
+fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolAddress> {
     let path = ProjectPath::new("main.py").expect("selected source");
     let original =
         SourcePath::new("typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/main.pyi")
@@ -75,8 +75,7 @@ fn python_captured_and_uncaptured_digest_keep_identical_unique_identity() {
     let ordinary = anchors(text, text, false);
     assert_eq!(ordinary.len(), 2);
     assert_eq!(anchors(text, text, true), ordinary);
-    let identity = SymbolFqdn::parse(ordinary["beacon"].as_str()).expect("canonical identity");
-    assert_eq!(identity.namespace(), SymbolNamespace::Local);
+    SymbolAddress::parse(ordinary["beacon"].as_str()).expect("canonical identity");
 }
 
 #[test]
@@ -103,11 +102,11 @@ fn python_repeated_declarations_share_one_identity() {
     assert_eq!(
         identities
             .into_iter()
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<Vec<_>>(),
         [
-            "rift://symbol/local/~/python/main",
-            "rift://symbol/local/~/python/main#beacon"
+            "rift://symbol/python/main",
+            "rift://symbol/python/main#beacon"
         ]
     );
 }
@@ -121,7 +120,7 @@ fn python_captured_digest_keeps_module_for_malformed_source_facts() {
         ordinary.keys().map(String::as_str).collect::<Vec<_>>(),
         ["."]
     );
-    assert_eq!(ordinary["."].as_str(), "rift://symbol/local/~/python/main");
+    assert_eq!(ordinary["."].as_str(), "rift://symbol/python/main");
 }
 use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::SyntaxLimits;

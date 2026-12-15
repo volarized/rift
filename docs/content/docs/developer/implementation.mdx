@@ -1501,7 +1501,7 @@ index global ingestion consumes. The local server runs no package analysis. Its 
 come from the global index.
 
 `ExactPackageLimits::from_configuration` validates the configuration and uses the file, aggregate
-byte, and edge bounds from [`[source]`](/docs/developer/configuration#source).
+byte bounds from [`[source]`](/docs/developer/configuration#source).
 
 The adapter also applies per-file parsing bounds from
 [`[providers.syntax]`](/docs/developer/configuration#providers), documentation collection
@@ -1643,11 +1643,11 @@ The stored artifact opens with a `header`: the namespace, the release, documenta
 count of each record kind, and the retained source bytes, which a reader checks before it decodes
 any record. `records` follows. Each source unit holds the
 declarations, edges, occurrences, and search documents read from it, and writes once what its rows
-share: its identity when the namespace and path spell it, the origin of its declarations, the source a
-complete unit already holds, and `base`, the module whose declaration spans the unit. Objects and
-edges without an occurrence follow the units. A symbol inside a unit is written relative to `base`
-(`.`, `./path`, `.#fragment`), any other symbol of the namespace from its language segment
-(`python/demo#leaf`), and a symbol of another namespace whole.
+share: its source address, the origin of its declarations, the source a complete unit already
+holds, and `base`, the module whose declaration spans the unit. Objects and edges without an
+occurrence follow the units. A symbol inside a unit is written relative to `base`
+(`.`, `./path`, `.#fragment`), and another symbol from its language segment (`python/demo#leaf`).
+The declaration's structured origin supplies its package or runtime context.
 
 The `rift-analysis` build computes `analyzer_revision` from the same inputs as the manifest. The
 publication's own schema is exported to
@@ -1690,7 +1690,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
     {
       "kind": "call",
       "kinds": ["calls"],
-      "to": "rift://symbol/pypi/demo/~/python/demo/core#echo",
+      "to": "rift://symbol/python/demo/core#echo",
       "occurrence": {
         "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
         "range": { "start": 64, "end": 68 }
@@ -1704,7 +1704,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
   ],
   "occurrences": [
     {
-      "symbol": "rift://symbol/pypi/demo/~/python/demo/core#echo",
+      "symbol": "rift://symbol/python/demo/core#echo",
       "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
       "range": { "start": 4, "end": 8 }
     }

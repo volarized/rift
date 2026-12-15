@@ -7,7 +7,7 @@ mod occurrence;
 pub mod traversal;
 pub use occurrence::{
     CandidateOccurrences, OccurrencePublication, OccurrenceRead, OccurrenceSelection,
-    PortableOccurrence,
+    PortableOccurrence, release_candidate,
 };
 
 pub use adapter::{
@@ -30,7 +30,7 @@ pub use composition::{
 };
 pub use normalization::{
     AssociationCandidate, AssociationState, NormalizedEdge, NormalizedGraph, NormalizedReference,
-    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitReceipt,
+    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitKey, SyntaxUnitReceipt,
     VerifiedSyntaxUnit,
 };
 pub use publication::{ProviderPublication, PublicationSet, SourceBindings, SourceBlock};

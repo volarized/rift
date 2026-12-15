@@ -12,8 +12,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ContributionRecord {
     use rift_protocol::change::{ChangeIdentity, ChangeKind, ContributionChange};
-    use rift_protocol::identity::{SourceAddress, SourceNamespace, SymbolAddress, SymbolFqdn};
-    let owner = SymbolFqdn::parse("rift://symbol/local/~/rust/app/parse").expect("owner");
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SymbolAddress};
+    let owner = SymbolAddress::parse("rift://symbol/rust/app/parse").expect("owner");
     let identity = |path: &str| ChangeIdentity {
         fqdn: Some(SymbolAddress::parse("rift://symbol/rust/app#parse").expect("public address")),
         source: SourceAddress::builder(
@@ -151,7 +151,7 @@ fn missing_store_tables_retain_each_read_operation_and_sqlite_source() -> TestRe
     let error = reads
         .contribution_changes_for(
             &head,
-            &rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/app/parse")?,
+            &rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/parse")?,
             "src/lib.rs",
         )
         .expect_err("missing table");
@@ -404,7 +404,7 @@ fn changed_declarations_are_selected_by_owner_and_path() -> TestResult {
     let commit = reads.commit("c1")?.ok_or("c1 is held")?;
     let records = reads.contribution_changes_for(
         &commit,
-        &rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/app/parse")?,
+        &rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/parse")?,
         "src/lib.rs",
     )?;
     assert_eq!(records, vec![changed("src/lib.rs", Some("a"), Some("b"))]);
@@ -1099,11 +1099,11 @@ fn a_stale_store_is_rebuilt_and_contribution_bindings_round_trip() -> TestResult
 
 #[test]
 fn indexed_changes_keep_distinct_owners_after_ownerless_and_repeated_rows() -> TestResult {
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     let folder = tempfile::tempdir()?;
     let store = HistoryStore::open(&StoreLocation::new(folder.path(), "indexed"))?;
-    let first = SymbolFqdn::parse("rift://symbol/local/~/rust/app/parse")?;
-    let second = SymbolFqdn::parse("rift://symbol/local/~/rust/app/other")?;
+    let first = SymbolAddress::parse("rift://symbol/rust/app/parse")?;
+    let second = SymbolAddress::parse("rift://symbol/rust/app/other")?;
     let mut record = commit("c1", None, 1, "capture contribution owners");
     let mut ownerless = changed("physical.rs", None, Some("new"));
     ownerless.after = None;

@@ -337,7 +337,7 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
                 ..DependenciesConfiguration::default()
             },
         )?;
-        let mut request = ReadSourceParams::bytes(SourceAddress::local_file("lib.rs"));
+        let mut request = ReadSourceParams::bytes(SourceAddress::local_file("lib.rs")?);
         request.include.insert(SourceInclude::Syntax);
         let policy = reads.source_policy().ok_or("source policy")?;
         let cache = WorkspaceContentCache::default();
@@ -348,7 +348,7 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
         for name in names {
             let id = crate::read::tests::declared_fqdn(&reads, name)?;
             let request = SymbolCandidatesParams {
-                fqdn: rift_analysis::PackageAnalyzer::owner_address(&id)?,
+                fqdn: id.clone(),
                 revision: None,
                 source: None,
                 binding: None,
@@ -386,7 +386,7 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
 }
 
 fn assert_source_projection(
-    id: &rift_protocol::read::SymbolFqdn,
+    id: &rift_protocol::read::SymbolAddress,
     revision: &rift_protocol::revision::Revision,
     span: &rift_protocol::read::SourceUnitSpan,
     read: &rift_protocol::source_bytes::SourceRead,
@@ -440,7 +440,7 @@ fn assert_source_projection(
 }
 
 fn source_projection_rows(
-    id: &rift_protocol::read::SymbolFqdn,
+    id: &rift_protocol::read::SymbolAddress,
     revision: &rift_protocol::revision::Revision,
     span: &rift_protocol::read::SourceUnitSpan,
     read: &rift_protocol::source_bytes::SourceRead,
@@ -465,7 +465,8 @@ fn source_projection_rows(
         "SELECT ?index ?kind ?start ?end ?source ?parent { ?node a :SyntaxElement; :index ?index; :kind ?kind; :source ?source; :range [ :start ?start; :end ?end ] OPTIONAL { ?node :parent/:index ?parent } } ORDER BY ?index",
         dataset.limits(),
     )?;
-    let GraphAnswer::Solutions(table) = dataset.evaluate(&query, &QueryCancellation::new())? else {
+    let Ok(GraphAnswer::Solutions(table)) = dataset.evaluate(&query, &QueryCancellation::new())?
+    else {
         panic!("syntax rows")
     };
     let actual = table

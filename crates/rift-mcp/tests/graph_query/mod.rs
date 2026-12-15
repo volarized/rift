@@ -37,6 +37,7 @@ async fn engine_inventory_resolves_inferred_calls_past_sixty_four_declarations()
     let answer = query_after_population(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?from ?to WHERE { ?s :calls ?t . ?s :name ?from . ?t :name ?to FILTER(?to = 'perform') }".to_owned(),
             max_results: 100,
             ..Default::default()
@@ -45,6 +46,7 @@ async fn engine_inventory_resolves_inferred_calls_past_sixty_four_declarations()
     .await?;
     assert_eq!(named_pairs(&answer, "from", "to")?.len(), 80, "{answer}");
     let occurrences = query_after_population(&client, &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT ?caller ?u { ?caller :calls ?target . ?target :name 'perform'; :usages ?u . ?u :of ?caller; :kind 'calls' }".to_owned(),
         max_results: 100,
         ..Default::default()
@@ -68,6 +70,7 @@ async fn statement_with_diagnostics(
     populated_query(
         client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
             max_results: 2,
             query: text.into(),
@@ -296,8 +299,8 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             &rift_core::TextFileInclusion::default(),
             rift_protocol::configuration::HistoryConfiguration::default(),
         )?;
-        let seed = rift_protocol::identity::SymbolFqdn::parse(root.as_str())?;
-        let outgoing = captured.edges().outgoing(&seed);
+        let seed = rift_protocol::identity::SymbolAddress::parse(root.as_str())?;
+        let outgoing = captured.edges()?.outgoing(&seed);
         assert!(
             outgoing
                 .iter()
@@ -375,7 +378,7 @@ async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_contribu
         );
         assert_eq!(
             query::iri(row, "unit")?,
-            "rift://source?namespace=local&path=graph.py"
+            "rift://source?namespace=local&project=local&worktree=local&path=graph.py"
         );
         assert_eq!(
             query::literal(row, "contribution")?.parse::<usize>()?,
@@ -432,6 +435,7 @@ async fn graph_paths_and_physical_usages_select_exact_pages() -> TestResult {
     let first = statement(&client, format!("SELECT ?u ?start ?source {{ <{leaf}> :usages ?u . ?u :range/:start ?start; :source ?source }} ORDER BY ?start")).await?;
     assert_eq!(first["pagination"]["pages"], 2);
     let parameters = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
             "SELECT ?u ?start ?source {{ <{leaf}> :usages ?u . ?u :range/:start ?start; :source ?source }} ORDER BY ?start"
@@ -491,7 +495,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
         assert_eq!(query::literal(row, "source")?, source);
         assert_eq!(
             query::iri(row, "unit")?,
-            "rift://source?namespace=local&path=graph.py"
+            "rift://source?namespace=local&project=local&worktree=local&path=graph.py"
         );
     }
     let limited = statement(&client, format!("{} LIMIT 1", select(""))).await?;
@@ -513,7 +517,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
 
     let uncovered = statement(
         &client,
-        "ASK { <rift://symbol/pypi/otherpkg/~/python/otherpkg#entry> \
+        "ASK { <rift://symbol/python/otherpkg#entry> \
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
@@ -572,11 +576,13 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
     )];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     let seed = identity(&client, "root").await?;
+    let traversal_seed =
+        crate::workspace_client::captured_owner(&client, "root", "entry.mjs").await?;
     let raw = crate::workspace_client::call_retrying_acceptance(
         &client,
         crate::workspace_client::tool_request(
             "search_retrieval",
-            &json!({"traversal": {"seed": seed, "direction": "out", "kinds": ["calls"]}}),
+            &json!({"traversal": {"seed": traversal_seed, "direction": "out", "kinds": ["calls"]}}),
         ),
     )
     .await?;
@@ -597,6 +603,7 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
     let mut revision = None;
     for included in [false, true, false] {
         let request = rift_protocol::query::QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: text.clone(),
             include: included
                 .then_some(rift_protocol::query::QuerySection::Providers)
@@ -638,8 +645,8 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         &rift_core::TextFileInclusion::default(),
         rift_protocol::configuration::HistoryConfiguration::default(),
     )?;
-    let root = rift_protocol::identity::SymbolFqdn::parse(&identity(&client, "root").await?)?;
-    let outgoing = captured.edges().outgoing(&root);
+    let root = rift_protocol::identity::SymbolAddress::parse(&identity(&client, "root").await?)?;
+    let outgoing = captured.edges()?.outgoing(&root);
     assert!(
         outgoing
             .iter()
@@ -725,6 +732,7 @@ async fn an_unresolved_framework_reports_a_warning_beside_the_symbol_inventory()
     let (inventory, diagnostics) = populated_query(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?name WHERE { ?s a :Symbol; :name ?name }".to_owned(),
             max_results: 100,
             ..Default::default()
@@ -779,6 +787,7 @@ async fn captured_calls_answer_an_inventory_beside_a_dependency_context() -> Tes
         let answer = query_after_population(
             &client,
             &QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: statement.to_owned(),
                 max_results: 100,
                 ..Default::default()
@@ -908,7 +917,7 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
     .await?;
     let answer = statement(
         &client,
-        "SELECT ?name { <rift://symbol/local/~/python/graph#beacon> :name ?name }",
+        "SELECT ?name { <rift://symbol/python/graph#beacon> :name ?name }",
     )
     .await?;
     let [row] = query::rows(&answer)? else {
@@ -1008,6 +1017,7 @@ async fn statement_page(
     query_after_population(
         client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             max_results,
             query: text.to_owned(),
             language: QueryLanguage::Sparql,
@@ -1126,11 +1136,10 @@ fn call_chain(functions: usize) -> TestResult<String> {
     Ok(source)
 }
 
-/// A transitive walk answers every callee on the chain, one edge read per function, and
-/// pages them; `LIMIT` and `COUNT` see the same full set.
+/// Every callee reaches the graph before display paging, LIMIT and COUNT apply.
 #[tokio::test]
-async fn a_long_walk_answers_every_reached_symbol() -> TestResult {
-    for functions in [16, 80] {
+async fn a_walk_pages_every_collected_callee() -> TestResult {
+    for functions in [64_usize, 65, 80] {
         let acquired = functions - 1;
         let source = call_chain(functions)?;
         let (_directory, client, _server_task) = served_workspace(

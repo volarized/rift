@@ -4454,7 +4454,12 @@ mod tests {
                 "max": ByteSize::from_bytes(QUERY_RETAINED_BYTES_MAX),
             })
         );
-        let cases: [(&str, PatternSetter, [u64; 2]); 2] = [
+        let cases: [(&str, PatternSetter, [u64; 2]); 3] = [
+            (
+                "search.query.resolutions",
+                |search, value| search.query.resolutions = value,
+                [1, crate::query::QUERY_RESOLUTIONS_MAX],
+            ),
             (
                 "search.query.retained_views",
                 |search, value| search.query.retained_views = value,

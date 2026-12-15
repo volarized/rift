@@ -17,15 +17,15 @@ fn commit(path: &str) -> HistoryCommit {
     }
 }
 
-fn symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&(format!("rift://symbol/local/~/rust/app/{name}")))
+fn symbol(name: &str) -> SymbolAddress {
+    SymbolAddress::parse(&(format!("rift://symbol/rust/app/{name}")))
         .expect("canonical symbol FQDN")
 }
 
-fn key(_path: &str, name: &str) -> SymbolFqdn {
+fn key(_path: &str, name: &str) -> SymbolAddress {
     symbol(name)
 }
-fn keys(prefix: &str, count: usize) -> Vec<SymbolFqdn> {
+fn keys(prefix: &str, count: usize) -> Vec<SymbolAddress> {
     (0..count)
         .map(|index| symbol(&format!("{prefix}{index}")))
         .collect()

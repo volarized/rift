@@ -562,6 +562,8 @@ pub struct SyntaxFacts {
     origin: SyntaxOrigin,
     language: Language,
     #[serde(skip)]
+    shipped_language: Option<crate::ShippedLanguage>,
+    #[serde(skip)]
     syntax_elements: Option<Arc<[SyntaxElement]>>,
     symbols: Vec<SyntaxSymbol>,
     left_out_symbols: Vec<SyntaxSymbol>,
@@ -644,6 +646,7 @@ impl PartialEq for SyntaxFacts {
         let Self {
             origin,
             language,
+            shipped_language: _,
             syntax_elements: _,
             symbols,
             left_out_symbols,
@@ -869,6 +872,7 @@ impl SyntaxDocument {
             path,
             facts: Arc::new(SyntaxFacts {
                 origin: SyntaxOrigin::Provider,
+                shipped_language: crate::ShippedLanguage::of(&language),
                 language,
                 syntax_elements: Some(Arc::from(syntax_elements)),
                 symbols,
@@ -1201,6 +1205,12 @@ impl SyntaxFacts {
         &self.language
     }
 
+    /// Returns the closed language and dialect this build serves for these facts.
+    #[must_use]
+    pub const fn shipped_language(&self) -> Option<crate::ShippedLanguage> {
+        self.shipped_language
+    }
+
     /// Returns the identity key of the source these facts were parsed from.
     #[must_use]
     pub const fn source_identity(&self) -> Option<&FileDigest> {
@@ -1425,6 +1435,7 @@ impl SyntaxFacts {
     pub(crate) fn restored(parts: crate::SyntaxFactsParts, limits: crate::SyntaxLimits) -> Self {
         Self {
             origin: parts.origin,
+            shipped_language: crate::ShippedLanguage::of(&parts.language),
             language: parts.language,
             syntax_elements: None,
             symbols: parts.symbols,

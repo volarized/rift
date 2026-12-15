@@ -6,8 +6,8 @@ use rift_syntax::EcmaScriptNodeKind;
 use rift_syntax::{ByteRange, SyntaxLimits, TypeScriptDialect};
 
 use super::{
-    BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolFqdn, SyntaxSymbol,
-    conflicting_assignment_name, local_group_identity, unique_declarations,
+    BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolAddress,
+    SyntaxSymbol, conflicting_assignment_name, local_group_identity, unique_declarations,
 };
 
 impl<'source> FileScopes<'source> {
@@ -15,7 +15,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         earlier: &ScopedIdentityAnchors,
         limits: SyntaxLimits,
     ) -> ScopedIdentityAnchors {

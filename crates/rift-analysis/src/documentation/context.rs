@@ -2,9 +2,9 @@
 
 use rift_protocol::documentation::{
     DocumentationContentIdentity, DocumentationContext, DocumentationHit,
-    DocumentationReferenceHit, DocumentationStage, DocumentationWarning, DocumentationWarningKind,
+    DocumentationReferenceHit, DocumentationWarningKind,
 };
-use rift_protocol::read::SymbolFqdn;
+use rift_protocol::read::SymbolAddress;
 
 use super::DocumentationCollection;
 
@@ -16,7 +16,7 @@ use super::DocumentationCollection;
 #[must_use]
 pub fn documentation_context<'content>(
     collection: &DocumentationCollection,
-    symbol: &SymbolFqdn,
+    symbol: &SymbolAddress,
     mut content: impl FnMut(&DocumentationContentIdentity) -> Option<&'content str>,
 ) -> DocumentationContext {
     let mut result = DocumentationContext {
@@ -31,7 +31,7 @@ pub fn documentation_context<'content>(
         let Some(source) = collection.source(&block.source) else {
             continue;
         };
-        let excerpt = read_excerpt(content(&block.source), block, &mut result);
+        let excerpt = read_excerpt(content(&block.source), block);
         result.references.push(DocumentationReferenceHit {
             reference: reference.clone(),
             documentation: DocumentationHit {
@@ -48,44 +48,24 @@ pub fn documentation_context<'content>(
 fn read_excerpt(
     content: Option<&str>,
     block: &rift_protocol::documentation::DocumentationBlock,
-    result: &mut DocumentationContext,
 ) -> Option<String> {
     let Some(content) = content else {
-        warn(
-            result,
-            &block.source,
-            DocumentationWarningKind::SourceUnavailable,
-        );
+        warn(&block.source, DocumentationWarningKind::SourceUnavailable);
         return None;
     };
     let Ok(exact) = super::input::slice(content, &block.range) else {
-        warn(
-            result,
-            &block.source,
-            DocumentationWarningKind::SourceUnavailable,
-        );
+        warn(&block.source, DocumentationWarningKind::SourceUnavailable);
         return None;
     };
     Some(exact.to_owned())
 }
 
-fn warn(
-    result: &mut DocumentationContext,
-    source: &DocumentationContentIdentity,
-    kind: DocumentationWarningKind,
-) {
-    if let Some(warning) = result
-        .warnings
-        .iter_mut()
-        .find(|warning| warning.source == *source && warning.kind == kind)
-    {
-        warning.count += 1;
-        return;
-    }
-    result.warnings.push(DocumentationWarning {
-        source: source.clone(),
-        stage: DocumentationStage::Index,
-        kind,
-        count: 1,
-    });
+fn warn(source: &DocumentationContentIdentity, kind: DocumentationWarningKind) {
+    rift_tracing::warn!(
+        component = "documentation",
+        operation = "documentation.excerpt",
+        ?source,
+        ?kind,
+        "documentation source could not supply an excerpt"
+    );
 }

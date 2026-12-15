@@ -1,7 +1,7 @@
 //! Records the sites resolution against the selected sources left without a target.
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_syntax::ShippedLanguage;
 use rift_syntax::{
@@ -11,7 +11,7 @@ use rift_syntax::{
 
 use super::super::{Binding, File, Index, StaticOccurrence, StaticResolution, Work};
 use super::ExternalOccurrence;
-use crate::edge::role_kind;
+use crate::static_resolution::role_kind;
 
 impl<'source> Index<'source> {
     /// Retains unanswered references for the work left after the established passes.
@@ -55,13 +55,8 @@ impl<'source> Index<'source> {
                 continue;
             };
             for reference in references {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 self.resolve_external_reference(file, &reference, work, result);
-            }
-            if work.exhausted {
-                break;
             }
         }
         if result.external.len() > start {
@@ -247,7 +242,7 @@ impl<'source> Index<'source> {
         let accepts = |kind| !rust || super::super::rust::is_type_binding(kind);
         match file.binding(name, reference.target.start, accepts, work) {
             Binding::Found(binding) => self.binding_names_external(file, binding, text),
-            Binding::Blocked if reference.role == ReferenceRole::Type && !work.exhausted => {
+            Binding::Blocked if reference.role == ReferenceRole::Type => {
                 // Ambiguous imports establish an omitted type use without selecting a target.
                 let mut count = 0_usize;
                 let mut external = true;
@@ -265,7 +260,7 @@ impl<'source> Index<'source> {
                         external &= self.binding_names_external(file, binding, text);
                     },
                 );
-                found == Some(true) && count > 1 && external
+                found && count > 1 && external
             }
             Binding::Missing | Binding::Blocked => false,
         }
@@ -303,7 +298,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         callee_range: ByteRange,
         role: ReferenceRole,
-        target: SymbolFqdn,
+        target: super::ExternalTarget,
         work: &mut Work,
     ) -> Option<ExternalOccurrence> {
         let mut occurrence = Self::external_site(file, range, callee_range, role, target)?;
@@ -319,7 +314,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         match (file.language, role) {
             (Some(language), ReferenceRole::Call) if language.is_ecmascript() => {
                 self.javascript_call_from(file, range, work)

@@ -4575,7 +4575,6 @@ dependencies = [
  "rift-error",
  "rift-protocol",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -4614,6 +4613,7 @@ dependencies = [
  "data-encoding",
  "oxrdf",
  "oxttl",
+ "rift-analysis",
  "rift-core",
  "rift-error",
  "rift-index",

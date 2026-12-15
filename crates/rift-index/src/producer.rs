@@ -13,7 +13,7 @@ use rift_protocol::index::{PackageOccurrence, PackagePublication, StoredEdge};
 use rift_protocol::producer::{
     FactKind, FactProducer, ProducerEdge, ProducerFacts, ProducerOccurrence,
 };
-use rift_protocol::read::{SourceAddress, SourceUnitSpan, SymbolFqdn};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, SymbolAddress};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxSource};
 
 use crate::located_syntax_element::{LocatedSyntax, SyntaxAddress};
@@ -26,7 +26,7 @@ pub use extractor::{ExtractionInput, FactExtractor, accept_extracted_facts};
 struct ParsedUnit<'publication> {
     source: &'publication str,
     document: Option<SyntaxDocument>,
-    declarations: Vec<Option<SymbolFqdn>>,
+    declarations: Vec<Option<SymbolAddress>>,
 }
 
 /// Resolves byte ranges inside a publication's source units to syntax element addresses.
@@ -36,7 +36,7 @@ struct ParsedUnit<'publication> {
 pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
     limits: SyntaxLimits,
-    addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolFqdn>,
+    addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolAddress>,
     parsed: BTreeMap<SourceAddress, ParsedUnit<'publication>>,
 }
 
@@ -148,7 +148,7 @@ impl<'publication> PublicationSyntax<'publication> {
         &self,
         unit: &SourceAddress,
         document: &SyntaxDocument,
-    ) -> Vec<Option<SymbolFqdn>> {
+    ) -> Vec<Option<SymbolAddress>> {
         document
             .symbols()
             .iter()
@@ -291,7 +291,7 @@ fn resolve_edge(
                 address: SyntaxAddress::Contribution { symbol, .. },
                 ..
             }),
-        ) => SymbolFqdn::parse(symbol.as_str()).expect("canonical symbol FQDN"),
+        ) => SymbolAddress::parse(symbol.as_str()).expect("canonical symbol FQDN"),
         (None, Some(_)) => return Err(invalid("edges.occurrence", "outside_declaration")),
         (None, None) => return Err(invalid("edges.from", "missing")),
     };

@@ -14,7 +14,7 @@ use rift_protocol::error::ErrorCode;
 use rmcp::ServiceExt as _;
 use serde_json::{Value, json};
 use workspace_client::{
-    TestResult, call_retrying_acceptance, captured_seed, failed_call, served_root, tool_request,
+    TestResult, call_retrying_acceptance, captured_owner, failed_call, served_root, tool_request,
 };
 
 /// The baseline revision, tagged `baseline`: one declaration that stays, one that a later
@@ -264,7 +264,7 @@ async fn search_change_with_a_file_target_answers_an_empty_page() -> TestResult 
 async fn search_change_refuses_the_requests_it_cannot_answer() -> TestResult {
     let (_directory, client, _server_task) = served_change_workspace().await?;
 
-    let seed = captured_seed(&client, "kept", "src/kept.rs").await?;
+    let seed = captured_owner(&client, "kept", "src/kept.rs").await?;
 
     let refusals = [
         (
@@ -436,7 +436,7 @@ async fn search_change_pairs_a_declaration_moved_between_paths() -> TestResult {
     );
     assert_eq!(
         results(&structured)[0]["hit"]["symbol"]["fqdn"],
-        json!(captured_seed(&client, "travelled", "src/to.rs").await?),
+        json!(captured_owner(&client, "travelled", "src/to.rs").await?),
         "{structured}"
     );
 

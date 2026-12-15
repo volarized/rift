@@ -249,22 +249,9 @@ pub(crate) struct OccurrenceRange<'rows> {
 }
 
 impl<'rows> OccurrenceRange<'rows> {
+    #[cfg(test)]
     pub(crate) fn len(self) -> usize {
         self.end - self.start
-    }
-
-    pub(crate) fn is_empty(self) -> bool {
-        self.start == self.end
-    }
-
-    #[cfg(feature = "parallel")]
-    pub(crate) fn subrange(self, range: Range<usize>) -> Self {
-        assert!(range.start <= range.end && range.end <= self.len());
-        Self {
-            start: self.start + range.start,
-            end: self.start + range.end,
-            ..self
-        }
     }
 
     pub(crate) fn slices(self) -> OccurrenceSlices<'rows> {
@@ -282,29 +269,6 @@ impl<'rows> OccurrenceRange<'rows> {
             start: self.start,
             end: self.end,
         }
-    }
-
-    /// A complete sealed allocation has a stable primary-row identity. Clipped and open
-    /// slices are visited normally.
-    pub(crate) fn parts(
-        self,
-    ) -> impl Iterator<
-        Item = (
-            Option<&'rows Arc<Vec<StaticOccurrence>>>,
-            &'rows [StaticOccurrence],
-        ),
-    > {
-        let mut slices = self.slices();
-        std::iter::from_fn(move || {
-            if let Some(chunk) = slices.chunks.next() {
-                let rows = slices.clip(chunk);
-                return Some((
-                    (rows.len() == chunk.rows.len()).then_some(&chunk.rows),
-                    rows,
-                ));
-            }
-            slices.open.take().map(|rows| (None, rows))
-        })
     }
 
     pub(crate) fn iter(self) -> OccurrenceIter<'rows> {
@@ -353,7 +317,7 @@ mod tests {
     use rift_core::{
         DeclarationBinding, FileDigest, ProjectPath, ReferenceRole, SourceRange, SourceUnitId,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
     use rift_syntax::ByteRange;
@@ -370,8 +334,7 @@ mod tests {
                 SourceRange::new(start, end).expect("test span"),
             ),
             target: NormalizedTarget::Symbol(
-                SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/file.ts#run")
-                    .expect("target"),
+                SymbolAddress::parse("rift://symbol/typescript/file.ts#run").expect("target"),
             ),
             target_binding: None,
             source_identity: FileDigest::of(b"contents"),

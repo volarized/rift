@@ -107,6 +107,7 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
         held.file.path().clone(),
         std::sync::Arc::new(held.file.source().to_owned()),
         held.file.digest(),
+        None,
         held.file.executable(),
         std::sync::Arc::new(facts),
     );
@@ -165,6 +166,7 @@ fn retained_refused_heading_requires_original_utf8_ranges() {
         held.file.path().clone(),
         std::sync::Arc::new("é".to_owned()),
         held.file.digest(),
+        None,
         held.file.executable(),
         std::sync::Arc::new(held.file.syntax().clone()),
     );

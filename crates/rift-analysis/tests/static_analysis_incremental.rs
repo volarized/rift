@@ -13,7 +13,7 @@ use rift_core::{
     SourceUnitId,
 };
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
@@ -36,6 +36,7 @@ fn document(path: &str, source: &str) -> IndexedFile {
         path,
         Arc::new(source.to_owned()),
         FileDigest::of(source.as_bytes()),
+        None,
         false,
         syntax,
     )
@@ -67,7 +68,6 @@ fn workspace(
     WorkspaceSemantics::build_captured_project_facts(
         input,
         files,
-        64,
         revision,
         previous.map(WorkspaceSemantics::graph),
     )
@@ -96,12 +96,9 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
         "const run = require('./job.cjs').start; function caller() { run(); }",
     );
     let job = document("job.cjs", "function start() {} module.exports = { start };");
-    let jobs_id =
-        SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/jobs.mjs#start").expect("target");
-    let tasks_id = SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/tasks.mjs#start")
-        .expect("target");
-    let common_id =
-        SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/job.cjs#start").expect("target");
+    let jobs_id = SymbolAddress::parse("rift://symbol/javascript/jobs#start").expect("target");
+    let tasks_id = SymbolAddress::parse("rift://symbol/javascript/tasks#start").expect("target");
+    let common_id = SymbolAddress::parse("rift://symbol/javascript/job#start").expect("target");
     let held = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     let mut previous = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     for (revision, files, mode, expected) in [
@@ -133,16 +130,12 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
         let incremental = workspace(files, mode, revision, Some(&previous));
         let cold = workspace(files, mode, revision, None);
         for (target, count) in [&jobs_id, &tasks_id, &common_id].into_iter().zip(expected) {
-            assert_eq!(
-                incremental.edges().incoming(target),
-                cold.edges().incoming(target)
-            );
             let occurrences: Vec<_> = incremental.static_usages(target).collect();
             assert_eq!(occurrences, cold.static_usages(target).collect::<Vec<_>>());
             assert_eq!(
                 occurrences
                     .iter()
-                    .filter(|(_, _, _, role)| *role == ReferenceRole::Call)
+                    .filter(|(_, _, role)| *role == ReferenceRole::Call)
                     .count(),
                 count,
                 "revision {revision} target {target}"
@@ -153,14 +146,13 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
     for (target, original, expected_source) in
         [(&jobs_id, &main, "launch"), (&common_id, &common, "run")]
     {
-        let (_, range, digest, _) = held
+        let (_, range, _) = held
             .static_usages(target)
-            .find(|(_, _, _, role)| *role == ReferenceRole::Call)
+            .find(|(_, _, role)| *role == ReferenceRole::Call)
             .expect("held call");
         let range =
             usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end");
         assert_eq!(&original.source()[range], expected_source);
-        assert_eq!(digest, FileDigest::of(original.source().as_bytes()));
     }
 }
 
@@ -278,7 +270,7 @@ fn assert_export_target(analysis: &PackageAnalysis, name: &str) {
     let [edge] = edges.as_slice() else {
         panic!("expected one explicit dependency alias: {edges:?}");
     };
-    let target = format!("rift://symbol/cargo/{name}/~/rust/{name}#start");
+    let target = format!("rift://symbol/rust/{name}#start");
     assert_eq!(edge.to.as_str(), target);
     let occurrence = edge.occurrence.as_ref().expect("export occurrence");
     let source = &publication
