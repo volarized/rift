@@ -546,9 +546,9 @@ async fn live_typescript_language_server_adds_facts_to_the_static_answer() -> Te
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references", "hasType"]);
     for (from, to) in [
-        ("main.ts#total", "shapes.ts#Square/area"),
-        ("main.ts#lookup", "shapes.ts#Circle/area"),
-        ("main.ts#mapped", "shapes.ts#Circle/area"),
+        ("main#total", "shapes#Square/area"),
+        ("main#lookup", "shapes#Circle/area"),
+        ("main#mapped", "shapes#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
     }

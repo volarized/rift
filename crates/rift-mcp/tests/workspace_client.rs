@@ -653,6 +653,33 @@ pub(crate) async fn captured_seed(
     Ok(identity.to_owned())
 }
 
+/// Selects the internal local owner used by the legacy traversal producer.
+pub(crate) async fn captured_owner(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &str,
+    path: &str,
+) -> TestResult<String> {
+    let answer = call_retrying_acceptance(
+        client,
+        tool_request(
+            "search_retrieval",
+            &json!({"query": name, "target": "symbol", "paths": {"include": [path]}}),
+        ),
+    )
+    .await?;
+    let rows = answer["results"]
+        .as_array()
+        .ok_or("captured producer results")?;
+    let identity = rows
+        .iter()
+        .find(|row| row["hit"]["symbol"]["name"] == name && row["path"] == path)
+        .and_then(|row| row["hit"]["symbol"]["fqdn"].as_str())
+        .ok_or_else(|| format!("captured owner {name} at {path}: {answer}"))?;
+    Ok(rift_protocol::identity::SymbolAddress::parse(identity)?
+        .as_str()
+        .to_owned())
+}
+
 /// Reads syntax metadata and exact source text through the supported query surface.
 pub(crate) async fn syntax_rows(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,

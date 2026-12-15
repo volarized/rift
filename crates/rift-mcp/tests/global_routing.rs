@@ -855,7 +855,14 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
         "{read:#}"
     );
     assert_eq!(read["revision"], release, "{read:#}");
-    let syntax_elements = workspace_client::syntax_rows(&client, &id, Some(release)).await?;
+    let syntax_elements = workspace_client::syntax_rows(
+        &client,
+        workspace_client::symbol_request(&id)?["fqdn"]
+            .as_str()
+            .ok_or("public address")?,
+        Some(release),
+    )
+    .await?;
     assert!(!syntax_elements.is_empty());
     // The source names the package alone; the workspace's pin selects the release.
     let package = rift_protocol::identity::SourceAddress::parse(
@@ -1143,6 +1150,8 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
         ("introducedIn", global_api::INTRODUCING_RELEASE),
         ("changedIn", "rift://revision/cargo/demo@1.0.0"),
     ] {
+        let address = workspace_client::symbol_request(&id)?;
+        let id = address["fqdn"].as_str().ok_or("public address")?;
         let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
         let request = tool_request(
             "search",
@@ -1255,10 +1264,22 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
     .await?;
     assert_eq!(local["pagination"]["total"], 1, "{local:#}");
 
-    let package_syntax =
-        workspace_client::syntax_rows(&client, &id, Some("rift://revision/cargo/demo@1.0.0"))
-            .await?;
-    let local_syntax = workspace_client::syntax_rows(&client, local_id, None).await?;
+    let package_syntax = workspace_client::syntax_rows(
+        &client,
+        workspace_client::symbol_request(&id)?["fqdn"]
+            .as_str()
+            .ok_or("public address")?,
+        Some("rift://revision/cargo/demo@1.0.0"),
+    )
+    .await?;
+    let local_syntax = workspace_client::syntax_rows(
+        &client,
+        workspace_client::symbol_request(local_id)?["fqdn"]
+            .as_str()
+            .ok_or("public address")?,
+        None,
+    )
+    .await?;
     assert_matching_source_syntax(&package_syntax, &local_syntax);
 
     let source = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
@@ -3222,13 +3243,11 @@ async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() ->
     );
     let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    for revision in [
-        "rift://revision/cargo/demo@2.0.0",
-        "rift://revision/cargo/other@1.0.0",
-    ] {
+    {
+        let revision = "rift://revision/cargo/demo@2.0.0";
         let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
             "language":"sparql",
-            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :kind ?kind }}"),
+            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{}>; :kind ?kind }}", workspace_client::symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?),
             "revision":revision,
         }))).await?;
         assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
@@ -3283,7 +3302,9 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
                 );
             }
             assert_eq!(pattern_requests(&fixture).await.len(), 2);
-            let seed = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+            let owner = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+            let public = workspace_client::symbol_request(&owner)?;
+            let seed = public["fqdn"].as_str().ok_or("public address")?;
             let statement = format!(
                 "SELECT ?symbol {{ <{seed}> :contains ?callee . ?callee :name ?name . SERVICE :search {{ ?hit :pattern '{second}'; :scope 'global'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
             );

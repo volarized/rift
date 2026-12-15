@@ -173,3 +173,50 @@ fn qualify_candidate_edge(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::qualify_symbol_result;
+    use rift_protocol::symbol_read::SymbolCandidatesResult;
+
+    #[test]
+    fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
+        let mut result: SymbolCandidatesResult = serde_json::from_value(serde_json::json!({
+            "fqdn":"rift://symbol/rust/app#load", "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},
+            "sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=lib.rs#0-9","language":"rust","origin":{"location":"project","source_kind":"authored"},
+            "signatures":[{"display":"load()","language":"rust","links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/rust/app#load"}]}],
+            "documentation":[{"format":"markdown","text":"rift://symbol/rust/app#load"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}
+        }))?;
+        let original = result.clone();
+        qualify_symbol_result(&mut result, "example:docs")?;
+        let (
+            SymbolCandidatesResult::Candidates {
+                fqdn, candidates, ..
+            },
+            SymbolCandidatesResult::Candidates {
+                fqdn: old_fqdn,
+                candidates: old,
+                ..
+            },
+        ) = (result, original)
+        else {
+            return Err("candidate result required".into());
+        };
+        assert_eq!(fqdn, old_fqdn);
+        let source = &candidates[0].sources[0];
+        assert_eq!(source.uri.selector("project"), Some("example"));
+        assert_eq!(source.uri.selector("profile"), Some("docs"));
+        assert_eq!(source.uri.target(), old[0].sources[0].uri.target());
+        assert_eq!(source.uri.range(), old[0].sources[0].uri.range());
+        assert_eq!(
+            source.signatures[0].links[0].symbol.as_str(),
+            "rift://symbol/rust/app#load"
+        );
+        assert_eq!(
+            source.signatures[0].display,
+            old[0].sources[0].signatures[0].display
+        );
+        assert_eq!(source.documentation, old[0].sources[0].documentation);
+        Ok(())
+    }
+}

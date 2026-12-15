@@ -4007,7 +4007,7 @@ mod tests {
     }
 
     /// Asserts the registered project's edges and search answer for `known` through `proxy`.
-    async fn assert_project_reads(proxy: &RiftProxy, known: &str) -> TestResult {
+    async fn assert_project_reads(proxy: &RiftProxy, _known: &str) -> TestResult {
         for (tool, arguments) in [
             (
                 "edges",
@@ -4068,7 +4068,8 @@ mod tests {
                     "{value}"
                 );
                 assert_eq!(
-                    value["answer"]["bindings"][0]["symbol"]["value"], known,
+                    value["answer"]["bindings"][0]["symbol"]["value"],
+                    "rift://symbol/typescript/index#known",
                     "{value}"
                 );
             }

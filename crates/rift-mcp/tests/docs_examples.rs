@@ -386,14 +386,20 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         Some(configuration),
     )
     .await?;
-    let collected = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let collected = workspace_client::symbol_request(&global_api::collected_identity(
+        SymbolFixture::Valid,
+        "beacon",
+    ))?;
+    let collected = collected["fqdn"]
+        .as_str()
+        .ok_or("collected symbol address")?;
     let local = captured_seed(&client, "beacon", "lib.rs").await?;
     for &(name, query) in PACKAGE_QUERIES {
         let example = capture_query(&client, json!({ "query": query })).await?;
         let rows = workspace_client::query::rows(&example["json"])?;
         assert!(
             rows.iter().any(|row| {
-                workspace_client::query::iri(row, "id").ok() == Some(collected.as_str())
+                workspace_client::query::iri(row, "id").ok() == Some(collected)
                     && workspace_client::query::literal(row, "registry").ok() == Some("crates.io")
             }),
             "{name} must return the collected package symbol: {example}"

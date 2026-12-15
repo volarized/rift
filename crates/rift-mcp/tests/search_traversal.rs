@@ -27,7 +27,7 @@ use crate::workspace_client;
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use serde_json::{Value, json};
 use workspace_client::{
-    ReadDiagnostics, TestResult, call_retrying_acceptance, captured_seed, failed_call,
+    ReadDiagnostics, TestResult, call_retrying_acceptance, captured_owner, failed_call,
     populated_answer, served_workspace, tool_request,
 };
 
@@ -73,7 +73,7 @@ async fn search_traversal_neighbors_depth_one_reaches_the_direct_callers() -> Te
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "leaf", "graph.py").await?, "kinds": ["calls"] } }),
+            &json!({ "traversal": { "seed": captured_owner(&client, "leaf", "graph.py").await?, "kinds": ["calls"] } }),
         ),
     )
     .await?;
@@ -114,7 +114,7 @@ async fn search_traversal_impact_incoming_depth_two_reaches_every_caller() -> Te
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "direction": "in",
                     "kinds": ["calls"],
                     "depth": 2
@@ -156,9 +156,9 @@ async fn search_traversal_to_keeps_only_the_path_query_target() -> TestResult {
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "depth": 2,
-                    "to": captured_seed(&client, "root", "graph.py").await?
+                    "to": captured_owner(&client, "root", "graph.py").await?
                 }
             }),
         ),
@@ -193,7 +193,7 @@ async fn search_query_and_traversal_merge_carry_both_matched_by_entries_and_the_
             &json!({
                 "query": "branch_a",
                 "target": "symbol",
-                "traversal": { "seed": captured_seed(&client, "leaf", "graph.py").await? }
+                "traversal": { "seed": captured_owner(&client, "leaf", "graph.py").await? }
             }),
         ),
     )
@@ -231,7 +231,7 @@ async fn search_traversal_over_a_kind_list_follows_each_named_relation() -> Test
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "kinds": ["implements", "references"]
                 }
             }),
@@ -255,7 +255,7 @@ async fn search_traversal_over_only_unproduced_kinds_refuses() -> TestResult {
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "leaf", "graph.py").await?, "kinds": ["implements"]}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "leaf", "graph.py").await?, "kinds": ["implements"]}}),
     )
     .await?;
 
@@ -277,7 +277,7 @@ async fn search_traversal_over_a_produced_kind_serves_no_coverage_warning() -> T
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "kinds": ["references"]
                 }
             }),
@@ -317,7 +317,7 @@ async fn search_traversal_without_an_engine_refuses_capability_unavailable() -> 
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
     )
     .await?;
 
@@ -337,7 +337,7 @@ async fn search_traversal_beside_a_change_refuses_capability_unavailable() -> Te
         &client,
         &json!({
             "change": {"base": "baseline"},
-            "traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}
+            "traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}
         }),
     )
     .await?;
@@ -502,7 +502,7 @@ async fn incoming_walks_past_the_readiness_timeout(
             &client,
             tool_request(
                 "search_retrieval",
-                &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+                &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
             ),
         ))
         .await?;
@@ -586,7 +586,7 @@ async fn search_traversal_tells_the_engine_of_files_changed_outside_the_walk() -
         Some(configuration),
     )
     .await?;
-    let seed = captured_seed(&client, "beacon", "lib.rs").await?;
+    let seed = captured_owner(&client, "beacon", "lib.rs").await?;
     let walk = || {
         call_retrying_acceptance(
             &client,
@@ -1094,7 +1094,7 @@ async fn live_typescript_language_server_walks_both_directions() -> TestResult {
 #[tokio::test]
 async fn search_traversal_incoming_reaches_every_static_rust_edge_kind() -> TestResult {
     let (_directory, client, _server_task) = served_workspace(LIVE_RUST_FILES, None).await?;
-    let beacon = captured_seed(&client, "beacon", "hub.rs").await?;
+    let beacon = captured_owner(&client, "beacon", "hub.rs").await?;
     let (answer, warnings) = ReadDiagnostics::observe(assert_static_incoming(
         &client,
         &beacon,
@@ -1114,7 +1114,7 @@ async fn search_traversal_incoming_reaches_static_typescript_calls() -> TestResu
     let mut files = typescript_install::typescript_package_files().to_vec();
     files.extend_from_slice(LIVE_TYPESCRIPT_FILES);
     let (_directory, client, _server_task) = served_workspace(&files, None).await?;
-    let beacon = captured_seed(&client, "beacon", "hub.ts").await?;
+    let beacon = captured_owner(&client, "beacon", "hub.ts").await?;
     let (answer, warnings) = ReadDiagnostics::observe(assert_static_incoming(
         &client,
         &beacon,
@@ -1196,7 +1196,7 @@ async fn search_traversal_outgoing_depth_one_reaches_the_direct_callees() -> Tes
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out" } }),
+            &json!({ "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out" } }),
         ),
     )).await?;
     eprintln!("outgoing depth 1: {:?}", started.elapsed());
@@ -1212,7 +1212,7 @@ async fn search_traversal_outgoing_depth_one_reaches_the_direct_callees() -> Tes
         assert_eq!(hop["direction"], json!("out"), "{hit}");
         assert_eq!(
             hop["edge"]["from"],
-            json!(captured_seed(&client, "root", "graph.py").await?),
+            json!(captured_owner(&client, "root", "graph.py").await?),
             "{hit}"
         );
         assert_eq!(hop["edge"]["kinds"], json!(["calls"]), "{hit}");
@@ -1233,7 +1233,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "depth": 2 } }),
+            &json!({ "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "depth": 2 } }),
         ),
     )
     .await?;
@@ -1251,7 +1251,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
     assert_eq!(leaf["distance"], json!(2), "{leaf}");
     assert_eq!(
         leaf["traversal_path"][1]["edge"]["to"],
-        json!(captured_seed(&client, "leaf", "graph.py").await?),
+        json!(captured_owner(&client, "leaf", "graph.py").await?),
         "{leaf}"
     );
 
@@ -1260,7 +1260,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "depth": 2, "to": captured_seed(&client, "leaf", "graph.py").await? }
+                "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "depth": 2, "to": captured_owner(&client, "leaf", "graph.py").await? }
             }),
         ),
     )
@@ -1285,7 +1285,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
         &json!({
             "query": "branch_a",
             "target": "symbol",
-            "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["calls"] }
+            "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["calls"] }
         }),
     )
     .await?;
@@ -1303,7 +1303,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
         "search_retrieval",
         &json!({
             "traversal": {
-                "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references", "calls"]
+                "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references", "calls"]
             }
         }),
     )
@@ -1313,7 +1313,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references"]}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references"]}}),
     )
     .await?;
     assert_eq!(code, ErrorCode::CapabilityUnavailable);
@@ -1339,7 +1339,7 @@ async fn search_traversal_outgoing_drops_a_standard_library_callee_and_walks_a_c
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -1363,7 +1363,7 @@ async fn search_traversal_outgoing_drops_a_standard_library_callee_and_walks_a_c
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "Holder", "extra.py").await?, "direction": "out", "kinds": ["calls"]
+                    "seed": captured_owner(&client, "Holder", "extra.py").await?, "direction": "out", "kinds": ["calls"]
                 }
             }),
         ),
@@ -1404,7 +1404,7 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
             .call_tool(tool_request(
                 "search_retrieval",
                 &json!({
-                    "traversal": { "seed": captured_seed(&client, "Beacon", "lib.rs").await?, "direction": "out" }
+                    "traversal": { "seed": captured_owner(&client, "Beacon", "lib.rs").await?, "direction": "out" }
                 }),
             ))
             .await,
@@ -1420,7 +1420,7 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
         &client,
         &json!({
             "change": {"base": "baseline"},
-            "traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}
+            "traversal": {"seed": captured_owner(&client, "caller", "lib.rs").await?, "direction": "out"}
         }),
     )
     .await?;
@@ -1456,12 +1456,12 @@ async fn search_traversal_over_an_engine_that_announces_nothing_warns_readiness_
     .await?;
     for (seed, direction, reached) in [
         (
-            captured_seed(&client, "caller", "lib.rs").await?,
+            captured_owner(&client, "caller", "lib.rs").await?,
             "out",
             "beacon",
         ),
         (
-            captured_seed(&client, "beacon", "lib.rs").await?,
+            captured_owner(&client, "beacon", "lib.rs").await?,
             "in",
             "caller",
         ),
@@ -1498,8 +1498,8 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
     let (_engine, (_directory, client, _server_task)) =
         fake_engine::scripted_calls_workspace(ANNOUNCED_WORK, UNSERVED_LINES).await?;
     for (seed, direction) in [
-        (captured_seed(&client, "caller", "lib.rs").await?, "out"),
-        (captured_seed(&client, "beacon", "lib.rs").await?, "in"),
+        (captured_owner(&client, "caller", "lib.rs").await?, "out"),
+        (captured_owner(&client, "beacon", "lib.rs").await?, "in"),
     ] {
         let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
             &client,
@@ -1636,7 +1636,7 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
     );
 
     let mut diagnostics = ReadDiagnostics::capture()?;
@@ -1757,7 +1757,7 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "caller", "lib.rs").await?, "direction": "out"}}),
     );
     let (first, first_warnings) =
         ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
@@ -1847,7 +1847,7 @@ async fn search_traversal_refused_while_the_engine_starts_keeps_the_start() -> T
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
     );
 
     // The second walk overlaps the engine startup the first walk began.
@@ -1940,7 +1940,7 @@ async fn search_traversal_outgoing_past_the_readiness_timeout_warns_and_keeps_th
             tool_request(
                 "search_retrieval",
                 &json!({"traversal": {
-                    "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"
+                    "seed": captured_owner(&client, "caller", "lib.rs").await?, "direction": "out"
                 }}),
             ),
         ))
@@ -1992,7 +1992,7 @@ async fn a_global_search_with_traversal_refuses_invalid_request() -> TestResult 
                 &json!({
                     "query": "beacon",
                     "scope": "global",
-                    "traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}
+                    "traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}
                 }),
             ))
             .await,
@@ -2106,7 +2106,7 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -2139,7 +2139,7 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
     let hop = &len["traversal_path"][0]["edge"];
     assert_eq!(
         hop["from"],
-        json!(captured_seed(&client, "counted", "extra.py").await?)
+        json!(captured_owner(&client, "counted", "extra.py").await?)
     );
     assert_eq!(hop["to"], json!(id), "{len}");
     assert_eq!(hop["kinds"], json!(["calls"]), "{len}");
@@ -2247,7 +2247,7 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
         served_workspace(INSTALLED_FILES, Some(configuration)).await?;
 
     let request = json!({"include":{"source": true}, "max_results":1,
-        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
+        "traversal": { "seed": captured_owner(&client, "hello", "app.py").await?, "direction": "out" }
     });
     let (hello, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -2349,7 +2349,7 @@ async fn search_traversal_outgoing_names_a_callee_installed_after_the_first_walk
     before.push((".venv/lib/python3.12/site-packages/_virtualenv.py", ""));
     let (directory, client, _server_task) = served_workspace(&before, Some(configuration)).await?;
     let walk = json!({
-        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
+        "traversal": { "seed": captured_owner(&client, "hello", "app.py").await?, "direction": "out" }
     });
 
     let first = call_retrying_acceptance(&client, tool_request("search_retrieval", &walk)).await?;
@@ -2409,7 +2409,7 @@ async fn search_traversal_outgoing_over_an_unavailable_global_api_drops_package_
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -2439,8 +2439,8 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         python_runtime_environment::prepare,
     )
     .await?;
-    let caller = captured_seed(&client, "counted", "extra.py").await?;
-    let leaf = captured_seed(&client, "leaf", "graph.py").await?;
+    let caller = workspace_client::captured_seed(&client, "counted", "extra.py").await?;
+    let leaf = workspace_client::captured_seed(&client, "leaf", "graph.py").await?;
     for query in [
         format!("ASK {{ <{caller}> :calls <{leaf}> }}"),
         format!("ASK {{ <{caller}> :calls ?t FILTER(?t IN (<{leaf}>)) }}"),
@@ -2479,11 +2479,7 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         ),
     )
     .await?;
-    assert_eq!(
-        absent["answer"],
-        json!({"result":"boolean","value":false}),
-        "{absent}"
-    );
+    assert_eq!(absent["reason"], json!("no_results_found"), "{absent}");
     let continuation = call_retrying_acceptance(
         &client,
         tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls ?t FILTER NOT EXISTS {{ ?t :calls ?other }} }}")})),
@@ -2524,7 +2520,7 @@ async fn search_traversal_outgoing_over_a_global_api_without_declarations_drops_
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -2599,7 +2595,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
+                "traversal": { "seed": captured_owner(&client, "hello", "app.py").await?, "direction": "out" }
             }),
         ),
     )

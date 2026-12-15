@@ -32,7 +32,7 @@
 //! let Ok(GraphAnswer::Solutions(table)) = dataset.evaluate(&query, &QueryCancellation::new())? else {
 //!     unreachable!("a SELECT answers solutions");
 //! };
-//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.as_str().to_owned()))]]);
+//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri("rift://symbol/rust/app/parser#parse".to_owned()))]]);
 //! # Ok::<(), rift_error::RiftError>(())
 //! ```
 
@@ -41,6 +41,7 @@ mod dataset;
 mod dispatch;
 mod evaluation;
 mod expression;
+mod identity;
 mod inventory;
 mod limits;
 mod presentation;

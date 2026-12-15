@@ -101,6 +101,7 @@ EXPECTED_EDGES = {
     "rift-protocol -> rift-error",
     "rift-ranking -> rift-core",
     "rift-ranking -> rift-error",
+    "rift-search -> rift-analysis",
     "rift-search -> rift-core",
     "rift-search -> rift-index",
     "rift-search -> rift-provider",

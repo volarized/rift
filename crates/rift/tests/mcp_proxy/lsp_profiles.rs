@@ -94,7 +94,7 @@ async fn configure_engine(root: &Path, profile: Option<&str>, script: &str) -> T
 fn search() -> TestResult<Value> {
     let selected = |scope: &str| {
         format!(
-            r#"{{ SERVICE <{}> {{ ?hit :query "beacon"; :target "symbol"; :scope "{scope}"; :paths '{{"include":["lib.rs"]}}'^^rdf:JSON; :order "path"; :include '["source"]'^^rdf:JSON; :symbol ?symbol; :source ?source; :path ?path . ?symbol :name ?name . }} }}"#,
+            r#"{{ SERVICE <{}> {{ ?hit :query "beacon"; :target "symbol"; :scope "{scope}"; :paths '{{"include":["lib.rs"]}}'^^rdf:JSON; :order "path"; :include '["source"]'^^rdf:JSON; :symbol ?symbol; :source ?source; :path ?path . ?symbol :name ?name . }} BIND("{scope}" AS ?scope) }}"#,
             "urn:rift:vocabulary:search",
         )
     };
@@ -102,7 +102,7 @@ fn search() -> TestResult<Value> {
         context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
-            "PREFIX : <{}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?symbol ?source ?path ?name WHERE {{ {} UNION {} }} ORDER BY ?path ?symbol",
+            "PREFIX : <{}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?symbol ?source ?path ?name ?scope WHERE {{ {} UNION {} }} ORDER BY ?path ?symbol",
             rift_search::sparql::VOCABULARY_NAMESPACE,
             selected("local"),
             selected("local:docs"),
@@ -192,7 +192,10 @@ async fn named_missing_read(
     let identity = SymbolAddress::parse(found.as_str())?;
     let mut declarations = identity.path().declarations().to_vec();
     "beacpn".clone_into(declarations.last_mut().ok_or("symbol declaration absent")?);
-    let missing = identity.with_path(&identity.path().with_declarations(declarations))?;
+    let missing = SymbolAddress::new(
+        &identity.language(),
+        &identity.path().with_declarations(declarations),
+    )?;
     for _ in 0..2 {
         let arguments = json!({"fqdn": missing, "context": hit.context});
         let response = within(

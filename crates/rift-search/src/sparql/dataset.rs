@@ -391,13 +391,15 @@ impl GraphDatasetBuilder {
     /// Moves the facts written under candidates that are each alone at their symbol into the
     /// default graph: no choice changes them.
     fn settle_sole_candidates(&mut self) {
-        let mut held = BTreeMap::<&LogicalSymbolAddress, BTreeSet<&OccurrenceCandidate>>::new();
+        let mut held = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in self.choices.keys().flatten() {
-            held.entry(&candidate.owner).or_default().insert(candidate);
+            held.entry(candidate_iri(candidate))
+                .or_default()
+                .insert(candidate);
         }
         let sole = |set: &BTreeSet<OccurrenceCandidate>| {
             set.iter()
-                .all(|candidate| held[&candidate.owner].len() == 1)
+                .all(|candidate| held[&candidate_iri(candidate)].len() == 1)
         };
         let settled = self.choices.keys().filter(|set| sole(set)).cloned();
         for set in settled.collect::<Vec<_>>() {
@@ -908,4 +910,14 @@ fn identity_iri(value: &str, prefix: &str) -> Result<NamedNode, RiftError> {
             .expected(format!("{prefix}..."))
             .fail(),
     }
+}
+
+/// The public symbol IRI, or the internal key of a document without a public address.
+pub(super) fn symbol_iri(symbol: &LogicalSymbolAddress) -> Result<String, RiftError> {
+    identity_iri(symbol.as_str(), SYMBOL_PREFIX).map(|node| node.as_str().to_owned())
+}
+
+/// The admitted logical address of a candidate.
+pub(super) fn candidate_iri(candidate: &OccurrenceCandidate) -> String {
+    candidate.owner.to_string()
 }

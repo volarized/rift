@@ -59,7 +59,7 @@ impl std::fmt::Debug for QueryCancellation {
 /// One RDF term of an answer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum GraphTerm {
-    /// An IRI, such as a symbol FQDN.
+    /// An IRI, such as a symbol address.
     Iri(String),
     /// A blank node label, stable within one answer.
     BlankNode(String),
@@ -243,11 +243,13 @@ impl GraphDataset {
         };
         let evaluator = QueryEvaluator::new().with_cancellation_token(cancellation.0.clone());
         let evaluator = budget.bound(evaluator, query.separators());
+        let named_local = query.names_local_graph();
         let outcome = query_thread::run(Some(watch), || {
-            resolutions.answer(query, |query, graphs| {
-                self.evaluate_here(&evaluator, query, graphs, &checkpoint)
-            })
-        })?;
+            let query = query.for_evaluation()?;
+            Ok::<_, RiftError>(resolutions.answer(&query, |query, graphs| {
+                self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
+            }))
+        })??;
         match outcome {
             Ok(answer) => Ok(answer),
             Err(Failure::Evaluation(error)) => {
@@ -264,14 +266,26 @@ impl GraphDataset {
         query: &Query,
         graphs: &[GraphName],
         checkpoint: &Checkpoint<'_>,
+        named_local: bool,
     ) -> Result<GraphAnswer, Failure> {
+        let mut local;
+        let dataset = if named_local {
+            local = self.triples().clone();
+            let graph = oxrdf::NamedNode::new_unchecked(super::LOCAL_GRAPH);
+            for selected in graphs {
+                for quad in self.triples().quads_for_graph_name(selected) {
+                    local.insert(oxrdf::TripleRef::from(quad.as_ref()).in_graph(&graph));
+                }
+            }
+            &local
+        } else {
+            self.triples()
+        };
         let mut prepared = evaluator.prepare(query);
         if query.dataset().is_none() {
             prepared.dataset_mut().set_default_graph(graphs.to_vec());
         }
-        let results = prepared
-            .execute(self.triples())
-            .map_err(Failure::Evaluation)?;
+        let results = prepared.execute(dataset).map_err(Failure::Evaluation)?;
         let answer = match results {
             QueryResults::Boolean(value) => GraphAnswer::Boolean(value),
             QueryResults::Solutions(solutions) => {

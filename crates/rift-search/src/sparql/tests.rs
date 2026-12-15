@@ -25,6 +25,16 @@ fn symbol(id: &str) -> SymbolAddress {
     SymbolAddress::parse(id).expect("canonical symbol FQDN")
 }
 
+fn acquired_query(text: &str, limits: &GraphLimits) -> Result<GraphQuery, RiftError> {
+    GraphQuery::resolve_symbols(text, limits, |address| Ok(vec![address.clone()]))?
+        .pop()
+        .ok_or_else(|| {
+            errors::search::query_syntax_invalid()
+                .detail("fixture address has no candidate")
+                .error()
+        })
+}
+
 fn rust() -> Language {
     Language {
         name: "rust".to_owned(),
@@ -155,7 +165,7 @@ fn insert_syntax_elements(
     for fact in syntax_elements.into_iter().map(GraphFact::SyntaxElement) {
         graph.insert(fact)?;
     }
-    let parse = symbol(PARSE);
+    let parse = symbol("rift://symbol/rust/app/parser/parse");
     graph.insert(GraphFact::Usage {
         symbol: &parse,
         syntax_element: call,
@@ -283,16 +293,16 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
 #[test]
 fn retrieval_graph_keeps_the_anchored_adjacency_selection() {
     let limits = GraphLimits::default();
-    let plain = GraphQuery::parse(
+    let plain = acquired_query(
         &format!("SELECT ?target {{ <{MAIN}> :calls ?target }}"),
         &limits,
     )
     .expect("anchored query");
     let expected = plain.adjacency_selection().expect("anchored selection");
     for input in ["query", "pattern"] {
-        let query = GraphQuery::parse(&format!("SELECT ?target {{ <{MAIN}> :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("connected retrieval");
+        let query = acquired_query(&format!("SELECT ?target {{ <{MAIN}> :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("connected retrieval");
         assert_eq!(query.adjacency_selection(), Some(expected.clone()));
-        let query = GraphQuery::parse(&format!("SELECT ?target {{ ?caller :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("unanchored retrieval");
+        let query = acquired_query(&format!("SELECT ?target {{ ?caller :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("unanchored retrieval");
         assert!(query.adjacency_selection().is_none());
     }
 }
@@ -302,9 +312,12 @@ fn one_anchored_reifier_selects_the_same_adjacency_as_its_call() {
     let source = format!(
         "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetContribution [ :start ?start ] |}} . }}"
     );
-    let query = GraphQuery::parse(&source, &GraphLimits::default()).expect("annotation query");
+    let query = acquired_query(&source, &GraphLimits::default()).expect("annotation query");
     let selection = query.adjacency_selection().expect("anchored call");
-    assert_eq!(selection.seed.as_str(), MAIN);
+    assert_eq!(
+        super::dataset::symbol_iri(&selection.seed).expect("address"),
+        MAIN
+    );
     assert_eq!(selection.step(0).kind, EdgeKind::Calls);
     assert_eq!(selection.step(0).direction, TraversalDirection::Out);
     assert_eq!(selection.depth, Some(1));
@@ -579,7 +592,10 @@ fn test_rdf12_triple_terms_preserve_nested_terms_and_literal_direction() {
 #[test]
 fn test_co_change_reifier_spends_one_triple_and_deduplicates() {
     let mut dataset = GraphDataset::builder(GraphLimits::default());
-    let (main, parse) = (symbol(MAIN), symbol(PARSE));
+    let (main, parse) = (
+        symbol("rift://symbol/rust/app/main"),
+        symbol("rift://symbol/rust/app/parser/parse"),
+    );
     let fact = GraphFact::CoChange {
         symbol: &main,
         other: &parse,
@@ -722,10 +738,10 @@ fn test_graph_dataset_evaluate_reports_evaluation_failure() {
 
 /// A dataset of `callers` symbols that all call one target.
 fn fan_in(callers: usize, limits: GraphLimits) -> GraphDataset {
-    let target = symbol(PARSE);
+    let target = symbol("rift://symbol/rust/app/parser/parse");
     let mut graph = GraphDataset::builder(limits);
     for caller in 0..callers {
-        let source = symbol(&format!("{MAIN}{caller}"));
+        let source = symbol(&format!("rift://symbol/rust/app/main{caller}"));
         let fact = GraphFact::Relation {
             source: &source,
             relation: SymbolRelation::Calls,
@@ -822,12 +838,15 @@ fn anchored_usage_acquisition_selects_a_single_call_kind() {
             "SELECT ?start {{ <{anchor}> :usages ?usage . \
              ?usage :range/:start ?start . {constraint} }} LIMIT 1"
         );
-        let query = GraphQuery::parse(&text, &limits).expect("usage query");
+        let query = acquired_query(&text, &limits).expect("usage query");
         let selection = query.adjacency_selection().expect("anchored usage plan");
         assert_eq!(selection.step(0).kind, expected, "{text}");
         assert_eq!(selection.step(0).direction, TraversalDirection::In);
         assert_eq!(selection.depth, Some(1));
-        assert_eq!(selection.seed.as_str(), anchor);
+        assert_eq!(
+            super::dataset::symbol_iri(&selection.seed).expect("public address"),
+            anchor
+        );
         assert!(selection.occurrences.is_some());
     }
     let patterns = format!(r#"<{PARSE}> :usages ?usage . ?usage :kind "calls" ."#);
@@ -843,7 +862,7 @@ fn anchored_usage_acquisition_selects_a_single_call_kind() {
 fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     let limits = GraphLimits::default();
     let anchor = "<rift://symbol/python/fixture/beacon>";
-    let rows_only = GraphQuery::parse(
+    let rows_only = acquired_query(
         &format!(
             "SELECT (COUNT(?usage) AS ?n) {{ {anchor} :usages ?usage FILTER (ISBLANK(?usage)) }}"
         ),
@@ -852,7 +871,7 @@ fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     .expect("anchored count");
     assert!(rows_only.adjacency_selection().is_some());
 
-    let reads_other_facts = GraphQuery::parse(
+    let reads_other_facts = acquired_query(
         &format!(
             "ASK {{ {anchor} :usages ?usage FILTER NOT EXISTS {{ ?caller :references {anchor} }} }}"
         ),
@@ -1110,7 +1129,7 @@ fn history_projection_preserves_commit_and_release_events() {
     };
     let release = Revision::parse(RELEASE).expect("release revision");
     let history = SymbolHistory {
-        symbol: symbol(MAIN),
+        symbol: symbol("rift://symbol/rust/app/main"),
         edges: vec![
             HistoryEdge::IntroducedIn {
                 commit: commit.clone(),

@@ -60,6 +60,18 @@ impl ReadService {
         })
     }
 
+    /// Retains every candidate contribution selected by the public address before paging.
+    ///
+    /// # Errors
+    /// Returns revision validation or provider metadata failures.
+    pub fn symbol_candidate_catalog(
+        &self,
+        request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+    ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
+        self.accept_revision(request.revision.as_ref())?;
+        self.index.symbol_candidates(request)
+    }
+
     /// Reads independent symbol candidates from the selected immutable publication, in the
     /// local source context accepted by the owning router.
     ///
@@ -74,8 +86,7 @@ impl ReadService {
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
-        self.accept_revision(request.revision.as_ref())?;
-        let catalog = match self.index.symbol_candidates(request) {
+        let catalog = match self.symbol_candidate_catalog(request) {
             Ok(catalog) => catalog,
             Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
                 return Ok(SymbolCandidatesResult::unavailable(

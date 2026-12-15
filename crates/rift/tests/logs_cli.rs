@@ -630,7 +630,10 @@ async fn repository_beacon(
         };
         assert_eq!(actual, value.parse::<u64>()?, "{lookup}");
     }
-    let Some(RdfTerm::Literal { value: source, .. }) = row.get("source") else {
+    let Some(RdfTerm::Literal {
+        value: expected, ..
+    }) = row.get("source")
+    else {
         return Err("captured source bytes".into());
     };
     let elements = crate::workspace_client::syntax_rows(client, identity, Some(revision)).await?;
@@ -638,7 +641,7 @@ async fn repository_beacon(
         .iter()
         .find(|element| element["index"]["value"] == "0")
         .ok_or("declaration syntax")?;
-    assert_eq!(item["source"]["value"], source.as_str());
+    assert_eq!(item["source"]["value"], expected.as_str());
     Ok(())
 }
 

@@ -231,7 +231,8 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         None,
     )
     .await?;
-    let symbol = "rift://symbol/javascript/beacon#open";
+    let id = "rift://symbol/javascript/beacon#open";
+    let symbol = id;
     let read = call_retrying_acceptance(
         &client,
         tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),

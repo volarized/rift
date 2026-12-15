@@ -567,11 +567,13 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
     )];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     let seed = identity(&client, "root").await?;
+    let traversal_seed =
+        crate::workspace_client::captured_owner(&client, "root", "entry.mjs").await?;
     let raw = crate::workspace_client::call_retrying_acceptance(
         &client,
         crate::workspace_client::tool_request(
             "search_retrieval",
-            &json!({"traversal": {"seed": seed, "direction": "out", "kinds": ["calls"]}}),
+            &json!({"traversal": {"seed": traversal_seed, "direction": "out", "kinds": ["calls"]}}),
         ),
     )
     .await?;

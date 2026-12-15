@@ -8,6 +8,50 @@ use std::fmt::Write as _;
 use workspace_client::{TestResult, captured_seed, query_after_population, served_workspace};
 
 #[tokio::test]
+async fn public_symbol_constants_join_and_replay_through_symbols() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[(
+            "entry.ts",
+            "export function leaf() {}\nexport function root() { leaf(); }\n",
+        )],
+        None,
+    )
+    .await?;
+    let answer = query_after_population(
+        &client,
+        &QueryParams {
+            query: "SELECT ?symbol { ?symbol a :Symbol; :name 'root' }".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    let address = workspace_client::query::iri(&rows[0], "symbol")?;
+    rift_protocol::identity::SymbolAddress::parse(address)?;
+    let answer = query_after_population(&client, &QueryParams {
+        query: format!("SELECT ?name {{ <{address}> :calls ?callee . ?callee :name ?name FILTER(sameTerm(<{address}>, <{address}>)) }}"),
+        ..Default::default()
+    }).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    assert_eq!(rows.len(), 1, "{answer}");
+    assert_eq!(workspace_client::query::literal(&rows[0], "name")?, "leaf");
+    let request = workspace_client::symbol_request(address)?;
+    let answer = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("symbols", &request),
+    )
+    .await?;
+    assert_eq!(answer["symbols"][0]["fqdn"], address);
+    assert_eq!(
+        answer["symbols"][0]["candidates"][0]["symbol"]["name"],
+        "root"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_typescript_deferred_calls_and_declared_receivers_are_queryable() -> TestResult {
     let (_directory, client, task) = served_workspace(
         &[
@@ -985,8 +1029,8 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(
-        answer["answer"],
-        json!({"result":"boolean", "value":false}),
+        answer,
+        json!({"outcome":"unavailable", "reason":"no_results_found"}),
         "{answer}"
     );
     client.cancel().await?;

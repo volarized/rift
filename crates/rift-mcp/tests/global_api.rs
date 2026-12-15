@@ -853,8 +853,15 @@ fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
         return greeting_symbol();
     }
     let Some(declaration) = declaration else {
-        let mut answer = json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":release_revision(id)});
-        if let Some(origin) = release_origin(&answer["revision"]) {
+        let revision = request
+            .get("revision")
+            .filter(|revision| !revision.is_null())
+            .cloned()
+            .unwrap_or_else(|| release_revision(id));
+        let mut answer = json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":revision});
+        if let Some(registry) = request["registry"].as_str() {
+            answer["origin"] = json!({"kind":"registry","endpoint":registry});
+        } else if let Some(origin) = release_origin(&answer["revision"]) {
             answer["origin"] = origin;
         }
         return answer;

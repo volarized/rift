@@ -133,6 +133,11 @@ impl CandidateContribution {
     pub fn source_kinds(&self) -> &[rift_protocol::read::SymbolKind] {
         &self.symbol.kinds
     }
+    /// Portable symbol facts established for this candidate.
+    #[must_use]
+    pub const fn symbol(&self) -> &CandidateSymbol {
+        &self.symbol
+    }
     /// Public symbol address established by the language provider.
     #[must_use]
     pub const fn address(&self) -> &SymbolAddress {

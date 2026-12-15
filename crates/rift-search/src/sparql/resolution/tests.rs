@@ -275,3 +275,47 @@ fn test_resolutions_past_the_bound_refuse_the_read() -> Result<(), RiftError> {
     assert_eq!(rows(&dataset, text)?, [row(&[DECODE], &[])]);
     Ok(())
 }
+
+#[test]
+fn candidate_metadata_of_distinct_owners_shares_one_public_iri() -> Result<(), RiftError> {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    let java = Language {
+        name: "java".into(),
+        dialect: None,
+    };
+    for (module, kind) in [("reader", "class"), ("writer", "interface")] {
+        let mut candidate = choice(PARSER, module, "Parser");
+        candidate.owner = SymbolAddress::parse("rift://symbol/java/com/acme/util#Parser")?;
+        graph.insert_under(BTreeSet::from([candidate.clone()]), |graph| {
+            graph.insert(GraphFact::Symbol {
+                symbol: &candidate.owner,
+                kind,
+                language: &java,
+            })
+        })?;
+    }
+    let graph = graph.build();
+    let query = format!("SELECT ?kind {{ <{PARSER}> :kind ?kind }} ORDER BY ?kind");
+    let Ok(GraphAnswer::Solutions(table)) = outcome(&graph, &query)? else {
+        panic!("candidate metadata answers rows");
+    };
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.candidates.len(), 2);
+    for (row, module) in table.rows.iter().zip(["reader", "writer"]) {
+        let position = table
+            .rows
+            .iter()
+            .position(|selected| selected == row)
+            .expect("row position");
+        assert_eq!(
+            table.candidates[&position]
+                .iter()
+                .map(|candidate| candidate.binding.facts()["module"].as_str())
+                .collect::<Vec<_>>(),
+            [module]
+        );
+    }
+    let query = format!("ASK {{ <{PARSER}> :kind 'class'; :kind 'interface' }}");
+    assert_eq!(outcome(&graph, &query)?, Ok(GraphAnswer::Boolean(false)));
+    Ok(())
+}
