@@ -1052,7 +1052,6 @@ impl ConfigurationState {
         let workspace_bytes_max =
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let declarations_max = usize::try_from(source.declarations).unwrap_or(usize::MAX);
-        let edges_max = usize::try_from(source.edges).unwrap_or(usize::MAX);
         let revision_tree_entries_max =
             usize::try_from(self.history_configuration().tree_entries).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
@@ -1061,7 +1060,6 @@ impl ConfigurationState {
         let syntax = self.syntax_configuration();
         let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max, declarations_max)
-            .and_then(|limits| limits.with_edges(edges_max))
             .and_then(|limits| limits.with_revision_tree_entries(revision_tree_entries_max))
             .and_then(|limits| limits.with_read_bounds(directory_depth_max, results_max))
             .and_then(|limits| {

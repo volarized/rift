@@ -1,4 +1,4 @@
-use super::{ReferenceRole, WORK_MAX, calls, resolution, source_of, target};
+use super::{ReferenceRole, calls, resolution, source_of, target};
 
 fn imports<'source>(
     result: &'source super::StaticResolution,
@@ -36,7 +36,6 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     let module = "rift://symbol/local/~/python/pkg/child";
     let class = "rift://symbol/local/~/python/pkg/child#Thing";
@@ -85,7 +84,6 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
             ),
         ],
     );
-    assert!(!result.ended);
 }
 
 #[test]
@@ -105,7 +103,6 @@ fn test_python_package_self_imports_bind_their_submodules() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         imports(&result, "pkg/__init__.py", package),
@@ -127,7 +124,6 @@ fn test_python_package_self_imports_bind_their_submodules() {
             "{path}: {result:?}"
         );
     }
-    assert!(!result.exhausted);
 }
 
 #[test]
@@ -144,7 +140,6 @@ fn test_python_package_self_imports_refuse_missing_and_rebound_submodules() {
                 ("pkg/sibling.py", &sibling),
             ],
             &[],
-            WORK_MAX,
         );
         assert!(
             imports(&result, "pkg/sibling.py", &sibling)
@@ -183,7 +178,6 @@ fn star_fixture(module: &str) -> super::StaticResolution {
             "pyproject.toml",
             "[project]\nname = \"p\"\nversion = \"1\"\n",
         )],
-        WORK_MAX,
     )
 }
 
@@ -191,7 +185,7 @@ fn star_fixture(module: &str) -> super::StaticResolution {
 /// and the declaration each names, in source order, and the ranges of its unresolved calls.
 fn star_targets(module: &str) -> (Vec<(String, String)>, usize) {
     let result = star_fixture(module);
-    assert!(!result.exhausted);
+
     let mut edges = result
         .occurrences
         .iter()
@@ -311,7 +305,7 @@ fn test_python_star_imports_bind_public_names_beside_later_declarations() {
 fn test_python_star_imports_name_reads_and_leave_builtins_to_calls() {
     let module = "from p.a import *\nvalue = go\ndef f(items): return len(items)\n";
     let result = star_fixture(module);
-    assert!(!result.exhausted);
+
     let reads = result
         .occurrences
         .iter()

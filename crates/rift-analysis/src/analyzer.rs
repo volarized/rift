@@ -9,7 +9,7 @@
 //! whole renders as RFC 8785 canonical JSON, so two runs over the same bytes under the
 //! same analyzer revision compare byte for byte.
 
-use rift_syntax::EcmaScriptExtension;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptLanguage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -141,6 +141,7 @@ impl AnalyzedFile {
             source: self.file.source(),
             facts: self.placed_syntax(),
             captured: None,
+            replay_identity: None,
             replay_facts: None,
             replay_content: None,
             replay_placement: None,
@@ -166,7 +167,7 @@ impl AnalyzedFile {
     /// the syntax provider names none.
     fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
         if rift_syntax::RustSourceModule::parse(qualified_name).is_some()
-            && self.file.syntax().language().name == "rust"
+            && self.file.syntax().shipped_language() == Some(ShippedLanguage::Rust)
         {
             return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
         }
@@ -336,6 +337,7 @@ fn analyzed_file(
         file.path().clone(),
         file.text().to_owned().into(),
         source.identity().source_digest,
+        None,
         false,
         facts,
     );
@@ -618,7 +620,6 @@ fn assemble_package_graph(
     let built = WorkspaceSemantics::build_facts_placed_with_external(
         &placed,
         input.limits().declarations_max(),
-        input.limits().edges_max(),
         revision,
         &|reference| {
             if reference.provider().as_str() != rift_syntax::SYNTAX_PROVIDER_ID {
@@ -666,7 +667,7 @@ fn assemble_package_graph(
 fn limit_python_scoped_aliases(placed: &mut [PlacedFacts<'_>], mut slots: usize) {
     for file in placed
         .iter_mut()
-        .filter(|file| file.facts.language().name == "python")
+        .filter(|file| file.facts.shipped_language() == Some(ShippedLanguage::Python))
     {
         let Some(mut anchors) = file.placement.shared_identity_anchors().cloned() else {
             continue;
@@ -744,13 +745,21 @@ impl BindingDemands {
                         .logical_identity_for_symbol(symbol)
                         .is_some()
             }) {
-                let language = facts.language().name.as_str();
-                let demand = if matches!(language, "javascript" | "typescript")
-                    && symbol.is_ecmascript_package_binding()
+                let language = facts.shipped_language();
+                let demand = if matches!(
+                    language,
+                    Some(
+                        ShippedLanguage::JavaScript
+                            | ShippedLanguage::TypeScript
+                            | ShippedLanguage::TypeScriptTsx
+                    )
+                ) && symbol.is_ecmascript_package_binding()
                 {
-                    demands
-                        .ecmascript
-                        .classify(symbol, language == "javascript", &methods)
+                    demands.ecmascript.classify(
+                        symbol,
+                        language == Some(ShippedLanguage::JavaScript),
+                        &methods,
+                    )
                 } else if symbol.is_python_variadic_parameter() {
                     &mut demands.python_variadic_parameters
                 } else if symbol.is_python_overload_parameter() {
@@ -774,7 +783,7 @@ impl BindingDemands {
                     &mut demands.rust_disjoint
                 } else if symbol.is_rust_shorthand_binding() {
                     &mut demands.rust_shorthand
-                } else if language == "rust" && symbol.is_rust_macro_method() {
+                } else if language == Some(ShippedLanguage::Rust) && symbol.is_rust_macro_method() {
                     &mut demands.rust_macro_methods
                 } else if symbol.is_rust_explicit_local_binding() {
                     &mut demands.rust_explicit
@@ -1290,17 +1299,7 @@ fn primary_retained_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
     bytes
 }
 
-/// The portable kind of a provider contribution edge.
-#[must_use]
-pub fn edge_kind(kind: rift_core::EdgeKind) -> rift_protocol::read::EdgeKind {
-    match kind {
-        rift_core::EdgeKind::Reference => rift_protocol::read::EdgeKind::References,
-        rift_core::EdgeKind::Definition => rift_protocol::read::EdgeKind::Declares,
-        rift_core::EdgeKind::Implementation => rift_protocol::read::EdgeKind::Implements,
-        rift_core::EdgeKind::TypeDefinition => rift_protocol::read::EdgeKind::HasType,
-        rift_core::EdgeKind::Alias => rift_protocol::read::EdgeKind::Aliases,
-    }
-}
+use crate::static_resolution::edge_kind;
 
 fn place_namespace(
     input: &ExactPackageInput<'_>,
@@ -1475,8 +1474,14 @@ fn scoped_anchor_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
 fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
     let syntax = file.file.syntax();
     let source = u64::try_from(file.file.source().len()).unwrap_or(u64::MAX);
-    (matches!(syntax.language().name.as_str(), "javascript" | "typescript")
-        && file.placement.logical_identity(".").is_some()
+    (matches!(
+        syntax.shipped_language(),
+        Some(
+            ShippedLanguage::JavaScript
+                | ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx
+        )
+    ) && file.placement.logical_identity(".").is_some()
         && !syntax.has_errors()
         && syntax.left_out_declaration_count() == 0
         && syntax.primary_symbols_len() > 0
@@ -1555,9 +1560,9 @@ fn publish(
     }
     records.graph(package, &origin, semantics, analyzed)?;
     let retained_syntax_complete = records.retained_syntax(analyzed);
-    records.edges(package, semantics, analyzed, limits.edges_max())?;
+    records.edges(package, semantics, analyzed)?;
     let revision = input.release()?;
-    records.static_occurrences(semantics, analyzed, &revision, limits.edges_max());
+    records.static_occurrences(semantics, &revision);
     let (documentation, notebook_cells) = package_documentation(
         package,
         input.language(),
@@ -1609,7 +1614,6 @@ fn publish(
             edge.target_revision = Some(revision.clone());
         }
     }
-    semantics.bind_package_release(&revision, &release_targets);
     Ok((
         PackagePublication {
             occurrences: records.occurrences,
@@ -2458,7 +2462,7 @@ fn file_module_declarations_retained(file: &AnalyzedFile) -> bool {
     let syntax = file.file.syntax();
     let omitted = syntax.left_out_symbols();
     syntax.left_out_declaration_count() == 0
-        || (syntax.language().name == "javascript"
+        || (syntax.shipped_language() == Some(ShippedLanguage::JavaScript)
             && syntax.left_out_declaration_count() == omitted.len()
             && omitted.iter().all(|symbol| {
                 symbol.syntax_element_kind == Some("pair")
@@ -2518,18 +2522,12 @@ impl Records {
     fn static_occurrences(
         &mut self,
         semantics: &WorkspaceSemantics,
-        analyzed: &[AnalyzedFile],
         revision: &rift_protocol::revision::Revision,
-        limit: usize,
     ) {
         let sources = self
             .units
             .iter()
             .map(|unit| (unit.unit.as_str(), (unit.source.as_str(), &unit.language)))
-            .collect::<BTreeMap<_, _>>();
-        let digests = analyzed
-            .iter()
-            .map(|held| (held.placement.unit(), held.file.digest()))
             .collect::<BTreeMap<_, _>>();
         let mut occurrences = BTreeMap::new();
         for occurrence in semantics.static_occurrences() {
@@ -2537,9 +2535,6 @@ impl Records {
                 continue;
             };
             let unit = occurrence.binding.unit().to_string();
-            if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
-                continue;
-            }
             let range = occurrence.callee_range;
             let Some((source, language)) = sources.get(unit.as_str()) else {
                 continue;
@@ -2552,9 +2547,7 @@ impl Records {
                 continue;
             }
             let key = (unit, range.start, range.end, target);
-            if occurrences.len() == limit && !occurrences.contains_key(&key) {
-                break;
-            }
+
             self.occurrence_languages
                 .insert(language.identity_segment());
             let contribution = occurrence.target_binding.as_ref();
@@ -2660,14 +2653,15 @@ impl Records {
         self.document(document)
     }
 
-    /// Retains separate reference occurrences from the captured adjacency.
+    /// Retains separate reference occurrences from the captured static uses.
     fn edges(
         &mut self,
         owner: &SymbolNamespace,
         semantics: &WorkspaceSemantics,
         analyzed: &[AnalyzedFile],
-        limit: usize,
     ) -> Result<(), RiftError> {
+        let uses = file_modules::uses_by_owner(semantics);
+        let rust = ShippedLanguage::Rust.language();
         let objects = self
             .objects
             .iter()
@@ -2685,23 +2679,24 @@ impl Records {
             .map(|held| {
                 let unit = held.placement.unit().to_string();
                 let syntax = held.file.syntax();
-                let language = syntax.language().name.as_str();
+                let language = syntax.language();
+                let ecmascript = EcmaScriptLanguage::parse(&language.name);
                 if !self.symbols_truncated
-                    && matches!(language, "javascript" | "typescript" | "rust")
+                    && (ecmascript.is_some() || language == &rust)
                     && let Some(module) = held.placement.logical_identity(".")
                     && !objects.contains(module.as_str())
-                    && semantics
-                        .edges()
-                        .outgoing(module)
-                        .iter()
+                    && uses
+                        .get(module)
+                        .into_iter()
+                        .flatten()
                         .any(|edge| !edge.is_file_module_reference())
                 {
-                    let proven = (language != "javascript"
+                    let proven = (ecmascript != Some(EcmaScriptLanguage::JavaScript)
                         || javascript_module_source(owner, held))
                         && units.get(&unit) == Some(&true)
                         && !syntax.has_errors()
                         && file_module_declarations_retained(held)
-                        && semantics.edges().edge_module(held.placement.unit()) == Some(module);
+                        && semantics.unit_module(held.placement.unit()) == Some(module);
                     modules
                         .entry(module)
                         .and_modify(|held| *held = None)
@@ -2719,26 +2714,13 @@ impl Records {
             if !objects.contains(id.as_str()) {
                 continue;
             }
-            for edge in semantics
-                .edges()
-                .outgoing(id)
-                .iter()
-                .filter(|edge| !edge.is_graph_edge() && !edge.is_file_module_reference())
+            for edge in uses
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|edge| !edge.is_file_module_reference())
             {
-                if self.edges.len() >= limit {
-                    self.warn(truncation(
-                        "edges",
-                        u64::try_from(limit).unwrap_or(u64::MAX),
-                    ));
-                    return Ok(());
-                }
-                if SymbolFqdn::parse(edge.from().as_str()).is_err()
-                    || SymbolFqdn::parse(edge.to().as_str()).is_err()
-                {
-                    self.identity_incomplete = true;
-                    continue;
-                }
-                let edge = edge.to_protocol();
+                let edge = file_modules::protocol_use((id, edge.clone()));
                 if let Some(span) = edge.occurrence.as_ref() {
                     let valid = usize::try_from(span.range.start)
                         .ok()
@@ -2759,15 +2741,9 @@ impl Records {
                 self.edges.push(edge);
             }
         }
-        self.graph_edges(owner, semantics, &objects, &units, &sources, limit)?;
-        self.module_edges(owner, semantics, &objects, &modules, limit);
-        self.publish_empty_file_modules(owner, semantics, analyzed, &objects, &units);
-        if semantics.edges().dropped_edges() > 0 {
-            self.warn(truncation(
-                "edges",
-                u64::try_from(limit).unwrap_or(u64::MAX),
-            ));
-        }
+        self.graph_edges(owner, semantics, &objects, &units, &sources)?;
+        self.module_edges(owner, &uses, &objects, &modules);
+        self.publish_empty_file_modules(owner, semantics, &uses, analyzed, &objects, &units);
         Ok(())
     }
 
@@ -2777,16 +2753,17 @@ impl Records {
     fn module_edges(
         &mut self,
         owner: &SymbolNamespace,
-        semantics: &WorkspaceSemantics,
+        uses: &file_modules::UsesByOwner<'_>,
         objects: &BTreeSet<String>,
         modules: &BTreeMap<&SymbolFqdn, Option<&AnalyzedFile>>,
-        limit: usize,
     ) {
+        let rust = ShippedLanguage::Rust.language();
         let checked = modules
             .iter()
             .filter_map(|(&module, &held)| Some((module, held?)));
         let javascript = |(_, held): &(&SymbolFqdn, &AnalyzedFile)| {
-            held.file.syntax().language().name == "javascript"
+            EcmaScriptLanguage::parse(&held.file.syntax().language().name)
+                == Some(EcmaScriptLanguage::JavaScript)
         };
         // Existing TypeScript and Rust imports retain their place under the package caps.
         let existing = checked
@@ -2794,8 +2771,8 @@ impl Records {
             .filter(|entry| !javascript(entry))
             .chain(checked.clone().filter(javascript));
         let runtime = checked.filter(|(_, held)| {
-            let site = held.file.syntax().language().name.as_str();
-            matches!(site, "javascript" | "typescript")
+            let site = held.file.syntax().language();
+            EcmaScriptLanguage::parse(&site.name).is_some()
                 && !crate::static_resolution::is_declaration_file(held.file.path().as_str())
                 && javascript_module_source(owner, held)
         });
@@ -2805,35 +2782,36 @@ impl Records {
         let mut published = BTreeSet::new();
         for ((module, held), supplemental) in passes {
             let language = held.file.syntax().language();
-            let Ok(identity) = SymbolFqdn::parse(module.as_str()) else {
-                continue;
-            };
-            if !identity.path().declarations().is_empty() {
+            if !module.path().declarations().is_empty() {
                 continue;
             }
-            let name = identity.path().specifier();
-            if !identity.matches_namespace(owner) || identity.language() != *language {
+            let name = module.path().specifier();
+            if !module.matches_namespace(owner) || module.language() != *language {
                 continue;
             }
-            let direct_roles: &[EdgeKind] = match (language.name.as_str(), supplemental) {
-                ("javascript", false) => &[EdgeKind::Calls],
-                ("javascript", true) => &[EdgeKind::Reads, EdgeKind::Writes],
-                ("typescript", true) => &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes],
-                _ => &[],
-            };
+            let direct_roles: &[EdgeKind] =
+                match (EcmaScriptLanguage::parse(&language.name), supplemental) {
+                    (Some(EcmaScriptLanguage::JavaScript), false) => &[EdgeKind::Calls],
+                    (Some(EcmaScriptLanguage::JavaScript), true) => {
+                        &[EdgeKind::Reads, EdgeKind::Writes]
+                    }
+                    (Some(EcmaScriptLanguage::TypeScript), true) => {
+                        &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes]
+                    }
+                    _ => &[],
+                };
             let declarations = (!direct_roles.is_empty())
                 .then(|| javascript_declaration_scopes(held.file.syntax()))
                 .flatten();
-            for edge in semantics.edges().outgoing(module) {
-                let occurrence = edge.occurrence();
+            for edge in uses.get(module).into_iter().flatten() {
+                let occurrence = edge.source;
                 let range = occurrence.range();
-                let import = !supplemental && edge.kind() == EdgeKind::Imports;
-                let direct = direct_roles.contains(&edge.kind())
+                let import = !supplemental && edge.kind == EdgeKind::Imports;
+                let direct = direct_roles.contains(&edge.kind)
                     && declarations
                         .as_ref()
                         .is_some_and(|scopes| scopes.resolve(range.start(), range.end()).is_none());
-                if edge.is_graph_edge()
-                    || edge.is_file_module_reference()
+                if edge.is_file_module_reference()
                     || !(import || direct)
                     || occurrence.unit() != held.placement.unit()
                     || held
@@ -2844,12 +2822,12 @@ impl Records {
                 {
                     continue;
                 }
-                let local = objects.contains(edge.to().as_str());
+                let local = objects.contains(file_modules::target(edge).as_str());
                 if !local && !import {
                     continue;
                 }
                 let external = !local
-                    && SymbolFqdn::parse(edge.to().as_str()).is_ok_and(|target| {
+                    && SymbolFqdn::parse(file_modules::target(edge).as_str()).is_ok_and(|target| {
                         !target.matches_namespace(owner)
                             && matches!(
                                 target.namespace(),
@@ -2857,27 +2835,22 @@ impl Records {
                             )
                     });
                 // The crate-root projection is limited to imports owned outside this package.
-                if language.name == "rust" && !external {
+                if language == &rust && !external {
                     continue;
                 }
                 if !local && !external {
                     self.identity_incomplete = true;
                     continue;
                 }
-                if self.edges.len() >= limit {
-                    self.warn(truncation(
-                        "edges",
-                        u64::try_from(limit).unwrap_or(u64::MAX),
-                    ));
-                    return;
-                }
+
                 if !published.contains(module) {
                     if !self.publish_file_module(owner, language, &name, module) {
                         return;
                     }
                     published.insert(module);
                 }
-                self.edges.push(edge.to_protocol());
+                self.edges
+                    .push(file_modules::protocol_use((module, edge.clone())));
             }
         }
     }
@@ -2888,6 +2861,7 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         semantics: &WorkspaceSemantics,
+        uses: &file_modules::UsesByOwner<'_>,
         analyzed: &[AnalyzedFile],
         objects: &BTreeSet<String>,
         units: &BTreeMap<String, bool>,
@@ -2903,10 +2877,10 @@ impl Records {
                 continue;
             };
             if objects.contains(module.as_str())
-                || semantics
-                    .edges()
-                    .outgoing(module)
-                    .iter()
+                || uses
+                    .get(module)
+                    .into_iter()
+                    .flatten()
                     .any(|edge| !edge.is_file_module_reference())
             {
                 continue;
@@ -2914,21 +2888,23 @@ impl Records {
             let syntax = held.file.syntax();
             let language = syntax.language();
             let path = held.file.path().as_str();
-            let module_extension = matches!(
-                (
-                    language.name.as_str(),
-                    path.rfind('.')
-                        .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
-                ),
-                (
-                    "javascript",
+            let ecmascript = EcmaScriptLanguage::parse(&language.name);
+            let javascript = ecmascript == Some(EcmaScriptLanguage::JavaScript);
+            let typescript = ecmascript == Some(EcmaScriptLanguage::TypeScript);
+            let extension = path
+                .rfind('.')
+                .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]));
+            let module_extension = (javascript
+                && matches!(
+                    extension,
                     Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
-                ) | (
-                    "typescript",
-                    Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
-                )
-            );
-            let proven = matches!(language.name.as_str(), "javascript" | "typescript")
+                ))
+                || (typescript
+                    && matches!(
+                        extension,
+                        Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
+                    ));
+            let proven = (javascript || typescript)
                 && (module_extension || javascript_module_source(owner, held))
                 && !crate::static_resolution::is_declaration_file(path)
                 && units.get(&held.placement.unit().to_string()) == Some(&true)
@@ -3002,7 +2978,6 @@ impl Records {
         objects: &BTreeSet<String>,
         units: &BTreeMap<String, bool>,
         sources: &BTreeMap<String, &str>,
-        limit: usize,
     ) -> Result<(), RiftError> {
         for edge in semantics.graph().edges() {
             let Some(from) = semantics
@@ -3024,13 +2999,7 @@ impl Records {
             else {
                 continue;
             };
-            if self.edges.len() >= limit {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                ));
-                break;
-            }
+
             let occurrence = edge
                 .occurrence()
                 .map(|binding| rift_protocol::read::SourceUnitSpan {
@@ -3657,6 +3626,7 @@ fn parsed_file(
         file.path().clone(),
         file.text().to_owned().into(),
         crate::FileDigest::of(file.text().as_bytes()),
+        None,
         false,
         std::sync::Arc::clone(
             crate::PackageSyntaxSource::new(file, package, package_language, syntax_limits)
@@ -3758,19 +3728,11 @@ pub enum PackageLanguage {
 /// class reaches.
 const PRIVATE_ELEMENT_PREFIX: char = '#';
 
-/// The shipped language a definition serves `language` under.
-fn shipped_language(language: &Language) -> Option<ShippedLanguage> {
-    rift_syntax::definitions()
-        .iter()
-        .map(|definition| definition.shipped())
-        .find(|shipped| &shipped.language() == language)
-}
-
 impl PackageLanguage {
     /// Rules for one language, when a shipped definition serves it.
     #[must_use]
     pub fn for_language(language: &Language) -> Option<Self> {
-        match shipped_language(language)? {
+        match ShippedLanguage::from_language(language)? {
             ShippedLanguage::Rust => Some(Self::Rust),
             ShippedLanguage::Python => Some(Self::Python),
             ShippedLanguage::Java => Some(Self::Java),
@@ -3866,7 +3828,7 @@ impl ExportRule {
     /// The rule for files in `language`. Absent for a language with no export rule, whose
     /// every declaration is public.
     fn for_language(language: &Language) -> Option<Self> {
-        if shipped_language(language)? == ShippedLanguage::JavaScript {
+        if ShippedLanguage::from_language(language)? == ShippedLanguage::JavaScript {
             return Some(Self::JavaScriptModule);
         }
         PackageLanguage::for_language(language).map(Self::Language)

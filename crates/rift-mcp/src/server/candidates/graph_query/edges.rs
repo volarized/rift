@@ -29,12 +29,10 @@ use super::installed::{InstalledAnalyses, InstalledTarget};
 mod claims;
 mod flows;
 mod inventory;
-mod precision;
 mod targets;
 pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
-use precision::TargetAmbiguity;
 
 struct RemoteRevision {
     registry: Option<Registry>,
@@ -47,7 +45,6 @@ type RemoteRevisions = BTreeMap<SymbolAddressNamespace, Option<RemoteRevision>>;
 pub(super) struct AcquiredAdjacency {
     pages: Vec<(EdgeSearchPage, SymbolRelation)>,
     local: Vec<QueryOccurrence>,
-    local_edges: Vec<(SymbolFqdn, SymbolRelation, SymbolFqdn)>,
     edge_facts: Vec<rift_protocol::index::StoredEdge>,
     /// Captured occurrence records a walk reached, with the relation each step read.
     records: Vec<(StoredOccurrence, SymbolRelation)>,
@@ -69,16 +66,9 @@ impl AcquiredAdjacency {
         self.partial |= read.partial;
         self.edge_facts.extend(read.edge_facts.iter().cloned());
         self.local.extend(read.local.iter().cloned());
-        self.local_edges.extend(read.local_edges.iter().cloned());
-        for (seed, calls) in &read.calls {
+        for calls in read.calls.values() {
             self.edge_facts.extend(calls.edges.iter().cloned());
             self.local.extend(call_occurrences(&calls.edges));
-            self.local_edges.extend(
-                calls
-                    .local
-                    .iter()
-                    .map(|(target, _)| (seed.clone(), SymbolRelation::Calls, target.clone())),
-            );
         }
         for warning in &read.warnings {
             if !self.warnings.contains(warning) {
@@ -232,7 +222,10 @@ impl AcquiredAdjacency {
         if self.edge_facts.is_empty() {
             return Ok(self);
         }
-        let claims = std::mem::take(&mut self.edge_facts);
+        let claims = std::mem::take(&mut self.edge_facts)
+            .into_iter()
+            .filter(|claim| claim.provider != rift_protocol::read::EdgeProvider::Static)
+            .collect::<Vec<_>>();
         let settled = reads.claim_records(&claims)?.map_err(records_unavailable)?;
         for (claim, records) in claims.into_iter().zip(settled) {
             if records.is_empty() {
@@ -252,9 +245,9 @@ impl AcquiredAdjacency {
             let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
             owner.chain([&record.target.candidate.owner])
         });
-        self.local_edges
+        self.edge_facts
             .iter()
-            .flat_map(|(from, _, to)| [from, to])
+            .flat_map(|edge| [&edge.from, &edge.to])
             .chain(records)
             .collect()
     }
@@ -264,7 +257,6 @@ impl AcquiredAdjacency {
         dataset: &mut GraphDatasetBuilder,
         selected: &AdjacencySelection,
         input: &rift_server::LocalSymbolViewInput,
-        context: &rift_dependency::DependencyContext,
         reification: EdgeReification,
     ) -> Result<(), RiftError> {
         self.project_local(
@@ -276,7 +268,6 @@ impl AcquiredAdjacency {
                 reification,
             },
             selected.occurrences,
-            context,
         )?;
         for (id, (symbol, revision)) in &self.named_package_symbols {
             dataset.insert(GraphFact::SymbolDetails {
@@ -309,7 +300,7 @@ impl AcquiredAdjacency {
                 )?;
             }
         }
-        self.project_remote(dataset, selected, input, context, reification)
+        self.project_remote(dataset, selected, reification)
     }
 
     pub(super) fn project_local(
@@ -318,22 +309,16 @@ impl AcquiredAdjacency {
         input: &rift_server::LocalSymbolViewInput,
         edges: rift_search::sparql::SemanticEdges,
         occurrences: Option<OccurrenceSelection>,
-        context: &rift_dependency::DependencyContext,
     ) -> Result<(), RiftError> {
         if !edges.reification.is_empty() {
-            let precision = TargetAmbiguity::from_acquisition(context, self);
             for edge in &self.edge_facts {
-                if edge.target_source.is_none() && edge.target_revision.is_none() {
-                    continue;
-                }
                 let public = edge.clone().into();
                 for &kind in &edge.kinds {
-                    precision.project(
+                    dataset.insert_reified_edge(
                         &public,
                         relation(kind)?,
                         edges.reification,
-                        input,
-                        dataset,
+                        (edge.target_source.as_ref(), edge.target_revision.as_ref()),
                     )?;
                 }
             }
@@ -350,12 +335,14 @@ impl AcquiredAdjacency {
             for (record, relation) in &self.records {
                 dataset.insert_occurrence(record, *relation, edges.reification)?;
             }
-            for (source, relation, target) in &self.local_edges {
-                dataset.insert(GraphFact::Relation {
-                    source,
-                    relation: *relation,
-                    target,
-                })?;
+            for edge in &self.edge_facts {
+                for &kind in &edge.kinds {
+                    dataset.insert(GraphFact::Relation {
+                        source: &edge.from,
+                        relation: relation(kind)?,
+                        target: &edge.to,
+                    })?;
+                }
             }
         }
         if let Some(required) = occurrences {
@@ -473,12 +460,8 @@ impl AcquiredAdjacency {
         &self,
         dataset: &mut GraphDatasetBuilder,
         selected: &AdjacencySelection,
-        input: &rift_server::LocalSymbolViewInput,
-        context: &rift_dependency::DependencyContext,
         reification: EdgeReification,
     ) -> Result<(), RiftError> {
-        let precision = (!reification.is_empty() && !self.pages.is_empty())
-            .then(|| TargetAmbiguity::from_acquisition(context, self));
         for (page, relation) in &self.pages {
             for item in &page.symbols {
                 if let Some(symbol) = &item.symbol.fqdn {
@@ -502,8 +485,16 @@ impl AcquiredAdjacency {
             }
             for group in &page.groups {
                 for record in &group.edges {
-                    if let Some(precision) = &precision {
-                        precision.project(&record.edge, *relation, reification, input, dataset)?;
+                    if !reification.is_empty() {
+                        dataset.insert_reified_edge(
+                            &record.edge,
+                            *relation,
+                            reification,
+                            (
+                                record.edge.target_source.as_ref(),
+                                record.edge.target_revision.as_ref(),
+                            ),
+                        )?;
                     }
                     dataset.insert_edge(&record.edge)?;
                     dataset.insert(GraphFact::Relation {
@@ -548,17 +539,6 @@ impl AcquiredAdjacency {
             .and_then(Option::as_ref)
             .ok_or_else(coverage_failure)
     }
-
-    fn admit_references(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
-        for occurrence in occurrences {
-            if let Some(caller) = &occurrence.enclosing {
-                self.local_edges
-                    .push((caller.clone(), SymbolRelation::References, seed.clone()));
-            }
-            self.local.push(occurrence);
-        }
-    }
-
     fn admit_remote(
         &mut self,
         mut page: EdgeSearchPage,
@@ -761,6 +741,7 @@ impl<'request> AdjacencyWalk<'request> {
     ) -> Result<(), RiftError> {
         self.ensure_local().await?;
         let direction = self.step.direction;
+        self.edge_static_step(seed, self.step.kind, frontier)?;
         match (direction, self.step.kind) {
             (TraversalDirection::In, EdgeKind::References) => {
                 self.incoming_references(seed, frontier).await?;
@@ -773,7 +754,7 @@ impl<'request> AdjacencyWalk<'request> {
             (_, kind @ (EdgeKind::Extends | EdgeKind::Implements)) => {
                 self.heritage_step(seed, kind, frontier).await?;
             }
-            (_, kind) => self.edge_static_step(seed, kind, frontier)?,
+            _ => {}
         }
         Ok(())
     }
@@ -812,15 +793,11 @@ impl<'request> AdjacencyWalk<'request> {
                 })
                 .cloned(),
         );
-        self.edge_static_step(seed, kind, frontier)?;
-        for (from, relation, to) in inventory.edges(seed, relation(kind)?, direction) {
+        for edge in inventory.edges(seed, kind, direction) {
             frontier.insert(match direction {
-                TraversalDirection::Out => to.clone(),
-                TraversalDirection::In => from.clone(),
+                TraversalDirection::Out => edge.to.clone(),
+                TraversalDirection::In => edge.from.clone(),
             });
-            self.acquired
-                .local_edges
-                .push((from.clone(), *relation, to.clone()));
         }
         Ok(())
     }
@@ -846,7 +823,6 @@ impl<'request> AdjacencyWalk<'request> {
         self.acquired
             .warnings
             .extend(inventory.warnings.iter().cloned());
-        self.edge_static_step(seed, EdgeKind::HasType, frontier)?;
         self.acquired.edge_facts.extend(
             inventory
                 .edge_facts
@@ -861,14 +837,11 @@ impl<'request> AdjacencyWalk<'request> {
                 })
                 .cloned(),
         );
-        for (from, kind, to) in inventory.edges(seed, SymbolRelation::HasType, direction) {
+        for edge in inventory.edges(seed, EdgeKind::HasType, direction) {
             frontier.insert(match direction {
-                TraversalDirection::Out => to.clone(),
-                TraversalDirection::In => from.clone(),
+                TraversalDirection::Out => edge.to.clone(),
+                TraversalDirection::In => edge.from.clone(),
             });
-            self.acquired
-                .local_edges
-                .push((from.clone(), *kind, to.clone()));
         }
         Ok(())
     }
@@ -904,7 +877,7 @@ impl<'request> AdjacencyWalk<'request> {
         let occurrences = references.occurrences;
 
         frontier.extend(occurrences.iter().filter_map(|item| item.enclosing.clone()));
-        self.acquired.admit_references(seed, occurrences);
+        self.acquired.local.extend(occurrences);
         Ok(())
     }
 
@@ -944,11 +917,6 @@ impl<'request> AdjacencyWalk<'request> {
             for index in indices {
                 let occurrence = inventory.local[*index].clone();
                 frontier.insert(occurrence.target.clone());
-                self.acquired.local_edges.push((
-                    seed.clone(),
-                    SymbolRelation::References,
-                    occurrence.target.clone(),
-                ));
                 self.acquired.local.push(occurrence);
             }
         }
@@ -1050,7 +1018,22 @@ impl<'request> AdjacencyWalk<'request> {
             };
             let (from, to) = (&owner.candidate.owner, &record.target.candidate.owner);
             let (near, far) = if incoming { (to, from) } else { (from, to) };
-            if near == seed && record.kinds.contains(&kind) {
+            let selected = record.kinds.contains(&kind)
+                || kind == EdgeKind::References
+                    && record.kinds.iter().any(|kind| {
+                        matches!(
+                            kind,
+                            EdgeKind::Calls
+                                | EdgeKind::Imports
+                                | EdgeKind::Aliases
+                                | EdgeKind::Extends
+                                | EdgeKind::Implements
+                                | EdgeKind::Reads
+                                | EdgeKind::Writes
+                                | EdgeKind::HasType
+                        )
+                    });
+            if near == seed && selected {
                 frontier.insert(far.clone());
                 self.acquired.records.push((record.clone(), relation));
             }
@@ -1109,16 +1092,7 @@ impl<'request> AdjacencyWalk<'request> {
         }
         self.acquired.edge_facts.extend(calls.edges);
 
-        for (neighbor, _) in calls.local {
-            let (caller, target) = match self.step.direction {
-                TraversalDirection::Out => (seed, &neighbor),
-                TraversalDirection::In => (&neighbor, seed),
-            };
-            self.acquired
-                .local_edges
-                .push((caller.clone(), SymbolRelation::Calls, target.clone()));
-            frontier.insert(neighbor.clone());
-        }
+        frontier.extend(calls.local.into_iter().map(|(neighbor, _)| neighbor));
     }
 
     async fn verify_installed(&self) -> Result<(), RiftError> {
@@ -1201,11 +1175,6 @@ impl<'request> AdjacencyWalk<'request> {
         for seed in seeds {
             if let Some(callers) = captured.get(seed) {
                 for caller in callers {
-                    self.acquired.local_edges.push((
-                        caller.clone(),
-                        SymbolRelation::Calls,
-                        seed.clone(),
-                    ));
                     frontier.insert(caller.clone());
                 }
             }

@@ -541,7 +541,6 @@ fn project_semantic_inventory(
             ..required.edges
         },
         required.occurrences,
-        reads.dependency_context(),
     )?;
     Ok(if acquired.is_partial() {
         InventoryCoverage::Partial
@@ -693,13 +692,9 @@ impl AcquiredGraph {
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
         if let Some(selected) = &selected {
-            if let Err(error) = acquired.project(
-                &mut dataset,
-                selected,
-                &input,
-                reads.dependency_context(),
-                query.edge_reification(),
-            ) {
+            if let Err(error) =
+                acquired.project(&mut dataset, selected, &input, query.edge_reification())
+            {
                 if lacks_coverage(&error) {
                     return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
                 }

@@ -66,6 +66,7 @@ fn call(
             candidate: owner,
         }),
         target: OccurrenceTarget {
+            revision: None,
             candidate: candidate(to.0, target_module),
             symbol: address(to.0),
             source: Some(source(to.1, declared)),
@@ -189,6 +190,28 @@ fn test_exact_answer_over_two_target_candidates_is_refused() -> Result<(), RiftE
     assert_eq!(
         dataset.evaluate(&query, &QueryCancellation::new())?,
         Err(SymbolUnavailableReason::Selection)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_release_target_keeps_its_revision_in_the_edge_row() -> Result<(), RiftError> {
+    let mut record = call((RUN, "app"), 10, (PARSE, "reader", 100));
+    let revision =
+        rift_protocol::revision::Revision::parse("rift://revision/maven/org.example:parser@1.2.3")?;
+    record.target.revision = Some(revision.clone());
+    let edge = super::occurrence_edge(&record).expect("owned call");
+    assert_eq!(edge.target_revision, Some(revision.clone()));
+    let answer = rows(
+        "SELECT ?revision { ?caller :calls ?target {| :targetRevision ?revision |} }",
+        &[record],
+    )?;
+    assert_eq!(
+        answer
+            .into_iter()
+            .map(|(values, _)| values)
+            .collect::<Vec<_>>(),
+        [vec![revision.to_string()]]
     );
     Ok(())
 }

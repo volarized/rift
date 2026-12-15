@@ -20,7 +20,6 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{binding_name_from_token, commonjs};
 use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile};
 
-const WORK_PER_DECLARATION: usize = 16;
 /// The name an ECMAScript module gives its default export and a `CommonJS` module value.
 const DEFAULT_NAME: &str = "default";
 
@@ -61,7 +60,7 @@ fn prepare_directory(
     aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
 ) -> bool {
-    let mut work = Work::new(aliases_max.saturating_mul(WORK_PER_DECLARATION));
+    let mut work = Work::new();
     let files = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.javascript_reexport_files",
@@ -88,10 +87,7 @@ fn prepare_directory(
         prepared.unresolved_exports = true;
         return true;
     };
-    let Some(modes) = PackageModes::new(input, &BTreeMap::new(), &mut work, None) else {
-        prepared.unresolved_exports = true;
-        return true;
-    };
+    let modes = PackageModes::new(input, &BTreeMap::new(), &mut work, None);
     let names = NameIndex::default();
     let resolver = Exports {
         files: &files,
@@ -104,7 +100,7 @@ fn prepare_directory(
         operation = "analysis.javascript_reexport_lookup",
         {
             files.visit(|row| {
-                work.charge().then_some(())?;
+                work.charge();
                 match row {
                     Row::Ready(file) => collect(
                         &resolver,
@@ -128,7 +124,6 @@ fn prepare_directory(
     }
     append_unclaimed(prepared, additions);
     collect_commonjs_modules(input, &resolver, prepared, aliases_max, &mut work);
-    prepared.unresolved_exports |= work.exhausted;
     let refused =
         crate::analyzer::module::typescript::conflicting_export_identities(&prepared.exports);
     prepared.unresolved_exports |= !refused.is_empty();
@@ -179,6 +174,7 @@ fn sources<'source>(
                 source: file.source,
                 facts: file.syntax,
                 captured: None,
+                replay_identity: document.and_then(|doc| doc.capture_identity()),
                 replay_facts: document.map(|doc| doc.syntax_facts()),
                 replay_content: document.map(|doc| doc.source_content()),
                 replay_placement: None,
@@ -296,17 +292,13 @@ fn collect_commonjs_modules(
     }
     let mut physical_paths = BTreeSet::new();
     for source in input.files().iter().chain(input.context_sources()) {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         physical_paths.insert(source.path());
     }
     let root_files = std::mem::take(&mut prepared.commonjs_modules);
     let mut module_owners = BTreeMap::<SymbolFqdn, Option<String>>::new();
     for (path, anchors) in &prepared.anchors {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         if let Some(identity) = anchors.get(".") {
             module_owners
                 .entry(identity.clone())
@@ -316,9 +308,7 @@ fn collect_commonjs_modules(
     }
     let mut alias_ids = BTreeSet::new();
     for export in &prepared.exports {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         alias_ids.insert(export.identity.clone());
     }
     let mut modules = CommonJsModules {
@@ -328,9 +318,7 @@ fn collect_commonjs_modules(
         alias_ids,
     };
     for source_path in root_files {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         let Some(file) = resolver.files.get(source_path.as_str()) else {
             continue;
         };
@@ -351,7 +339,7 @@ fn collect_commonjs_modules(
             continue;
         }
         for binding in file.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() || prepared.exports.len() >= aliases_max {
+            if prepared.exports.len() >= aliases_max {
                 prepared.unresolved_exports = true;
                 return;
             }
@@ -393,8 +381,7 @@ fn commonjs_value<'source>(
     let bindings = file.document.facts.export_bindings()?;
     let index = bindings.partition_point(|binding| binding.range < witness.assignment);
     let export = bindings.get(index)?;
-    if !work.charge()
-        || export.range != witness.assignment
+    if export.range != witness.assignment
         || export.kind != SyntaxExportKind::Default
         || !file.javascript_export_is_stable(export)
     {
@@ -427,8 +414,7 @@ fn commonjs_value<'source>(
     if synchronized {
         // A reference outside the wrapper could freeze or replace the function's export names.
         for reference in file.facts.references() {
-            if !work.charge() || (reference.target != local && file.text(reference.target)? == name)
-            {
+            if reference.target != local && file.text(reference.target)? == name {
                 return None;
             }
         }
@@ -507,9 +493,7 @@ fn files<'source>(
         .iter()
         .filter(|document| javascript_or_typescript(&document.facts.language().name))
     {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let Some(facts) = admitted_facts(document) else {
             continue;
         };
@@ -551,9 +535,7 @@ fn collect<'source>(
             && names.iter().any(|name| name.starts_with(['"', '\''])))
         .then(BTreeSet::new);
         for name in names {
-            if !work.charge()
-                || additions.len().saturating_add(prepared.exports.len()) >= aliases_max
-            {
+            if additions.len().saturating_add(prepared.exports.len()) >= aliases_max {
                 prepared.unresolved_exports = true;
                 return;
             }
@@ -600,9 +582,7 @@ fn local_binding(file: &File<'_>, binding: &SyntaxExportBinding) -> bool {
 
 fn charge_local_bindings(document: &StaticSource<'_>, work: &mut Work) {
     for _ in document.facts.export_bindings().unwrap_or_default() {
-        if !work.charge() {
-            break;
-        }
+        work.charge();
     }
 }
 
@@ -645,9 +625,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
 
     /// The names a binding can give to declarations of other files.
     fn names(&self, binding: &SyntaxExportBinding, work: &mut Work) -> Option<Vec<&'source str>> {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let Self {
             resolver,
             file,
@@ -953,19 +931,18 @@ mod preparation_tests {
             crate::ExactPackageLimits::new(32, 32_768),
         )
         .expect("test namespace");
-        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(1024), None)
-            .expect("modes");
+        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(), None);
         let files = super::super::replay::Files::default();
         let resolver = Exports {
             files: &files,
             modes: &modes,
             names: None,
         };
-        for limit in 0..=bindings.len() + 1 {
-            let mut actual = Work::new(limit);
+        {
+            let mut actual = Work::new();
             commonjs_source(&resolver, local.document, local.facts, &mut actual);
             charge_local_bindings(local.document, &mut actual);
-            let mut expected = Work::new(limit);
+            let mut expected = Work::new();
             let mut prepared = PreparedModule::default();
             let mut additions = Vec::new();
             collect(
@@ -977,15 +954,12 @@ mod preparation_tests {
                 &mut expected,
             );
             assert!(additions.is_empty() && !prepared.unresolved_exports);
-            assert_eq!(
-                (actual.budget.remaining(), actual.exhausted),
-                (expected.budget.remaining(), expected.exhausted)
-            );
+            assert_eq!(actual.used, expected.used);
         }
     }
 
     #[test]
-    fn captured_reexport_tables_keep_sequential_work_and_cutoff_for_each_budget() {
+    fn captured_reexport_tables_keep_sequential_work_and_all_files() {
         let texts = [
             "export function a() { return 1; }",
             "export { a } from './a';",
@@ -1015,6 +989,7 @@ mod preparation_tests {
             source: texts[index],
             facts: &parsed[index],
             captured: None,
+            replay_identity: None,
             replay_facts: Some(&parsed[index]),
             replay_content: None,
             replay_placement: None,
@@ -1029,7 +1004,7 @@ mod preparation_tests {
         };
         let recorded = super::super::preparation::PreparedFiles::ecmascript(
             &docs,
-            &mut Work::new(1024),
+            &mut Work::new(),
             None,
             receipt_for,
         )
@@ -1040,26 +1015,21 @@ mod preparation_tests {
         assert!(receipts[2].get().is_some());
         assert!(receipts[3].get().is_none());
         check_local_binding_charges(&recorded.files["a.ts"]);
-        let mut full = Work::new(1024);
+        let mut full = Work::new();
         let ordinary = files(&docs, &mut full).expect("complete sequential re-export preparation");
         assert_eq!(ordinary.0.len(), 4);
-        let complete = 1024 - full.budget.remaining();
-        for budget in (0..=complete + 1).chain(std::iter::once(65_536)) {
-            let mut sequential = Work::new(budget);
+        {
+            let mut sequential = Work::new();
             let baseline = files(&docs, &mut sequential);
-            let mut captured = Work::new(budget);
+            let mut captured = Work::new();
             let result = super::super::preparation::PreparedFiles::ecmascript(
                 &docs,
                 &mut captured,
                 None,
                 receipt_for,
             );
-            assert_eq!(baseline.is_some(), result.is_some(), "budget={budget}");
-            assert_eq!(
-                (sequential.budget.remaining(), sequential.exhausted),
-                (captured.budget.remaining(), captured.exhausted),
-                "budget={budget}"
-            );
+            assert_eq!(baseline.is_some(), result.is_some(), "captured preparation");
+            assert_eq!(sequential.used, captured.used, "captured preparation");
             if let (Some(expected), Some(result)) = (baseline, result) {
                 assert_eq!(
                     result.deferred.keys().copied().collect::<Vec<_>>(),

@@ -35,6 +35,7 @@ fn document(path: &str, source: &str) -> IndexedFile {
         path,
         Arc::new(source.to_owned()),
         FileDigest::of(source.as_bytes()),
+        None,
         false,
         syntax,
     )
@@ -66,7 +67,6 @@ fn workspace(
     WorkspaceSemantics::build_captured_project_facts(
         input,
         files,
-        64,
         64,
         revision,
         previous.map(WorkspaceSemantics::graph),
@@ -138,7 +138,7 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
             assert_eq!(
                 occurrences
                     .iter()
-                    .filter(|(_, _, _, role)| *role == ReferenceRole::Call)
+                    .filter(|(_, _, role)| *role == ReferenceRole::Call)
                     .count(),
                 count,
                 "revision {revision} target {target}"
@@ -149,14 +149,13 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
     for (target, original, expected_source) in
         [(&jobs_id, &main, "launch"), (&common_id, &common, "run")]
     {
-        let (_, range, digest, _) = held
+        let (_, range, _) = held
             .static_usages(target)
-            .find(|(_, _, _, role)| *role == ReferenceRole::Call)
+            .find(|(_, _, role)| *role == ReferenceRole::Call)
             .expect("held call");
         let range =
             usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end");
         assert_eq!(&original.source()[range], expected_source);
-        assert_eq!(digest, FileDigest::of(original.source().as_bytes()));
     }
 }
 

@@ -106,8 +106,8 @@ impl<'input> PackageDependency<'input> {
             || self.manifest.text() != admitted.text()
             || self.manifest.source_unit() != admitted.source_unit()
             || self.manifest.origin() != admitted.origin()
-            || input.language().name != "rust"
-            || input.language().dialect.is_some()
+            || rift_syntax::ShippedLanguage::from_language(input.language())
+                != Some(rift_syntax::ShippedLanguage::Rust)
             || self.publication.analyzer_revision != crate::analyzer_revision()
         {
             return Err(invalid());
@@ -145,7 +145,6 @@ impl<'input> PackageDependency<'input> {
         path: &[String],
         language: &rift_protocol::read::Language,
         work: &mut usize,
-        work_max: usize,
     ) -> Option<(
         rift_protocol::identity::SymbolFqdn,
         &'input PackageSymbol,
@@ -156,11 +155,11 @@ impl<'input> PackageDependency<'input> {
         }
         let mut found = None;
         for object in &self.publication.objects {
-            charge(work, 1, work_max)?;
+            charge(work, 1);
             let Some(identity) = object.fqdn.as_ref() else {
                 continue;
             };
-            charge(work, identity.as_str().len(), work_max)?;
+            charge(work, identity.as_str().len());
             if identity.matches_namespace(&self.publication.namespace)
                 && identity.language() == *language
                 && identity.qualified_path().get(1..) == path.get(1..)
@@ -170,7 +169,7 @@ impl<'input> PackageDependency<'input> {
             }
         }
         let wire = found?;
-        let (declaration, unit) = self.declaration(wire, work, work_max)?;
+        let (declaration, unit) = self.declaration(wire, work)?;
         Some((wire.clone(), declaration, unit))
     }
 
@@ -188,7 +187,6 @@ impl<'input> PackageDependency<'input> {
         self,
         mut identity: rift_protocol::identity::SymbolFqdn,
         work: &mut usize,
-        work_max: usize,
     ) -> rift_protocol::identity::SymbolFqdn {
         let rank = |edge: &rift_protocol::index::StoredEdge| {
             (
@@ -205,9 +203,7 @@ impl<'input> PackageDependency<'input> {
                 .iter()
                 .take_while(|edge| edge.from.as_str() == identity.as_str())
             {
-                if charge(work, 1, work_max).is_none() {
-                    return identity;
-                }
+                charge(work, 1);
                 if edge.kinds.contains(&rift_protocol::read::EdgeKind::Aliases)
                     && next.is_none_or(|chosen| rank(edge) < rank(chosen))
                 {
@@ -230,16 +226,15 @@ impl<'input> PackageDependency<'input> {
         self,
         identity: &SymbolFqdn,
         work: &mut usize,
-        work_max: usize,
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
         let parsed = SymbolFqdn::parse(identity.as_str()).ok()?;
         if !parsed.matches_namespace(&self.publication.namespace)
-            || parsed.language().name != "rust"
-            || parsed.language().dialect.is_some()
+            || rift_syntax::ShippedLanguage::from_language(&parsed.language())
+                != Some(rift_syntax::ShippedLanguage::Rust)
         {
             return None;
         }
-        let object = unique(self.publication.objects.iter(), work, work_max, |object| {
+        let object = unique(self.publication.objects.iter(), work, |object| {
             object.fqdn.as_ref() == Some(identity)
         })?;
         if object.language != parsed.language()
@@ -247,22 +242,19 @@ impl<'input> PackageDependency<'input> {
         {
             return None;
         }
-        let declaration = unique(
-            self.publication.declarations.iter(),
-            work,
-            work_max,
-            |row| &row.symbol == identity,
-        )?;
+        let declaration = unique(self.publication.declarations.iter(), work, |row| {
+            &row.symbol == identity
+        })?;
         if !declaration.public || !declaration.source_complete {
             return None;
         }
-        let unit = unique(self.publication.units.iter(), work, work_max, |unit| {
+        let unit = unique(self.publication.units.iter(), work, |unit| {
             unit.unit == declaration.unit
         })?;
         if !unit.source_complete || unit.language != parsed.language() {
             return None;
         }
-        let source = unique(self.sources.iter(), work, work_max, |source| {
+        let source = unique(self.sources.iter(), work, |source| {
             source.path().as_str() == unit.path.0.as_str()
         })?;
         let physical = source.source_unit()?;
@@ -278,14 +270,14 @@ impl<'input> PackageDependency<'input> {
         {
             return None;
         }
-        charge(work, unit.source.len(), work_max)?;
+        charge(work, unit.source.len());
         if unit.source != source.text() {
             return None;
         }
         let start = usize::try_from(declaration.range.start).ok()?;
         let end = usize::try_from(declaration.range.end).ok()?;
         let original = source.text().get(start..end)?;
-        charge(work, original.len(), work_max)?;
+        charge(work, original.len());
         if original != declaration.source {
             return None;
         }
@@ -297,20 +289,18 @@ fn invalid() -> RiftError {
     errors::analysis::package_input_identity_invalid().error()
 }
 
-fn charge(work: &mut usize, amount: usize, maximum: usize) -> Option<()> {
-    *work = work.checked_add(amount)?;
-    (*work <= maximum).then_some(())
+fn charge(work: &mut usize, amount: usize) {
+    *work = work.saturating_add(amount);
 }
 
 fn unique<'input, T>(
     rows: impl Iterator<Item = &'input T>,
     work: &mut usize,
-    maximum: usize,
     matches: impl Fn(&T) -> bool,
 ) -> Option<&'input T> {
     let mut selected = None;
     for row in rows {
-        charge(work, 1, maximum)?;
+        charge(work, 1);
         if matches(row) && selected.replace(row).is_some() {
             return None;
         }
@@ -514,7 +504,7 @@ mod tests {
             dependency.validate(&input).expect("exact selector");
             let mut work = 0;
             let (declaration, unit) = dependency
-                .declaration(identity(dependency), &mut work, 1_048_576)
+                .declaration(identity(dependency), &mut work)
                 .expect("admitted target");
             assert!(std::ptr::eq(
                 declaration,
@@ -587,13 +577,13 @@ mod tests {
                     publication: &publication,
                     ..dependency
                 };
-                assert!(changed.declaration(&target, &mut 0, 1_048_576).is_none());
+                assert!(changed.declaration(&target, &mut 0).is_none());
             }
             let missing = PackageDependency {
                 sources: &[],
                 ..dependency
             };
-            assert!(missing.declaration(&target, &mut 0, 1_048_576).is_none());
+            assert!(missing.declaration(&target, &mut 0).is_none());
         });
     }
 
@@ -614,7 +604,7 @@ mod tests {
                     publication: &publication,
                     ..dependency
                 };
-                assert!(changed.declaration(&target, &mut 0, 1_048_576).is_none());
+                assert!(changed.declaration(&target, &mut 0).is_none());
             }
         });
     }
@@ -643,7 +633,7 @@ mod tests {
                     publication: &publication,
                     ..dependency
                 };
-                assert!(changed.declaration(&target, &mut 0, 1_048_576).is_none());
+                assert!(changed.declaration(&target, &mut 0).is_none());
             }
             let foreign = SourceUnitId::for_owner(
                 SymbolNamespace::Package {
@@ -672,7 +662,7 @@ mod tests {
                 sources: &sources,
                 ..dependency
             };
-            assert!(changed.declaration(&target, &mut 0, 1_048_576).is_none());
+            assert!(changed.declaration(&target, &mut 0).is_none());
         });
     }
 
@@ -681,23 +671,11 @@ mod tests {
         fixture(|dependency, _| {
             let target = identity(dependency);
             let mut work = 0;
-            assert!(
-                dependency
-                    .declaration(target, &mut work, 1_048_576)
-                    .is_some()
-            );
-            let required = work;
-            assert!(dependency.declaration(target, &mut 0, required).is_some());
-            assert!(
-                dependency
-                    .declaration(target, &mut 0, required - 1)
-                    .is_none()
-            );
-            assert!(
-                dependency
-                    .declaration(target, &mut work, required)
-                    .is_none()
-            );
+            assert!(dependency.declaration(target, &mut work).is_some());
+            assert!(work > 0);
+            let first = work;
+            assert!(dependency.declaration(target, &mut work).is_some());
+            assert_eq!(work, first * 2);
         });
     }
     #[test]

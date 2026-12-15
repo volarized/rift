@@ -34,9 +34,7 @@ impl<'source> Index<'source> {
         // recurse: a name typed by what it iterates or unpacks names no class.
         let mut value = self.declared_value(file, binding, work)?;
         for member in names {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             value = match value {
                 Value::Module(name) => {
                     let file = self.files.get(self.edge_python.path(&name)?)?;
@@ -94,9 +92,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<ByteRange> {
         loop {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let written = file.text(annotation)?;
             let text = annotation_text(written);
             match self.python_optional_member(file, annotation, written, text, work) {
@@ -121,7 +117,7 @@ impl<'source> Index<'source> {
         let member = if self.python_typing_name(file, head, PythonKeyword::Optional, work) {
             inner
         } else if self.python_typing_name(file, head, PythonKeyword::Union, work) {
-            let mut members = top_level_parts(inner, ',', work)?
+            let mut members = top_level_parts(inner, ',', work)
                 .into_iter()
                 .filter(|member| !PythonKeyword::None.matches(member.trim_matches(['\'', '"'])));
             let member = members.next()?;
@@ -143,9 +139,7 @@ impl<'source> Index<'source> {
         resolution: &mut StaticResolution,
     ) {
         for reference in file.facts.references() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if reference.role != ReferenceRole::Type {
                 continue;
             }
@@ -160,9 +154,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             for name in names {
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if let Some(range) = slice_range(range, written, name)
                     && let Some(target) = self.python_type(file, range, work)
                 {
@@ -273,9 +265,7 @@ fn assignment_type_path(
 fn exact_alias_arguments(arguments: &str, work: &mut Work) -> bool {
     let mut depth = 1_u8;
     for (offset, character) in arguments.char_indices() {
-        if !work.charge() {
-            return false;
-        }
+        work.charge();
         match character {
             '[' if depth < QUOTED_TYPE_DEPTH_MAX => depth += 1,
             ']' => {
@@ -333,10 +323,10 @@ fn quoted_type_names<'text>(
     let mut pending = vec![written];
     let mut names = Vec::new();
     while let Some(text) = pending.pop() {
-        if !work.charge() || text.trim_end().ends_with('|') {
+        if text.trim_end().ends_with('|') {
             return None;
         }
-        let alternatives = top_level_parts(text, '|', work)?;
+        let alternatives = top_level_parts(text, '|', work);
         if alternatives.len() > 1 {
             pending.extend(alternatives.into_iter().rev());
             continue;
@@ -344,7 +334,7 @@ fn quoted_type_names<'text>(
         let part = alternatives.first().copied()?;
         if let Some((head, args)) = part.split_once('[') {
             let head = head.trim_end();
-            let args = top_level_parts(args.strip_suffix(']')?, ',', work)?;
+            let args = top_level_parts(args.strip_suffix(']')?, ',', work);
             if !quoted_type_path(head) || args.is_empty() || !generic(head, work) {
                 return None;
             }
@@ -400,11 +390,9 @@ pub(super) fn top_level_parts<'text>(
     text: &'text str,
     separator: char,
     work: &mut Work,
-) -> Option<Vec<&'text str>> {
+) -> Vec<&'text str> {
     for _ in 0..=text.len() / CHARGED_BYTES {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
     }
     let mut parts = Vec::new();
     let mut depth = 0_usize;
@@ -431,5 +419,5 @@ pub(super) fn top_level_parts<'text>(
     if !last.is_empty() {
         parts.push(last);
     }
-    Some(parts)
+    parts
 }

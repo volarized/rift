@@ -2,7 +2,7 @@ mod admitted;
 mod records;
 mod syntax_unit;
 use self::records::Records;
-pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitReceipt, VerifiedSyntaxUnit};
+pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};

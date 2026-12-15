@@ -177,7 +177,14 @@ impl Sources {
                 let digest = *document.source_digest().ok_or_else(coverage_failure)?;
                 parsed.insert(
                     path.clone(),
-                    IndexedFile::new(path.clone(), Arc::clone(source), digest, false, document),
+                    IndexedFile::new(
+                        path.clone(),
+                        Arc::clone(source),
+                        digest,
+                        None,
+                        false,
+                        document,
+                    ),
                 );
             }
             let files = sources(&self.files);

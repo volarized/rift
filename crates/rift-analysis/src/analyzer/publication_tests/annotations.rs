@@ -67,21 +67,6 @@ fn package_python_compound_string_annotations_keep_written_type_ranges() {
             && edge.to.as_str().ends_with("/model")
     };
     assert_direct_annotation_aliases(&complete, CONSUMER, alias_read);
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| !compound(edge) && !alias_read(edge))
-        .cloned()
-        .collect::<Vec<_>>();
-    let capped = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    assert_eq!(capped.declarations, complete.declarations);
-    assert_eq!(capped.edges, prior);
 }
 
 fn assert_direct_annotation_aliases(

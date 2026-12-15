@@ -66,10 +66,7 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
                     .as_ref()
                     .is_some_and(|location| location.unit.0 == unit && location.range == range)
         };
-        let stored = semantics
-            .edges()
-            .edges()
-            .map(crate::edge::Edge::to_protocol)
+        let stored = super::static_edges(&semantics, &publication.revision)
             .filter(complete)
             .collect::<Vec<_>>();
         let published = publication
@@ -91,11 +88,8 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
             assert_eq!(published, [edge]);
             assert_eq!(edge.target_revision.as_ref(), Some(&publication.revision));
             assert!(
-                semantics
-                    .edges()
-                    .incoming(&edge.to)
-                    .iter()
-                    .any(|incoming| incoming.to_protocol() == *edge)
+                super::static_edges(&semantics, &publication.revision)
+                    .any(|incoming| incoming.to == edge.to && incoming == *edge)
             );
         } else {
             assert!(

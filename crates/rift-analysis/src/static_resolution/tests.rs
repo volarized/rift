@@ -9,7 +9,7 @@ fn workspace_javascript_initializer_calls_keep_their_execution_owners() {
         "export const later = () => load();\n",
     );
     for (language, path) in [("javascript", "main.mjs"), ("typescript", "main.ts")] {
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         let mut found = calls(&result, path).collect::<Vec<_>>();
         found.sort_unstable_by_key(|edge| edge.binding.range().start());
         assert_eq!(found.len(), 5, "{language}: {found:?}");
@@ -47,148 +47,106 @@ const KEYOF_REMAINDER_DECLARATION: &str = concat!(
 );
 
 #[test]
-fn keyof_member_expansion_spends_work_after_earlier_declaration_selectors() {
-    let collect = |budget| {
+fn keyof_member_expansion_follows_earlier_declaration_selectors() {
+    let collect = || {
         resolution_by(
             "typescript",
             &[("index.d.ts", KEYOF_REMAINDER_DECLARATION)],
             &[],
-            WORK_MAX,
-            &|graph, documents, namespace, work_max| {
-                let mut indexing = super::Work::new(work_max);
+            &|graph, documents, namespace| {
+                let mut indexing = super::Work::new();
                 let index = super::Index::new(graph, (documents, &[]), namespace, &mut indexing)
                     .expect("complete test index");
-                let mut work = super::Work::new(budget);
+                let mut work = super::Work::new();
                 let mut result = super::StaticResolution::default();
                 let keyof = index.resolve_typescript_property_selectors(&mut work, &mut result);
                 index.resolve_keyof_members(keyof, &mut work, &mut result);
-                result.exhausted = work.exhausted;
                 result
             },
         )
     };
-    let full = collect(WORK_MAX);
+    let full = collect();
     assert_eq!(full.typescript_keyof_member_start, Some(1));
     assert_eq!(full.typescript_conditional_keyof_member_start, Some(3));
     assert_eq!(full.occurrences.len(), 5);
-    let first_budget = |row_count| {
-        let mut lower = 0;
-        let mut upper = WORK_MAX;
-        while upper - lower > 1 {
-            let middle = lower + (upper - lower) / 2;
-            if collect(middle).occurrences.len() < row_count {
-                lower = middle;
-            } else {
-                upper = middle;
-            }
-        }
-        upper
-    };
-    let bounded = collect(first_budget(1));
-    assert!(bounded.exhausted);
-    assert_eq!(bounded.typescript_keyof_member_start, None);
-    assert_eq!(bounded.occurrences.len(), 1);
-    assert_eq!(
-        target(&bounded.occurrences[0]),
-        target(&full.occurrences[0])
-    );
-    assert_eq!(
-        bounded.occurrences[0].binding.range(),
-        full.occurrences[0].binding.range(),
-    );
-    let parameter_only = collect(first_budget(3));
-    assert!(parameter_only.exhausted);
-    assert_eq!(parameter_only.typescript_keyof_member_start, Some(1));
-    assert_eq!(
-        parameter_only.typescript_conditional_keyof_member_start,
-        None
-    );
-    let edge = |row: &super::StaticOccurrence| (row.binding.range(), target(row).to_owned());
-    assert_eq!(
-        parameter_only
-            .occurrences
-            .iter()
-            .map(edge)
-            .collect::<Vec<_>>(),
-        full.occurrences
-            .range(0..3)
-            .iter()
-            .map(edge)
-            .collect::<Vec<_>>(),
-    );
 }
 
 #[test]
-fn keyof_member_expansion_uses_only_remaining_edge_capacity() {
+fn keyof_member_expansion_preserves_incumbent_uses_in_order() {
     resolution_by(
         "typescript",
         &[("index.d.ts", KEYOF_REMAINDER_DECLARATION)],
         &[],
-        WORK_MAX,
-        &|graph, documents, namespace, work_max| {
-            let complete = || resolve(graph, documents, &[], namespace, work_max);
-            let earlier_only = || {
-                let mut resolution = complete();
-                let start = resolution
-                    .typescript_keyof_member_start
-                    .take()
-                    .expect("late members");
-                resolution.typescript_conditional_keyof_member_start.take();
-                resolution.occurrences.truncate_tail_at(start);
-                resolution
+        &|graph, documents, namespace| {
+            let uses = |resolution| {
+                let graph = rift_provider::Normalizer::normalize(
+                    rift_core::IndexRevision::new(1).expect("index revision"),
+                    rift_core::SourceRevision::new(1).expect("source revision"),
+                    rift_core::TreeRevision::new(1).expect("tree revision"),
+                    graph.publications(),
+                    None,
+                )
+                .expect("normalized graph");
+                let mut semantics = crate::WorkspaceSemantics::from_graph(
+                    graph,
+                    rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
+                        .expect("syntax provider"),
+                );
+                semantics.hold_static_resolution(resolution, None);
+                semantics
+                    .static_uses()
+                    .map(|used| {
+                        (
+                            used.source.clone(),
+                            used.callee,
+                            used.kind,
+                            used.derivation,
+                            used.owner.cloned(),
+                            used.target,
+                            used.target_source.cloned(),
+                            used.target_revision.cloned(),
+                            used.file_module,
+                        )
+                    })
+                    .collect::<Vec<_>>()
             };
-            let incumbent = crate::edge::EdgeStore::build_resolving(
-                graph,
-                std::collections::BTreeMap::new(),
-                WORK_MAX,
-                earlier_only,
-            )
-            .0;
-            let budget = incumbent.edges().count();
-            assert!(incumbent.edges().any(|edge| {
-                edge.kind() == rift_protocol::read::EdgeKind::References
-                    && edge.to().as_str().ends_with("#Plain/safe")
+            let mut incumbent = resolve(graph, documents, &[], namespace);
+            let mut first = incumbent
+                .occurrences
+                .iter()
+                .next()
+                .expect("incumbent use")
+                .clone();
+            first.edge_from = graph
+                .records()
+                .iter()
+                .find_map(|record| record.identity().cloned());
+            let mut duplicate = first.clone();
+            duplicate.edge_kind = Some(super::role_kind(first.role));
+            let mut repeated = StaticResolution::default();
+            repeated.occurrences.push(first);
+            repeated.file_module_start = Some(1);
+            repeated.occurrences.push(duplicate);
+            let repeated = uses(repeated);
+            assert_eq!(
+                repeated.len(),
+                1,
+                "the first batch owns a repeated ordering key"
+            );
+            assert_eq!(repeated[0].8, crate::FileModuleUse::None);
+            let start = incumbent
+                .typescript_keyof_member_start
+                .expect("late members");
+            incumbent.typescript_keyof_member_start = None;
+            incumbent.typescript_conditional_keyof_member_start = None;
+            incumbent.occurrences.truncate_tail_at(start);
+            let incumbent = uses(incumbent);
+            let expanded = uses(resolve(graph, documents, &[], namespace));
+            assert_eq!(&expanded[..incumbent.len()], incumbent);
+            assert_eq!(expanded.len(), incumbent.len() + 4);
+            assert!(expanded.iter().any(|used| {
+                matches!(&used.5, NormalizedTarget::Symbol(target) if target.as_str().ends_with("#Plain/safe"))
             }));
-            let expanded = crate::edge::EdgeStore::build_resolving(
-                graph,
-                std::collections::BTreeMap::new(),
-                budget,
-                complete,
-            )
-            .0;
-            assert_eq!(
-                expanded.edges().collect::<Vec<_>>(),
-                incumbent.edges().collect::<Vec<_>>()
-            );
-            assert_eq!(expanded.dropped_edges(), 4);
-            let without_condition = || {
-                let mut resolution = complete();
-                let start = resolution
-                    .typescript_conditional_keyof_member_start
-                    .take()
-                    .expect("conditional members");
-                resolution.occurrences.truncate_tail_at(start);
-                resolution
-            };
-            let parameters = crate::edge::EdgeStore::build_resolving(
-                graph,
-                std::collections::BTreeMap::new(),
-                WORK_MAX,
-                without_condition,
-            )
-            .0;
-            let bounded = crate::edge::EdgeStore::build_resolving(
-                graph,
-                std::collections::BTreeMap::new(),
-                parameters.edges().count(),
-                complete,
-            )
-            .0;
-            assert_eq!(
-                bounded.edges().collect::<Vec<_>>(),
-                parameters.edges().collect::<Vec<_>>(),
-            );
-            assert_eq!(bounded.dropped_edges(), 2);
             StaticResolution::default()
         },
     );
@@ -217,7 +175,6 @@ fn test_typescript_export_overloads_keep_one_checked_callable() {
             ("jobs.ts", source),
         ],
         &[],
-        WORK_MAX,
     );
     let imported = calls(&result, "main.ts").collect::<Vec<_>>();
     assert_eq!(imported.len(), 1, "{result:?}");
@@ -248,7 +205,6 @@ fn test_ecmascript_exported_duplicate_bodies_stay_ambiguous() {
                 (jobs, "export function run() {} export function run() {}"),
             ],
             &[],
-            WORK_MAX,
         );
         assert_eq!(calls(&result, main).count(), 0, "{language}: {result:?}");
         if language == "typescript" {
@@ -262,7 +218,6 @@ fn test_ecmascript_exported_duplicate_bodies_stay_ambiguous() {
                     ),
                 ],
                 &[],
-                WORK_MAX,
             );
             assert_eq!(calls(&result, main).count(), 0, "{result:?}");
         }
@@ -288,7 +243,7 @@ fn test_commonjs_local_object_members_resolve_only_stable_callables() {
                 "function leaf() {{}} var object = {initializer}; object /* assignment */ . run = function() {{ leaf(); }}; {change} object /* call */ . run();"
             );
             for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-                let result = resolution(language, &[(path, &source)], &[], WORK_MAX);
+                let result = resolution(language, &[(path, &source)], &[]);
                 assert_eq!(
                     calls(&result, path).count(),
                     expected,
@@ -306,7 +261,7 @@ fn test_commonjs_local_object_members_resolve_only_their_receiver_binding() {
         "function root(receiver) { receiver.clear = function() { const opts = { expires: 1 }; return opts.expires; }; receiver.set = function() { const opts = {}; opts.expires = 2; }; }",
     ] {
         for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-            let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+            let result = resolution(language, &[(path, source)], &[]);
             let accesses = result
                 .occurrences
                 .iter()
@@ -326,7 +281,7 @@ fn test_commonjs_local_object_members_resolve_only_their_receiver_binding() {
 fn test_commonjs_prototype_methods_supply_callers_and_containment() {
     let source = "function leaf() {} function View() {} View.prototype.render = function render() { leaf(); render(); }; function Other() {} Other.prototype.lookup = function() { leaf(); };";
     for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         let body_calls = calls(&result, path).collect::<Vec<_>>();
         assert_eq!(body_calls.len(), 3, "{language}: {result:?}");
         assert!(
@@ -395,7 +350,6 @@ fn test_commonjs_module_require_imports_keep_file_and_lexical_binding_facts() {
                 (other, "var app = { value: 1 }; module.exports = app;"),
             ],
             &[],
-            WORK_MAX,
         );
         let imports = result
             .occurrences
@@ -454,7 +408,6 @@ fn test_commonjs_module_require_imports_obey_package_default_and_module_syntax()
             "javascript",
             &[("main.js", &source), ("other.js", "module.exports = {};")],
             &metadata,
-            WORK_MAX,
         );
         assert_eq!(
             result
@@ -477,7 +430,6 @@ fn test_commonjs_module_require_imports_obey_package_default_and_module_syntax()
             "javascript",
             &[("main.js", &source), ("other.js", "module.exports = {};")],
             &metadata,
-            WORK_MAX,
         );
         assert!(
             !result
@@ -503,7 +455,6 @@ fn test_commonjs_module_require_imports_refuse_ambiguous_file_candidates() {
                 ("other.ts", "module.exports = {};"),
             ],
             &[],
-            WORK_MAX,
         );
         assert!(
             !result
@@ -528,7 +479,6 @@ fn test_commonjs_function_assignments_resolve_export_and_local_names() {
                 (other, "module.exports = function(value) { return 1; };"),
             ],
             &[],
-            WORK_MAX,
         );
         let pairs = calls(&result, path)
             .map(|call| {
@@ -557,7 +507,7 @@ fn test_commonjs_function_assignments_resolve_export_and_local_names() {
 fn test_commonjs_function_assignments_refuse_duplicate_and_shadowed_exports() {
     let source = "exports.run = function first() {};\nexports.run = function second() {};\nexports.guard = function() {};\nexports.run(); exports.guard();\nfunction shadow(exports) { exports.guard(); }";
     for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         let targets = calls(&result, path).map(target).collect::<Vec<_>>();
         assert_eq!(targets.len(), 1, "{language}: {targets:?}");
         assert!(targets[0].ends_with("#guard"));
@@ -577,7 +527,6 @@ fn test_commonjs_function_assignments_resolve_anonymous_module_values() {
                 (other, "module.exports = function(value) { return value; };"),
             ],
             &[],
-            WORK_MAX,
         );
         let targets = calls(&result, path).map(target).collect::<Vec<_>>();
         assert_eq!(targets.len(), 1, "{language}: {targets:?}");
@@ -590,7 +539,7 @@ fn test_commonjs_function_assignments_do_not_name_inline_callbacks_as_outer_func
     let source =
         "function leaf() {} function root() { unknown(function inner() { inner(); }); leaf(); }";
     for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         let targets = calls(&result, path).map(target).collect::<Vec<_>>();
         assert_eq!(targets.len(), 1, "{language}: {targets:?}");
         assert!(targets[0].ends_with("#leaf"));
@@ -612,7 +561,7 @@ fn test_commonjs_function_assignments_refuse_later_export_mutations() {
     ] {
         let source = format!("exports.run = function() {{}}; {mutation} exports.run();");
         for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-            let result = resolution(language, &[(path, &source)], &[], WORK_MAX);
+            let result = resolution(language, &[(path, &source)], &[]);
             assert_eq!(calls(&result, path).count(), 0, "{language}: {mutation}");
         }
     }
@@ -624,7 +573,7 @@ fn test_commonjs_function_assignments_refuse_later_export_mutations() {
     ] {
         let source = format!("exports.run = function() {{}}; {mutation} exports.run();");
         for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-            let result = resolution(language, &[(path, &source)], &[], WORK_MAX);
+            let result = resolution(language, &[(path, &source)], &[]);
             assert_eq!(calls(&result, path).count(), 1, "{language}: {mutation}");
         }
     }
@@ -635,7 +584,7 @@ fn test_ecmascript_member_comments_keep_authored_access_targets() {
     let source =
         "const options = { value: 1 }; function run() { return options /* receiver */ . value; }";
     for (language, path) in [("javascript", "main.cjs"), ("typescript", "main.cts")] {
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         assert_eq!(
             result
                 .occurrences
@@ -663,7 +612,6 @@ fn test_commonjs_function_assignments_distinguish_module_values_from_default_pro
                 (other, "exports.default = function inner() {};"),
             ],
             &[],
-            WORK_MAX,
         );
         let calls = calls(&result, path)
             .map(|edge| source_of(edge, source))
@@ -685,7 +633,7 @@ fn test_ecmascript_parameters_shadow_only_their_bound_names() {
                 .unsupported_bindings()
                 .is_empty()
         );
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         let resolved = calls(&result, path).collect::<Vec<_>>();
         assert_eq!(resolved.len(), 2, "{language}: {resolved:?}");
         for call in resolved {
@@ -698,7 +646,7 @@ fn test_ecmascript_parameters_shadow_only_their_bound_names() {
 #[test]
 fn test_typescript_declared_interface_calls_survive_unrelated_member_writes() {
     let source = "interface Task { run(): void; } function root(input: Task, other) { other.run = () => {}; input.run(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/typescript/@file/main.ts#Task/run"]
@@ -708,7 +656,7 @@ fn test_typescript_declared_interface_calls_survive_unrelated_member_writes() {
 #[test]
 fn test_typescript_overloaded_methods_keep_one_logical_call_target() {
     let source = "interface Task { run(value: string): void; run(value: number): void; } class Worker { run(value: string): void; run(value: number): void; run(value: string | number) {} } function root(input: Task) { input.run('a'); const worker = new Worker(); worker.run(1); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         [
@@ -722,7 +670,7 @@ fn test_typescript_overloaded_methods_keep_one_logical_call_target() {
 #[test]
 fn test_typescript_duplicate_method_implementations_remain_unresolved() {
     let source = "class Task { run() {} run() {} } const input = new Task(); input.run();";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/typescript/@file/main.ts#Task"]
@@ -732,7 +680,7 @@ fn test_typescript_duplicate_method_implementations_remain_unresolved() {
 #[test]
 fn test_typescript_deferred_calls_resolve_later_lexical_bindings() {
     let source = "namespace Tasks { export const root = () => leaf(); export const leaf = () => {}; } leaf(); const leaf = () => {};";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let resolved = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
     assert_eq!(
         resolved,
@@ -743,7 +691,7 @@ fn test_typescript_deferred_calls_resolve_later_lexical_bindings() {
 #[test]
 fn test_typescript_deferred_callbacks_keep_immediate_shadowing() {
     let source = "function schedule(callback) {} function root() { schedule(() => leaf()); const leaf = () => {}; } function immediate() { leaf(); const leaf = () => {}; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let resolved = calls(&result, "main.ts")
         .filter(|call| target_path_ends_with(call, &["leaf"]))
         .map(target)
@@ -757,7 +705,7 @@ fn test_typescript_deferred_callbacks_keep_immediate_shadowing() {
 #[test]
 fn test_typescript_forward_class_types_keep_runtime_ordering() {
     let source = "interface Earlier { item: Later; } new Later(); class Later {}";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         result
             .occurrences
@@ -774,7 +722,7 @@ fn test_typescript_forward_class_types_keep_runtime_ordering() {
 #[test]
 fn test_typescript_lexical_accesses_preserve_shadowing_and_assignment_roles() {
     let source = "let value = 0; function root() { value = 1; value += 2; value++; } function shadow(value) { value++; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let count = |role| {
         result
             .occurrences
@@ -796,7 +744,6 @@ fn test_typescript_import_and_export_names_are_not_value_accesses() {
             ("leaf.ts", "export function leaf() {}"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         result
@@ -818,7 +765,6 @@ fn test_typescript_declared_receiver_types_resolve_imported_members() {
         "typescript",
         &[("main.ts", source), ("types.ts", types)],
         &[],
-        WORK_MAX,
     );
     let resolved = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
     assert_eq!(
@@ -844,14 +790,14 @@ use std::fmt::Write as _;
 use super::{ReferenceRole, StaticOccurrence, StaticResolution, StaticSource, resolve};
 use crate::analyzer::module::{SelectedFile, prepare_context};
 use crate::semantic::PlacedFacts;
-use crate::{ExactPackageLimits, ModulePlacementInput, PackageSource, WorkspaceSemantics};
+use crate::source::tests::captured_source;
+use crate::{ExactPackageLimits, ModulePlacementInput, WorkspaceSemantics};
 use rift_core::ProjectPath;
 use rift_provider::NormalizedTarget;
 use rift_syntax::DocumentPlacement;
 
 const WORK_MAX: usize = 10_000;
 
-mod budget_cuts;
 mod external_owners;
 mod javascript_values;
 mod python_aliases;
@@ -878,7 +824,7 @@ mod static_lookup_shapes;
 #[test]
 fn test_python_property_returns_resolve_instance_members_and_aliases() {
     let source = "class Item:\n    def read(self): pass\nclass Owner:\n    @property\n    def item(self) -> Item: return Item()\n    def use(self): return self.item.read()\nclass Child(Owner):\n    def use(self): return self.item.read()\ndef typed(owner: Owner):\n    owner.item.read()\n    alias = owner.item\n    alias.read()\ndef constructed(): return Owner().item.read()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let reads = calls(&result, "main.py")
         .filter(|edge| target(edge) == "rift://symbol/local/~/python/main#Item/read")
         .map(|edge| {
@@ -928,13 +874,12 @@ fn test_python_property_returns_resolve_instance_members_and_aliases() {
         }),
         "{result:?}"
     );
-    assert!(!result.exhausted);
 }
 
 #[test]
 fn test_python_property_returns_refuse_shadowing_in_decorated_classes() {
     let source = "class Item:\n    def read(self): pass\n@decorate\nclass Owner:\n    @property\n    def item(self) -> Item: pass\n    from missing import item\ndef use(owner: Owner): return owner.item.read()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert!(
         calls(&result, "main.py")
             .all(|edge| target(edge) != "rift://symbol/local/~/python/main#Item/read"),
@@ -957,7 +902,6 @@ fn test_python_property_returns_follow_imported_receiver_annotations() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
@@ -983,13 +927,12 @@ fn test_python_property_returns_refuse_descriptors_shadowing_and_ambiguity() {
     ];
     for case in cases {
         let source = format!("{prefix}{case}");
-        let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+        let result = resolution("python", &[("main.py", &source)], &[]);
         assert!(
             calls(&result, "main.py")
                 .all(|edge| { target(edge) != "rift://symbol/local/~/python/main#Item/read" }),
             "{source}\n{result:?}"
         );
-        assert!(!result.exhausted);
     }
 }
 
@@ -1003,7 +946,6 @@ fn test_python_wildcard_imports_keep_modules_and_resolve_exports() {
             ("pkg/leaf.py", "value = 1\ndef leaf(): pass\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let imports = result
         .occurrences
@@ -1041,7 +983,6 @@ fn test_python_wildcard_imports_refuse_unknown_and_ambiguous_modules() {
             ("pkg/leaf/__init__.py", "value = 2\n"),
         ],
         &[],
-        WORK_MAX,
     );
     assert!(
         result
@@ -1061,7 +1002,6 @@ fn test_typescript_named_value_imports_keep_import_edges() {
             ("core.ts", "export const value = 1;"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         result
@@ -1077,7 +1017,7 @@ fn test_typescript_named_value_imports_keep_import_edges() {
 #[test]
 fn test_typescript_type_usage_excludes_same_named_value_functions() {
     let source = "function bigint() {} enum Task { Value } interface Value { count: bigint; value: Task.Value; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         result
             .occurrences
@@ -1102,7 +1042,7 @@ fn test_typescript_type_usage_excludes_same_named_value_functions() {
 #[test]
 fn test_typescript_base_members_exclude_locals_in_a_same_named_function() {
     let source = "interface Base {} const Base = () => { const run = () => {}; }; interface Derived extends Base { run(): void; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         result
             .occurrences
@@ -1117,7 +1057,7 @@ fn test_typescript_base_members_exclude_locals_in_a_same_named_function() {
 fn test_ecmascript_static_method_this_members_stay_off_instances() {
     let source = "class P { static init() { this.cb = () => 1; } run() { return this.cb(); } }";
     for (language, path) in [("javascript", "main.js"), ("typescript", "main.ts")] {
-        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        let result = resolution(language, &[(path, source)], &[]);
         assert_eq!(
             calls(&result, path)
                 .filter(|call| target_path_ends_with(call, &["cb"]))
@@ -1145,7 +1085,7 @@ fn test_ecmascript_static_blocks_and_arrow_fields_declare_class_members() {
             )
         );
         for (language, path) in [("javascript", "main.js"), ("typescript", "main.ts")] {
-            let result = resolution(language, &[(path, &source)], &[], WORK_MAX);
+            let result = resolution(language, &[(path, &source)], &[]);
             let found = calls(&result, path)
                 .filter(|call| {
                     ["cb", "arrow", "plain", "literal", "inner"]
@@ -1166,7 +1106,7 @@ fn test_ecmascript_static_blocks_and_arrow_fields_declare_class_members() {
 #[test]
 fn test_typescript_static_blocks_and_nested_headers_keep_their_receivers() {
     let source = "class Base { static leaf() {} static make() { return Base; } static init() { class Nested extends this.make() {} } static { this.leaf(); } }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts")
             .map(|call| source_of(call, source))
@@ -1178,7 +1118,7 @@ fn test_typescript_static_blocks_and_nested_headers_keep_their_receivers() {
 #[test]
 fn test_typescript_callable_initializers_keep_the_outer_caller() {
     let source = "function leaf() {} function make() { return leaf; } export function root() { const run: () => void = make(); run(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let calls = calls(&result, "main.ts").collect::<Vec<_>>();
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|call| call.edge_from.as_ref().is_some_and(
@@ -1189,7 +1129,7 @@ fn test_typescript_callable_initializers_keep_the_outer_caller() {
 #[test]
 fn test_typescript_anonymous_functions_do_not_keep_class_receivers() {
     let source = "function factory(callback) {} class Base { leaf() {} run() { factory(function () { this.leaf(); }); const arrow = () => this.leaf(); } }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let calls = calls(&result, "main.ts")
         .filter(|call| target_path_ends_with(call, &["leaf"]))
         .collect::<Vec<_>>();
@@ -1203,7 +1143,7 @@ fn test_typescript_anonymous_functions_do_not_keep_class_receivers() {
 #[test]
 fn test_typescript_parse_errors_keep_calls_with_partial_coverage() {
     let source = "export function root() { leaf(); const = ; } function leaf() {}";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(calls(&result, "main.ts").count(), 1);
     assert!(
         result
@@ -1216,7 +1156,7 @@ fn test_typescript_parse_errors_keep_calls_with_partial_coverage() {
 #[test]
 fn test_typescript_object_functions_do_not_keep_class_receivers() {
     let source = "class Base { leaf() {} run() { const handlers = { task() { this.leaf(); }, assigned: function () { this.leaf(); }, arrow: () => this.leaf() }; } }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let calls = calls(&result, "main.ts").collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(
@@ -1235,7 +1175,6 @@ fn test_typescript_cts_require_keeps_commonjs_calls() {
             ("core.cts", "exports.leaf = function () {};"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "main.cts").count(), 1);
 }
@@ -1243,14 +1182,14 @@ fn test_typescript_cts_require_keeps_commonjs_calls() {
 #[test]
 fn test_typescript_recursive_arrow_calls_keep_their_declaration() {
     let source = "const run = () => { run(); };";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(calls(&result, "main.ts").count(), 1);
 }
 
 #[test]
 fn test_typescript_calls_use_the_enclosing_callable() {
     let source = "function leaf() {} export function root() { const value = leaf(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let call = calls(&result, "main.ts").next().expect("call target");
     assert_eq!(
         call.edge_from
@@ -1266,9 +1205,8 @@ fn test_typescript_receiver_heritage_stays_unresolved_without_recursion() {
         "typescript",
         &[("main.ts", "class Derived extends this.Base {}")],
         &[],
-        256,
     );
-    assert!(!result.exhausted);
+
     assert!(
         !result
             .occurrences
@@ -1280,14 +1218,14 @@ fn test_typescript_receiver_heritage_stays_unresolved_without_recursion() {
 #[test]
 fn test_typescript_loop_bindings_shadow_outer_calls() {
     let source = "function run() {} export function root(values) { for (const [name, run] of values) { run(); } run(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(calls(&result, "main.ts").count(), 1);
 }
 
 #[test]
 fn test_typescript_computed_assignments_keep_unrelated_facts() {
     let source = "interface Input {} class Base { run() {} } class Derived extends Base implements Input { run() {} } export function leaf() {} export function root(values, key) { values[key] = 1; leaf(); } let replaced = () => 1; [replaced] = values; export function stop() { replaced(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts")
             .map(|edge| source_of(edge, source))
@@ -1330,7 +1268,6 @@ fn ecmascript_extensionless_implementation_candidates_follow_typescript() {
             "typescript",
             &[("main.ts", &source), (target, "export function leaf() {}")],
             &[],
-            WORK_MAX,
         );
         assert_eq!(
             calls(&result, "main.ts").count(),
@@ -1351,7 +1288,6 @@ fn test_typescript_super_constructor_and_parenthesized_values_resolve() {
             ("jobs.ts", "export function leaf() {}"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         calls(&result, "main.ts")
@@ -1372,7 +1308,6 @@ fn test_typescript_anonymous_default_functions_resolve_through_reexports() {
             ("job.ts", "export default function () { return 1; }"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "main.ts").count(), 1);
 }
@@ -1388,7 +1323,6 @@ fn test_typescript_namespace_member_reads_name_the_module() {
             ("jobs.ts", "export function leaf() {}"),
         ],
         &[],
-        WORK_MAX,
     );
     assert!(
         result
@@ -1411,7 +1345,6 @@ fn test_typescript_namespace_import_retains_an_empty_module() {
             ("empty.ts", ""),
         ],
         &[],
-        WORK_MAX,
     );
     assert!(
         result
@@ -1437,7 +1370,6 @@ fn test_typescript_export_namespaces_and_default_objects_resolve_calls() {
             ("object.ts", "export default { run: () => 1 };"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         calls(&result, "main.ts")
@@ -1466,7 +1398,6 @@ fn test_typescript_duplicate_exports_do_not_select_a_call_target() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "main.ts").count(), 0);
 }
@@ -1486,7 +1417,6 @@ fn test_typescript_static_calls_resolve_bases_constructors_and_export_stars() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     let actual = calls(&result, "main.ts")
         .map(|edge| source_of(edge, source))
@@ -1508,7 +1438,7 @@ fn test_typescript_static_calls_resolve_bases_constructors_and_export_stars() {
 #[test]
 fn test_typescript_value_members_do_not_override_type_members() {
     let source = "interface Base { value: string; run(): void } interface Derived extends Base {} const Derived = { value: 'a', run() {} };";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert!(
         !result
             .occurrences
@@ -1520,7 +1450,7 @@ fn test_typescript_value_members_do_not_override_type_members() {
 #[test]
 fn test_typescript_overrides_keep_type_and_value_declarations_separate() {
     let source = "interface Base { readonly value: string; run(): void } const Base = 1; interface Derived extends Base { readonly value: string; run(): void } const Derived = 1;";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         result
             .occurrences
@@ -1544,7 +1474,6 @@ fn test_typescript_static_members_keep_access_type_and_override_edges() {
             ("config.ts", "export const value = 1;"),
         ],
         &[],
-        WORK_MAX,
     );
     for kind in [
         EdgeKind::Contains,
@@ -1580,7 +1509,7 @@ fn test_typescript_generic_class_and_interface_heritage_resolves_in_each_dialect
     let source = "export abstract class Base<T> {}\ninterface Value {}\ninterface Task<T> extends Value {}\nclass Derived extends Base<Value> implements Task<Value> {}";
     for extension in ["ts", "tsx", "mts", "cts"] {
         let path = format!("main.{extension}");
-        let result = resolution("typescript", &[(path.as_str(), source)], &[], WORK_MAX);
+        let result = resolution("typescript", &[(path.as_str(), source)], &[]);
         let edges = result
             .occurrences
             .iter()
@@ -1644,7 +1573,6 @@ fn test_edge_typescript_calls_follow_import_bindings_in_each_dialect() {
                 ),
             ],
             &[],
-            WORK_MAX,
         );
         let edges = calls(&result, &path).collect::<Vec<_>>();
         assert_eq!(edges.len(), 1, "{extension}: {result:?}");
@@ -1672,7 +1600,6 @@ fn test_edge_namespace_imports_resolve_calls_and_heritage() {
             ("jobs.ts", "export function leaf() {}\nexport class Base {}"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "main.ts").count(), 1);
     assert!(
@@ -1690,7 +1617,6 @@ fn test_edge_python_calls_follow_local_and_import_bindings() {
         "python",
         &[("main.py", source), ("jobs.py", "def leaf(): return 1\n")],
         &[],
-        WORK_MAX,
     );
     let edges = calls(&result, "main.py").collect::<Vec<_>>();
     let authored = edges
@@ -1727,7 +1653,6 @@ fn test_edge_python_imports_keep_relative_bindings_and_reject_dotted_module_shad
             ("stub.pyi", "def declared(): ...\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let resolved = calls(&result, "pkg/main.py").collect::<Vec<_>>();
     assert_eq!(resolved.len(), 1, "{result:?}");
@@ -1757,18 +1682,16 @@ fn resolve_unshared(
     graph: &rift_provider::NormalizedGraph,
     documents: &[StaticSource<'_>],
     namespace: &ModulePlacementInput<'_>,
-    work_max: usize,
 ) -> StaticResolution {
-    resolve(graph, documents, &[], namespace, work_max)
+    resolve(graph, documents, &[], namespace)
 }
 
 fn resolution(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],
-    work_max: usize,
 ) -> StaticResolution {
-    resolution_by(language, sources, metadata, work_max, &resolve_unshared)
+    resolution_by(language, sources, metadata, &resolve_unshared)
 }
 
 /// A static pass over one fixture: what [`resolve`] receives and answers.
@@ -1776,7 +1699,6 @@ type Pass<'pass> = &'pass dyn Fn(
     &rift_provider::NormalizedGraph,
     &[StaticSource<'_>],
     &ModulePlacementInput<'_>,
-    usize,
 ) -> StaticResolution;
 
 /// Resolves the fixture with `pass`.
@@ -1784,21 +1706,28 @@ fn resolution_by(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],
-    work_max: usize,
     pass: Pass<'_>,
 ) -> StaticResolution {
     let parsed = parse_sources(sources);
-    resolution_from_parsed(language, sources, metadata, work_max, &parsed, pass)
+    resolution_from_parsed(language, sources, metadata, &parsed, pass)
 }
 
-type ParsedSource = (ProjectPath, std::sync::Arc<rift_syntax::SyntaxFacts>);
+type ParsedSource = (
+    ProjectPath,
+    std::sync::Arc<rift_syntax::SyntaxFacts>,
+    std::sync::Arc<String>,
+);
 
 fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
     sources
         .iter()
         .map(|(path, text)| {
             let document = syntax(path, text);
-            (document.path().clone(), document.into_facts())
+            (
+                document.path().clone(),
+                document.into_facts(),
+                std::sync::Arc::new((*text).to_owned()),
+            )
         })
         .collect()
 }
@@ -1807,11 +1736,10 @@ fn resolution_from_parsed(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],
-    work_max: usize,
     parsed: &[ParsedSource],
     pass: Pass<'_>,
 ) -> StaticResolution {
-    resolution_with_contents(language, sources, metadata, work_max, parsed, &[], pass)
+    resolution_with_contents(language, sources, metadata, parsed, &[], pass)
 }
 
 /// Resolves `parsed` as `resolution_from_parsed` does, with the replay content of each
@@ -1821,7 +1749,6 @@ fn resolution_with_contents(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],
-    work_max: usize,
     parsed: &[ParsedSource],
     contents: &[Option<&std::sync::Arc<String>>],
     pass: Pass<'_>,
@@ -1834,20 +1761,27 @@ fn resolution_with_contents(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| captured_source(path, text))
         .collect::<Vec<_>>();
     let selected = parsed
         .iter()
         .zip(sources)
-        .map(|((path, facts), (_, source))| SelectedFile {
-            path,
-            source,
-            syntax: facts,
+        .enumerate()
+        .map(|(index, ((path, facts, text), (_, source)))| {
+            let retained = contents.get(index).copied().unwrap_or(Some(text));
+            let source = retained
+                .filter(|text| text.as_str() == *source)
+                .map_or(*source, |text| text.as_str());
+            SelectedFile {
+                path,
+                source,
+                syntax: facts,
+            }
         })
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| PackageSource::new(source.path, source.source))
+        .map(|source| captured_source(source.path, source.source))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -1898,26 +1832,27 @@ fn resolution_with_contents(
                 .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
         }
     }
-    let semantics = WorkspaceSemantics::build_facts_placed(&placed, 1024, 7, None)
-        .expect("fixture graph")
-        .semantics;
+    let graph = WorkspaceSemantics::build_facts_placed(&placed, 1024, 7, None).expect("graph");
     let documents = placed
         .iter()
         .zip(&selected)
         .zip(parsed)
         .enumerate()
-        .map(|(index, ((placed, source), (_, facts)))| StaticSource {
-            path: source.path,
-            source: source.source,
-            facts: source.syntax,
-            captured: None,
-            replay_facts: Some(facts),
-            replay_content: contents.get(index).copied().flatten(),
-            replay_placement: None,
-            placement: &placed.placement,
-        })
+        .map(
+            |(index, ((placed, source), (_, facts, text)))| StaticSource {
+                path: source.path,
+                source: source.source,
+                facts: source.syntax,
+                captured: None,
+                replay_identity: crate::source::tests::capture_identity(text, source.source),
+                replay_facts: Some(facts),
+                replay_content: contents.get(index).copied().unwrap_or(Some(text)),
+                replay_placement: None,
+                placement: &placed.placement,
+            },
+        )
         .collect::<Vec<_>>();
-    pass(semantics.graph(), &documents, &input, work_max)
+    pass(graph.semantics.graph(), &documents, &input)
 }
 
 /// Resolves Rust sources whose replay content is the shared text beside each path, reusing
@@ -1937,11 +1872,10 @@ fn resolve_rust_shared(
         "rust",
         &sources,
         &[manifest],
-        WORK_MAX,
         parsed,
         &contents,
-        &|graph, documents, namespace, work_max| {
-            super::resolve_reusing(graph, documents, &[], namespace, work_max, previous)
+        &|graph, documents, namespace| {
+            super::resolve_reusing(graph, documents, &[], namespace, previous)
         },
     )
 }
@@ -2024,12 +1958,11 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
             ("lib/jobs.mjs", "export function start() {}"),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(result.analyzed_sources, 4);
     assert_eq!(result.unavailable_sources, 0);
     assert_eq!(result.unresolved_sites, 1);
-    assert!(!result.exhausted);
+
     let calls = calls(&result, "app/main.mjs").collect::<Vec<_>>();
     assert_eq!(calls.len(), 2);
     assert_ne!(calls[0].binding.range(), calls[1].binding.range());
@@ -2038,10 +1971,6 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
         assert_eq!(
             target(call),
             "rift://symbol/local/~/javascript/@file/lib/jobs.mjs#start"
-        );
-        assert_eq!(
-            call.source_digest,
-            rift_core::FileDigest::of(source.as_bytes())
         );
     }
     assert!(result.occurrences.iter().any(|occurrence| {
@@ -2061,7 +1990,6 @@ fn javascript_default_import_and_local_class_method_keep_authored_targets() {
             ("other.mjs", "export default function external() {}"),
         ],
         &[],
-        WORK_MAX,
     );
     let calls = calls(&result, "main.mjs")
         .map(|occurrence| (source_of(occurrence, source), target(occurrence)))
@@ -2093,7 +2021,7 @@ fn javascript_rebinding_and_class_prototype_mutation_leave_calls_unresolved() {
                   original = replacement;\n\
                   Task.prototype.run = replacement;\n\
                   original(); const task = new Task(); task.run();";
-    let result = resolution("javascript", &[("main.mjs", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.mjs", source)], &[]);
     assert_eq!(
         calls(&result, "main.mjs")
             .map(|edge| source_of(edge, source))
@@ -2118,7 +2046,6 @@ fn javascript_module_level_occurrence_keeps_its_physical_target() {
         "javascript",
         &[("main.mjs", source), ("tasks.mjs", tasks)],
         &[],
-        WORK_MAX,
     );
     let mut calls = calls(&result, "main.mjs");
     let call = calls.next().expect("module-level call");
@@ -2157,7 +2084,6 @@ fn javascript_literal_require_resolves_only_with_commonjs_mode_and_unshadowed_bi
             ),
         ],
         &[],
-        WORK_MAX,
     );
     let calls = calls(&result, "main.cjs")
         .map(|occurrence| (source_of(occurrence, source), target(occurrence)))
@@ -2188,11 +2114,10 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
         "javascript",
         &files,
         &[("package.json", common), ("esm/package.json", esm)],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "common/main.js").count(), 1);
     assert_eq!(calls(&result, "esm/main.js").count(), 0);
-    let missing = resolution("javascript", &files, &[], WORK_MAX);
+    let missing = resolution("javascript", &files, &[]);
     assert!(
         !missing
             .occurrences
@@ -2224,10 +2149,9 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
                 ("package.json", r#"{"type":"module"}"#),
                 ("tsconfig.json", &config),
             ],
-            WORK_MAX,
             &parsed,
-            &|graph, documents, namespace, work_max| {
-                let mut work = super::Work::new(work_max);
+            &|graph, documents, namespace| {
+                let mut work = super::Work::new();
                 let index = super::Index::new(graph, (documents, &[]), namespace, &mut work)
                     .expect("index");
                 let from = index.files.get("main.mts").expect("importer");
@@ -2255,7 +2179,7 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
                         .expect("JSON module lookup");
                     assert_eq!(imported.document.path.as_str(), "data.json", "{options}");
                 }
-                resolve_unshared(graph, documents, namespace, work_max)
+                resolve_unshared(graph, documents, namespace)
             },
         );
     }
@@ -2327,7 +2251,6 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
             ("package.json", r#"{"type":"module"}"#),
             ("tsconfig.json", NODENEXT_CONFIG),
         ],
-        WORK_MAX,
         &parsed,
         &resolve_unshared,
     );
@@ -2399,7 +2322,7 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
     ];
     for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
         let metadata = config.map(|config| ("tsconfig.json", config));
-        let result = resolution("javascript", &sources, metadata.as_slice(), WORK_MAX);
+        let result = resolution("javascript", &sources, metadata.as_slice());
         let imports = result
             .occurrences
             .iter()
@@ -2478,7 +2401,7 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
             if let Some(config) = config {
                 metadata.push(("tsconfig.json", config));
             }
-            let result = resolution(language.as_str(), &sources, &metadata, WORK_MAX);
+            let result = resolution(language.as_str(), &sources, &metadata);
             let mut found = result
                 .occurrences
                 .iter()
@@ -2544,8 +2467,7 @@ fn javascript_dynamic_imports_require_logical_module_identity() {
             "javascript",
             &sources,
             metadata.as_slice(),
-            WORK_MAX,
-            &|graph, documents, namespace, work_max| {
+            &|graph, documents, namespace| {
                 let unplaced = DocumentPlacement::project_path(documents[2].path)
                     .expect("physical placement without a logical identity");
                 let documents = [
@@ -2556,7 +2478,7 @@ fn javascript_dynamic_imports_require_logical_module_identity() {
                         ..documents[2]
                     },
                 ];
-                resolve_unshared(graph, &documents, namespace, work_max)
+                resolve_unshared(graph, &documents, namespace)
             },
         );
         let found = result
@@ -2590,7 +2512,6 @@ fn javascript_dynamic_import_edges_cover_js_ts_jsx_and_tsx() {
             language,
             &[(path, source), ("leaf.js", "export const value = 1;")],
             &[("tsconfig.json", NODENEXT_CONFIG)],
-            WORK_MAX,
         );
         let found = result
             .occurrences
@@ -2636,7 +2557,6 @@ fn typescript_1738_esm_imports_and_reexports_keep_exact_runtime_files() {
                 "{ // inherited mode\n \"compilerOptions\": {\"moduleResolution\": \"nodenext\",}, }",
             ),
         ],
-        WORK_MAX,
     );
     let found = calls(&result, "main.mts").collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
@@ -2668,7 +2588,6 @@ fn typescript_1738_importers_resolve_commonjs_extensionless_and_explicit_esm_fil
             "tsconfig.json",
             r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
         )],
-        WORK_MAX,
         &parsed,
         &resolve_unshared,
     );
@@ -2705,7 +2624,6 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
             ("package.json", r#"{"type":"module"}"#),
             ("tsconfig.json", NODENEXT_CONFIG),
         ],
-        WORK_MAX,
         &parsed,
         &resolve_unshared,
     );
@@ -2723,12 +2641,7 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
             ),
         ][..],
     ] {
-        let probed = resolution(
-            "javascript",
-            &[sources[0], sources[1], sources[3]],
-            configs,
-            WORK_MAX,
-        );
+        let probed = resolution("javascript", &[sources[0], sources[1], sources[3]], configs);
         let found = calls(&probed, "main.js").map(target).collect::<Vec<_>>();
         assert_eq!(found.len(), 2, "{configs:?}: {:?}", labelled(&probed));
         assert!(found.iter().any(|found| found.ends_with("tasks.js#run")));
@@ -2741,7 +2654,6 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
             ("tasks.js", "function run() {} module.exports = {run};"),
         ],
         &[("package.json", r#"{"type":"commonjs"}"#)],
-        WORK_MAX,
     );
     let found = calls(&common, "main.cjs").map(target).collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&common));
@@ -2768,7 +2680,6 @@ fn typescript_1738_esm_private_imports_substitute_the_written_extension() {
                 r##"{"name":"fixture","version":"1.0.0","type":"module","imports":{"#run":"./tasks.js"}}"##,
             ),
         ],
-        WORK_MAX,
     );
     let found = calls(&result, "main.mts").collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
@@ -2792,7 +2703,6 @@ fn javascript_1738_esm_reexports_keep_runtime_module_lookup() {
                 r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#,
             ),
         ],
-        WORK_MAX,
     );
     let found = calls(&result, "main.js").collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
@@ -2864,7 +2774,6 @@ fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
                     r#"{"type":"commonjs","types":"main.d.ts","main":"main.js"}"#,
                 ),
             ],
-            WORK_MAX,
         );
         assert_eq!(
             calls(&result, importer).count(),
@@ -2890,7 +2799,7 @@ fn test_typescript_merged_type_alias_keeps_raw_property_containment() {
 }
 ";
     let path = "main.d.ts";
-    let result = resolution("typescript", &[(path, source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[(path, source)], &[]);
     for (container, name, declaration) in [
         ("Options", "charset", "charset?: string"),
         (
@@ -2954,7 +2863,6 @@ fn javascript_empty_analysis_completes_without_an_unresolved_site() {
         "javascript",
         &[("empty.mjs", "export function idle() {}")],
         &[],
-        WORK_MAX,
     );
     assert_eq!(result.occurrences.len(), 1);
     assert_eq!(
@@ -2964,59 +2872,22 @@ fn javascript_empty_analysis_completes_without_an_unresolved_site() {
     assert_eq!(result.analyzed_sources, 1);
     assert_eq!(result.unavailable_sources, 0);
     assert_eq!(result.unresolved_sites, 0);
-    assert!(!result.exhausted);
 }
 
-/// Resolves the files one after another in path order, each with what is left of the pass
-/// budget or its own share, whichever is less: the pass the join of separately resolved
-/// files must equal.
+/// Resolves each selected file in source order before joining its facts.
 fn resolved_in_one_pass(
-    file_work: super::FileWork,
     graph: &rift_provider::NormalizedGraph,
     documents: &[StaticSource<'_>],
     input: &ModulePlacementInput<'_>,
-    work_max: usize,
 ) -> StaticResolution {
-    super::resolve_by(
-        graph,
-        (documents, &[]),
-        input,
-        work_max,
-        |index, work, resolution| {
-            for file in index.files.values() {
-                if !work.charge() {
-                    break;
-                }
-                let left = work.budget.remaining();
-                let share = file_work.max(file);
-                let apart = index.resolve_file_apart(file, left.min(share), &resolution.edge_calls);
-                work.exhausted = apart.exhausted && left < share;
-                let over_share = apart.exhausted && !work.exhausted;
-                work.budget = rift_core::LoopBudget::new(left - apart.used);
-                resolution.join(file, apart.resolution, over_share);
-                if work.exhausted {
-                    break;
-                }
-            }
-        },
-    )
-}
-
-/// Resolves the files across the pool with `file_work` as each file's share.
-fn resolved_apart(
-    file_work: super::FileWork,
-    graph: &rift_provider::NormalizedGraph,
-    documents: &[StaticSource<'_>],
-    input: &ModulePlacementInput<'_>,
-    work_max: usize,
-) -> StaticResolution {
-    super::resolve_by(
-        graph,
-        (documents, &[]),
-        input,
-        work_max,
-        |index, work, resolution| index.resolve_files(file_work, work, resolution),
-    )
+    super::resolve_by(graph, (documents, &[]), input, |index, work, resolution| {
+        for file in index.files.values() {
+            work.charge();
+            let apart = index.resolve_file_apart(file, &resolution.edge_calls);
+            work.used = work.used.saturating_add(apart.used);
+            resolution.join(file, apart.resolution);
+        }
+    })
 }
 
 const APART_SOURCES: [(&str, &str); 4] = [
@@ -3036,50 +2907,30 @@ const APART_SOURCES: [(&str, &str); 4] = [
 ];
 
 #[test]
-fn files_resolved_apart_equal_one_pass_under_every_budget() {
-    let captured = super::FileWork::CAPTURED;
-    let printed = |work_max, pass: Pass<'_>| {
-        let result = resolution_by("typescript", &APART_SOURCES, &[], work_max, pass);
-        (result.exhausted, format!("{result:?}"))
+fn files_resolved_apart_equal_the_complete_serial_pass() {
+    let collect = |pass: Pass<'_>| {
+        format!(
+            "{:?}",
+            resolution_by("typescript", &APART_SOURCES, &[], pass)
+        )
     };
-    let one_pass: Pass<'_> = &|graph, documents, input, work_max| {
-        resolved_in_one_pass(captured, graph, documents, input, work_max)
-    };
-    let mut budgets = 0_usize;
-    for work_max in 0..WORK_MAX {
-        let (exhausted, expected) = printed(work_max, one_pass);
-        assert_eq!(
-            printed(work_max, &resolve_unshared).1,
-            expected,
-            "work_max={work_max}"
-        );
-        budgets += 1;
-        if !exhausted {
-            break;
-        }
-    }
-    // The sweep covers a budget ending inside the index, inside each file, and none.
-    assert!(budgets > APART_SOURCES.len(), "budgets={budgets}");
-    let (exhausted, complete) = printed(WORK_MAX, one_pass);
-    assert!(!exhausted);
-    assert_eq!(printed(WORK_MAX, &resolve_unshared).1, complete);
-    assert!(complete.contains("role: Call"), "{complete}");
+    let serial = collect(&resolved_in_one_pass);
+    assert_eq!(collect(&resolve_unshared), serial);
+    assert!(serial.contains("role: Call"), "{serial}");
 }
 
 fn resolve_replayed(
     sources: &[(&str, &str)],
     parsed: &[ParsedSource],
-    work_max: usize,
     previous: Option<&super::StaticReplay>,
 ) -> StaticResolution {
     resolution_from_parsed(
         "typescript",
         sources,
         &[],
-        work_max,
         parsed,
-        &|graph, documents, namespace, work_max| {
-            super::resolve_reusing(graph, documents, &[], namespace, work_max, previous)
+        &|graph, documents, namespace| {
+            super::resolve_reusing(graph, documents, &[], namespace, previous)
         },
     )
 }
@@ -3088,43 +2939,28 @@ fn resolve_replayed(
 fn compare_replayed(
     sources: &[(&str, &str)],
     parsed: &[ParsedSource],
-    work_max: usize,
     previous: Option<&super::StaticReplay>,
 ) -> (
     StaticResolution,
     Option<std::sync::Arc<super::StaticReplay>>,
 ) {
-    let cold = resolution_from_parsed(
-        "typescript",
-        sources,
-        &[],
-        work_max,
-        parsed,
-        &resolve_unshared,
-    );
-    let mut warm = resolve_replayed(sources, parsed, work_max, previous);
+    let cold = resolution_from_parsed("typescript", sources, &[], parsed, &resolve_unshared);
+    let mut warm = resolve_replayed(sources, parsed, previous);
     let replay = warm.replay.take();
-    assert_eq!(
-        format!("{warm:?}"),
-        format!("{cold:?}"),
-        "work_max={work_max}"
-    );
+    assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
     (warm, replay)
 }
 
 #[test]
-fn captured_static_replay_matches_the_bounded_pass() {
+fn captured_static_replay_matches_the_complete_pass() {
     let parsed = parse_sources(&APART_SOURCES);
-    let complete = resolve_replayed(&APART_SOURCES, &parsed, WORK_MAX, None);
+    let complete = resolve_replayed(&APART_SOURCES, &parsed, None);
     let replay = complete.replay.as_deref().expect("retained primary passes");
     let mut reused = 0;
-    for work_max in 0..WORK_MAX {
-        let (result, first) = compare_replayed(&APART_SOURCES, &parsed, work_max, Some(replay));
-        let (_, second) = compare_replayed(&APART_SOURCES, &parsed, work_max, first.as_deref());
+    {
+        let (_, first) = compare_replayed(&APART_SOURCES, &parsed, Some(replay));
+        let (_, second) = compare_replayed(&APART_SOURCES, &parsed, first.as_deref());
         reused += second.as_deref().map_or(0, |replay| replay.reused);
-        if !result.exhausted {
-            break;
-        }
     }
     assert!(reused > 0, "warm comparison must exercise replay");
 }
@@ -3132,13 +2968,13 @@ fn captured_static_replay_matches_the_bounded_pass() {
 #[test]
 fn saturated_replay_resolves_an_unchanged_unretained_file_without_readmitting_it() {
     let parsed = parse_sources(&APART_SOURCES);
-    let mut complete = resolve_replayed(&APART_SOURCES, &parsed, WORK_MAX, None);
+    let mut complete = resolve_replayed(&APART_SOURCES, &parsed, None);
     let held = complete.replay.as_mut().expect("retained primary passes");
     std::sync::Arc::get_mut(held)
         .expect("unpublished cache")
         .saturate_without("b.ts");
 
-    let (_, next) = compare_replayed(&APART_SOURCES, &parsed, WORK_MAX, Some(held.as_ref()));
+    let (_, next) = compare_replayed(&APART_SOURCES, &parsed, Some(held.as_ref()));
     assert!(!next.expect("warm pass keeps replay").holds_primary("b.ts"));
 }
 
@@ -3151,7 +2987,7 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
         ("leaf.ts", "export function leaf() {}"),
     ];
     let parsed = parse_sources(&SOURCES);
-    let full = resolve_replayed(&SOURCES, &parsed, WORK_MAX, None);
+    let full = resolve_replayed(&SOURCES, &parsed, None);
     let full_cache = full.replay.as_deref().expect("all fixture files fit");
     assert!(full_cache.shares_probe("b.ts", "c.ts"));
     let maximum = full_cache.limit_for_primary(&["b.ts", "c.ts"]);
@@ -3160,37 +2996,23 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
             "typescript",
             &SOURCES,
             &[],
-            WORK_MAX,
             &parsed,
-            &|graph, documents, namespace, budget| {
+            &|graph, documents, namespace| {
                 super::resolve_by(
                     graph,
                     (documents, &[]),
                     namespace,
-                    budget,
                     |index, work, resolution| {
                         let mut replay =
                             super::replay::Replay::new(index, namespace, true, previous, None);
                         replay.set_retained_bytes_max(maximum);
-                        index.resolve_files_using(
-                            super::FileWork::CAPTURED,
-                            work,
-                            resolution,
-                            Some(replay),
-                        );
+                        index.resolve_files_using(work, resolution, Some(replay));
                     },
                 )
             },
         )
     };
-    let cold = resolution_from_parsed(
-        "typescript",
-        &SOURCES,
-        &[],
-        WORK_MAX,
-        &parsed,
-        &resolve_unshared,
-    );
+    let cold = resolution_from_parsed("typescript", &SOURCES, &[], &parsed, &resolve_unshared);
     let mut bounded = run(None);
     let prior = bounded.replay.take().expect("bounded cache");
     assert_eq!(format!("{bounded:?}"), format!("{cold:?}"));
@@ -3229,13 +3051,13 @@ fn declined_file_memoizes_occurrence_targets_without_retaining_a_result() {
         "function leaf() {} export function run() { leaf(); leaf(); leaf(); }",
     )];
     let parsed = parse_sources(&SOURCE);
-    let mut initial = resolve_replayed(&SOURCE, &parsed, WORK_MAX, None);
+    let mut initial = resolve_replayed(&SOURCE, &parsed, None);
     let held = initial.replay.as_mut().expect("retained file");
     std::sync::Arc::get_mut(held)
         .expect("unpublished cache")
         .saturate_without("main.ts");
 
-    let (answer, replay) = compare_replayed(&SOURCE, &parsed, WORK_MAX, Some(held.as_ref()));
+    let (answer, replay) = compare_replayed(&SOURCE, &parsed, Some(held.as_ref()));
     assert_eq!(calls(&answer, SOURCE[0].0).count(), 3);
     let replay = replay.expect("current file resolution");
     assert!(!replay.holds_primary("main.ts"));
@@ -3281,7 +3103,7 @@ export function leaf() {}",
             }
         }
         let previous = prior.as_ref().and_then(|view| view.replay.as_deref());
-        let (mut answer, next) = compare_replayed(sources, &parsed, WORK_MAX, previous);
+        let (mut answer, next) = compare_replayed(sources, &parsed, previous);
         let local = calls(&answer, CALLER.0).collect::<Vec<_>>();
         let offset = local.first().map(|call| {
             let binding = call.target_binding.as_ref().expect("bound target");
@@ -3309,7 +3131,7 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
         ("other.ts", "export function other() {}"),
     ];
     let parsed = parse_sources(&SOURCES);
-    let initial = resolve_replayed(&SOURCES, &parsed, WORK_MAX, None);
+    let initial = resolve_replayed(&SOURCES, &parsed, None);
     let previous = initial.replay.as_deref().expect("retained primary passes");
     let initial = calls(&initial, SOURCES[0].0).next().expect("initial call");
     let original = target(initial).to_owned();
@@ -3321,9 +3143,8 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
         "typescript",
         &SOURCES,
         &[],
-        WORK_MAX,
         &parsed,
-        &|_, documents, namespace, work_max| {
+        &|_, documents, namespace| {
             // Normalize with a different target identity while the resolver sees the same
             // file facts and placement. This exercises the graph dependency independently.
             let placed = documents
@@ -3347,15 +3168,9 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
             let graph = WorkspaceSemantics::build_facts_placed(&placed, 1024, 8, None)
                 .expect("new provider")
                 .semantics;
-            let mut warm = super::resolve_reusing(
-                graph.graph(),
-                documents,
-                &[],
-                namespace,
-                work_max,
-                Some(previous),
-            );
-            let cold = resolve_unshared(graph.graph(), documents, namespace, work_max);
+            let mut warm =
+                super::resolve_reusing(graph.graph(), documents, &[], namespace, Some(previous));
+            let cold = resolve_unshared(graph.graph(), documents, namespace);
             let replay = warm.replay.take().expect("new primary passes");
             assert!(replay.reused > 0);
             assert_eq!(replay.carried_graph_reads, 0);
@@ -3387,11 +3202,9 @@ fn captured_replay_uses_only_exact_carried_graph_witnesses() {
         "typescript",
         &SOURCES,
         &[],
-        WORK_MAX,
         &parsed,
-        &|first_graph, documents, namespace, budget| {
-            let first =
-                super::resolve_reusing(first_graph, documents, &[], namespace, budget, None);
+        &|first_graph, documents, namespace| {
+            let first = super::resolve_reusing(first_graph, documents, &[], namespace, None);
             let first_replay = first.replay.as_deref().expect("first replay");
             assert_eq!(calls(&first, SOURCES[0].0).count(), 1);
             let placed = |without_leaf: bool| {
@@ -3415,8 +3228,8 @@ fn captured_replay_uses_only_exact_carried_graph_witnesses() {
                          uses_proof,
                          calls_expected| {
                 let mut warm =
-                    super::resolve_reusing(next, documents, &[], namespace, budget, Some(previous));
-                let cold = resolve_unshared(next, documents, namespace, budget);
+                    super::resolve_reusing(next, documents, &[], namespace, Some(previous));
+                let cold = resolve_unshared(next, documents, namespace);
                 let replay = warm.replay.take().expect("next replay");
                 assert_eq!(replay.carried_graph_reads != 0, uses_proof);
                 assert_eq!(calls(&warm, SOURCES[0].0).count(), calls_expected);
@@ -3465,9 +3278,8 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
         "typescript",
         &SOURCES,
         &[],
-        WORK_MAX,
         &parsed,
-        &|_, documents, namespace, budget| {
+        &|_, documents, namespace| {
             let placed = |include_leaf| {
                 documents
                     .iter()
@@ -3485,16 +3297,10 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
                     WorkspaceSemantics::build_facts_placed(&placed(had_leaf), 1024, 7, None)
                         .expect("previous graph")
                         .semantics;
-                let mut prior = super::resolve_reusing(
-                    prior_graph.graph(),
-                    documents,
-                    &[],
-                    namespace,
-                    budget,
-                    None,
-                )
-                .replay
-                .expect("previous primary passes");
+                let mut prior =
+                    super::resolve_reusing(prior_graph.graph(), documents, &[], namespace, None)
+                        .replay
+                        .expect("previous primary passes");
                 let held = std::sync::Arc::get_mut(&mut prior).expect("unpublished replay");
                 assert!(held.holds_primary("a.ts"));
                 held.saturate_without("b.ts");
@@ -3507,15 +3313,9 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
                 )
                 .expect("updated graph")
                 .semantics;
-                let mut warm = super::resolve_reusing(
-                    next.graph(),
-                    documents,
-                    &[],
-                    namespace,
-                    budget,
-                    Some(&prior),
-                );
-                let cold = resolve_unshared(next.graph(), documents, namespace, budget);
+                let mut warm =
+                    super::resolve_reusing(next.graph(), documents, &[], namespace, Some(&prior));
+                let cold = resolve_unshared(next.graph(), documents, namespace);
                 let replay = warm.replay.take().expect("updated primary passes");
                 assert!(replay.holds_primary("a.ts"));
                 assert!(!replay.holds_primary("b.ts"));
@@ -3563,27 +3363,13 @@ fn deferred_rust_passes_replay_while_their_reads_hold() {
                 "rust",
                 &sources,
                 &[MANIFEST],
-                budget,
                 &parsed,
-                &|graph, documents, namespace, work_max| {
-                    super::resolve_reusing(
-                        graph,
-                        documents,
-                        &[],
-                        namespace,
-                        work_max,
-                        held.as_deref(),
-                    )
+                &|graph, documents, namespace| {
+                    super::resolve_reusing(graph, documents, &[], namespace, held.as_deref())
                 },
             );
-            let cold = resolution_from_parsed(
-                "rust",
-                &sources,
-                &[MANIFEST],
-                budget,
-                &parsed,
-                &resolve_unshared,
-            );
+            let cold =
+                resolution_from_parsed("rust", &sources, &[MANIFEST], &parsed, &resolve_unshared);
             let retained = warm.replay.take();
             assert_eq!(
                 format!("{warm:?}"),
@@ -3638,27 +3424,19 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
             "rust",
             &sources,
             &[manifest],
-            WORK_MAX,
             &parsed,
-            &|graph, documents, namespace, work_max| {
+            &|graph, documents, namespace| {
                 super::resolve_reusing(
                     graph,
                     documents,
                     &[],
                     namespace,
-                    work_max,
                     previous.as_ref().and_then(|view| view.replay.as_deref()),
                 )
             },
         );
-        let cold = resolution_from_parsed(
-            "rust",
-            &sources,
-            &[manifest],
-            WORK_MAX,
-            &parsed,
-            &resolve_unshared,
-        );
+        let cold =
+            resolution_from_parsed("rust", &sources, &[manifest], &parsed, &resolve_unshared);
         let retained = warm.replay.take().expect("retained Rust passes");
         assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
         assert_eq!(retained.reused_rust, reuse);
@@ -3676,13 +3454,12 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
     }
 
     let main = &rust[0].0;
-    let cached: std::sync::Arc<[u8]> = previous
+    let cached: crate::StaticReplayArtifact = previous
         .as_ref()
         .and_then(|view| view.replay.as_deref())
         .expect("retained Rust context")
         .encode_path(main, None)
-        .expect("portable Rust row")
-        .into();
+        .expect("portable Rust row");
     check_rust_replay_artifacts(&[BASE[0], BASE[1], AFTER], ON, OFF, main, &cached);
 }
 
@@ -3691,7 +3468,7 @@ fn check_rust_replay_artifacts(
     enabled: (&str, &str),
     disabled: (&str, &str),
     main: &ProjectPath,
-    cached: &std::sync::Arc<[u8]>,
+    cached: &crate::StaticReplayArtifact,
 ) {
     let parsed = parse_sources(sources);
     for (manifest, expected) in [(enabled, 1), (disabled, 0)] {
@@ -3699,28 +3476,22 @@ fn check_rust_replay_artifacts(
             "rust",
             sources,
             &[manifest],
-            WORK_MAX,
             &parsed,
-            &|graph, documents, namespace, budget| {
+            &|graph, documents, namespace| {
                 super::resolve_reusing_with_artifacts(
                     graph,
                     documents,
                     &[],
                     namespace,
-                    budget,
                     None,
-                    &|path| (path == main).then(|| std::sync::Arc::clone(cached)),
+                    &|path, context| {
+                        (path == main && cached.context.as_ref() == context.as_ref())
+                            .then(|| std::sync::Arc::clone(&cached.bytes))
+                    },
                 )
             },
         );
-        let cold = resolution_from_parsed(
-            "rust",
-            sources,
-            &[manifest],
-            WORK_MAX,
-            &parsed,
-            &resolve_unshared,
-        );
+        let cold = resolution_from_parsed("rust", sources, &[manifest], &parsed, &resolve_unshared);
         assert_eq!(
             restored
                 .replay
@@ -3744,19 +3515,18 @@ fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
         [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
     let before = [LIB, JOBS, ("other.ts", "export function before() {}")];
     let parsed = parse_sources(&before);
-    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], budget, previous| {
+    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], previous| {
         resolution_from_parsed(
             "rust",
             sources,
             &MANIFEST,
-            budget,
             parsed,
-            &|graph, documents, namespace, budget| {
-                super::resolve_reusing(graph, documents, &[], namespace, budget, previous)
+            &|graph, documents, namespace| {
+                super::resolve_reusing(graph, documents, &[], namespace, previous)
             },
         )
     };
-    let initial = run(&before, &parsed, WORK_MAX, None);
+    let initial = run(&before, &parsed, None);
     let previous = initial
         .replay
         .as_deref()
@@ -3764,33 +3534,23 @@ fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
     let after = [LIB, JOBS, ("other.ts", "export function after() {}")];
     let mut updated = parsed[..2].to_vec();
     updated.extend(parse_sources(&after[2..]));
-    let check = |sources, parsed, budget| {
-        let mut warm = run(sources, parsed, budget, Some(previous));
-        let cold = resolution_from_parsed(
-            "rust",
-            sources,
-            &MANIFEST,
-            budget,
-            parsed,
-            &resolve_unshared,
-        );
+    let check = |sources, parsed| {
+        let mut warm = run(sources, parsed, Some(previous));
+        let cold = resolution_from_parsed("rust", sources, &MANIFEST, parsed, &resolve_unshared);
         let reused = warm
             .replay
             .take()
             .is_some_and(|replay| replay.reused_rust_imports);
-        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };
     let mut reused = false;
-    for budget in 0..WORK_MAX {
-        let (answer, carried) = check(&after, &updated, budget);
+    {
+        let (_, carried) = check(&after, &updated);
         reused |= carried;
-        if !answer.exhausted {
-            break;
-        }
     }
     assert!(reused);
-    let (answer, reused) = check(&after, &updated, WORK_MAX);
+    let (answer, reused) = check(&after, &updated);
     assert!(reused);
     let calls_from_lib = |answer: &StaticResolution| {
         calls(answer, LIB.0)
@@ -3799,7 +3559,7 @@ fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
     };
     assert_eq!(calls_from_lib(&answer), ["leaf()", "tasks::leaf()"]);
 
-    let (answer, reused) = check(&after[..1], &updated[..1], WORK_MAX);
+    let (answer, reused) = check(&after[..1], &updated[..1]);
     assert!(!reused);
     assert!(calls_from_lib(&answer).is_empty());
 }
@@ -3821,19 +3581,18 @@ fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
         ("other.ts", "export function before() {}"),
     ];
     let parsed = parse_sources(&original);
-    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], budget, previous| {
+    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], previous| {
         resolution_from_parsed(
             "rust",
             sources,
             &MANIFEST,
-            budget,
             parsed,
-            &|graph, documents, namespace, budget| {
-                super::resolve_reusing(graph, documents, &[], namespace, budget, previous)
+            &|graph, documents, namespace| {
+                super::resolve_reusing(graph, documents, &[], namespace, previous)
             },
         )
     };
-    let initial = run(&original, &parsed, WORK_MAX, None);
+    let initial = run(&original, &parsed, None);
     let previous = initial
         .replay
         .as_deref()
@@ -3846,35 +3605,25 @@ fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
     ];
     let mut updated = parsed[..3].to_vec();
     updated.extend(parse_sources(&after[3..]));
-    let compare = |sources, parsed, budget| {
-        let mut warm = run(sources, parsed, budget, Some(previous));
-        let cold = resolution_from_parsed(
-            "rust",
-            sources,
-            &MANIFEST,
-            budget,
-            parsed,
-            &resolve_unshared,
-        );
+    let compare = |sources, parsed| {
+        let mut warm = run(sources, parsed, Some(previous));
+        let cold = resolution_from_parsed("rust", sources, &MANIFEST, parsed, &resolve_unshared);
         let reused = warm.replay.take().map_or((false, 0), |replay| {
             (
                 replay.reused_rust_member_types,
                 replay.reused_rust_module_files,
             )
         });
-        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };
     let mut reused = false;
-    for budget in 0..WORK_MAX {
-        let (resolution, carried) = compare(&after, &updated, budget);
+    {
+        let (_, carried) = compare(&after, &updated);
         reused |= carried.0;
-        if !resolution.exhausted {
-            break;
-        }
     }
     assert!(reused);
-    let (warm, carried) = compare(&after, &updated, WORK_MAX);
+    let (warm, carried) = compare(&after, &updated);
     assert_eq!(carried, (true, 3));
     assert!(calls(&warm, LIB.0).any(|call| source_of(call, LIB.1) == "self.target.fire()"));
 
@@ -3886,7 +3635,7 @@ fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
     ];
     let mut changed_facts = updated.clone();
     changed_facts[1] = parse_sources(&changed[1..2]).pop().expect("new Rust facts");
-    let (warm, carried) = compare(&changed, &changed_facts, WORK_MAX);
+    let (warm, carried) = compare(&changed, &changed_facts);
     assert_eq!(carried, (false, 1));
     assert!(calls(&warm, LIB.0).next().is_none());
 }
@@ -3904,19 +3653,15 @@ fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
         "rust",
         &FILES,
         &MANIFEST,
-        WORK_MAX,
         &parsed,
-        &|graph, docs, namespace, budget| {
-            super::resolve_reusing(graph, docs, &[], namespace, budget, None)
-        },
+        &|graph, docs, namespace| super::resolve_reusing(graph, docs, &[], namespace, None),
     );
     resolution_from_parsed(
         "rust",
         &FILES,
         &MANIFEST,
-        WORK_MAX,
         &parsed,
-        &|graph, docs, namespace, budget| {
+        &|graph, docs, namespace| {
             let child = docs[1].placement.clone().with_module(Some(
                 rift_protocol::identity::SymbolFqdn::parse(
                     "rift://symbol/local/~/rust/fixture/relocated",
@@ -3930,15 +3675,9 @@ fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
                     ..docs[1]
                 },
             ];
-            let mut current = super::resolve_reusing(
-                graph,
-                &sources,
-                &[],
-                namespace,
-                budget,
-                previous.replay.as_deref(),
-            );
-            let cold = resolve_unshared(graph, &sources, namespace, budget);
+            let mut current =
+                super::resolve_reusing(graph, &sources, &[], namespace, previous.replay.as_deref());
+            let cold = resolve_unshared(graph, &sources, namespace);
             let replay = current.replay.take().expect("per-file receipts");
             assert_eq!(replay.reused_rust_module_files, 1);
             assert_eq!(format!("{current:?}"), format!("{cold:?}"));
@@ -3962,11 +3701,8 @@ fn rust_module_emissions_recheck_manifest_conditions() {
             "rust",
             &FILES,
             &[("Cargo.toml", text)],
-            WORK_MAX,
             &parsed,
-            &|graph, docs, namespace, budget| {
-                super::resolve_reusing(graph, docs, &[], namespace, budget, previous)
-            },
+            &|graph, docs, namespace| super::resolve_reusing(graph, docs, &[], namespace, previous),
         )
     };
     let initial = run(BEFORE, None);
@@ -3975,7 +3711,6 @@ fn rust_module_emissions_recheck_manifest_conditions() {
         "rust",
         &FILES,
         &[("Cargo.toml", AFTER)],
-        WORK_MAX,
         &parsed,
         &resolve_unshared,
     );
@@ -4011,19 +3746,18 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
         ("other.ts", "export function before() {}"),
     ];
     let parsed = parse_sources(&original);
-    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], budget, previous| {
+    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], previous| {
         resolution_from_parsed(
             "rust",
             sources,
             &MANIFEST,
-            budget,
             parsed,
-            &|graph, documents, namespace, budget| {
-                super::resolve_reusing(graph, documents, &[], namespace, budget, previous)
+            &|graph, documents, namespace| {
+                super::resolve_reusing(graph, documents, &[], namespace, previous)
             },
         )
     };
-    let initial = run(&original, &parsed, WORK_MAX, None);
+    let initial = run(&original, &parsed, None);
     let previous = initial
         .replay
         .as_deref()
@@ -4035,30 +3769,20 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
     ];
     let mut updated = parsed[..2].to_vec();
     updated.extend(parse_sources(&edited[2..]));
-    let compare = |sources, parsed, budget| {
-        let mut warm = run(sources, parsed, budget, Some(previous));
-        let cold = resolution_from_parsed(
-            "rust",
-            sources,
-            &MANIFEST,
-            budget,
-            parsed,
-            &resolve_unshared,
-        );
+    let compare = |sources, parsed| {
+        let mut warm = run(sources, parsed, Some(previous));
+        let cold = resolution_from_parsed("rust", sources, &MANIFEST, parsed, &resolve_unshared);
         let reused = warm
             .replay
             .take()
             .is_some_and(|replay| replay.reused_rust_returns);
-        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };
-    for budget in 0..WORK_MAX {
-        let (answer, _) = compare(&edited, &updated, budget);
-        if !answer.exhausted {
-            break;
-        }
+    {
+        let _ = compare(&edited, &updated);
     }
-    let (warm, reused) = compare(&edited, &updated, WORK_MAX);
+    let (warm, reused) = compare(&edited, &updated);
     assert!(reused);
     let receiver = |answer: &StaticResolution| {
         calls(answer, LIB.0)
@@ -4075,7 +3799,7 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
     changed_facts[1] = parse_sources(&changed[1..2])
         .pop()
         .expect("updated factory");
-    let (warm, reused) = compare(&changed, &changed_facts, WORK_MAX);
+    let (warm, reused) = compare(&changed, &changed_facts);
     assert!(!reused);
     assert_eq!(receiver(&warm), Some("Other"));
 }
@@ -4091,15 +3815,15 @@ fn captured_static_replay_compares_source_contents_as_well_as_syntax() {
         "function leaf() {} export function run() { noop(); }",
     )];
     let parsed = parse_sources(&BEFORE);
-    let initial = resolve_replayed(&BEFORE, &parsed, WORK_MAX, None);
+    let initial = resolve_replayed(&BEFORE, &parsed, None);
     assert_eq!(calls(&initial, "main.ts").count(), 1);
-    let (updated, replay) = compare_replayed(&AFTER, &parsed, WORK_MAX, initial.replay.as_deref());
+    let (updated, replay) = compare_replayed(&AFTER, &parsed, initial.replay.as_deref());
     assert_eq!(calls(&updated, "main.ts").count(), 0);
     assert_eq!(replay.expect("updated source witness").reused, 0);
 }
 
 #[test]
-fn captured_declaration_and_scope_tables_follow_their_syntax_and_budget() {
+fn captured_declaration_and_scope_tables_follow_their_syntax() {
     use std::fmt::Write as _;
 
     let mut leaf = String::new();
@@ -4113,14 +3837,14 @@ fn captured_declaration_and_scope_tables_follow_their_syntax_and_budget() {
     let caller = "import { leaf39 } from './leaf.js'; export function run() { leaf39(1); }";
     let sources = [("run.ts", caller), ("leaf.ts", leaf.as_str())];
     let parsed = parse_sources(&sources);
-    let initial = resolve_replayed(&sources, &parsed, WORK_MAX, None);
+    let initial = resolve_replayed(&sources, &parsed, None);
     let previous = initial
         .replay
         .as_deref()
         .expect("retained source lookup tables");
 
     for budget in [0, 2, 120, 750, WORK_MAX] {
-        let (_, replay) = compare_replayed(&sources, &parsed, budget, Some(previous));
+        let (_, replay) = compare_replayed(&sources, &parsed, Some(previous));
         if budget == WORK_MAX {
             let replay = replay.expect("retained lookup tables");
             assert_eq!(replay.reused_declarations, 1);
@@ -4132,7 +3856,7 @@ fn captured_declaration_and_scope_tables_follow_their_syntax_and_budget() {
     let sources = [("run.ts", caller), ("leaf.ts", moved.as_str())];
     let mut updated = parsed[..1].to_vec();
     updated.extend(parse_sources(&sources[1..]));
-    let (answer, replay) = compare_replayed(&sources, &updated, WORK_MAX, Some(previous));
+    let (answer, replay) = compare_replayed(&sources, &updated, Some(previous));
     let replay = replay.expect("new lookup tables");
     assert_eq!(replay.reused_declarations, 0);
     assert_eq!(replay.reused_scopes, 0);
@@ -4157,38 +3881,39 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     ];
     const LEAF: (&str, &str) = ("leaf.ts", "export function leaf() {}");
     let parsed = parse_sources(&BASE);
-    let initial = resolve_replayed(&BASE, &parsed, WORK_MAX, None);
+    let initial = resolve_replayed(&BASE, &parsed, None);
     let replay = initial.replay.expect("initial replay");
     assert!(replay.references_probe_target("other.ts"));
-    let mut artifacts = BTreeMap::<_, Arc<[u8]>>::new();
-    for (path, _) in &parsed {
+    let mut artifacts = BTreeMap::<_, crate::StaticReplayArtifact>::new();
+    for (path, _, _) in &parsed {
         artifacts.insert(
             path.clone(),
-            replay.encode_path(path, None).expect("checked row").into(),
+            replay.encode_path(path, None).expect("checked row"),
         );
     }
     let lookups = AtomicUsize::new(0);
     let resolve = |sources: &[(&str, &str)],
                    parsed: &[ParsedSource],
                    previous: Option<&super::StaticReplay>,
-                   artifacts: &BTreeMap<_, Arc<[u8]>>| {
+                   artifacts: &BTreeMap<_, crate::StaticReplayArtifact>| {
         let mut restored = resolution_from_parsed(
             "typescript",
             sources,
             &[],
-            WORK_MAX,
             parsed,
-            &|graph, documents, namespace, budget| {
+            &|graph, documents, namespace| {
                 let answer = super::resolve_reusing_with_artifacts(
                     graph,
                     documents,
                     &[],
                     namespace,
-                    budget,
                     previous,
-                    &|path| {
+                    &|path, context| {
                         lookups.fetch_add(1, Ordering::Relaxed);
-                        artifacts.get(path).cloned()
+                        artifacts
+                            .get(path)
+                            .filter(|row| row.context.as_ref() == context.as_ref())
+                            .map(|row| Arc::clone(&row.bytes))
                     },
                 );
                 if previous.is_none() {
@@ -4197,14 +3922,7 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
                 answer
             },
         );
-        let cold = resolution_from_parsed(
-            "typescript",
-            sources,
-            &[],
-            WORK_MAX,
-            parsed,
-            &resolve_unshared,
-        );
+        let cold = resolution_from_parsed("typescript", sources, &[], parsed, &resolve_unshared);
         let replay = restored.replay.take().expect("new replay");
         assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
         (restored, replay)
@@ -4230,14 +3948,20 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     assert_eq!(calls(&current, BASE[0].0).count(), 1);
 
     let main = &parsed[0].0;
-    let mut corrupted = artifacts[main].to_vec();
+    let mut corrupted = artifacts[main].bytes.to_vec();
     let last = corrupted.last_mut().expect("corrupt one byte");
     *last ^= 1;
-    artifacts.insert(main.clone(), corrupted.into());
+    artifacts.insert(
+        main.clone(),
+        crate::StaticReplayArtifact {
+            bytes: corrupted.into(),
+            ..artifacts[main].clone()
+        },
+    );
     let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
     assert_eq!(replay.restored, 1, "checksum refuses the changed row");
 
-    let wrong_file = Arc::clone(&artifacts[&parsed[1].0]);
+    let wrong_file = artifacts[&parsed[1].0].clone();
     artifacts.insert(main.clone(), wrong_file);
     let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
     assert_eq!(
@@ -4277,8 +4001,8 @@ fn a_name_bound_in_many_scopes_resolves_to_its_innermost_binding() {
         )
         .expect("a string accepts formatted text");
     }
-    let result = resolution("typescript", &[("main.ts", &source)], &[], 1_000_000);
-    assert!(!result.exhausted);
+    let result = resolution("typescript", &[("main.ts", &source)], &[]);
+
     let reads = result
         .occurrences
         .iter()
@@ -4316,9 +4040,8 @@ fn many_conditional_items_leave_only_the_inactive_ones_out() {
         "rust",
         &[("src/lib.rs", &source)],
         &[("Cargo.toml", manifest)],
-        1_000_000,
     );
-    assert!(!result.exhausted);
+
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     // One call from each active module and one from `root`; none from an inactive item.
     assert_eq!(found.len(), 25);
@@ -4330,137 +4053,13 @@ fn many_conditional_items_leave_only_the_inactive_ones_out() {
 }
 
 #[test]
-fn work_done_once_the_budget_ends_stays_inside_the_budget() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let files = (0..24)
-        .map(|file| format!("f{file:02}.ts"))
-        .collect::<Vec<_>>();
-    let source = "function leaf() {} function root() { leaf(); leaf(); leaf(); }";
-    let sources = files
-        .iter()
-        .map(|path| (path.as_str(), source))
-        .collect::<Vec<_>>();
-    let left = AtomicUsize::new(0);
-    let performed = AtomicUsize::new(0);
-    let measured = |work_max| {
-        resolution_by(
-            "typescript",
-            &sources,
-            &[],
-            work_max,
-            &|graph, documents, input, work_max| {
-                super::resolve_by(
-                    graph,
-                    (documents, &[]),
-                    input,
-                    work_max,
-                    |index, work, resolution| {
-                        left.store(work.budget.remaining(), Ordering::Relaxed);
-                        index.resolve_files(super::FileWork::CAPTURED, work, resolution);
-                        performed.store(index.performed.load(Ordering::Relaxed), Ordering::Relaxed);
-                    },
-                )
-            },
-        )
-    };
-    let complete = measured(1_000_000);
-    assert!(!complete.exhausted);
-    assert_eq!(complete.analyzed_sources, files.len());
-    let needed = performed.load(Ordering::Relaxed);
-    let index = 1_000_000 - left.load(Ordering::Relaxed);
-    // Budgets that end from inside the first file to inside the last.
-    let mut cut_early = 0;
-    for work_max in (index..index + needed).step_by(needed / 64 + 1) {
-        let cut = measured(work_max);
-        let left = left.load(Ordering::Relaxed);
-        let performed = performed.load(Ordering::Relaxed);
-        assert!(
-            performed <= left,
-            "work_max={work_max}, performed={performed}, left={left}"
-        );
-        if cut.exhausted && cut.analyzed_sources < files.len() / 4 {
-            cut_early += 1;
-            // The files after the cut start no pass: the work stays with the files joined.
-            assert!(
-                performed < needed / 2,
-                "work_max={work_max}, performed={performed}, needed={needed}"
-            );
-        }
-    }
-    assert!(cut_early > 0);
-}
-
-#[test]
-fn a_file_past_its_share_reports_its_unit_and_later_files_keep_their_facts() {
-    let complete = resolution("typescript", &APART_SOURCES, &[], WORK_MAX);
-    assert!(!complete.exhausted);
-    let unavailable = |result: &StaticResolution| {
-        result
-            .edge_calls
-            .iter()
-            .filter(|(_, coverage)| coverage.unavailable)
-            .map(|(unit, _)| format!("{unit:?}"))
-            .collect::<Vec<_>>()
-    };
-    let calls_in = |result: &StaticResolution, path| calls(result, path).count();
-    let mut kept_later_files = false;
-    // Every floor from none to one that holds each file: the join equals the pass in
-    // order, the pass budget is never the bound, and what a file loses stays its own.
-    for floor in 0..WORK_MAX {
-        let file_work = super::FileWork {
-            floor,
-            per_element: 0,
-        };
-        let apart = resolution_by(
-            "typescript",
-            &APART_SOURCES,
-            &[],
-            WORK_MAX,
-            &|graph, documents, input, work_max| {
-                resolved_apart(file_work, graph, documents, input, work_max)
-            },
-        );
-        let one_pass = resolution_by(
-            "typescript",
-            &APART_SOURCES,
-            &[],
-            WORK_MAX,
-            &|graph, documents, input, work_max| {
-                resolved_in_one_pass(file_work, graph, documents, input, work_max)
-            },
-        );
-        assert_eq!(
-            format!("{apart:?}"),
-            format!("{one_pass:?}"),
-            "floor={floor}"
-        );
-        assert!(!apart.exhausted, "floor={floor}");
-        let over = unavailable(&apart);
-        kept_later_files |= over.iter().any(|unit| unit.contains("a.ts"))
-            && !over.iter().any(|unit| unit.contains("b.ts"))
-            && calls_in(&apart, "b.ts") == calls_in(&complete, "b.ts")
-            && calls_in(&apart, "b.ts") > 0;
-        if unavailable(&apart) == unavailable(&complete) {
-            assert_eq!(
-                format!("{apart:?}"),
-                format!("{complete:?}"),
-                "floor={floor}"
-            );
-            break;
-        }
-    }
-    assert!(kept_later_files);
-}
-
-#[test]
-fn javascript_cycles_malformed_sources_and_work_exhaustion_remain_distinct() {
+fn javascript_cycles_and_malformed_sources_keep_distinct_call_evidence() {
     let sources = [
         ("main.mjs", "import { start } from './cycle.mjs'; start();"),
         ("cycle.mjs", "export { start } from './cycle.mjs';"),
         ("bad.mjs", "function {"),
     ];
-    let result = resolution("javascript", &sources, &[], WORK_MAX);
+    let result = resolution("javascript", &sources, &[]);
     assert!(
         !result
             .occurrences
@@ -4471,10 +4070,6 @@ fn javascript_cycles_malformed_sources_and_work_exhaustion_remain_distinct() {
     assert_eq!(result.unavailable_sources, 1);
     // The import, invocation, and callee read each remain unresolved.
     assert_eq!(result.unresolved_sites, 3);
-    assert!(!result.exhausted);
-    let exhausted = resolution("javascript", &sources, &[], 1);
-    assert!(exhausted.exhausted);
-    assert_eq!(exhausted.analyzed_sources, 0);
 }
 
 #[test]
@@ -4491,7 +4086,6 @@ fn rust_uses_admitted_module_paths_and_excludes_conditional_candidates() {
         "rust",
         &[("src/lib.rs", source), ("src/tasks.rs", "pub fn run() {}")],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let calls = calls(&result, "src/lib.rs")
         .map(|occurrence| (source_of(occurrence, source), target(occurrence)))
@@ -4514,7 +4108,6 @@ fn rust_uses_admitted_module_paths_and_excludes_conditional_candidates() {
             ),
         ]
     );
-    assert!(!result.exhausted);
 }
 
 #[test]
@@ -4554,7 +4147,6 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
             "rust",
             &[("src/lib.rs", source)],
             &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-            WORK_MAX,
         );
         let read = result
             .occurrences
@@ -4606,7 +4198,7 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
                 ..usize::try_from(range.end()).expect("end")],
             "pub fn make() {}"
         );
-        assert!(!result.ended);
+
     }
 }
 
@@ -4624,7 +4216,6 @@ fn rust_single_candidate_calls_resolve_where_no_generic_arguments_are_written() 
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let symbol = "rift://symbol/local/~/rust/fixture";
     assert_eq!(
@@ -4639,7 +4230,6 @@ fn rust_single_candidate_calls_resolve_where_no_generic_arguments_are_written() 
             ("slot.written()", format!("{symbol}#Slot/written").as_str()),
         ]
     );
-    assert!(!result.ended);
 }
 
 #[test]
@@ -4657,7 +4247,6 @@ fn rust_plain_let_names_matching_non_constant_imports_bind_without_omissions() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let read = result
         .occurrences
@@ -4723,7 +4312,6 @@ fn rust_writes_value_path_terminal_reads_without_competing_call_facts() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let read = result
         .occurrences
@@ -4767,7 +4355,6 @@ fn rust_writes_value_path_terminal_reads_without_competing_call_facts() {
         result.omitted.get(&rift_protocol::read::EdgeKind::Reads),
         Some(&1)
     );
-    assert!(!result.ended);
 }
 
 #[test]
@@ -4801,7 +4388,6 @@ fn value_shadow(named: u8) -> u8 { let local = named; local }
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let seen = result
         .occurrences
@@ -4870,7 +4456,6 @@ pub mod inside {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let seen = result
         .occurrences
@@ -4925,7 +4510,6 @@ macro_rules! local { () => { 5u8 }; }
         "rust",
         &[("src/lib.rs", source), ("src/macros.rs", definitions)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let observed = calls(&result, "src/lib.rs")
         .map(|edge| (source_of(edge, source), target(edge)))
@@ -4958,7 +4542,6 @@ macro_rules! local { () => { 5u8 }; }
     assert!(result.edge_calls.values().any(|coverage| {
         !coverage.unavailable && coverage.unresolved.iter().any(|range| range.start == start)
     }));
-    assert!(!result.ended);
 }
 
 #[test]
@@ -4982,7 +4565,6 @@ pub const fn sibling() -> u8 { picked!() }
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let declaration = |literal| {
         u64::try_from(source.find(literal).expect("macro definition")).expect("macro byte offset")
@@ -5001,7 +4583,6 @@ pub const fn sibling() -> u8 { picked!() }
         })
         .collect::<Vec<_>>();
     assert_eq!(observed, [outer, outer, inner, nested, inner, outer]);
-    assert!(!result.ended);
 }
 
 #[test]
@@ -5042,7 +4623,6 @@ pub const fn recovered() -> u8 { selected!() }
             ),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let observed = calls(&result, "src/lib.rs")
         .filter(|call| source_of(call, source) == "selected!()")
@@ -5062,7 +4642,6 @@ pub const fn recovered() -> u8 { selected!() }
             site("fn recovered"),
         ]
     );
-    assert!(!result.ended);
 }
 
 #[test]
@@ -5083,7 +4662,6 @@ fn rust_literal_and_pattern_field_labels_keep_physical_owners_and_roles() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let accesses = |role| {
         result
@@ -5125,7 +4703,6 @@ fn rust_literal_and_pattern_field_labels_keep_physical_owners_and_roles() {
         ],
     );
     assert_eq!(calls(&result, "src/lib.rs").count(), 3);
-    assert!(!result.ended);
 }
 
 #[test]
@@ -5148,7 +4725,6 @@ pub fn unavailable_pattern(value: foreign::Target) -> u8 { let foreign::Target {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let sites = result
         .occurrences
@@ -5218,7 +4794,6 @@ fn rust_shadowed_value_and_conditional_module_do_not_reach_decoys() {
         "rust",
         &[("src/lib.rs", source), ("src/tasks.rs", "pub fn run() {}")],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "src/lib.rs").count(), 0);
     assert_eq!(result.unresolved_sites, 2);
@@ -5230,7 +4805,7 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
     let source = format!(
         "class Value:\n    count: int\n    def again(self) -> 'Value': return self\ndef deep(value: Value): return value{deep}.count\ndef short(value: Value): return value.again().count\n"
     );
-    let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX * 100);
+    let result = resolution("python", &[("main.py", &source)], &[]);
     let reads = result
         .occurrences
         .iter()
@@ -5248,13 +4823,12 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
             .map(rift_protocol::identity::SymbolFqdn::as_str),
         Some("rift://symbol/local/~/python/main#short")
     );
-    assert!(!result.exhausted, "{result:?}");
 }
 
 #[test]
 fn test_python_static_inherited_fields_keep_assigned_receiver_types() {
     let source = "class Value:\n    count: int\nclass Base:\n    value: object\nclass Middle(Base):\n    def __init__(self): self.value = Value()\nclass Child(Middle):\n    def __init__(self): self.value = Value()\n    def read(self):\n        alias = self.value\n        return self.value.count + alias.count\nclass GrandChild(Child):\n    def read(self): return self.value.count\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let reads = result
         .occurrences
         .iter()
@@ -5278,7 +4852,7 @@ fn test_python_static_inherited_fields_keep_assigned_receiver_types() {
 #[test]
 fn test_python_static_checked_receivers_reject_shadowing_and_rebinding() {
     let source = "class Value:\n    count: int\ndef valid(value):\n    if not isinstance(value, Value) or disabled:\n        return\n    value.count = 1\ndef changed(value):\n    if not isinstance(value, Value): return\n    value = unknown()\n    value.count = 1\ndef shadowed(value, isinstance):\n    if not isinstance(value, Value): return\n    value.count = 1\ndef nested(value):\n    if not isinstance(value, Value): return\n    def write(): value.count = 1\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let writes = result
         .occurrences
         .iter()
@@ -5295,7 +4869,7 @@ fn test_python_static_checked_receivers_reject_shadowing_and_rebinding() {
 #[test]
 fn test_python_static_alias_cycles_and_function_objects_remain_unresolved() {
     let source = "class Value:\n    count: int\ndef build() -> Value: return Value()\ndef root(value: Value):\n    alias = value\n    alias.count = 1\n    build.count = 2\n    cyclic = cyclic.item\n    cyclic.count = 3\n    first = second\n    second = first\n    first.count = 4\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let writes = result
         .occurrences
         .iter()
@@ -5307,13 +4881,12 @@ fn test_python_static_alias_cycles_and_function_objects_remain_unresolved() {
         ["rift://symbol/local/~/python/main#Value/count"],
         "{result:?}"
     );
-    assert!(!result.exhausted, "{result:?}");
 }
 
 #[test]
 fn test_python_static_inherited_fields_keep_the_declared_base_target() {
     let source = "class Base:\n    value: int\nclass Child(Base):\n    def __init__(self): self.value = 1\n    def read(self): return self.value\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let accesses = result
         .occurrences
         .iter()
@@ -5332,7 +4905,7 @@ fn test_python_static_inherited_fields_keep_the_declared_base_target() {
 #[test]
 fn test_python_static_aliases_and_return_annotations_resolve_members() {
     let source = "class Value:\n    count: int\n    def run(self): pass\ndef build() -> Value | None: return None\ndef root():\n    first = build()\n    second = first\n    second.count = 1\n    second.run()\n    build().count = 2\n    return build().count\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let writes = result
         .occurrences
         .iter()
@@ -5365,7 +4938,6 @@ fn test_python_static_module_aliases_and_instance_class_attributes() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     assert!(
         result
@@ -5412,7 +4984,6 @@ fn test_python_static_imports_keep_submodules_and_captured_external_exports() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     let imported = result
         .occurrences
@@ -5460,35 +5031,23 @@ fn test_python_cross_module_aliases_reuse_the_class_terminal() {
             .map(|(path, source)| (path.as_str(), source.as_str()))
             .collect::<Vec<_>>();
         let used = Cell::new(0);
-        let result = resolution_by(
-            "python",
-            &sources,
-            &[],
-            1_000_000,
-            &|graph, documents, input, budget| {
-                super::resolve_by(graph, (documents, &[]), input, budget, |index, work, resolution| {
-                    const LOOKUP_WORK: usize = 4096;
-                    let file = index.files.get(final_path.as_str()).expect("final module");
-                    let call = file
-                        .facts
-                        .calls()
-                        .iter()
-                        .find(|call| file.text(call.callee_range) == Some("Previous"))
-                        .expect("constructor call");
-                    let mut probe = super::Work::new(LOOKUP_WORK);
-                    let target = index
-                        .edge_python_call(file, call, &mut probe)
-                        .expect("constructor target");
-                    assert_eq!(target.symbol.name, "Entry");
-                    used.set(LOOKUP_WORK - probe.budget.remaining());
-                    index.resolve_files(super::FileWork::CAPTURED, work, resolution);
-                })
-            },
-        );
-        assert!(!result.exhausted);
+        let result = resolution_by("python", &sources, &[], &|graph, documents, input| {
+            super::resolve_by(graph, (documents, &[]), input, |index, work, resolution| {
+                let file = index.files.get(final_path.as_str()).expect("final module");
+                let call = file.facts.calls().iter()
+                    .find(|call| file.text(call.callee_range) == Some("Previous"))
+                    .expect("constructor call");
+                let mut probe = super::Work::new();
+                let target = index.edge_python_call(file, call, &mut probe).expect("constructor target");
+                assert_eq!(target.symbol.name, "Entry");
+                used.set(probe.used);
+                index.resolve_files(work, resolution);
+            })
+        });
+
         if links == 2 {
-            let fallback = resolution("python", &sources, &[], WORK_MAX);
-            assert!(!fallback.exhausted);
+            let fallback = resolution("python", &sources, &[]);
+
             assert_eq!(labelled(&result), labelled(&fallback));
         }
         assert_eq!(
@@ -5516,7 +5075,6 @@ fn test_python_static_reexports_keep_module_import_owners() {
             ("main.py", source),
         ],
         &[],
-        WORK_MAX,
     );
     let imports = result
         .occurrences
@@ -5554,7 +5112,7 @@ fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
     let selected = parsed
         .iter()
         .zip(sources)
-        .map(|((path, facts), (_, source))| SelectedFile {
+        .map(|((path, facts, _), (_, source))| SelectedFile {
             path,
             source,
             syntax: facts,
@@ -5562,7 +5120,7 @@ fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| PackageSource::new(source.path, source.source))
+        .map(|source| captured_source(source.path, source.source))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -5721,7 +5279,7 @@ fn test_python_static_all_reexports_alias_at_the_listing_module() {
 #[test]
 fn test_python_static_super_calls_and_typed_parameters() {
     let source = "class Base:\n    def __init__(self): pass\n    def run(self): pass\nclass Child(Base):\n    def __init__(self): super().__init__()\n    @classmethod\n    def build(cls): return cls()\n    @staticmethod\n    def invoke(value: Base): value.run()\ndef root(value: 'Base'):\n    value.run()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
         [
@@ -5737,7 +5295,7 @@ fn test_python_static_super_calls_and_typed_parameters() {
 #[test]
 fn test_python_static_annotations_keep_values_and_reject_ambiguous_receivers() {
     let source = "class Value:\n    count: int = 0\n    def run(self): pass\nclass Owner:\n    def __init__(self):\n        self.value: Value | None = None\n    def run(self):\n        self.value.run()\n        self.value.count += 1\ncurrent: Value\ndef root(value: Value | Owner, cyclic: cyclic):\n    value.run()\n    cyclic.run()\n    return current.count\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/python/main#Value/run"],
@@ -5766,7 +5324,7 @@ fn test_python_static_annotations_keep_values_and_reject_ambiguous_receivers() {
 #[test]
 fn test_python_static_super_rejects_shadowed_and_static_calls() {
     let source = "class Base:\n    def run(self): pass\nclass Child(Base):\n    @staticmethod\n    def invalid(): super().run()\n    def shadowed(self, super): super().run()\n    def explicit(self): super(Child, self).run()\n    def rebound(self): self = None; super().run()\n    def valid(self): super( ).run()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/python/main#Base/run"],
@@ -5785,7 +5343,6 @@ fn test_python_static_module_chains_and_decorated_calls_keep_their_owners() {
             ("pkg/handlers.py", "@decorator\ndef leaf(): pass\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let calls = calls(&result, "main.py").collect::<Vec<_>>();
     assert_eq!(calls.len(), 3, "{result:?}");
@@ -5806,7 +5363,7 @@ fn test_python_static_module_chains_and_decorated_calls_keep_their_owners() {
 #[test]
 fn test_python_static_constructor_bindings_follow_named_members_only() {
     let source = "class Value:\n    def run(self): pass\nclass Owner:\n    def __init__(self): self.value = Value()\n    def run(self): self.value.run()\ndef factory(): return Value()\ndef root():\n    value.run()\n    value = Value()\n    value.run()\n    unknown = factory()\n    unknown.run()\n    first, second = Value()\n    first.run()\n    second.run()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let methods = calls(&result, "main.py")
         .filter(|call| target_path_ends_with(call, &["run"]))
         .map(target)
@@ -5824,7 +5381,7 @@ fn test_python_static_constructor_bindings_follow_named_members_only() {
 #[test]
 fn test_python_calls_in_local_initializers_keep_the_enclosing_callable() {
     let source = "def leaf(): return 1\ndef root():\n    value: int = leaf()\n    def nested():\n        other = leaf()\n    return leaf()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let callers = calls(&result, "main.py")
         .map(|call| {
             call.edge_from
@@ -5859,7 +5416,6 @@ fn test_python_static_calls_resolve_receivers_constructors_and_reexports() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "main.py").count(), 5, "{result:?}");
 }
@@ -5875,7 +5431,6 @@ fn test_python_static_contains_accesses_overrides_and_type_usage() {
             ("models.py", "class Value: pass\ncurrent: Value\n"),
         ],
         &[],
-        WORK_MAX,
     );
     for (kind, minimum) in [
         (EdgeKind::Contains, 7),
@@ -5905,7 +5460,7 @@ fn test_python_static_contains_accesses_overrides_and_type_usage() {
 #[test]
 fn test_python_static_bindings_keep_lexical_scopes_and_class_order() {
     let source = "def leaf(): pass\ndef run():\n    first, second = (1, 2)\n    values = [leaf() for item in []]\n    leaf()\nclass Root:\n    def run(self): pass\nclass Left(Root): pass\nclass Right(Root):\n    def run(self): pass\nclass Child(Left, Right):\n    def run(  # type: ignore\n        self): self.run(); self.other()\n    def other(self): leaf()\n    @staticmethod\n    def static(self): self.run()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let targets = calls(&result, "main.py").map(target).collect::<Vec<_>>();
     assert_eq!(
         targets,
@@ -5940,7 +5495,6 @@ fn test_python_static_namespace_packages_and_forward_type_arguments() {
             ("pkg/models.py", "class Base: pass\nclass Value: pass\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let types = result
         .occurrences
@@ -5972,7 +5526,6 @@ fn test_python_global_and_nonlocal_names_do_not_block_other_bindings() {
         "python",
         &[("main.py", source), ("jobs.py", "def leaf(): pass\n")],
         &[],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "main.py").count(), 3, "{result:?}");
 }
@@ -5980,15 +5533,11 @@ fn test_python_global_and_nonlocal_names_do_not_block_other_bindings() {
 #[test]
 fn test_python_static_incomplete_bases_keep_only_the_first_base_member() {
     let source = "class Root:\n    def inherited(self): pass\nclass Left(Root):\n    def own(self): pass\nclass Right(External): pass\nclass Child(Left, Right):\n    def run(self):\n        self.own()\n        self.inherited()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/python/main#Left/own"]
     );
-    assert!(!result.exhausted);
-    let exhausted = resolution("python", &[("main.py", source)], &[], 1);
-    assert!(exhausted.exhausted);
-    assert!(exhausted.occurrences.is_empty());
 }
 
 #[test]
@@ -6004,7 +5553,6 @@ fn test_rust_grouped_imports_and_known_receivers_resolve_calls() {
             ),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs")
         .map(|edge| source_of(edge, source))
@@ -6023,7 +5571,6 @@ fn test_rust_generic_impl_self_and_trait_calls_resolve() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs")
         .map(|edge| source_of(edge, source))
@@ -6077,8 +5624,8 @@ fn test_rust_reference_aliases_probe_their_defining_type() {
         if !alias_file.is_empty() {
             files.push(("src/types.rs", alias_file));
         }
-        let result = resolution("rust", &files, &manifest, WORK_MAX);
-        assert!(!result.exhausted, "{source}");
+        let result = resolution("rust", &files, &manifest);
+
         assert_eq!(
             calls(&result, "src/lib.rs").any(|edge| source_of(edge, &source) == "self.len()"),
             trait_call,
@@ -6109,7 +5656,6 @@ fn test_rust_enclosing_trait_calls_keep_the_implementation_binding() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let call = calls(&result, "src/lib.rs")
         .find(|call| source_of(call, source) == "Error::make(value)")
@@ -6145,7 +5691,6 @@ fn test_rust_nested_use_groups_keep_module_aliases_and_globs() {
             "rust",
             &[("src/lib.rs", source), ("src/jobs.rs", "pub fn leaf() {}")],
             &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-            WORK_MAX,
         );
         let found = calls(&result, "src/lib.rs")
             .map(|edge| source_of(edge, source))
@@ -6161,7 +5706,6 @@ fn test_rust_tuple_bindings_keep_unrelated_calls() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "src/lib.rs").count(), 1, "{result:?}");
 }
@@ -6169,7 +5713,7 @@ fn test_rust_tuple_bindings_keep_unrelated_calls() {
 #[test]
 fn test_typescript_declared_receiver_fields_follow_aliases_without_cycles() {
     let source = "interface Leaf { run(): void; value: number; } interface Outer { inner: Leaf; } type Alias = Outer; type Cycle = Cycle; function root(input: Alias, cycle: Cycle) { input.inner.run(); cycle.run(); return input.inner.value; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/typescript/@file/main.ts#Leaf/run"]
@@ -6186,7 +5730,7 @@ fn test_typescript_declared_receiver_fields_follow_aliases_without_cycles() {
 #[test]
 fn test_typescript_deferred_lookup_keeps_immediately_invoked_functions_unresolved() {
     let source = "(() => leaf())(); const leaf = () => {}; function deferred() { future(); } const future = () => {};";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/typescript/@file/main.ts#future"]
@@ -6196,7 +5740,7 @@ fn test_typescript_deferred_lookup_keeps_immediately_invoked_functions_unresolve
 #[test]
 fn test_typescript_lexical_accesses_keep_patterns_and_loop_sources() {
     let source = "let value = 0; let other = []; function root({value: local = value}) { ({value} = other); for (const item of other) { value += item; } return {value}; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let count = |name: &str, role| {
         result
             .occurrences
@@ -6212,15 +5756,14 @@ fn test_typescript_lexical_accesses_keep_patterns_and_loop_sources() {
 #[test]
 fn test_typescript_declared_receiver_types_reject_qualified_alias_cycles() {
     let source = "type Broken = Broken.Member; function root(input: Broken) { input.run(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], 256);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(calls(&result, "main.ts").count(), 0);
-    assert!(!result.exhausted);
 }
 
 #[test]
 fn test_typescript_deferred_lookup_keeps_decorator_calls_immediate() {
     let source = "class Box { @later() run() {} } const later = () => {}; function root(arg = future()) { later(); } const future = () => {};";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts")
             .filter(|edge| target_path_ends_with(edge, &["later"]))
@@ -6238,7 +5781,7 @@ fn test_typescript_deferred_lookup_keeps_decorator_calls_immediate() {
 #[test]
 fn test_typescript_loop_assignment_records_writes_and_invalidates_calls() {
     let source = "let value = 0; const values = []; function leaf() {} function root() { for (value of values) {} for (leaf of values) { leaf(); } }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         result
             .occurrences
@@ -6265,7 +5808,7 @@ fn test_typescript_declared_annotations_keep_partial_extraction() {
         "interface Broken { value: }",
     ] {
         let source = format!("{broken} function leaf() {{}} export function root() {{ leaf(); }}");
-        let result = resolution("typescript", &[("main.ts", &source)], &[], WORK_MAX);
+        let result = resolution("typescript", &[("main.ts", &source)], &[]);
         assert_eq!(
             calls(&result, "main.ts")
                 .filter(|edge| target_path_ends_with(edge, &["leaf"]))
@@ -6280,7 +5823,7 @@ fn test_typescript_declared_annotations_keep_partial_extraction() {
 fn test_typescript_declared_receiver_types_allow_annotation_comments() {
     let source =
         "interface Box { run(): void; } function root(input: /* type */ Box) { input.run(); }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         ["rift://symbol/local/~/typescript/@file/main.ts#Box/run"]
@@ -6290,7 +5833,7 @@ fn test_typescript_declared_receiver_types_allow_annotation_comments() {
 #[test]
 fn test_typescript_qualified_annotation_names_are_not_value_accesses() {
     let source = "namespace Types { export interface Value {} } function root(input: Types.Value) { return input; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     assert_eq!(
         result
             .occurrences
@@ -6316,7 +5859,7 @@ fn test_typescript_qualified_annotation_names_are_not_value_accesses() {
 fn test_typescript_declaration_type_use_selects_the_physical_merged_alias() {
     let source = "export declare namespace Shape { export type Nested = { item?: Shape }; } export type Shape = { label: string }; declare namespace Types { export interface Member {} } export type Qualified = Types.Member;";
     let path = "main.d.ts";
-    let result = resolution("typescript", &[(path, source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[(path, source)], &[]);
     let reference_start = u64::try_from(source.find("?: Shape").expect("type reference") + 3)
         .expect("reference start");
     let mut occurrences = result.occurrences.iter().filter(|edge| {
@@ -6357,7 +5900,7 @@ fn test_typescript_merged_alias_refuses_competing_and_wrong_space_bindings() {
     for path in ["main.d.ts", "main.ts"] {
         let logical = format!("rift://symbol/local/~/typescript/@file/{path}#Shape");
         for source in fixtures {
-            let result = resolution("typescript", &[(path, source)], &[], WORK_MAX);
+            let result = resolution("typescript", &[(path, source)], &[]);
             assert!(
                 !result.occurrences.iter().any(|edge| {
                     edge.role == ReferenceRole::Type
@@ -6378,7 +5921,7 @@ export type One = Result<number>;
 export type Runtime = typeof Result;
 export type Shadow<Result> = Result;
 export namespace Other { export type Result<T> = T; export type Two = Result<string>; }";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let logical = "rift://symbol/local/~/typescript/@file/main.ts#Result";
     let annotation = source.find("Result<number>").expect("type annotation");
     let mut alias_types = result
@@ -6418,7 +5961,6 @@ fn test_rust_trait_default_and_explicit_bounds_keep_source_and_identity() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let resolved = calls(&result, "src/lib.rs")
         .map(|edge| (source_of(edge, source), target(edge)))
@@ -6449,7 +5991,6 @@ fn test_rust_bound_lookup_refuses_unknown_and_competing_traits() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let resolved = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(resolved.len(), 1);
@@ -6472,7 +6013,6 @@ fn test_rust_default_feature_conditions_preserve_exact_call_source_and_target() 
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", manifest)],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
@@ -6491,8 +6031,8 @@ fn test_rust_pattern_field_attributes_control_just_the_field_binding() {
         let source = format!(
             "pub fn cfg() {{}} pub fn leaf() {{}} pub struct Held {{ leaf: fn() }} pub fn run(held: Held) {{ let Held {{ #[cfg({condition})] leaf, .. }} = held; cfg(); leaf(); }}"
         );
-        let result = resolution("rust", &[("src/lib.rs", &source)], &manifest, WORK_MAX);
-        assert!(!result.exhausted, "{source}");
+        let result = resolution("rust", &[("src/lib.rs", &source)], &manifest);
+
         let found = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
         assert_eq!(found.len(), 1 + usize::from(calls_leaf), "{source}");
         assert!(
@@ -6560,8 +6100,8 @@ fn test_rust_near_value_declarations_hide_outer_functions() {
     ] {
         let source = format!("pub fn leaf() {{}}\npub fn other() {{}}\n{body}");
         let manifest = [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
-        let result = resolution("rust", &[("src/lib.rs", &source)], &manifest, WORK_MAX);
-        assert!(!result.exhausted, "{body}");
+        let result = resolution("rust", &[("src/lib.rs", &source)], &manifest);
+
         let expected = expected.map(|path| format!("rift://symbol/local/~/rust/fixture{path}"));
         let found = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
         assert_eq!(
@@ -6589,8 +6129,8 @@ fn test_rust_declarative_macro_bindings_have_statement_scope() {
     ] {
         let source = format!("pub fn leaf() {{}}\npub fn other() {{}}\npub fn run() {{ {body} }}");
         let manifest = [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
-        let result = resolution("rust", &[("src/lib.rs", &source)], &manifest, WORK_MAX);
-        assert!(!result.exhausted, "{body}");
+        let result = resolution("rust", &[("src/lib.rs", &source)], &manifest);
+
         let expected = source
             .find(CALL)
             .map(|marker| u64::try_from(marker + CALL.len()).expect("offset"));
@@ -6650,7 +6190,6 @@ fn test_rust_unknown_import_does_not_establish_a_receiver_type() {
             ),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "src/lib.rs").count(), 0);
 }
@@ -6669,7 +6208,6 @@ fn test_rust_reexport_chain_calls_keep_authored_trait_identity() {
             ("src/inner/traits.rs", "pub trait Count { fn read(&self); }"),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
@@ -6694,7 +6232,6 @@ fn test_rust_public_type_reexport_keeps_public_method_access() {
             ),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
@@ -6712,7 +6249,6 @@ fn test_rust_inactive_generic_bounds_do_not_change_outer_receivers() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert_eq!(
         calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>(),
@@ -6733,7 +6269,6 @@ fn test_rust_local_return_receiver_uses_the_factory_declaration_scope() {
             ),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs")
         .map(|edge| (source_of(edge, source), target(edge)))
@@ -6768,11 +6303,9 @@ fn test_rust_local_receiver_depth_refuses_without_exhausting_the_pass() {
         "rust",
         &[("src/lib.rs", &source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "src/lib.rs").count(), 0);
     assert!(result.unresolved_sites > 0);
-    assert!(!result.exhausted);
 }
 
 #[test]
@@ -6782,7 +6315,6 @@ fn test_rust_alias_of_a_bounded_receiver_keeps_its_type_parameter_scope() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
@@ -6801,7 +6333,6 @@ fn test_rust_unit_self_constructor_keeps_its_authored_owner() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
@@ -6820,7 +6351,6 @@ fn test_rust_non_trait_bound_does_not_supply_a_same_named_method() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert_eq!(calls(&result, "src/lib.rs").count(), 0);
 }
@@ -6841,7 +6371,6 @@ fn test_rust_crate_visible_nested_modules_keep_import_targets() {
             ("src/consumer.rs", consumer),
         ],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let found = calls(&result, "src/consumer.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
@@ -6859,7 +6388,6 @@ fn test_rust_field_and_method_names_keep_exact_access_targets() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     let reads = result
         .occurrences
@@ -6898,10 +6426,9 @@ fn test_rust_field_and_method_names_keep_exact_access_targets() {
 
 mod external;
 
-/// Reading the writes of one file's exported members costs in proportion to the file, and a
-/// generated file leaves the budget of the others.
+/// Reading exported member writes costs in proportion to their file.
 #[test]
-fn export_member_writes_charge_the_budget_in_proportion_to_their_file() {
+fn export_member_writes_charge_work_in_proportion_to_their_file() {
     use std::fmt::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6917,37 +6444,27 @@ fn export_member_writes_charge_the_budget_in_proportion_to_their_file() {
         source
     };
     let main = "function leaf() {} function root() { leaf(); } module.exports = root;";
-    let pass = |exports: usize, work_max: usize| {
+    let pass = |exports: usize| {
         let generated = generated(exports);
         let used = AtomicUsize::new(0);
         let result = resolution_by(
             "javascript",
             &[("generated.cjs", generated.as_str()), ("main.cjs", main)],
             &[],
-            work_max,
-            &|graph, documents, input, work_max| {
-                super::resolve_by(
-                    graph,
-                    (documents, &[]),
-                    input,
-                    work_max,
-                    |index, work, resolution| {
-                        used.store(work_max - work.budget.remaining(), Ordering::Relaxed);
-                        index.resolve_files(super::FileWork::CAPTURED, work, resolution);
-                    },
-                )
+            &|graph, documents, input| {
+                super::resolve_by(graph, (documents, &[]), input, |index, work, resolution| {
+                    used.store(work.used, Ordering::Relaxed);
+                    index.resolve_files(work, resolution);
+                })
             },
         );
         (used.load(Ordering::Relaxed), result)
     };
-    let (small, _) = pass(100, 10_000_000);
-    let (large, result) = pass(400, 10_000_000);
+    let (small, _) = pass(100);
+    let (large, result) = pass(400);
     assert!(small > 400, "each member and binding is charged: {small}");
     assert!(large < small * 6, "{large} is not in proportion to {small}");
     assert_eq!(calls(&result, "main.cjs").count(), 1);
-    let (_, tight) = pass(400, large * 8);
-    assert_eq!(calls(&tight, "main.cjs").count(), 1);
-    assert!(!tight.edge_calls.is_empty());
 }
 
 #[test]
@@ -7043,6 +6560,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         facts: &facts,
         captured: Some(exact),
         placement: &placement,
+        replay_identity: None,
         replay_facts: Some(&facts),
         replay_content: None,
         replay_placement: None,
@@ -7144,7 +6662,7 @@ fn assert_captured_probes(
     accepted: &WorkspaceSemantics,
     fork: &WorkspaceSemantics,
 ) {
-    let files = [PackageSource::new(source.path, source.source)];
+    let files = [captured_source(source.path, source.source)];
     let language = source.facts.language().clone();
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -7157,17 +6675,33 @@ fn assert_captured_probes(
     .expect("fixture namespace");
     let read = |graph: &rift_provider::NormalizedGraph| {
         let sources = std::slice::from_ref(source);
-        let index = super::Index::new(
-            graph,
-            (sources, &[]),
-            &namespace,
-            &mut super::Work::new(WORK_MAX),
-        )
-        .expect("static index");
+        let index = super::Index::new(graph, (sources, &[]), &namespace, &mut super::Work::new())
+            .expect("static index");
         super::replay::recorded_source_targets(&index, source)
     };
     let direct = read(accepted.graph());
     assert!(direct.values().any(Option::is_some));
     assert!(direct.values().any(Option::is_none));
     assert_eq!(direct, read(fork.graph()));
+}
+
+#[test]
+fn role_kind_maps_every_reference_role() {
+    use rift_protocol::read::EdgeKind;
+    let cases = [
+        (ReferenceRole::Definition, EdgeKind::Declares),
+        (ReferenceRole::Read, EdgeKind::Reads),
+        (ReferenceRole::Write, EdgeKind::Writes),
+        (ReferenceRole::Import, EdgeKind::Imports),
+        (ReferenceRole::Call, EdgeKind::Calls),
+        (ReferenceRole::Type, EdgeKind::HasType),
+        (ReferenceRole::Unknown, EdgeKind::References),
+    ];
+    for (role, expected) in cases {
+        assert_eq!(
+            super::role_kind(role),
+            expected,
+            "role {role:?} maps to {expected:?}"
+        );
+    }
 }

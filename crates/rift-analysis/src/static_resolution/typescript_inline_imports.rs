@@ -32,9 +32,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let Some(limits) = facts.syntax_limits() else {
                 continue;
             };
@@ -46,9 +44,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             for import in imports {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if let Some((reference, module)) =
                     self.typescript_inline_import_type(file, import, work)
                 {

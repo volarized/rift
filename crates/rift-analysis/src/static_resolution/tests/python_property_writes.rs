@@ -2,10 +2,10 @@
 
 use rift_protocol::read::EdgeKind;
 
-use super::{WORK_MAX, calls, resolution, target};
+use super::{calls, resolution, target};
 
 fn overrides(source: &str) -> Vec<(String, String)> {
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     result
         .occurrences
         .iter()
@@ -87,7 +87,7 @@ fn test_python_property_getters_and_annotations_share_one_slot() {
 #[test]
 fn test_python_properties_with_setters_supply_receivers() {
     let source = "class Item:\n    def read(self): pass\nclass Other:\n    def read(self): pass\nclass Owner:\n    def __init__(self, item: Item) -> None:\n        self.item = item\n    @property\n    def item(self) -> Item: return Item()\n    @item.setter\n    def item(self, value: Item) -> None: pass\n    @item.deleter\n    def item(self) -> None: pass\n    def use(self): return self.item.read()\n    @property\n    def mixed(self) -> Item: return Item()\n    mixed = Other()\n    def refused(self): return self.mixed.read()\ndef use(owner: Owner): return owner.item.read()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let callers = calls(&result, "main.py")
         .filter(|edge| super::target_path_ends_with(edge, &["Item", "read"]))
         .filter_map(|edge| edge.edge_from.as_ref())
@@ -127,7 +127,7 @@ fn test_python_properties_redefined_by_another_getter_supply_no_receiver() {
         let source = format!(
             "class Item:\n    def read(self): pass\nclass Other:\n    def read(self): pass\nclass Owner:\n{body}    def use(self): return self.item.read()\n"
         );
-        let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+        let result = resolution("python", &[("main.py", &source)], &[]);
         assert_eq!(
             calls(&result, "main.py")
                 .filter(|edge| super::target_path_ends_with(edge, &["read"]))
@@ -159,7 +159,7 @@ fn test_python_attributes_assigned_two_classes_supply_no_receiver() {
         let source = format!(
             "class Item:\n    def read(self): pass\nclass Other:\n    def read(self): pass\nclass Owner:\n    def __init__(self, flag):\n{body}    def use(self): return self.item.read()\n"
         );
-        let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+        let result = resolution("python", &[("main.py", &source)], &[]);
         let targets = calls(&result, "main.py")
             .map(target)
             .filter(|target| target.ends_with("/read"))
@@ -175,7 +175,7 @@ fn test_python_attributes_assigned_two_classes_supply_no_receiver() {
 #[test]
 fn test_python_super_reads_no_instance_attribute() {
     let source = "class Base:\n    def __init__(self, leaf):\n        self.leaf = leaf\n        self.close = leaf\n    def close(self): pass\nclass Child(Base):\n    def use(self):\n        super().leaf()\n        super().close()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let targets = calls(&result, "main.py")
         .filter(|edge| {
             edge.edge_from
@@ -190,7 +190,7 @@ fn test_python_super_reads_no_instance_attribute() {
 #[test]
 fn test_python_annotations_continued_on_the_next_line_keep_their_value() {
     let source = "class Item:\n    def read(self): pass\nclass Other:\n    def read(self): pass\nclass Owner:\n    @property\n    def item(self) -> Item: return Item()\n    item: Other \\\n        = Other()\n    def use(self): return self.item.read()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py")
             .filter(|edge| super::target_path_ends_with(edge, &["Item", "read"]))

@@ -81,6 +81,7 @@ fn row(provider: EdgeProvider) -> StoredOccurrence {
         key: "call:10".to_owned(),
         owner: Some(OccurrenceOwner::from(&caller)),
         target: OccurrenceTarget {
+            revision: None,
             candidate: OccurrenceCandidate::from(caller.identity()),
             symbol: caller.address().clone(),
             source: None,

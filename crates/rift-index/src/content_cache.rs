@@ -180,10 +180,11 @@ impl WorkspaceContentCache {
         &self,
         path: &rift_core::ProjectPath,
         source: FileDigest,
+        context: &Arc<rift_analysis::StaticReplayContext>,
     ) -> Option<Arc<[u8]>> {
         self.replay
             .as_ref()?
-            .semantic_candidate(path, source)
+            .semantic_candidate(path, source, context)
             .ok()
             .flatten()
     }

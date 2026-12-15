@@ -1,11 +1,11 @@
 //! Python class names assigned again after their class statement.
 
-use super::{WORK_MAX, labelled, resolution};
+use super::{labelled, resolution};
 
 const BASES: &str = "class Base:\n    def connect(self) -> int: return 1\nclass Secure(Base):\n    def connect(self) -> int: return 2\n";
 
 fn facts(sources: &[(&str, &str)]) -> Vec<(String, String, String)> {
-    labelled(&resolution("python", sources, &[], WORK_MAX))
+    labelled(&resolution("python", sources, &[]))
 }
 
 fn fact(label: &str, from: &str, to: &str) -> (String, String, String) {

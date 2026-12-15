@@ -1,6 +1,6 @@
 use rift_protocol::read::EdgeKind;
 
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 const EXTERNAL: &str = "from external import ExternalError\n";
 
@@ -15,7 +15,6 @@ fn facts(source: &str) -> (Pairs, Pairs) {
             ("other.py", "from json import JSONDecodeError\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let calls = calls(&result, "main.py")
         .map(|edge| (source_of(edge, source).to_owned(), target(edge).to_owned()))

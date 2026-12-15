@@ -5,7 +5,7 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use get_size2::GetSizeTracker;
-use rift_core::{LoopBudget, ProjectPath};
+use rift_core::ProjectPath;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{RustKeyword, RustSymbolKind};
 
@@ -189,12 +189,12 @@ impl<'source> Namespaces<'source> {
         previous: Option<PriorEmissions<'_>>,
         capture: bool,
         saved: &mut Emissions,
-    ) -> Option<()> {
+    ) {
         let mut ns = FileModulePaths {
             base: file.document.placement.module_path().to_vec(),
             inline: vec![],
         };
-        let before = work.budget.remaining();
+        let before = work.used;
         let room = if capture
             && file
                 .document
@@ -205,10 +205,7 @@ impl<'source> Namespaces<'source> {
         } else {
             0
         };
-        if let Some(prior) = previous
-            .and_then(|prior| prior.file(file))
-            .filter(|prior| !work.exhausted && prior.used <= before)
-        {
+        if let Some(prior) = previous.and_then(|prior| prior.file(file)) {
             for row in &prior.rows {
                 let target = Target {
                     file: file.document,
@@ -216,20 +213,18 @@ impl<'source> Namespaces<'source> {
                 };
                 self.emit(file, target, row.path(target), row.emission, &mut ns);
             }
-            work.budget = LoopBudget::new(before - prior.used);
+            work.used = work.used.saturating_add(prior.used);
             if room > 0 && prior.rows.len() <= room {
                 saved.retain(file.document.path, Arc::clone(prior));
             }
             saved.reused += 1;
         } else {
-            let mut rows = (!work.exhausted && room > 0).then(Vec::new);
+            let mut rows = (room > 0).then(Vec::new);
             for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
                 if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
                     continue;
                 }
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let target = Target {
                     file: file.document,
                     symbol,
@@ -244,7 +239,7 @@ impl<'source> Namespaces<'source> {
                     continue;
                 };
                 let path = identity.qualified_path().clone();
-                let Some(emission) = Self::select(file, target, work) else {
+                let Some(emission) = Self::select(file, target) else {
                     continue;
                 };
                 if let Some(current) = &mut rows {
@@ -256,12 +251,12 @@ impl<'source> Namespaces<'source> {
                 }
                 self.emit(file, target, path, emission, &mut ns);
             }
-            if let Some(rows) = rows.filter(|_| !work.exhausted) {
+            if let Some(rows) = rows {
                 saved.retain(
                     file.document.path,
                     Arc::new(FileEmissions {
                         rows: rows.into_boxed_slice(),
-                        used: before - work.budget.remaining(),
+                        used: work.used - before,
                     }),
                 );
             }
@@ -274,12 +269,11 @@ impl<'source> Namespaces<'source> {
         }
         self.bases.insert(ns.base.clone());
         self.files.insert(file.document.path.as_str(), ns);
-        Some(())
     }
 
-    fn select(file: &File<'source>, target: Target<'source>, work: &mut Work) -> Option<Emission> {
+    fn select(file: &File<'source>, target: Target<'source>) -> Option<Emission> {
         let symbol = target.symbol;
-        if file.inactive(symbol.item_range, work) {
+        if file.inactive(symbol.item_range) {
             return RustSymbolKind::Module
                 .matches(symbol.kind)
                 .then_some(Emission {
@@ -287,7 +281,7 @@ impl<'source> Namespaces<'source> {
                     conditional: false,
                 });
         }
-        let conditional = file.conditional(symbol.item_range, work);
+        let conditional = file.conditional(symbol.item_range);
         let action = match symbol.kind {
             text if RustSymbolKind::Impl.matches(text) && structural_owner(target) => {
                 Action::Structural
@@ -295,7 +289,7 @@ impl<'source> Namespaces<'source> {
             text if RustSymbolKind::Impl.matches(text) && conditional => Action::Unavailable,
             text if RustSymbolKind::Impl.matches(text) => return None,
             text if RustSymbolKind::Module.matches(text) => {
-                Action::Module(file.conditional(symbol.item_range, work))
+                Action::Module(file.conditional(symbol.item_range))
             }
             _ => {
                 let item = if (RustSymbolKind::Constant.matches(symbol.kind)
@@ -308,7 +302,7 @@ impl<'source> Namespaces<'source> {
                 } else if symbol.kinds.contains(&SymbolKind::Type) && file.is_module_item(symbol) {
                     Item::Type
                 } else if symbol.kinds.contains(&SymbolKind::Callable) {
-                    if let Some(implementation) = inherent_member(file, symbol, work) {
+                    if let Some(implementation) = inherent_member(file, symbol) {
                         Item::Method(
                             file.facts
                                 .inherent_impls()

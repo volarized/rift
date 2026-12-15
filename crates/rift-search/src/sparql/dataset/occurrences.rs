@@ -28,7 +28,12 @@ impl GraphDatasetBuilder {
         };
         let contribution = record.target.source.as_ref().and_then(span);
         self.insert_under(occurrence_candidates(record), |graph| {
-            graph.insert_reified_edge(&edge, relation, selection, (contribution.as_ref(), None))
+            graph.insert_reified_edge(
+                &edge,
+                relation,
+                selection,
+                (contribution.as_ref(), record.target.revision.as_ref()),
+            )
         })
     }
 
@@ -64,7 +69,7 @@ pub fn occurrence_edge(record: &StoredOccurrence) -> Option<Edge> {
         to: record.target.candidate.owner.clone(),
         occurrence: span(&record.source),
         target_source: None,
-        target_revision: None,
+        target_revision: record.target.revision.clone(),
         providers: BTreeSet::from([record.provider]),
         derivation: record.derivation,
         confidence: record.confidence,

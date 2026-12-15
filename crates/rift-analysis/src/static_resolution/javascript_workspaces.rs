@@ -61,7 +61,7 @@ impl WorkspacePackages {
         source: &str,
         manifest: &crate::analyzer::module::typescript::Manifest,
         work: &mut Work,
-    ) -> Option<()> {
+    ) {
         if let Some(name) = manifest.get("name").and_then(serde_json::Value::as_str) {
             let target = direct_root_export(source)
                 .and_then(|path| folder_path(directory, path.as_str()))
@@ -78,9 +78,7 @@ impl WorkspacePackages {
                 continue;
             };
             for (name, selector) in dependencies {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let workspace = matches!(
                     selector.as_str(),
                     Some("workspace:*" | "workspace:^" | "workspace:~")
@@ -99,7 +97,6 @@ impl WorkspacePackages {
                 .map(|(name, _)| name.to_owned())
                 .collect(),
         );
-        Some(())
     }
 
     pub(super) fn entry(&self, package: &str) -> Option<&ProjectPath> {

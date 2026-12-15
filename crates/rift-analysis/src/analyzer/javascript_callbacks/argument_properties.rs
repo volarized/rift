@@ -2,6 +2,7 @@
 
 mod quoted;
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
@@ -73,7 +74,9 @@ impl Records {
         }
         let files_by_unit = files
             .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
+            .filter(|file| {
+                file.file.file.syntax().shipped_language() == Some(ShippedLanguage::JavaScript)
+            })
             .map(|file| (file.unit.as_str(), file))
             .collect::<BTreeMap<_, _>>();
         let mut calls = BTreeMap::<_, BTreeMap<_, Option<SymbolFqdn>>>::new();
@@ -160,10 +163,9 @@ impl Records {
         let declaration_limit = limits
             .declarations_max()
             .min(bound(self.publication.symbols));
-        for file in files
-            .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
-        {
+        for file in files.values().filter(|file| {
+            file.file.file.syntax().shipped_language() == Some(ShippedLanguage::JavaScript)
+        }) {
             let Some(placed) = placed.get(&file.unit) else {
                 continue;
             };
@@ -299,30 +301,23 @@ impl Records {
             declaration.digest = digest_of(&declaration, owner)?;
             self.objects.push(object);
             self.declarations.push(declaration);
-            if self.edges.len() < limits.edges_max() {
-                self.edges.push(StoredEdge {
-                    target_source: None,
-                    target_revision: None,
-                    producer: None,
-                    from: callback,
-                    to: id,
-                    kind: ExactKind(EdgeKind::Contains.as_ref().to_owned()),
-                    kinds: vec![EdgeKind::Contains],
-                    occurrence: Some(SourceUnitSpan {
-                        unit: file.unit.clone(),
-                        range: wire_range(name),
-                    }),
-                    provider: EdgeProvider::Static,
-                    derivation: EdgeDerivation::Resolution,
-                    confidence: None,
-                    extensions: Extensions::default(),
-                });
-            } else {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(limits.edges_max()).unwrap_or(u64::MAX),
-                ));
-            }
+            self.edges.push(StoredEdge {
+                target_source: None,
+                target_revision: None,
+                producer: None,
+                from: callback,
+                to: id,
+                kind: ExactKind(EdgeKind::Contains.as_ref().to_owned()),
+                kinds: vec![EdgeKind::Contains],
+                occurrence: Some(SourceUnitSpan {
+                    unit: file.unit.clone(),
+                    range: wire_range(name),
+                }),
+                provider: EdgeProvider::Static,
+                derivation: EdgeDerivation::Resolution,
+                confidence: None,
+                extensions: Extensions::default(),
+            });
         }
         Ok(())
     }

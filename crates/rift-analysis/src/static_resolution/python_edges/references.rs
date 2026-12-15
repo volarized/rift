@@ -40,9 +40,7 @@ impl<'source> Index<'source> {
                 names.push(*reference);
                 continue;
             }
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let target = if reference.role == ReferenceRole::Type {
                 self.python_type(file, reference.target, work)
             } else {
@@ -71,9 +69,7 @@ impl<'source> Index<'source> {
             if symbol.is_package_binding() {
                 continue;
             }
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if symbol.qualified_name == "." {
                 continue;
             }
@@ -101,7 +97,7 @@ impl<'source> Index<'source> {
             }
         }
         self.named_type_references(file, work, result);
-        (!work.exhausted && !names.is_empty()).then_some(PythonNameSites { names, path_starts })
+        (!names.is_empty()).then_some(PythonNameSites { names, path_starts })
     }
 
     /// Resolve plain names and retain suppressed module qualifier sites for later.
@@ -114,9 +110,7 @@ impl<'source> Index<'source> {
     ) -> Vec<(ByteRange, bool)> {
         let mut qualifiers = Vec::new();
         for reference in sites.names {
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let name = reference.target;
             if reference.role == ReferenceRole::Write {
                 self.python_name_write(file, name, work, result);
@@ -142,9 +136,7 @@ impl<'source> Index<'source> {
     ) {
         let mut written = BTreeSet::new();
         for import in imports {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if !written.contains(&import.module)
                 && let Some(occurrence) = self.python_import_qualifier(file, import)
             {
@@ -153,9 +145,7 @@ impl<'source> Index<'source> {
             }
         }
         for (name, call) in names {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if call {
                 self.python_value_qualifier(file, name, work, result);
             } else if let Some(occurrence) = self.python_member_module_qualifier(file, name, work) {
@@ -208,16 +198,13 @@ impl<'source> Index<'source> {
             let range = known.callee_range;
             if known.binding.range().start() != range.start
                 || known.binding.range().end() != range.end
-                || file.document.facts.source_digest() != Some(&known.source_digest)
             {
                 continue;
             }
             let Some(module) = AnnotationModule::Direct.module_range(file, range) else {
                 continue;
             };
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             if !added.insert((known.binding.unit(), range)) {
                 continue;
             }
@@ -254,8 +241,8 @@ impl<'source> Index<'source> {
                 .filter(|reference| reference.role == ReferenceRole::Type)
             {
                 let module = path.module_range(file, reference.target);
-                if (path == AnnotationModule::Nested || module.is_some()) && !work.charge() {
-                    return;
+                if path == AnnotationModule::Nested || module.is_some() {
+                    work.charge();
                 }
                 if let Some(root) = module
                     && let Some(qualifier) = self.python_member_module_qualifier(file, root, work)
@@ -321,9 +308,7 @@ impl<'source> Index<'source> {
         let module = self.files.get(self.edge_python.path(&name)?)?;
         let mut declaration: Option<Target<'source>> = None;
         for binding in module.by_name.get(member.trim())? {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !module.python_module_binding(binding) {
                 continue;
             }

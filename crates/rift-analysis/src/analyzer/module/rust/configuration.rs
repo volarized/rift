@@ -80,7 +80,7 @@ impl ManifestConfiguration {
         let package = metadata.package.as_ref();
         // The ancestor walk removes one path segment per step, under the source path bound.
         let edition = package.and_then(|package| {
-            Configurations::workspace_edition(directory, package, tables, &mut || true).1
+            Configurations::workspace_edition(directory, package, tables, &mut || {}).1
         });
         let registry_cfg_if = matches!(
             input.namespace(),
@@ -324,7 +324,7 @@ impl<'input> Configurations<'input> {
         directory: &'a str,
         package: &'a toml::Table,
         manifests: &'a BTreeMap<&str, toml::Table>,
-        charge: &mut impl FnMut() -> bool,
+        charge: &mut impl FnMut(),
     ) -> (Option<(&'a str, &'a toml::Value)>, Option<&'a str>) {
         let workspace = workspace(directory, package, manifests, charge);
         let edition = package.get("edition").and_then(|edition| {
@@ -342,7 +342,7 @@ impl<'input> Configurations<'input> {
     pub(crate) fn checked_directory(
         parent: &str,
         relative: &str,
-        charge: &mut impl FnMut() -> bool,
+        charge: &mut impl FnMut(),
     ) -> Option<ProjectPath> {
         if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
             return None;
@@ -352,9 +352,7 @@ impl<'input> Configurations<'input> {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>();
         for part in relative.split('/') {
-            if !charge() {
-                return None;
-            }
+            charge();
             match part {
                 "." | "" => {}
                 ".." => {
@@ -373,7 +371,7 @@ fn workspace<'a>(
     directory: &'a str,
     package: &toml::Table,
     manifests: &'a BTreeMap<&str, toml::Table>,
-    charge: &mut impl FnMut() -> bool,
+    charge: &mut impl FnMut(),
 ) -> Option<(&'a str, &'a toml::Value)> {
     if let Some(relative) = package.get("workspace") {
         let path = Configurations::checked_directory(directory, relative.as_str()?, charge)?;
@@ -382,9 +380,7 @@ fn workspace<'a>(
     }
     let mut ancestor = directory;
     loop {
-        if !charge() {
-            return None;
-        }
+        charge();
         if let Some(workspace) = manifests
             .get(ancestor)
             .and_then(|manifest| manifest.get("workspace"))

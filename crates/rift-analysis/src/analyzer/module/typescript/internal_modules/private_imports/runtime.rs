@@ -40,7 +40,7 @@ pub(super) fn modules(
                                 &specifier,
                                 false,
                                 loader == Loader::CommonJs,
-                                || true,
+                                || {},
                             )
                         }),
                 );

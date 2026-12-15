@@ -4,40 +4,36 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use get_size2::{GetSize, GetSizeTracker, NoTracker};
-use rift_core::{FileDigest, SourceUnitId};
+use get_size2::{GetSizeTracker, NoTracker};
+use rift_core::SourceUnitId;
 use rift_protocol::retained_arc_material;
-use rift_provider::{NormalizedGraph, NormalizedSyntaxUnit, NormalizedTarget, SyntaxUnitReceipt};
+use rift_provider::{
+    NormalizedGraph, NormalizedSyntaxUnit, NormalizedTarget, SyntaxUnitKey, SyntaxUnitReceipt,
+};
 
 use super::{GraphRead, Index, StaticReplay};
 
-#[derive(Debug)]
-struct Key {
-    unit: SourceUnitId,
-    expected: FileDigest,
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct UnitClaim {
-    key: Arc<Key>,
+    key: Arc<SyntaxUnitKey>,
     locals: Box<[u32]>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct UnitStamp {
-    key: Arc<Key>,
+    key: Arc<SyntaxUnitKey>,
     range: Range<usize>,
     receipt: SyntaxUnitReceipt,
 }
 
 impl UnitStamp {
     pub(super) fn unit(&self) -> &SourceUnitId {
-        &self.key.unit
+        self.key.unit()
     }
 
     pub(super) fn retained_heap<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         retained_arc_material(&self.key, tracker, |key, tracker| {
-            key.unit.get_heap_size_with_tracker(tracker)
+            key.retained_heap(tracker)
         })
     }
 }
@@ -127,24 +123,17 @@ impl<'index, 'source> Units<'index, 'source> {
             let range = file.document.captured?.range(self.graph)?;
             let view = self.graph.syntax_unit(range.clone(), unit)?;
             let previous = self.previous.and_then(|prior| prior.unit_stamp(unit));
-            let fingerprint = previous
+            let observed = previous
                 .and_then(|prior| view.carry(&prior.receipt))
-                .or_else(|| view.fingerprint())?;
+                .or_else(|| view.key())?;
             let key = previous
-                .filter(|prior| prior.key.expected == fingerprint)
-                .map_or_else(
-                    || {
-                        Arc::new(Key {
-                            unit: unit.clone(),
-                            expected: fingerprint,
-                        })
-                    },
-                    |prior| Arc::clone(&prior.key),
-                );
+                .filter(|prior| prior.key.as_ref() == &observed)
+                .map_or_else(|| Arc::new(observed), |prior| Arc::clone(&prior.key));
+            let receipt = view.receipt(&key)?;
             let stamp = UnitStamp {
                 key,
                 range,
-                receipt: view.receipt()?,
+                receipt,
             };
             Some(UnitView { stamp, view })
         })
@@ -153,7 +142,7 @@ impl<'index, 'source> Units<'index, 'source> {
 
     pub(super) fn stamp(&self, claim: &UnitClaim) -> Option<UnitStamp> {
         let view = self.view(claim.unit())?;
-        (view.stamp.key.expected == claim.key.expected).then(|| view.stamp.clone())
+        (view.stamp.key == claim.key).then(|| view.stamp.clone())
     }
 
     pub(super) fn invalid<'a>(&self, prior: &'a StaticReplay) -> BTreeSet<&'a SourceUnitId> {
@@ -162,18 +151,18 @@ impl<'index, 'source> Units<'index, 'source> {
             .iter()
             .filter(|stamp| {
                 self.view(stamp.unit())
-                    .is_none_or(|view| view.stamp.key.expected != stamp.key.expected)
+                    .is_none_or(|view| view.stamp.key != stamp.key)
             })
             .map(UnitStamp::unit)
             .collect()
     }
 
-    fn compact(&self, read: &GraphRead) -> Option<(&Arc<Key>, u32)> {
+    fn compact(&self, read: &GraphRead) -> Option<(&Arc<SyntaxUnitKey>, u32)> {
         let (target @ NormalizedTarget::Symbol(_), binding) = read.expected.as_ref()? else {
             return None;
         };
         let view = self.view(binding.unit())?;
-        let verified = view.view.verify(view.stamp.key.expected)?;
+        let verified = view.view.verify(&view.stamp.key)?;
         let local = verified.local(&read.reference)?;
         let (reference, observed, physical) = verified.positive(local)?;
         (reference == &read.reference && &observed == target && physical == binding)
@@ -185,14 +174,14 @@ impl<'index, 'source> Units<'index, 'source> {
         reads: &[Arc<GraphRead>],
         needed_by_tail: &[bool],
     ) -> (Vec<Arc<GraphRead>>, Vec<usize>, Box<[UnitClaim]>) {
-        let mut units = BTreeMap::<&SourceUnitId, (&Arc<Key>, Vec<u32>)>::new();
+        let mut units = BTreeMap::<&SourceUnitId, (&Arc<SyntaxUnitKey>, Vec<u32>)>::new();
         let mut explicit = Vec::new();
         let mut translated = Vec::with_capacity(reads.len());
         for (read, retain) in reads.iter().zip(needed_by_tail) {
             translated.push(explicit.len());
             if !retain && let Some((key, local)) = self.compact(read) {
                 units
-                    .entry(&key.unit)
+                    .entry(key.unit())
                     .or_insert_with(|| (key, Vec::new()))
                     .1
                     .push(local);
@@ -222,13 +211,13 @@ impl UnitClaim {
         reads: &mut Vec<Arc<GraphRead>>,
     ) -> Option<()> {
         let stamp = previous.unit_stamp(self.unit())?;
-        if stamp.key.expected != self.key.expected {
+        if stamp.key != self.key {
             return None;
         }
         let view = graph.syntax_unit(stamp.range.clone(), self.unit())?;
         let checked = view
             .verify_receipt(&stamp.receipt)
-            .or_else(|| view.verify(self.key.expected))?;
+            .or_else(|| view.verify(&self.key))?;
         for &local in &self.locals {
             let (reference, target, binding) = checked.positive(local as usize)?;
             reads.push(Arc::new(GraphRead {
@@ -244,7 +233,7 @@ impl UnitClaim {
     }
 
     pub(super) fn unit(&self) -> &SourceUnitId {
-        &self.key.unit
+        self.key.unit()
     }
 
     pub(super) fn local_bytes(&self) -> usize {
@@ -253,7 +242,7 @@ impl UnitClaim {
 
     pub(super) fn shared_bytes(&self) -> usize {
         retained_arc_material(&self.key, NoTracker::new(true), |key, tracker| {
-            key.unit.get_heap_size_with_tracker(tracker)
+            key.retained_heap(tracker)
         })
         .0
         .saturating_add(std::mem::size_of::<UnitStamp>())
@@ -264,17 +253,46 @@ impl UnitClaim {
 mod tests {
     use std::sync::Arc;
 
-    use rift_core::{FileDigest, ProjectPath, SourceUnitId};
+    use rift_core::{ProjectPath, SourceUnitId};
+    use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
-    use super::{Key, UnitClaim, UnitLedger};
+    use super::{UnitClaim, UnitLedger};
 
     #[test]
     fn the_last_claim_releases_the_shared_unit_charge() {
         let path = ProjectPath::new("leaf.ts").expect("project path");
-        let key = Arc::new(Key {
-            unit: SourceUnitId::for_project(&path).expect("project unit"),
-            expected: FileDigest::of(b"graph"),
-        });
+        let document = registry::provider_for_extension("ts")
+            .expect("syntax provider")
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: "export function leaf() {}",
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax document");
+        let built = crate::WorkspaceSemantics::build_project_facts(
+            [(document.facts(), &path)],
+            32,
+            1,
+            None,
+        )
+        .expect("semantics");
+        let graph = built.semantics.graph();
+        let rows = graph
+            .publications()
+            .publications()
+            .next()
+            .expect("syntax publication")
+            .contributions()
+            .len();
+        let key = Arc::new(
+            graph
+                .syntax_unit(0..rows, &SourceUnitId::for_project(&path).expect("unit"))
+                .expect("whole source")
+                .key()
+                .expect("unit key"),
+        );
         let first = UnitClaim {
             key: Arc::clone(&key),
             locals: Box::new([1, 4]),

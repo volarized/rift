@@ -849,9 +849,9 @@ impl DocumentPlacement {
         (bytes, tracker)
     }
 
-    /// Full digest of the source placement and its ordered declaration mappings.
+    /// Structural key of the source placement and its ordered declaration mappings.
     #[must_use]
-    pub fn placement_digest(&self) -> Option<rift_core::FileDigest> {
+    pub fn placement_key(&self) -> Option<serde_json::Value> {
         let anchors = self
             .identity_anchors
             .as_deref()
@@ -907,9 +907,12 @@ impl DocumentPlacement {
             &self.module_path,
             aliases,
             declarations,
+            (
+                &self.rust_replaced_scopes.all,
+                &self.rust_replaced_scopes.blocks,
+            ),
         );
-        let encoded = serde_json::to_vec(&material).ok()?;
-        Some(rift_core::FileDigest::of(&encoded))
+        serde_json::to_value(material).ok()
     }
 
     /// Where the declarations came from.
@@ -1593,9 +1596,30 @@ mod tests {
             .with_scoped_identity_anchors(scoped.as_ref().clone());
         assert_eq!(shared, owned);
         assert_eq!(
-            shared.placement_digest().expect("digest"),
-            owned.placement_digest().expect("digest")
+            shared.placement_key().expect("key"),
+            owned.placement_key().expect("key")
         );
+        let key = shared.placement_key().expect("key");
+        assert_ne!(
+            shared
+                .clone()
+                .with_module(Some(id.clone()))
+                .placement_key()
+                .expect("key"),
+            key
+        );
+        let replaced = shared
+            .clone()
+            .with_rust_replaced_scopes(super::RustReplacedScopes::new(
+                [(crate::ByteRange { start: 2, end: 9 }, false)].into_iter(),
+            ));
+        let blocked = shared
+            .clone()
+            .with_rust_replaced_scopes(super::RustReplacedScopes::new(
+                [(crate::ByteRange { start: 2, end: 9 }, true)].into_iter(),
+            ));
+        assert_ne!(replaced.placement_key().expect("key"), key);
+        assert_ne!(blocked.placement_key(), replaced.placement_key());
         let next = shared.clone();
         let (first_bytes, tracker) = shared.retained_heap(get_size2::StandardTracker::default());
         let (next_bytes, _) = next.retained_heap(tracker);

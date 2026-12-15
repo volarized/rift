@@ -74,6 +74,7 @@ impl LanguageMembers {
     fn visit(&self, position: usize) -> OccurrenceTarget {
         let contribution = &self.shared.contributions()[position];
         OccurrenceTarget {
+            revision: None,
             candidate: OccurrenceCandidate::from(contribution.identity()),
             symbol: contribution.address().clone(),
             source: Some(contribution.source().uri.clone()),
@@ -321,6 +322,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         Ok(selected
             .into_iter()
             .map(|contribution| OccurrenceTarget {
+                revision: None,
                 candidate: OccurrenceCandidate::from(contribution.identity()),
                 symbol: contribution.address().clone(),
                 source: Some(contribution.source().uri.clone()),

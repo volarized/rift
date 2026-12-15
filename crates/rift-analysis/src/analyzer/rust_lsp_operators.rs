@@ -1,5 +1,6 @@
 //! Checked Rust operator sites and the authored calls a language server resolves.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -111,11 +112,6 @@ impl PackageAnalyzer {
             return RustLspOperatorEdges::default();
         }
         let mut report = RustLspOperatorEdges::default();
-        let edge_max = limits.edges_max();
-        if observed.len() > edge_max {
-            report.dropped_at_limit = observed.len();
-            return report;
-        }
         let unique = unique_sites(observed.iter());
         let paths = unique
             .values()
@@ -129,7 +125,6 @@ impl PackageAnalyzer {
             .iter()
             .filter_map(|edge| (edge.kinds.contains(&EdgeKind::Calls)).then_some(edge_key(edge)?))
             .collect::<BTreeSet<_>>();
-        let room = edge_max.saturating_sub(publication.edges.len());
         for observation in unique.into_values().flatten() {
             let Some(source) = units
                 .get(observation.source.as_str())
@@ -175,10 +170,6 @@ impl PackageAnalyzer {
                 range.end(),
             );
             if incumbent.contains(&key) {
-                continue;
-            }
-            if report.edges.len() >= room {
-                report.dropped_at_limit += 1;
                 continue;
             }
             report.edges.push(StoredEdge {
@@ -316,7 +307,7 @@ pub(super) fn checked_units<'a>(
         .filter_map(|object| {
             let id = object.fqdn.as_ref()?;
             let identity = SymbolFqdn::parse(id.as_str()).ok()?;
-            (object.language.name == "rust"
+            (ShippedLanguage::from_language(&object.language) == Some(ShippedLanguage::Rust)
                 && object.kinds.contains(&SymbolKind::Callable)
                 && identity.matches_namespace(&publication.namespace))
             .then_some((id, object))
@@ -351,7 +342,7 @@ pub(super) fn checked_units<'a>(
         .units
         .iter()
         .filter_map(|unit| {
-            if unit.language.name != "rust"
+            if ShippedLanguage::from_language(&unit.language) != Some(ShippedLanguage::Rust)
                 || !unit.source_complete
                 || !paths.contains(unit.path.0.as_str())
             {
@@ -488,14 +479,5 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
         ] {
             assert!(check(rejected, limits).edges.is_empty());
         }
-        let incumbent = publication.edges.len();
-        let bounded = check(
-            &[valid],
-            limits
-                .with_edges(incumbent)
-                .expect("existing edge capacity"),
-        );
-        assert!(bounded.edges.is_empty());
-        assert_eq!(bounded.dropped_at_limit, 1);
     }
 }

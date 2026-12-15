@@ -54,6 +54,9 @@ pub struct OccurrenceTarget {
     /// Exact enclosing target contribution, when established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceAddress>,
+    /// Selected package or runtime release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<crate::revision::Revision>,
     /// Exact callable or local declaration, including generated fileless scopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SourceAddress>,

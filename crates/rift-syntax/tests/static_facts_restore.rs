@@ -583,9 +583,9 @@ fn macro_module_items_need_a_closing_semicolon() {
     assert_eq!(modules, [vec!["mod declared;"], vec![]]);
 }
 
-/// Placements that differ only in an export alias have different digests.
+/// Placements that differ only in an export alias have different keys.
 #[test]
-fn placement_digest_covers_every_alias_field() {
+fn placement_key_covers_every_alias_field() {
     let path = ProjectPath::new("src/facade.rs").expect("path");
     let alias = |target: &str| PlacedAlias {
         target_source: None,
@@ -609,8 +609,8 @@ fn placement_digest_covers_every_alias_field() {
         DocumentPlacement::project_path(&path)
             .expect("placement")
             .with_aliases(aliases)
-            .placement_digest()
-            .expect("digest")
+            .placement_key()
+            .expect("key")
     };
     let bare = placed(Vec::new());
     let task = placed(vec![alias("task")]);

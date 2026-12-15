@@ -23,7 +23,6 @@ pub(super) struct InstalledTarget {
     pub(super) revision: Revision,
     pub(super) unit: SourceUnitId,
     pub(super) target_source: SourceUnitSpan,
-    pub(super) multiple_contributions: bool,
     pub(super) source: Arc<String>,
     sources: Arc<Sources>,
     declarations: Vec<InstalledDeclaration>,
@@ -159,10 +158,6 @@ impl InstalledTarget {
             .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
             .ok_or_else(coverage_failure)?
             .clone();
-        let multiple_contributions = publication.declarations.iter().any(|contribution| {
-            contribution.symbol == selected.symbol
-                && (contribution.unit != selected.unit || contribution.range != selected.range)
-        });
         let declarations = publication
             .declarations
             .iter()
@@ -181,7 +176,6 @@ impl InstalledTarget {
                 unit: selected.unit.clone(),
                 range: selected.range.clone(),
             },
-            multiple_contributions,
             source,
             sources: Arc::clone(&captured.sources),
             declarations,

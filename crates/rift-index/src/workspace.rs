@@ -91,7 +91,6 @@ pub struct WorkspaceIndexLimits {
     file_bytes_max: usize,
     workspace_bytes_max: usize,
     declarations_max: usize,
-    edges_max: usize,
     revision_tree_entries_max: usize,
     directory_depth_max: usize,
     results_max: usize,
@@ -123,8 +122,6 @@ impl WorkspaceIndexLimits {
             file_bytes_max,
             workspace_bytes_max,
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-            edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
-                .unwrap_or(usize::MAX),
             revision_tree_entries_max: usize::try_from(
                 rift_protocol::configuration::HISTORY_TREE_ENTRIES_DEFAULT,
             )
@@ -187,13 +184,12 @@ impl WorkspaceIndexLimits {
         Ok(self)
     }
 
-    const fn bounds(self) -> [usize; 10] {
+    const fn bounds(self) -> [usize; 9] {
         [
             self.files_max,
             self.file_bytes_max,
             self.workspace_bytes_max,
             self.declarations_max,
-            self.edges_max,
             self.revision_tree_entries_max,
             self.directory_depth_max,
             self.results_max,
@@ -318,20 +314,6 @@ impl WorkspaceIndexLimits {
         self.declarations_max
     }
 
-    /// Returns maximum edges held by the adjacency index.
-    #[must_use]
-    pub const fn edges_max(self) -> usize {
-        self.edges_max
-    }
-
-    /// Applies caller-selected edge capacity.
-    ///
-    /// # Errors
-    /// Returns a registered error for zero capacity.
-    pub fn with_edges(self, edges_max: usize) -> Result<Self, RiftError> {
-        Self { edges_max, ..self }.validated()
-    }
-
     /// Returns maximum bytes accepted for one source file.
     pub(crate) const fn file_bytes_max(self) -> usize {
         self.file_bytes_max
@@ -420,8 +402,6 @@ impl Default for WorkspaceIndexLimits {
             file_bytes_max: registry::file_bytes_max_default(),
             workspace_bytes_max: WORKSPACE_BYTES_MAX_DEFAULT,
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-            edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
-                .unwrap_or(usize::MAX),
             revision_tree_entries_max: usize::try_from(
                 rift_protocol::configuration::HISTORY_TREE_ENTRIES_DEFAULT,
             )
@@ -477,6 +457,7 @@ pub struct TextSourceFile {
     state_digest: FileDigest,
     executable: bool,
     read: Option<ReadRecord>,
+    capture_identity: Option<FileIdentity>,
 }
 
 /// What one build read of a working-tree file observed: the file's identity, the stat
@@ -496,7 +477,7 @@ impl TextSourceFile {
     #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
         let digest = FileDigest::of(content.as_bytes());
-        Self::keyed(path, content, digest, false, None)
+        Self::keyed(path, content, digest, false, None, None)
     }
 
     /// One catalog file keyed by `identity`, which names its content without a read:
@@ -519,7 +500,14 @@ impl TextSourceFile {
         } else {
             FileDigest::of_identity(identity)
         };
-        Self::keyed(path, content, digest, executable, read)
+        Self::keyed(
+            path,
+            content,
+            digest,
+            executable,
+            read,
+            read.is_none_or(|record| record.proven).then_some(identity),
+        )
     }
 
     fn keyed(
@@ -528,9 +516,11 @@ impl TextSourceFile {
         digest: FileDigest,
         executable: bool,
         read: Option<ReadRecord>,
+        capture_identity: Option<FileIdentity>,
     ) -> Self {
         Self {
             path,
+            capture_identity,
             content: Arc::new(content),
             digest,
             state_digest: digest.file_state(executable),
@@ -555,6 +545,7 @@ impl TextSourceFile {
             state_digest: digest.file_state(executable),
             executable,
             read: Some(read),
+            capture_identity: read.proven.then_some(read.identity),
         }
     }
 
@@ -565,6 +556,10 @@ impl TextSourceFile {
         Self {
             state_digest: self.digest.file_state(executable),
             executable,
+            capture_identity: match read {
+                Some(record) => record.proven.then_some(record.identity),
+                None => self.capture_identity,
+            },
             read,
             ..self.clone()
         }
@@ -1584,7 +1579,10 @@ impl IndexContents {
         let files = self
             .files
             .values()
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.source())
+                    .with_capture_identity(file.capture_identity())
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .text_files
@@ -1600,11 +1598,10 @@ impl IndexContents {
             count_workspace_bytes(&mut bytes, file.content().len(), root, limits)?;
         }
         let mut paths = BTreeSet::new();
-        let manifests = files.iter().copied().chain(
-            metadata
-                .values()
-                .map(|file| rift_analysis::PackageSource::new(file.path(), file.content())),
-        );
+        let manifests = files.iter().copied().chain(metadata.values().map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_capture_identity(file.capture_identity)
+        }));
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
         let npm_manifest =
@@ -1703,7 +1700,10 @@ impl IndexContents {
             .text_files
             .values()
             .chain(self.framework_sources.values())
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.content())
+                    .with_capture_identity(file.capture_identity)
+            })
             .collect::<Vec<_>>();
         let context = rift_analysis::FrameworkContext::resolve(
             &sources,
@@ -1782,6 +1782,7 @@ impl IndexContents {
                         path,
                         Arc::clone(file.source_content()),
                         file.digest(),
+                        file.capture_identity(),
                         file.executable(),
                         raw,
                     )),
@@ -1806,6 +1807,7 @@ impl IndexContents {
                             path,
                             Arc::clone(file.source_content()),
                             file.digest(),
+                            file.capture_identity(),
                             file.executable(),
                             document,
                         )),
@@ -2951,14 +2953,20 @@ impl IndexContents {
         };
         let files = documents
             .iter()
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.source())
+                    .with_capture_identity(file.capture_identity())
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .text_files
             .iter()
             .chain(&self.framework_sources)
             .filter(|(path, _)| !self.files.contains_key(*path))
-            .map(|(_, file)| rift_analysis::PackageSource::new(file.path(), file.content()))
+            .map(|(_, file)| {
+                rift_analysis::PackageSource::new(file.path(), file.content())
+                    .with_capture_identity(file.capture_identity)
+            })
             .collect::<Vec<_>>();
         rift_analysis::ModulePlacementInput::workspace(
             owner,
@@ -4305,6 +4313,10 @@ impl WorkspaceIndex {
                     state_digest: state.state,
                     executable: state.executable,
                     read: state.read,
+                    capture_identity: state
+                        .read
+                        .filter(|read| read.proven)
+                        .map(|read| read.identity),
                 })
             })
     }
@@ -4699,17 +4711,16 @@ impl WorkspaceIndex {
         self.files.len()
     }
 
-    /// How many source files this index holds as the very parsed file `other` holds at the
-    /// same path: the files one of the two took from the other instead of parsing them.
+    /// How many source files share their text and parsed syntax with `other` at the same path.
     #[must_use]
     pub fn sources_shared_with(&self, other: &Self) -> usize {
         self.files
             .iter()
             .filter(|(path, file)| {
-                other
-                    .files
-                    .get(*path)
-                    .is_some_and(|held| Arc::ptr_eq(held, file))
+                other.files.get(*path).is_some_and(|held| {
+                    Arc::ptr_eq(held.source_content(), file.source_content())
+                        && Arc::ptr_eq(held.syntax_facts(), file.syntax_facts())
+                })
             })
             .count()
     }
@@ -5016,7 +5027,9 @@ impl WorkspaceIndex {
                     .file
                     .map(|file| crate::repository_generation::GenerationFile {
                         lexical: Some(projections.get(change.path).map_or(b"[]", Vec::as_slice)),
-                        semantic: semantic.get(change.path).map(Vec::as_slice),
+                        semantic: semantic
+                            .get(change.path)
+                            .map(|artifact| (artifact.context.as_ref(), artifact.bytes.as_ref())),
                         ..file
                     }),
             })
@@ -5244,6 +5257,7 @@ impl WorkspaceIndex {
             file.source.to_owned(),
             file.digest,
             file.executable,
+            None,
             None,
         );
         let read = self
@@ -5616,12 +5630,6 @@ impl WorkspaceIndex {
         self.semantics.graph()
     }
 
-    /// Whether static resolution finished and kept every edge it found.
-    #[must_use]
-    pub fn static_edges_complete(&self) -> bool {
-        self.semantics.static_edges_complete()
-    }
-
     /// Sites the static pass left without a target, counted per edge kind.
     #[must_use]
     pub fn static_targets_omitted(&self) -> &BTreeMap<rift_protocol::read::EdgeKind, u64> {
@@ -5644,7 +5652,7 @@ impl WorkspaceIndex {
         self.warnings.is_empty()
             && self
                 .semantics
-                .static_edge_calls_complete(unit.unit(), range)
+                .static_call_evidence_complete(unit.unit(), range)
     }
 
     /// Resolved physical usages of one established target in this publication.
@@ -5655,7 +5663,6 @@ impl WorkspaceIndex {
         Item = (
             &rift_core::DeclarationBinding,
             rift_syntax::ByteRange,
-            rift_core::FileDigest,
             rift_core::ReferenceRole,
         ),
     > {
@@ -6271,6 +6278,7 @@ impl WorkspaceIndex {
             text_file.path().clone(),
             Arc::clone(&text_file.content),
             text_file.digest(),
+            None,
             text_file.executable(),
             syntax,
         );
@@ -6825,10 +6833,9 @@ fn captured_project_semantics(
             phase = "WorkspaceSemantics::build_project_facts",
             files = 0,
             {
-                WorkspaceSemantics::build_project_facts_with_edges(
+                WorkspaceSemantics::build_project_facts(
                     std::iter::empty(),
                     limits.declarations_max(),
-                    limits.edges_max(),
                     revision,
                     previous.map(WorkspaceSemantics::graph),
                 )
@@ -6838,7 +6845,10 @@ fn captured_project_semantics(
     };
     let files = documents
         .iter()
-        .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+        .map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.source())
+                .with_capture_identity(file.capture_identity())
+        })
         .collect::<Vec<_>>();
     let metadata = contents
         .text_files
@@ -6848,7 +6858,10 @@ fn captured_project_semantics(
         .collect::<BTreeMap<_, _>>();
     let metadata = metadata
         .values()
-        .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
+        .map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_capture_identity(file.capture_identity)
+        })
         .collect::<Vec<_>>();
     let input = rift_analysis::ModulePlacementInput::workspace(
         owner,
@@ -6884,20 +6897,20 @@ fn captured_project_semantics(
         files = documents.len(),
         {
             if contents.partial {
-                prepared.build_deferring_static(
-                    limits.edges_max(),
-                    previous.map(WorkspaceSemantics::graph),
-                )
+                prepared.build_deferring_static(previous.map(WorkspaceSemantics::graph))
             } else if previous.is_none_or(|previous| !previous.holds_static_replay()) {
                 prepared.build_with_replay(
-                    limits.edges_max(),
                     previous.map(WorkspaceSemantics::graph),
-                    &|path| {
-                        content_cache.semantic_candidate(path, contents.files.get(path)?.digest())
+                    &|path, context| {
+                        content_cache.semantic_candidate(
+                            path,
+                            contents.files.get(path)?.digest(),
+                            context,
+                        )
                     },
                 )
             } else {
-                prepared.build(limits.edges_max(), previous.map(WorkspaceSemantics::graph))
+                prepared.build(previous.map(WorkspaceSemantics::graph))
             }
         }
     )
@@ -8991,6 +9004,7 @@ pub(crate) fn indexed_file_from_catalog(
         file.path().clone(),
         Arc::clone(&file.content),
         file.digest(),
+        file.capture_identity,
         file.executable(),
         syntax,
     ))
@@ -9063,6 +9077,7 @@ pub(crate) fn included_file(
         project_path,
         Arc::new(source),
         FileDigest::of_identity(identity),
+        Some(identity),
         executable,
         syntax,
     ))
@@ -9232,6 +9247,7 @@ impl ParsedSource {
                     text_file.path().clone(),
                     Arc::clone(&text_file.content),
                     digest,
+                    text_file.capture_identity,
                     text_file.executable(),
                     syntax,
                 ),
@@ -9278,13 +9294,17 @@ fn cache_indexed_file(
         entries_max,
     );
     text_file.content = Arc::clone(&source);
-    if Arc::ptr_eq(file.source_content(), &source) && Arc::ptr_eq(file.syntax_facts(), &syntax) {
+    if Arc::ptr_eq(file.source_content(), &source)
+        && Arc::ptr_eq(file.syntax_facts(), &syntax)
+        && file.capture_identity() == text_file.capture_identity
+    {
         file
     } else {
         Arc::new(IndexedFile::new_with_shared_syntax(
             text_file.path().clone(),
             source,
             file.digest(),
+            text_file.capture_identity,
             text_file.executable(),
             syntax,
         ))
@@ -10683,7 +10703,7 @@ mod tests {
         let usages = |index: &WorkspaceIndex| {
             index
                 .static_usages(&target)
-                .map(|(binding, range, _, role)| (binding.clone(), range, role))
+                .map(|(binding, range, role)| (binding.clone(), range, role))
                 .collect::<Vec<_>>()
         };
         assert!(!usages(&cold).is_empty());
@@ -19861,7 +19881,7 @@ mod tests {
                 !peer
                     .files
                     .get(*path)
-                    .is_some_and(|held| Arc::ptr_eq(held, file))
+                    .is_some_and(|held| Arc::ptr_eq(held.syntax_facts(), file.syntax_facts()))
             })
             .map(|(path, _)| path.as_str())
             .collect()

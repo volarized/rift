@@ -18,6 +18,7 @@ pub struct CapturedEdge {
     occurrence: DeclarationBinding,
     callee: Option<rift_syntax::ByteRange>,
     target_source: Option<DeclarationBinding>,
+    target_revision: Option<rift_protocol::revision::Revision>,
     derivation: EdgeDerivation,
 }
 
@@ -63,7 +64,7 @@ impl CapturedEdge {
             kinds: vec![self.kind],
             occurrence: Some((&self.occurrence).into()),
             target_source: self.target_source.as_ref().map(Into::into),
-            target_revision: None,
+            target_revision: self.target_revision.clone(),
             provider: EdgeProvider::Static,
             derivation: self.derivation,
             confidence: None,
@@ -116,6 +117,7 @@ impl CapturedEdges {
                     key.to_owned(),
                     kind,
                     to.clone(),
+                    record.target.revision.clone(),
                 );
                 found.entry(identity).or_insert_with(|| CapturedEdge {
                     from: from.clone(),
@@ -124,6 +126,7 @@ impl CapturedEdges {
                     occurrence: occurrence.clone(),
                     callee: (kind == EdgeKind::Calls).then(|| key_range(key)).flatten(),
                     target_source: target_source.clone(),
+                    target_revision: record.target.revision.clone(),
                     derivation: record.derivation,
                 });
             }

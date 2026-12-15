@@ -66,15 +66,6 @@ fn package_python_dataclass_keywords_reference_generated_fields() {
     assert!(remaining.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#Existing/value")
     }));
-    let capped = python_publication_with_limits(
-        &[("click.py", SOURCE)],
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(remaining.len()),
-    );
-    assert_eq!(capped.declarations, publication.declarations);
-    assert_eq!(capped.edges, remaining);
 }
 
 #[test]
@@ -129,15 +120,6 @@ fn package_python_attrs_keywords_reference_the_declaring_fields() {
             && edge.from.as_str().ends_with("/consumer#make")
             && edge.to.as_str().ends_with("/model#Options")
     }));
-    let capped = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(earlier.len()),
-    );
-    assert_eq!(capped.declarations, complete.declarations);
-    assert_eq!(capped.edges, earlier);
 }
 
 #[test]

@@ -8,8 +8,6 @@ pub use analyzer::module::build_paths;
 pub mod archive;
 mod chunk;
 pub mod documentation;
-#[cfg(feature = "collector")]
-mod edge;
 mod enclosing;
 #[cfg(feature = "collector")]
 mod framework;
@@ -33,12 +31,10 @@ pub use analyzer::{
     RustLspForeignDeclarationRole, RustLspMacroAdmission, RustLspMacroConstantFile,
     RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
     RustLspMacroReference, RustLspMacroReferenceEdges, RustLspMacroSite, RustLspOperatorDefinition,
-    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm, edge_kind,
+    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm,
     public_qualified_names,
 };
 pub use chunk::{TextChunk, text_chunks};
-#[cfg(feature = "collector")]
-pub(crate) use edge::Edge;
 pub use enclosing::EnclosingDefinitions;
 #[cfg(feature = "collector")]
 pub use framework::{FrameworkContext, ResolvedFramework};
@@ -61,11 +57,13 @@ pub use selection::{
 };
 #[cfg(feature = "collector")]
 pub use semantic::{
-    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
-    StaticUse, WorkspaceSemantics,
+    BuiltSemantics, FileModuleUse, PlacedDocument, PreparedProjectSemantics, PreparedSemantics,
+    StaticUsage, StaticUse, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
-pub use source::{FileDigest, IndexedFile};
+pub use source::{
+    FileDigest, IndexedFile, StaticReplayArtifact, StaticReplayContext, StaticReplaySource,
+};
 
 #[cfg(feature = "collector")]
 mod package_syntax;
@@ -73,3 +71,6 @@ mod package_syntax;
 pub use package_syntax::{
     PackageSyntax, PackageSyntaxIdentity, PackageSyntaxSource, PackageSyntaxWork,
 };
+
+#[cfg(feature = "collector")]
+pub use static_resolution::edge_kind;

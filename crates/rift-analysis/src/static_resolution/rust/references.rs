@@ -25,9 +25,9 @@ use crate::static_resolution::{
 /// Whether no local binding can be proved to hold the value read at `read`: it lies in
 /// an inactive or unsupported region, or in a scope where a replaced prelude attribute
 /// expands and an added item can take the name.
-fn unproved_read(file: &File<'_>, read: ByteRange, work: &mut Work) -> bool {
-    file.conditional(read, work)
-        || file.blocked(read.start, work)
+fn unproved_read(file: &File<'_>, read: ByteRange) -> bool {
+    file.conditional(read)
+        || file.blocked(read.start)
         || file.document.placement.rust_replaced_scope_encloses(read)
 }
 
@@ -64,9 +64,7 @@ impl<'source> Index<'source> {
             )
         };
         for document in shared {
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let Some(facts) = admitted_facts(document) else {
                 continue;
             };
@@ -87,9 +85,7 @@ impl<'source> Index<'source> {
         resolution: &mut StaticResolution,
     ) {
         for call in file.facts.calls() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified)
                 && let Some(mut occurrence) = self.call_occurrence(file, call, work)
                 && self.rust_shared_owner(file, call.range, &mut occurrence)
@@ -98,9 +94,7 @@ impl<'source> Index<'source> {
             }
         }
         for reference in file.facts.references() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let range = reference.target;
             if reference.role == ReferenceRole::Type
                 && let Some(target) = self.rust().edge_type_target(file, range, work)
@@ -148,9 +142,6 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         for file in self.files.values().filter(|file| file.rust_shorthand) {
-            if work.exhausted {
-                break;
-            }
             self.rust_local_bindings(file, true, work, result);
         }
         if result.occurrences.len() != start {
@@ -176,9 +167,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if !symbol.is_rust_local_binding() {
                 continue;
             }
@@ -202,7 +191,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if file.conditional(symbol.item_range, work) {
+            if file.conditional(symbol.item_range) {
                 continue;
             }
             let Some(range) = symbol.name_range else {
@@ -239,14 +228,12 @@ impl<'source> Index<'source> {
         for reference in references.iter().take_while(|reference| {
             file.text(reference.target) != Some(RustKeyword::SelfValue.as_str())
         }) {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let read = reference.target;
             let Some(name) = file.text(read) else {
                 continue;
             };
-            if unproved_read(file, read, work) {
+            if unproved_read(file, read) {
                 continue;
             }
             let Binding::Found(binding) = file.binding(name, read.start, is_value_binding, work)
@@ -277,9 +264,6 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         for file in self.files.values() {
-            if work.exhausted {
-                break;
-            }
             if !file.rust_receivers.is_empty() {
                 self.rust_receivers(file, work, result);
             }
@@ -292,9 +276,7 @@ impl<'source> Index<'source> {
     fn rust_receivers(&self, file: &File<'source>, work: &mut Work, result: &mut StaticResolution) {
         let mut receivers = BTreeMap::new();
         for &symbol in &file.rust_receivers {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let Some((name, method)) = symbol.name_range.zip(file.parent_callable(symbol)) else {
                 continue;
             };
@@ -311,9 +293,7 @@ impl<'source> Index<'source> {
         for reference in references.iter().rev().take_while(|reference| {
             file.text(reference.target) == Some(RustKeyword::SelfValue.as_str())
         }) {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let read = reference.target;
             let Some(method) = file.enclosing_callable(read) else {
                 continue;
@@ -325,7 +305,7 @@ impl<'source> Index<'source> {
                 .symbol
                 .body_range
                 .is_some_and(|body| body.encloses(read))
-                || file.conditional(read, work)
+                || file.conditional(read)
             {
                 continue;
             }
@@ -348,14 +328,12 @@ impl<'source> Index<'source> {
                 continue;
             }
             for reference in file.facts.rust_generic_references() {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 let Some(&symbol) = file.rust_generics.get(&reference.binding) else {
                     continue;
                 };
                 if file.text(reference.range) != Some(symbol.name.as_str())
-                    || file.conditional(reference.range, work)
+                    || file.conditional(reference.range)
                     || replaced_item_use(file, reference.range)
                 {
                     continue;
@@ -373,9 +351,6 @@ impl<'source> Index<'source> {
                 ) {
                     result.record(Some(occurrence));
                 }
-            }
-            if work.exhausted {
-                break;
             }
         }
         if result.occurrences.len() != start {
@@ -399,9 +374,7 @@ impl<'source> Index<'source> {
                 symbol: root,
             };
             for symbol in file.document.facts.symbols() {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if symbol.container.is_some()
                     || symbol.is_package_binding()
                     || RustSymbolKind::Impl.matches(symbol.kind)
@@ -440,12 +413,10 @@ impl<'source> Index<'source> {
                 continue;
             }
             for &range in select(file.facts) {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if file.text(range) != Some(RustKeyword::Crate.as_str())
-                    || file.conditional(range, work)
-                    || file.blocked(range.start, work)
+                    || file.conditional(range)
+                    || file.blocked(range.start)
                     || self
                         .rust()
                         .module(file, range.start, work)
@@ -459,9 +430,6 @@ impl<'source> Index<'source> {
                 {
                     result.record(Some(occurrence));
                 }
-            }
-            if work.exhausted {
-                break;
             }
         }
         (result.occurrences.len() != start).then_some(start)
@@ -484,18 +452,16 @@ impl<'source> Index<'source> {
     ) {
         let root = self.rust_library_root_target();
         let start = result.occurrences.len();
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             for &range in file.facts.rust_parent_module_references() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 if result
                     .rust_call_parent_sites
                     .get(file.document.placement.unit())
                     .is_some_and(|sites| sites.contains(&range))
                     || file.text(range) != Some(RustKeyword::Super.as_str())
-                    || file.conditional(range, work)
-                    || file.blocked(range.start, work)
+                    || file.conditional(range)
+                    || file.blocked(range.start)
                 {
                     continue;
                 }
@@ -536,18 +502,11 @@ impl<'source> Index<'source> {
         for file in self.files.values() {
             let mut sites = ImportQualifierSites::default();
             for imported in file.facts.rust_uses() {
-                if !work.charge() {
-                    break;
-                }
-                if file.conditional(imported.range, work)
-                    || file.blocked(imported.range.start, work)
-                {
+                work.charge();
+                if file.conditional(imported.range) || file.blocked(imported.range.start) {
                     continue;
                 }
                 self.rust_import_qualifiers(file, imported, root, &mut sites, work, result);
-            }
-            if work.exhausted {
-                break;
             }
         }
         result.rust_import_qualifier_start = (result.occurrences.len() != start).then_some(start);
@@ -574,8 +533,8 @@ impl<'source> Index<'source> {
                 continue;
             }
             let prefix = &names[..=index];
-            if !prefix.iter().all(|_| work.charge()) {
-                return;
+            for _ in prefix {
+                work.charge();
             }
             let Some(path) = self.rust().absolute_path(file, position, prefix, work) else {
                 continue;
@@ -585,13 +544,11 @@ impl<'source> Index<'source> {
                 .lookup(file, position, &path, Namespace::Type, work)
                 .filter(|target| qualifier_kind(*target))
                 .or_else(|| {
-                    if work.exhausted
-                        || !prefix.first().is_some_and(|head| {
-                            RustKeyword::Crate.matches(head)
-                                || RustKeyword::SelfValue.matches(head)
-                                || RustKeyword::Super.matches(head)
-                        })
-                    {
+                    if !prefix.first().is_some_and(|head| {
+                        RustKeyword::Crate.matches(head)
+                            || RustKeyword::SelfValue.matches(head)
+                            || RustKeyword::Super.matches(head)
+                    }) {
                         return None;
                     }
                     root.filter(|target| target.file.placement.module_path() == path)
@@ -627,12 +584,10 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for call in file.facts.calls() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if call.callee == StaticCallee::Qualified
-                && !file.conditional(call.range, work)
-                && !file.blocked(call.range.start, work)
+                && !file.conditional(call.range)
+                && !file.blocked(call.range.start)
                 && !replaced_item_use(file, call.callee_range)
             {
                 let _ = self.rust_qualified_callee(file, call, work, result);
@@ -668,8 +623,8 @@ impl<'source> Index<'source> {
         for (index, part) in parts.iter().take(parts.len().saturating_sub(1)).enumerate() {
             let prefix = &parts[..=index];
             // Resolving and copying the prefix takes work for every written segment.
-            if !prefix.iter().all(|_| work.charge()) {
-                return None;
+            for _ in prefix {
+                work.charge();
             }
             let Some(target) = self
                 .rust()
@@ -763,16 +718,14 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for reference in &file.facts.references()[..file.primary_reference_count] {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if (reference.role == ReferenceRole::Type
                 && file
                     .facts
                     .rust_generic_references()
                     .binary_search_by_key(&reference.target, |generic| generic.range)
                     .is_ok())
-                || file.conditional(reference.target, work)
+                || file.conditional(reference.target)
                 || replaced_item_use(file, reference.target)
                 || self
                     .rust()
@@ -805,10 +758,8 @@ impl<'source> Index<'source> {
             if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
                 continue;
             }
-            if !work.charge() {
-                return;
-            }
-            if file.conditional(symbol.item_range, work)
+            work.charge();
+            if file.conditional(symbol.item_range)
                 || self
                     .rust()
                     .module(file, symbol.item_range.start, work)
@@ -831,9 +782,7 @@ impl<'source> Index<'source> {
             }
         }
         for imported in file.facts.rust_uses() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let target = if imported.glob {
                 self.rust().import(file, imported.range, work)
             } else {
@@ -873,7 +822,7 @@ impl<'source> Index<'source> {
             .facts
             .rust_uses()
             .iter()
-            .find(|imported| work.charge() && imported.range == range)?;
+            .find(|imported| imported.range == range)?;
         if imported.scope == rift_syntax::ScopeRange::File {
             return file.document.placement.module().cloned();
         }
@@ -912,9 +861,7 @@ fn import_segments<'source>(
 ) -> Option<Vec<(&'source str, ByteRange)>> {
     let mut segments = Vec::new();
     for &range in &imported.path {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let text = file.text(range)?;
         for name in path_segments(text, work)? {
             let token = text.as_bytes().subslice_range(name.as_bytes())?;
@@ -1032,9 +979,7 @@ impl<'source> Namespaces<'source> {
             .bounds
             .get(&(file.document.path.as_str(), parameter.name))?;
         for &bound in bounds {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let owner = self
                 .edge_type_target(file, bound, work)
                 .filter(|owner| RustSymbolKind::Trait.matches(owner.symbol.kind))?;
@@ -1070,7 +1015,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
         depth: usize,
     ) -> Option<ReceiverOwner<'source>> {
-        if depth == 0 || !work.charge() {
+        if depth == 0 {
             return None;
         }
         if !matches!(
@@ -1183,7 +1128,7 @@ impl<'source> Namespaces<'source> {
             .facts
             .closure_calls()
             .iter()
-            .find(|(_, arguments)| work.charge() && arguments.contains(&closure))?;
+            .find(|(_, arguments)| arguments.contains(&closure))?;
         let index = arguments.iter().position(|argument| *argument == closure)?;
         let offset = usize::try_from(binding.name.start.checked_sub(closure.start)?).ok()?;
         let (parameter, element) = closure_parameter_position(file.text(closure)?, offset)?;
@@ -1213,9 +1158,7 @@ impl<'source> Namespaces<'source> {
             .bounds
             .get(&(callee.file.path.as_str(), bound_parameter.name))?
         {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let Some(written) = closure_bound_parameter(text(bound)?, parameter) else {
                 continue;
             };
@@ -1303,9 +1246,12 @@ impl<'source> Namespaces<'source> {
                 .end
                 .checked_sub(u64::try_from(text.len() - text.trim_end().len()).ok()?)?;
         }
-        if !file.facts.references().iter().any(|reference| {
-            work.charge() && reference.target == range && reference.role == ReferenceRole::Read
-        }) {
+        if !file
+            .facts
+            .references()
+            .iter()
+            .any(|reference| reference.target == range && reference.role == ReferenceRole::Read)
+        {
             return None;
         }
         let (receiver, member) = file.text(range)?.rsplit_once('.')?;
@@ -1361,7 +1307,7 @@ impl<'source> Namespaces<'source> {
         symbol: &SyntaxSymbol,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if let Some(implementation) = inherent_member(file, symbol, work) {
+        if let Some(implementation) = inherent_member(file, symbol) {
             return self.edge_type_target(file, implementation.type_path, work);
         }
         if let Some(container) = symbol.container.as_deref() {
@@ -1390,7 +1336,7 @@ impl<'source> Namespaces<'source> {
         symbol: &SyntaxSymbol,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let implementation = inherent_member(file, symbol, work)?;
+        let implementation = inherent_member(file, symbol)?;
         let edge = file
             .facts
             .heritage_edges()

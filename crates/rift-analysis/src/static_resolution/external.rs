@@ -7,6 +7,7 @@
 //! the import form, the runtime declaration inventory, or an admitted dependency publication.
 
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
@@ -78,8 +79,6 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) target_binding: Option<DeclarationBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_revision: Option<rift_protocol::revision::Revision>,
-    #[serde(with = "super::replay::codec::source_digest")]
-    pub(crate) source_digest: rift_core::FileDigest,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     #[serde(with = "super::replay::codec::optional_symbol")]
@@ -127,9 +126,7 @@ impl<'source> Owners<'source> {
         let mut workspace = Vec::new();
         let mut inherited = Vec::new();
         for source in namespace.files().iter().chain(namespace.context_sources()) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let path = source.path().as_str();
             let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
             match name {
@@ -138,7 +135,7 @@ impl<'source> Owners<'source> {
                         continue;
                     };
                     let (direct, pending) =
-                        cargo_dependencies(&manifest, &mut workspace, directory, work)?;
+                        cargo_dependencies(&manifest, &mut workspace, directory, work);
                     inherited.push((owners.cargo.len(), pending));
                     owners.cargo.push((directory.to_owned(), direct));
                 }
@@ -156,13 +153,11 @@ impl<'source> Owners<'source> {
                     let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
                         continue;
                     };
-                    pypi_dependencies(&manifest, &mut owners, work)?;
+                    pypi_dependencies(&manifest, &mut owners, work);
                 }
                 "METADATA" | "PKG-INFO" => {
                     for line in source.text().lines() {
-                        if !work.charge() {
-                            return None;
-                        }
+                        work.charge();
                         if line.is_empty() {
                             break;
                         }
@@ -176,9 +171,7 @@ impl<'source> Owners<'source> {
         }
         for (index, pending) in inherited {
             for name in pending {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let directory = owners.cargo.get(index)?.0.clone();
                 let Some(package) =
                     nearest(&workspace, &directory).and_then(|rows| rows.get(&name))
@@ -218,7 +211,7 @@ impl<'source> Owners<'source> {
         self.npm_languages
             .entry(root.trim_end_matches('/').to_owned())
             .or_default()
-            .insert(name.to_owned(), npm_entry_language(manifest, work)?);
+            .insert(name.to_owned(), npm_entry_language(manifest, work));
         Some(())
     }
 
@@ -342,34 +335,25 @@ impl<'source> Owners<'source> {
                 &SymbolPath::declaration(namespace.to_vec(), declarations.to_vec()),
             );
         }
-        let maximum = work.budget.remaining();
         let mut spent = 0usize;
         let mut found = None;
         let mut ambiguous = false;
         for dependency in self.dependencies {
             spent = spent.saturating_add(1);
-            if spent > maximum {
-                break;
-            }
             if dependency.publication().namespace != owner {
                 continue;
             }
             let mut path = spelled.clone();
             dependency.name().clone_into(path.first_mut()?);
-            if let Some((target, _, _)) = dependency.target(&path, language, &mut spent, maximum)
+            if let Some((target, _, _)) = dependency.target(&path, language, &mut spent)
                 && found.replace(target).is_some()
             {
                 ambiguous = true;
                 break;
             }
         }
-        for _ in 0..spent.min(maximum) {
-            if !work.charge() {
-                return None;
-            }
-        }
-        work.exhausted |= spent > maximum;
-        if work.exhausted || ambiguous {
+        work.used = work.used.saturating_add(spent);
+        if ambiguous {
             return None;
         }
         found.or_else(|| {
@@ -457,7 +441,7 @@ fn cargo_dependencies(
     workspace: &mut Vec<(String, BTreeMap<String, String>)>,
     directory: &str,
     work: &mut Work,
-) -> Option<CargoRows> {
+) -> CargoRows {
     let mut direct = BTreeMap::new();
     let mut inherited = Vec::new();
     let targets = manifest
@@ -472,9 +456,7 @@ fn cargo_dependencies(
                 continue;
             };
             for (name, entry) in entries {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let inherits = entry
                     .get("workspace")
                     .and_then(toml::Value::as_bool)
@@ -494,16 +476,14 @@ fn cargo_dependencies(
     if let Some(entries) = shared {
         let mut rows = BTreeMap::new();
         for (name, entry) in entries {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if let Some(package) = cargo_package(name, entry) {
                 rows.insert(name.clone(), package);
             }
         }
         workspace.push((directory.to_owned(), rows));
     }
-    Some((direct, inherited))
+    (direct, inherited)
 }
 
 fn npm_dependencies(
@@ -516,9 +496,7 @@ fn npm_dependencies(
             continue;
         };
         for (name, selector) in entries {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let Some(selector) = selector.as_str() else {
                 continue;
             };
@@ -542,39 +520,37 @@ fn npm_dependencies(
 
 /// Language a package's entry is written in: TypeScript when the manifest names a type
 /// declaration or a TypeScript entry, else JavaScript.
-fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&'static str> {
+fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> &'static str {
     if manifest
         .as_object()
         .and_then(PackageFileFields::declared_types)
         .is_some()
     {
-        return Some("typescript");
+        return "typescript";
     }
     let mut pending = [PackageFileField::Main.name(), "module", "exports"]
         .iter()
         .filter_map(|key| manifest.get(key))
         .collect::<Vec<_>>();
     while let Some(entry) = pending.pop() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         match entry {
             serde_json::Value::String(path)
                 if TYPESCRIPT_SUFFIXES
                     .iter()
                     .any(|suffix| path.ends_with(suffix.as_str())) =>
             {
-                return Some("typescript");
+                return "typescript";
             }
             serde_json::Value::Array(entries) => pending.extend(entries),
             serde_json::Value::Object(entries) => pending.extend(entries.values()),
             _ => {}
         }
     }
-    Some("javascript")
+    "javascript"
 }
 
-fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) -> Option<()> {
+fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) {
     let project = manifest.get("project").and_then(toml::Value::as_table);
     let direct = project
         .and_then(|project| project.get("dependencies"))
@@ -591,9 +567,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .filter_map(toml::Value::as_array);
     for requirements in direct.into_iter().chain(grouped) {
         for requirement in requirements {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             owners
                 .pypi
                 .extend(requirement.as_str().and_then(requirement_name));
@@ -605,9 +579,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .and_then(|uv| uv.get("sources"))
         .and_then(toml::Value::as_table);
     for name in sources.into_iter().flat_map(toml::Table::keys) {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         owners.pypi_foreign.insert(normalized_distribution(name));
     }
     let poetry = tools
@@ -615,9 +587,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .and_then(|poetry| poetry.get("dependencies"))
         .and_then(toml::Value::as_table);
     for (name, selector) in poetry.into_iter().flatten() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         // One dependency can list several constraints, each with its own source.
         let constraints = selector
             .as_array()
@@ -636,7 +606,6 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
             owners.pypi.insert(normalized_distribution(name));
         }
     }
-    Some(())
 }
 
 /// The normalized distribution a requirement names, or nothing for a direct reference.
@@ -679,9 +648,7 @@ fn without_generic_arguments(text: &str, work: &mut Work) -> Option<String> {
     let mut path = String::with_capacity(text.len());
     let mut depth = 0usize;
     for character in text.chars() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         match character {
             '<' => depth = depth.checked_add(1)?,
             '>' => depth = depth.checked_sub(1)?,
@@ -695,9 +662,7 @@ fn without_generic_arguments(text: &str, work: &mut Work) -> Option<String> {
 fn identifier_path(text: &str, separator: &str, work: &mut Work) -> Option<Vec<String>> {
     let mut path = Vec::new();
     for part in text.split(separator) {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let part = part.trim();
         let mut characters = part.chars();
         if !characters
@@ -721,22 +686,26 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        if file.blocked(call.range.start, work) {
+        if file.blocked(call.range.start) {
             return None;
         }
         let position = call.range.start;
-        match file.document.facts.language().name.as_str() {
-            "rust" => match call.callee {
+        match file.document.facts.shipped_language() {
+            Some(ShippedLanguage::Rust) => match call.callee {
                 StaticCallee::Direct | StaticCallee::Qualified => {
                     self.external_rust(file, call.callee_range, position, true, work)
                 }
                 _ => None,
             },
             // A callee that is not a plain dotted path spells no declaration.
-            "python" => self.external_python(file, file.text(call.callee_range)?, position, work),
-            "javascript" | "typescript" => {
-                self.external_javascript(file, file.text(call.callee_range)?, position, work)
+            Some(ShippedLanguage::Python) => {
+                self.external_python(file, file.text(call.callee_range)?, position, work)
             }
+            Some(
+                ShippedLanguage::JavaScript
+                | ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx,
+            ) => self.external_javascript(file, file.text(call.callee_range)?, position, work),
             _ => None,
         }
     }
@@ -748,14 +717,14 @@ impl<'source> Index<'source> {
         binding: &StaticBinding,
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        let blocked = file.blocked(binding.name.start, work);
+        let blocked = file.blocked(binding.name.start);
         let written_wildcard = matches!(
             binding.kind,
             StaticBindingKind::PythonImport { export: None, .. }
         ) && file
             .text(binding.name)
             .is_some_and(|text| PythonKeyword::Star.matches(text));
-        if blocked && (work.exhausted || !written_wildcard) {
+        if blocked && (!written_wildcard) {
             return None;
         }
         match binding.kind {
@@ -783,7 +752,7 @@ impl<'source> Index<'source> {
         path: ByteRange,
         work: &mut Work,
     ) -> Option<SymbolFqdn> {
-        if file.blocked(path.start, work) {
+        if file.blocked(path.start) {
             return None;
         }
         let parts = self.rust().spelled_use(file, path, work)?;
@@ -808,15 +777,21 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        if file.blocked(range.start, work) {
+        if file.blocked(range.start) {
             return None;
         }
-        match file.document.facts.language().name.as_str() {
-            "rust" => self.external_rust(file, range, range.start, false, work),
-            "python" => self.external_python(file, file.text(range)?, range.start, work),
-            "javascript" | "typescript" => {
-                self.external_javascript(file, file.text(range)?, range.start, work)
+        match file.document.facts.shipped_language() {
+            Some(ShippedLanguage::Rust) => {
+                self.external_rust(file, range, range.start, false, work)
             }
+            Some(ShippedLanguage::Python) => {
+                self.external_python(file, file.text(range)?, range.start, work)
+            }
+            Some(
+                ShippedLanguage::JavaScript
+                | ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx,
+            ) => self.external_javascript(file, file.text(range)?, range.start, work),
             _ => None,
         }
     }
@@ -1158,15 +1133,13 @@ fn python_imports_module(
         end,
     };
     for candidate in file.bindings_around(head, around) {
-        if !work.charge() {
-            break;
-        }
+        work.charge();
         if candidate.scope == binding.scope
             && candidate.available_from <= position
             && let StaticBindingKind::PythonModule { module: imported } = candidate.kind
             && let Some(imported) = file.text(imported)
             && imported.split('.').eq(module.iter().copied())
-            && file.python_guard_available(candidate, position, work)
+            && file.python_guard_available(candidate, position)
         {
             return true;
         }
@@ -1194,10 +1167,10 @@ fn python_repeated_import(
             }
             bindings.push(binding);
         },
-    )?;
+    );
     let mut spelled: Option<SymbolPath> = None;
     for binding in bindings {
-        if !work.charge() || binding.available_from > position {
+        if binding.available_from > position {
             return None;
         }
         let path = python_binding_path(file, binding, work)?;
@@ -1214,7 +1187,6 @@ fn python_repeated_import(
 pub(super) fn admit_declared(
     namespace: &ModulePlacementInput<'_>,
     occurrences: &mut [ExternalOccurrence],
-    work_max: usize,
 ) {
     if namespace.dependencies().is_empty() {
         return;
@@ -1233,16 +1205,16 @@ pub(super) fn admit_declared(
                 dependency.name().clone_into(root);
             }
             let Some((target, contribution, _)) =
-                dependency.target(&path, &identity.language(), &mut work, work_max)
+                dependency.target(&path, &identity.language(), &mut work)
             else {
                 continue;
             };
-            let defining = dependency.defining(target.clone(), &mut work, work_max);
+            let defining = dependency.defining(target.clone(), &mut work);
             let contribution = if defining == target {
                 Some(contribution)
             } else {
                 dependency
-                    .declaration(&defining, &mut work, work_max)
+                    .declaration(&defining, &mut work)
                     .map(|(contribution, _)| contribution)
             };
             occurrence.target_binding = contribution.and_then(|contribution| {

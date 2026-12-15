@@ -68,10 +68,45 @@ pub enum ShippedLanguage {
 }
 
 impl ShippedLanguage {
+    /// The closed identity of an exact wire language and dialect this build serves.
+    #[must_use]
+    pub fn from_language(language: &Language) -> Option<Self> {
+        Self::from_parts(&language.name, language.dialect.as_deref())
+    }
+
+    /// The closed identity of borrowed wire language and dialect fields.
+    #[must_use]
+    pub fn from_parts(name: &str, dialect: Option<&str>) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|variant| variant.spelling() == (name, dialect))
+    }
+
+    /// The language identity shared by this variant's dialects.
+    #[must_use]
+    pub const fn without_dialect(self) -> Self {
+        match self {
+            Self::TypeScriptTsx => Self::TypeScript,
+            Self::HtmlAngular => Self::Html,
+            language => language,
+        }
+    }
+
     /// The wire identity this variant spells.
     #[must_use]
     pub fn language(self) -> Language {
-        let (name, dialect) = match self {
+        let (name, dialect) = self.spelling();
+        Language {
+            name: name.to_owned(),
+            dialect: dialect.map(str::to_owned),
+        }
+    }
+
+    /// The borrowed wire name and dialect this variant spells.
+    #[must_use]
+    pub const fn spelling(self) -> (&'static str, Option<&'static str>) {
+        match self {
             Self::Rust => ("rust", None),
             Self::JavaScript => ("javascript", None),
             Self::TypeScript => ("typescript", None),
@@ -92,10 +127,6 @@ impl ShippedLanguage {
             Self::Cpp => ("cpp", None),
             Self::Cython => ("cython", None),
             Self::Jsonc => ("jsonc", None),
-        };
-        Language {
-            name: name.to_owned(),
-            dialect: dialect.map(str::to_owned),
         }
     }
 
@@ -368,6 +399,14 @@ mod tests {
     fn test_definition_answers_each_variant_with_its_own_entry() {
         for variant in ShippedLanguage::VARIANTS {
             assert_eq!(variant.definition().shipped(), *variant);
+            assert_eq!(
+                ShippedLanguage::from_language(&variant.language()),
+                Some(*variant)
+            );
+            assert_eq!(
+                ShippedLanguage::from_parts(variant.spelling().0, None),
+                Some(variant.without_dialect())
+            );
         }
     }
 

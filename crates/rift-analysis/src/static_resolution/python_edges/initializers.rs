@@ -62,34 +62,26 @@ impl<'source> Index<'source> {
         resolution: &mut StaticResolution,
     ) {
         let pending = std::mem::take(&mut resolution.pending_dataclass_calls);
-        if pending.is_empty() || work.exhausted {
+        if pending.is_empty() {
             return;
         }
         #[cfg(test)]
-        let initial_work = work.budget.remaining();
+        let initial_work = work.used;
         resolution.python_dataclass_initializer_start = Some(resolution.occurrences.len());
-        for (path, mut remaining, calls) in pending {
+        for (path, calls) in pending {
             if let Some(file) = self.files.get(path.as_str()) {
-                Self::resolve_python_shared_file_work(
+                self.python_initializer_keywords(
                     file,
-                    &mut remaining,
+                    &calls,
+                    InitializerLibrary::Dataclasses,
                     work,
                     resolution,
-                    |file, work, resolution| {
-                        self.python_initializer_keywords(
-                            file,
-                            &calls,
-                            InitializerLibrary::Dataclasses,
-                            work,
-                            resolution,
-                        );
-                    },
                 );
             }
         }
         #[cfg(test)]
         self.performed.fetch_add(
-            initial_work.saturating_sub(work.budget.remaining()),
+            work.used.saturating_sub(initial_work),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -104,17 +96,13 @@ impl<'source> Index<'source> {
     ) {
         let mut calls = BTreeMap::new();
         for call in file.facts.calls() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if observed.0.contains_key(&call.range) {
                 calls.insert(call.range, call);
             }
         }
         for &(span, name) in file.facts.python_keyword_arguments() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(call) = calls.get(&span)
                 && let Some(field) =
                     self.python_initializer_keyword(file, observed, call, name, library, work)
@@ -161,14 +149,13 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let mut selected = None;
-        while work.charge() {
+        loop {
+            work.charge();
             let held = self.files.get(class.file.path.as_str())?;
             let initializer = self.python_generated_initializer(held, class, library, work)?;
             if selected.is_none() {
                 for field in &initializer.fields {
-                    if !work.charge() {
-                        return None;
-                    }
+                    work.charge();
                     if held.text(field.name) != Some(name) {
                         continue;
                     }
@@ -191,7 +178,6 @@ impl<'source> Index<'source> {
             };
             class = self.edge_python_base(held, base, work)?;
         }
-        None
     }
 
     fn python_generated_initializer<'held>(
@@ -202,9 +188,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<&'held StaticPythonInitializer> {
         for initializer in file.facts.python_initializers() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if initializer.class != class.symbol.item_range {
                 continue;
             }

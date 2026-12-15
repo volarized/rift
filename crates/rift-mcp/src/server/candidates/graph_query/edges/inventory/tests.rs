@@ -112,7 +112,13 @@ fn reference_pairs_charge_each_caller_once() {
         ..InventoryRead::default()
     };
     read.admit_references(&target, occurrences);
-    assert_eq!(read.local_edges.len(), 1);
+    assert_eq!(
+        read.outgoing_references
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        read.local.len()
+    );
     assert_eq!(read.local.len(), 1);
     assert_eq!(read.records, RECORDS_HELD);
 }
@@ -128,7 +134,13 @@ fn occurrence_reads_keep_each_reference_range() {
         .map(|occurrence| occurrence.source.range.start)
         .collect();
     assert_eq!(starts, vec![10, 30]);
-    assert_eq!(read.local_edges.len(), 1);
+    assert_eq!(
+        read.outgoing_references
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        read.local.len()
+    );
     assert_eq!(read.records, 2);
 }
 
@@ -236,4 +248,48 @@ fn repeated_reference_provider_records_survive_inventory_collection() {
     assert_eq!(read.edge_facts.len(), 2);
     assert_eq!(read.local.len(), 1);
     assert_eq!(read.records, RECORDS_HELD + 2);
+}
+
+#[test]
+fn incomplete_engine_answers_keep_their_facts_and_report_missing_kinds() {
+    let (target, occurrences) = references();
+    let mut read = InventoryRead::default();
+    let mut coverage = EngineCoverage::default();
+    coverage
+        .admit(
+            &mut read,
+            Ok(Some(rift_server::EngineInventory {
+                calls: vec![(
+                    target.clone(),
+                    rift_server::GraphCalls {
+                        local: vec![(target.clone(), vec![occurrences[0].source.clone()])],
+                        complete: false,
+                        ..Default::default()
+                    },
+                )],
+                references: vec![(
+                    target.clone(),
+                    rift_server::GraphReferences {
+                        occurrences,
+                        edges: Vec::new(),
+                        complete: false,
+                        edge_warnings: Vec::new(),
+                    },
+                )],
+                types: Vec::new(),
+                heritage: Vec::new(),
+                warnings: Vec::new(),
+                packages: Vec::new(),
+            })),
+        )
+        .expect("engine facts");
+    coverage.finish(&mut read);
+    read.report_missing();
+    assert_eq!(read.calls[&target].local.len(), 1);
+    assert_eq!(read.local.len(), 1);
+    assert!(read.partial);
+    assert!(
+        matches!(read.warnings.as_slice(), [ReadWarning::EdgeCoverageMissing { kinds, .. }]
+        if kinds == &[EdgeKind::Calls, EdgeKind::References])
+    );
 }

@@ -2161,11 +2161,7 @@ pub fn captured_graph_references(
         let binding = usage.binding;
         let range = usage.range;
         let path = ProjectPath::new(binding.unit().key().as_str())?;
-        let Some(file) = reads
-            .index()
-            .file(&path)
-            .filter(|file| file.syntax().source_digest() == Some(&usage.digest))
-        else {
+        let Some(file) = reads.index().file(&path) else {
             complete = false;
             continue;
         };

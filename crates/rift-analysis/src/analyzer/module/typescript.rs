@@ -1,6 +1,7 @@
 //! TypeScript and JavaScript module identities from captured package metadata.
 
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -62,13 +63,14 @@ fn prepare_with(
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
     if let Some(metadata) = &metadata {
-        let entries = ["typescript", "javascript"].map(|language| {
+        let entries = [ShippedLanguage::TypeScript, ShippedLanguage::JavaScript].map(|language| {
             let has_files = selected
                 .iter()
-                .any(|file| file.syntax.language().name == language);
-            let (modules, unresolved) = entry_modules(&files, metadata, language, has_files);
+                .any(|file| file_language(file) == Some(language));
+            let (modules, unresolved) =
+                entry_modules(&files, metadata, language.spelling().0, has_files);
             prepared.unresolved_exports |=
-                unresolved && (has_files || !EcmaScriptLanguage::TypeScript.matches(language));
+                unresolved && (has_files || language != ShippedLanguage::TypeScript);
             (language, modules)
         });
         // The file an admitted observation names holds its module before any file the
@@ -82,7 +84,7 @@ fn prepare_with(
                 .filter(|(path, module)| {
                     module.as_deref().is_none_or(|module| {
                         observed
-                            .get(&(language, module))
+                            .get(&(language.spelling().0, module))
                             .is_none_or(|files| files.contains(path))
                     })
                 })
@@ -90,26 +92,30 @@ fn prepare_with(
             (language, kept)
         });
         for (language, modules) in &entries {
-            entry_files.extend(modules.keys().map(|path| (*language, path.clone())));
+            entry_files.extend(
+                modules
+                    .keys()
+                    .map(|path| (language.spelling().0, path.clone())),
+            );
         }
         let inventory = selected
             .iter()
-            .map(|file| (file.path, file.syntax.language().name.as_str()))
+            .map(|file| (file.path, file_language(file)))
             .collect::<BTreeSet<_>>();
         for (language, modules) in &entries {
             if selected
                 .iter()
-                .any(|file| file.syntax.language().name == *language)
+                .any(|file| file_language(file) == Some(*language))
             {
                 prepared.unresolved_exports |= modules
                     .keys()
-                    .any(|path| !inventory.contains(&(path, *language)));
+                    .any(|path| !inventory.contains(&(path, Some(*language))));
             }
         }
         for file in selected {
             let Some(module) = entries
                 .iter()
-                .find(|(language, _)| *language == file.syntax.language().name.as_str())
+                .find(|(language, _)| Some(*language) == file_language(file))
                 .and_then(|(_, modules)| modules.get(file.path))
                 .and_then(Option::as_deref)
             else {
@@ -154,6 +160,12 @@ fn prepare_with(
     prepared
 }
 
+fn file_language(file: &SelectedFile<'_>) -> Option<ShippedLanguage> {
+    file.syntax
+        .shipped_language()
+        .map(ShippedLanguage::without_dialect)
+}
+
 /// Names what relative module augmentations declare by the module each one augments.
 ///
 /// TypeScript's checker resolves an augmentation's name from its containing file
@@ -166,7 +178,7 @@ fn prepare_relative_augmentations(
     prepared: &mut PreparedModule,
 ) {
     for file in selected {
-        if !EcmaScriptLanguage::TypeScript.matches(file.syntax.language().name.as_str())
+        if file_language(file) != Some(ShippedLanguage::TypeScript)
             || !selected_source_is_valid(files, file)
         {
             continue;
@@ -241,9 +253,10 @@ fn prepare_relative_files(
     mut local_file: impl FnMut(usize, &SelectedFile<'_>, &mut PreparedModule),
 ) {
     for (position, file) in selected.iter().enumerate() {
-        let language = file.syntax.language();
-        let supported = matches!(language.name.as_str(), "javascript" | "typescript")
-            && matches!(language.dialect.as_deref(), None | Some("tsx"));
+        let supported = matches!(
+            file_language(file),
+            Some(ShippedLanguage::JavaScript | ShippedLanguage::TypeScript)
+        );
         if supported
             && !prepared.anchors.contains_key(file.path.as_str())
             && selected_source_is_valid(files, file)
@@ -374,7 +387,11 @@ fn prepare_ambient_modules(
         return;
     }
     for file in selected {
-        if file.syntax.language().name == "typescript" && selected_source_is_valid(files, file) {
+        if matches!(
+            file.syntax.shipped_language(),
+            Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx)
+        ) && selected_source_is_valid(files, file)
+        {
             let ambient = declaration_anchors(input, file, None);
             if !ambient.is_empty() {
                 let anchors = prepared
@@ -441,7 +458,7 @@ fn place_scoped_function_parameters(
     anchors: &mut BTreeMap<String, SymbolFqdn>,
     scopes: &rift_syntax::ScopedIdentityAnchors,
 ) {
-    if scopes.is_empty() || file.syntax.language().name != "javascript" {
+    if scopes.is_empty() || file.syntax.shipped_language() != Some(ShippedLanguage::JavaScript) {
         return;
     }
     let Some(facts) = file.syntax.static_facts() else {
@@ -692,8 +709,12 @@ fn declaration_targets<'facts>(
 
 fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
     matches!(
-        file.syntax.language().name.as_str(),
-        "typescript" | "javascript"
+        file.syntax.shipped_language(),
+        Some(
+            ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx
+                | ShippedLanguage::JavaScript
+        )
     ) && file.syntax.source_digest().is_some()
         && files.contains_source(file.path, file.source.len())
 }
@@ -1162,8 +1183,11 @@ fn map_declared_types(
     };
     if types.next().is_some()
         || implementations.next().is_some()
-        || types_file.syntax.language().name != "typescript"
-        || implementation.syntax.language().name != "javascript"
+        || !matches!(
+            types_file.syntax.shipped_language(),
+            Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx)
+        )
+        || implementation.syntax.shipped_language() != Some(ShippedLanguage::JavaScript)
         || !selected_source_is_valid(files, types_file)
         || !selected_source_is_valid(files, implementation)
     {
@@ -1309,9 +1333,9 @@ fn entry_target<'metadata>(
     if metadata.types_versions.is_some() {
         return None;
     }
-    match language {
-        "typescript" => metadata.package_file(),
-        "javascript" => match (metadata.main(), metadata.module.as_deref()) {
+    match ShippedLanguage::from_parts(language, None) {
+        Some(ShippedLanguage::TypeScript) => metadata.package_file(),
+        Some(ShippedLanguage::JavaScript) => match (metadata.main(), metadata.module.as_deref()) {
             (Some(main), Some(module)) if main != module => None,
             (Some(main), _) => Some(main),
             (_, Some(module)) => Some(module),
@@ -1551,9 +1575,10 @@ impl PackageImports {
         specifier: &str,
         typescript: bool,
         require: bool,
-        mut charge: impl FnMut() -> bool,
+        mut charge: impl FnMut(),
     ) -> Option<ProjectPath> {
-        if !charge() || !export_subpath_is_valid(specifier.strip_prefix('#')?) {
+        charge();
+        if !export_subpath_is_valid(specifier.strip_prefix('#')?) {
             return None;
         }
         let chosen = |targets: &ImportTargets| {
@@ -1564,9 +1589,7 @@ impl PackageImports {
         } else {
             let mut selected = None;
             for pattern in &self.patterns {
-                if !charge() {
-                    return None;
-                }
+                charge();
                 if let Some(matched) = specifier
                     .strip_prefix(&pattern.prefix)
                     .and_then(|suffix| suffix.strip_suffix(&pattern.suffix))

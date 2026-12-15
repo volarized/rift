@@ -30,7 +30,7 @@ pub use composition::{
 };
 pub use normalization::{
     AssociationCandidate, AssociationState, NormalizedEdge, NormalizedGraph, NormalizedReference,
-    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitReceipt,
+    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitKey, SyntaxUnitReceipt,
     VerifiedSyntaxUnit,
 };
 pub use publication::{

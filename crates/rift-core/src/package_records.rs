@@ -231,8 +231,6 @@ fn validate_counts(counts: &PackageRecordCounts) -> Result<(), RiftError> {
         || counts.objects > u64::from(PACKAGE_SYMBOLS_CEILING)
         || counts.declarations > u64::from(PACKAGE_SYMBOLS_CEILING)
         || counts.documents > u64::from(PACKAGE_DOCUMENTS_CEILING)
-        || counts.edges > rift_protocol::source::SOURCE_EDGES_MAX
-        || counts.occurrences > rift_protocol::source::SOURCE_EDGES_MAX
     {
         return Err(invalid("publication record counts exceed their bounds"));
     }

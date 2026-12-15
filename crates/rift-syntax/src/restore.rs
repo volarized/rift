@@ -170,9 +170,7 @@ impl SyntaxNames {
     /// Selects the shipped grammar for an exact language and dialect.
     #[must_use]
     pub fn new(language: &Language) -> Option<Self> {
-        let shipped = crate::registry::shipped_languages()
-            .find(|(_, provider)| provider.language() == language)
-            .map(|(definition, _)| definition.shipped())?;
+        let shipped = ShippedLanguage::from_language(language)?;
         let grammar = grammar(shipped);
         Some(Self { shipped, grammar })
     }
@@ -864,7 +862,13 @@ impl SyntaxFacts {
         limits: SyntaxLimits,
         parts: SyntaxFactsParts,
     ) -> Result<Self, RiftError> {
-        if parts.variance_errors_only && (!parts.has_errors || parts.language.name != "typescript")
+        let language = ShippedLanguage::from_language(&parts.language);
+        if parts.variance_errors_only
+            && (!parts.has_errors
+                || !matches!(
+                    language,
+                    Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx)
+                ))
         {
             return errors::syntax::facts_structure_invalid().fail();
         }
@@ -873,19 +877,19 @@ impl SyntaxFacts {
         validate_macro_invocations(source, limits, &parts)?;
         validate_scope(source, limits, &parts)?;
         if let Some(facts) = &parts.static_facts {
-            if ![
-                ShippedLanguage::Rust,
-                ShippedLanguage::JavaScript,
-                ShippedLanguage::TypeScript,
-                ShippedLanguage::TypeScriptTsx,
-                ShippedLanguage::Python,
-            ]
-            .into_iter()
-            .any(|language| parts.language == language.language())
-            {
+            if !matches!(
+                language,
+                Some(
+                    ShippedLanguage::Rust
+                        | ShippedLanguage::JavaScript
+                        | ShippedLanguage::TypeScript
+                        | ShippedLanguage::TypeScriptTsx
+                        | ShippedLanguage::Python
+                )
+            ) {
                 return errors::syntax::facts_structure_invalid().fail();
             }
-            if parts.language.name != "javascript"
+            if language != Some(ShippedLanguage::JavaScript)
                 && facts
                     .references()
                     .iter()
@@ -898,7 +902,7 @@ impl SyntaxFacts {
             if let Some(export) = facts.commonjs_export() {
                 let witnessed = match export.literal {
                     Some(literal) => {
-                        parts.language == ShippedLanguage::JavaScript.language()
+                        language == Some(ShippedLanguage::JavaScript)
                             && crate::ecmascript::EcmaScriptKinds::checked_commonjs_literal(
                                 source,
                                 limits,
@@ -915,7 +919,14 @@ impl SyntaxFacts {
                     }),
                 };
                 if parts.has_errors
-                    || !matches!(parts.language.name.as_str(), "javascript" | "typescript")
+                    || !matches!(
+                        language,
+                        Some(
+                            ShippedLanguage::JavaScript
+                                | ShippedLanguage::TypeScript
+                                | ShippedLanguage::TypeScriptTsx
+                        )
+                    )
                     || !witnessed
                 {
                     return errors::syntax::facts_structure_invalid().fail();
@@ -923,11 +934,11 @@ impl SyntaxFacts {
             }
         }
         if let Some(markdown) = &parts.markdown_facts {
-            if parts.language != ShippedLanguage::Markdown.language() {
+            if language != Some(ShippedLanguage::Markdown) {
                 return Err(errors::syntax::facts_structure_invalid().error());
             }
             validate_markdown(source, &parts.symbols, limits, markdown.view())?;
-        } else if parts.language == ShippedLanguage::Markdown.language() {
+        } else if language == Some(ShippedLanguage::Markdown) {
             return Err(errors::syntax::facts_structure_invalid().error());
         }
         Ok(Self::restored(parts, limits))
@@ -941,7 +952,14 @@ fn validate_member_aliases(
     if aliases.is_empty() {
         return Ok(());
     }
-    if !matches!(parts.language.name.as_str(), "javascript" | "typescript") {
+    if !matches!(
+        ShippedLanguage::from_language(&parts.language),
+        Some(
+            ShippedLanguage::JavaScript
+                | ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx
+        )
+    ) {
         return errors::syntax::facts_structure_invalid().fail();
     }
     let mut names = BTreeMap::new();
@@ -1036,15 +1054,18 @@ fn validate_export_bindings(
                 .is_some_and(|ranges| ranges.iter().any(|range| contains(*range, binding.range)))
             {
                 if container != crate::ecmascript::GLOBAL_AUGMENTATION_NAME
-                    || parts.language.name != "typescript"
+                    || !matches!(
+                        ShippedLanguage::from_language(&parts.language),
+                        Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx)
+                    )
                 {
                     return errors::syntax::facts_reference_invalid().fail();
                 }
                 let ranges = match &mut global_exports {
                     Some(ranges) => ranges,
                     empty @ None => {
-                        let dialect = match parts.language.dialect.as_deref() {
-                            Some("tsx") => crate::TypeScriptDialect::Tsx,
+                        let dialect = match ShippedLanguage::from_language(&parts.language) {
+                            Some(ShippedLanguage::TypeScriptTsx) => crate::TypeScriptDialect::Tsx,
                             _ => crate::TypeScriptDialect::TypeScript,
                         };
                         empty.insert(crate::ecmascript::global_export_ranges(

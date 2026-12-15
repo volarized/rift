@@ -146,7 +146,10 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> 
     if !index.exact_coverage_complete(identity) {
         return false;
     }
-    if identity.language().name != "javascript" || !identity.namespace().is_local() {
+    if rift_syntax::ShippedLanguage::from_language(&identity.language())
+        != Some(rift_syntax::ShippedLanguage::JavaScript)
+        || !identity.namespace().is_local()
+    {
         return true;
     }
     if identity.path().is_file() {
@@ -173,7 +176,32 @@ impl ReadService {
         Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason>,
         RiftError,
     > {
-        Ok(self.index.occurrence_records(&self.local_context()?))
+        let records = self.index.occurrence_records(&self.local_context()?);
+        Ok(records.and_then(|mut records| {
+            let mut releases = std::collections::BTreeMap::new();
+            for record in &mut records {
+                let target = &mut record.target;
+                let owner = target.candidate.owner.namespace();
+                if target.revision.is_some()
+                    || !matches!(
+                        owner,
+                        rift_protocol::identity::SymbolNamespace::Runtime { .. }
+                    )
+                {
+                    continue;
+                }
+                let selected = match releases.entry(owner.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        self.dependency_context()
+                            .select_release(&owner.address_namespace(), None)
+                            .map_err(|_| SymbolUnavailableReason::Selection)?,
+                    ),
+                };
+                target.revision.clone_from(selected);
+            }
+            Ok(records)
+        }))
     }
 
     /// Reads the occurrence records of language engine and server `claims`, one list per

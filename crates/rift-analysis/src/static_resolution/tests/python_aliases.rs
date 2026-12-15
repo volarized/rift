@@ -1,15 +1,10 @@
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 #[test]
 fn test_python_callable_aliases_resolve_functions_and_classes() {
     let source = "def target(): pass\nclass Item: pass\nalias = target\nsecond = alias\nKind = Item\ndef aliased(): return alias()\ndef chained(): return second()\ndef built(): return Kind()\n";
     let imported = "from main import alias\ndef use(): return alias()\n";
-    let result = resolution(
-        "python",
-        &[("main.py", source), ("use.py", imported)],
-        &[],
-        WORK_MAX,
-    );
+    let result = resolution("python", &[("main.py", source), ("use.py", imported)], &[]);
     let observed = calls(&result, "main.py")
         .map(|edge| {
             (
@@ -47,7 +42,6 @@ fn test_python_callable_aliases_resolve_functions_and_classes() {
         ["rift://symbol/local/~/python/main#target"],
         "{result:?}"
     );
-    assert!(!result.exhausted);
 }
 
 #[test]
@@ -60,7 +54,7 @@ fn test_python_callable_aliases_refuse_rebinding_branches_scopes_and_values() {
         "first = second\nsecond = first\nalias = first\ndef use(): return alias()\n",
         "def target(): pass\nalias = target\ndef use(alias): return alias()\n",
     ] {
-        let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+        let result = resolution("python", &[("main.py", source)], &[]);
         let unit = "rift://symbol/local/~/python/main#use";
         assert!(
             calls(&result, "main.py").all(|edge| edge
@@ -75,7 +69,7 @@ fn test_python_callable_aliases_refuse_rebinding_branches_scopes_and_values() {
 #[test]
 fn test_python_class_bases_follow_aliases_and_refuse_other_values() {
     let source = "class Base: pass\nAlias = Base\nclass Child(Alias): pass\nclass Direct(Base): pass\ndef factory(): pass\nvalue = factory\nclass FromFunction(value): pass\nruntime = unknown.attr\nclass FromValue(runtime): pass\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     let extends = result
         .occurrences
         .iter()
@@ -111,7 +105,7 @@ fn test_python_class_bases_follow_aliases_and_refuse_other_values() {
 #[test]
 fn test_python_class_alias_bases_keep_inherited_members() {
     let source = "class Base:\n    def leaf(self): pass\nAlias = Base\nclass Child(Alias):\n    def use(self): return self.leaf()\nvalue = unknown\nclass Other(value):\n    def use(self): return self.leaf()\n";
-    let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py")
             .map(|edge| (

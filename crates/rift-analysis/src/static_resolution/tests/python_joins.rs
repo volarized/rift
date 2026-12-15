@@ -1,10 +1,10 @@
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 const CLASSES: &str = "class Item:\n    def leaf(self): pass\nclass Other:\n    def leaf(self): pass\ndef make() -> Item: return Item()\n";
 
 fn leaf_targets(body: &str) -> Vec<(String, String)> {
     let source = format!("{CLASSES}{body}");
-    let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", &source)], &[]);
     calls(&result, "main.py")
         .filter(|edge| source_of(edge, &source).ends_with(".leaf()"))
         .map(|edge| {
@@ -164,7 +164,6 @@ fn test_python_non_none_guards_refuse_module_slots_written_from_other_modules() 
             ),
         ],
         &[],
-        WORK_MAX,
     );
     assert!(
         calls(&result, "pkg/main.py")

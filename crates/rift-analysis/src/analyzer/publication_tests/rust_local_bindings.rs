@@ -1116,17 +1116,6 @@ fn package_rust_let_does_not_displace_older_declarations_or_edges() {
     );
     assert_eq!(no_publication_room.declarations, declarations);
     assert_eq!(no_publication_room.edges, edges);
-    let no_edge_room = analyze_with_limits(
-        &source,
-        limits().with_edges(edges.len()).expect("primary edge cap"),
-    );
-    assert_eq!(no_edge_room.declarations, full.declarations);
-    assert_eq!(no_edge_room.edges, edges);
-    assert!(no_edge_room.warnings.iter().any(|warning| matches!(
-        warning,
-        PackageAnalysisWarning::PublicationTruncated { collection, .. }
-            if collection == "edges"
-    )));
 }
 
 #[test]
@@ -1386,14 +1375,6 @@ impl Counter {{
     );
     assert_eq!(no_declaration_room.declarations, declarations);
     assert_eq!(no_declaration_room.edges, edges);
-    let no_edge_room = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_edges(edges.len())
-            .expect("room for established edges"),
-    );
-    assert_eq!(no_edge_room.declarations, full.declarations);
-    assert_eq!(no_edge_room.edges, edges);
 }
 
 #[test]
@@ -2049,19 +2030,6 @@ pub fn inactive() -> u8 { consume(limits::MAXIMUM, leaf) }
                     && edge.to.as_str().ends_with("#leaf")
                     && !edge.to.as_str().contains("#shadow/")))
     }));
-    let established = full
-        .edges
-        .iter()
-        .filter(|edge| !argument_reads(edge))
-        .cloned()
-        .collect::<Vec<_>>();
-    let bounded = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_edges(established.len())
-            .expect("existing edge capacity"),
-    );
-    assert_eq!(bounded.edges, established);
 }
 
 #[test]

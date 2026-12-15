@@ -756,6 +756,7 @@ fn admitted_occurrence_fixture(
         key: "open:25".to_owned(),
         owner: Some(OccurrenceOwner::from(*contribution)),
         target: OccurrenceTarget {
+            revision: None,
             candidate: OccurrenceCandidate::from(contribution.identity()),
             symbol: contribution.address().clone(),
             source: Some(contribution.source().uri.clone()),
@@ -1935,31 +1936,73 @@ fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
     Ok(())
 }
 
+fn assert_captured_release_revision(
+    service: &ReadService,
+    records: &[rift_protocol::occurrence::StoredOccurrence],
+    release: &rift_protocol::occurrence::StoredOccurrence,
+) -> TestResult {
+    let version = service
+        .dependency_context()
+        .entries()
+        .iter()
+        .find(|entry| entry.manager == "stdlib" && entry.name == "rust")
+        .and_then(|entry| entry.version.as_deref())
+        .ok_or("selected Rust toolchain version")?;
+    assert_eq!(
+        release.target.revision.as_ref(),
+        Some(&Revision::release(
+            &release
+                .target
+                .candidate
+                .owner
+                .namespace()
+                .with_registry(None)?,
+            version
+        )?)
+    );
+    let captured = super::super::captured::CapturedEdges::new(records)?;
+    let captured_release = captured
+        .edges()
+        .find(|edge| edge.to() == &release.target.candidate.owner)
+        .ok_or("captured release target")?;
+    assert_eq!(
+        captured_release.to_protocol().target_revision,
+        release.target.revision
+    );
+    Ok(())
+}
+
+fn file_module_and_release_sources(directory: &std::path::Path) -> TestResult {
+    std::fs::write(
+        directory.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.1\"\n",
+    )?;
+    std::fs::write(
+        directory.join("entry.ts"),
+        "export * as tools from './tools.js';",
+    )?;
+    std::fs::write(directory.join("tools.ts"), "export const value = 1;")?;
+    std::fs::write(
+        directory.join("user.ts"),
+        "import * as bare from './bare.js';\nexport const held = bare;",
+    )?;
+    std::fs::write(directory.join("bare.ts"), "// Declares and uses nothing.\n")?;
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::create_dir(directory.join("src"))?;
+    std::fs::write(
+        directory.join("src/lib.rs"),
+        "pub fn encode() -> Result<(), ()> { Ok(()) }\n",
+    )?;
+    Ok(())
+}
+
 #[test]
 fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
     let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("entry.ts"),
-        "export * as tools from './tools.js';",
-    )?;
-    std::fs::write(directory.path().join("tools.ts"), "export const value = 1;")?;
-    std::fs::write(
-        directory.path().join("user.ts"),
-        "import * as bare from './bare.js';\nexport const held = bare;",
-    )?;
-    std::fs::write(
-        directory.path().join("bare.ts"),
-        "// Declares and uses nothing.\n",
-    )?;
-    std::fs::write(
-        directory.path().join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )?;
-    std::fs::create_dir(directory.path().join("src"))?;
-    std::fs::write(
-        directory.path().join("src/lib.rs"),
-        "pub fn encode() -> Result<(), ()> { Ok(()) }\n",
-    )?;
+    file_module_and_release_sources(directory.path())?;
     let service = build(directory.path())?;
     let records = service
         .occurrence_records()?
@@ -2035,5 +2078,6 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
             .as_str()
             .starts_with("rift://symbol/stdlib/")
     );
+    assert_captured_release_revision(&service, &records, release)?;
     Ok(())
 }

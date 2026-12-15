@@ -263,7 +263,10 @@ impl LocalSymbolViewInput {
             // A Python file module has no source name token for an engine request.
             // Its declaration remains in the captured symbol inventory.
             let facts = object.facts();
-            if facts.language().name == "python" && facts.kind().0 == "module" {
+            if rift_syntax::ShippedLanguage::from_language(facts.language())
+                == Some(rift_syntax::ShippedLanguage::Python)
+                && facts.kind().0 == "module"
+            {
                 continue;
             }
             seeds.push(id.clone());

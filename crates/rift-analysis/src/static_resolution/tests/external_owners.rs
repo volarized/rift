@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{WORK_MAX, resolution};
+use super::resolution;
 use crate::static_resolution::StaticResolution;
 
 fn external_targets(result: &StaticResolution) -> BTreeSet<&str> {
@@ -34,7 +34,6 @@ fn rust_members_inherit_workspace_dependencies_by_their_library_name() {
                  local.workspace = true\nmissing.workspace = true\n",
             ),
         ],
-        WORK_MAX,
     );
     let targets = external_targets(&result);
     assert!(
@@ -53,7 +52,6 @@ fn rust_two_segment_runtime_calls_name_the_crate_root_declaration() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert!(
         external_targets(&result).contains("rift://symbol/stdlib/rust/~/rust/test#black_box"),
@@ -74,7 +72,6 @@ fn python_requirements_with_extras_name_their_distribution() {
             "[project]\nname = \"app\"\nversion = \"1\"\n\
              dependencies = [\"HTTPX[http2] >= 0.27\", \"direct[extra] @ https://example.invalid/d.whl\"]\n",
         )],
-        WORK_MAX,
     );
     let targets = external_targets(&result);
     assert!(
@@ -89,7 +86,7 @@ fn python_requirements_with_extras_name_their_distribution() {
 fn typescript_bare_node_module_names_select_the_node_runtime() {
     let source = "import { readFileSync } from \"fs\";\nimport { join } from \"path/posix\";\n\
                   export function run() { readFileSync(\"a\"); join(\"a\", \"b\"); }\n";
-    let result = resolution("typescript", &[("src/app.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("src/app.ts", source)], &[]);
     let targets = external_targets(&result);
     assert!(
         targets.contains("rift://symbol/stdlib/node/~/javascript/fs#readFileSync"),

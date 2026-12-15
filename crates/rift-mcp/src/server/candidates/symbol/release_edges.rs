@@ -396,6 +396,7 @@ fn occurrences(
                     source: owner.clone(),
                 }),
                 target: OccurrenceTarget {
+                    revision: edge.target_revision.clone(),
                     candidate: target_identity.clone(),
                     symbol: rift_analysis::PackageAnalyzer::owner_address(&edge.to)?,
                     source: target_source.clone(),

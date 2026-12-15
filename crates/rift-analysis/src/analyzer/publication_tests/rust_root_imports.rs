@@ -643,7 +643,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
         .expect("library root");
     let unit = source.placement().unit();
     assert_eq!(source.placement().logical_identity("."), Some(&module));
-    assert_eq!(semantics.edges().edge_module(unit), Some(&module));
+    assert_eq!(semantics.unit_module(unit), Some(&module));
     let mut objects = publication
         .objects
         .iter()
@@ -671,10 +671,12 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     let occurrence = external.occurrence.as_ref().expect("written import span");
     assert_eq!(occurrence.unit.0, unit.to_string());
     assert_eq!(occurrence.range, TextRange { start: 10, end: 25 });
-    let captured = semantics.edges().outgoing(&module);
-    assert!(captured.iter().any(|edge| &edge.to_protocol() == external));
+    let captured = super::static_edges(&semantics, &publication.revision)
+        .filter(|row| row.from == module)
+        .collect::<Vec<_>>();
+    assert!(captured.iter().any(|edge| edge == external));
     assert!(captured.iter().any(|edge| {
-        edge.kind() == EdgeKind::Imports && edge.to().as_str() == format!("{ROOT}/sibling#Local")
+        edge.kinds == [EdgeKind::Imports] && edge.to.as_str() == format!("{ROOT}/sibling#Local")
     }));
     assert_eq!(
         semantics.static_targets_omitted().get(&EdgeKind::Imports),
@@ -920,11 +922,13 @@ fn named_macro_imports_keep_the_written_path_and_defining_module() {
     );
 
     let root_macro = format!("{ROOT}/definitions#root_export");
-    assert!(analysis.semantics.edges().edges().any(|edge| {
-        edge.from().as_str() == ROOT
-            && edge.to().as_str() == root_macro
-            && edge.kind() == EdgeKind::Imports
-    }));
+    assert!(
+        super::static_edges(&analysis.semantics, &publication.revision).any(|edge| {
+            edge.from.as_str() == ROOT
+                && edge.to.as_str() == root_macro
+                && edge.kinds == [EdgeKind::Imports]
+        })
+    );
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str() == ROOT
             && edge.to.as_str() == root_macro

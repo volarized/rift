@@ -60,6 +60,7 @@ fn bound_visit(
     end: u64,
 ) -> Result<OccurrenceTarget, Box<dyn std::error::Error>> {
     Ok(OccurrenceTarget {
+        revision: None,
         candidate: candidate(name, binding)?,
         symbol: SymbolAddress::parse(&format!("rift://symbol/typescript/app#{name}"))?,
         source: Some(source(path, start, end)?),
@@ -89,6 +90,7 @@ fn claim(
             source: owner_source,
         }),
         target: OccurrenceTarget {
+            revision: None,
             candidate: target.candidate.clone(),
             symbol: target.symbol.clone(),
             source: target.source.clone(),

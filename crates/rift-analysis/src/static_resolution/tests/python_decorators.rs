@@ -1,4 +1,4 @@
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 #[test]
 fn test_python_bare_decorators_call_their_resolved_targets() {
@@ -10,7 +10,6 @@ fn test_python_bare_decorators_call_their_resolved_targets() {
             ("helpers.py", "def mark(fn): return fn\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let observed = calls(&result, "main.py")
         .map(|edge| {
@@ -35,7 +34,6 @@ fn test_python_bare_decorators_call_their_resolved_targets() {
         assert!(observed.contains(&expected), "{expected:?}\n{observed:?}");
     }
     assert_eq!(observed.len(), 6, "{observed:?}");
-    assert!(!result.exhausted);
 }
 
 #[test]
@@ -46,7 +44,7 @@ fn test_python_bare_decorators_refuse_unbound_rebound_and_external_targets() {
         "from external import decorate\n@decorate\ndef bare(): pass\n",
         "class Owner:\n    @property\n    def value(self): return 1\n    @value.setter\n    def value(self, item): pass\n    @staticmethod\n    def build(): pass\n",
     ] {
-        let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
+        let result = resolution("python", &[("main.py", source)], &[]);
         assert_eq!(calls(&result, "main.py").count(), 0, "{source}\n{result:?}");
     }
 }

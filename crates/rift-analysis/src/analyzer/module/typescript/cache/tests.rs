@@ -15,6 +15,7 @@ fn file(path: &str, text: &str) -> IndexedFile {
         path,
         Arc::new(text.to_owned()),
         FileDigest::of(text.as_bytes()),
+        None,
         false,
         facts,
     )
@@ -126,6 +127,7 @@ fn local_files_follow_exact_source_facts_path_and_owner_across_edits() {
             a.path().clone(),
             Arc::new(text.to_owned()),
             a.digest(),
+            None,
             false,
             Arc::clone(a.syntax_facts()),
         )

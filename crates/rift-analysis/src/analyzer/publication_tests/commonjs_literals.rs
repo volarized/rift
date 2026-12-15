@@ -202,10 +202,7 @@ fn final_commonjs_literal_pair_keeps_its_property_and_calls_its_local_function()
         assert_eq!(edge.provider, EdgeProvider::Static);
         assert_eq!(edge.derivation, EdgeDerivation::Resolution);
         assert!(
-            semantics
-                .edges()
-                .edges()
-                .any(|stored| &stored.to_protocol() == edge)
+            super::static_edges(&semantics, &publication.revision).any(|stored| &stored == edge)
         );
     }
     let value = publication
@@ -214,12 +211,7 @@ fn final_commonjs_literal_pair_keeps_its_property_and_calls_its_local_function()
         .find(|edge| edge.kinds == [EdgeKind::Imports] && occurrence(edge, USER, "kDirect"))
         .expect("destructuring imports the donor property");
     assert!(value.to.as_str().ends_with("#default/kDirect"));
-    assert!(
-        semantics
-            .edges()
-            .edges()
-            .any(|stored| &stored.to_protocol() == value)
-    );
+    assert!(super::static_edges(&semantics, &publication.revision).any(|stored| &stored == value));
     let local = publication
         .edges
         .iter()

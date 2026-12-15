@@ -1,5 +1,6 @@
 //! Checks uses of original Rust macro names after admitting their declarations.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, ReferenceRole, SourceRange};
@@ -37,13 +38,11 @@ pub struct RustLspMacroReference<'source> {
     pub lexical_companion: Option<SourceRange>,
 }
 
-/// Supplemental checked edges and the number left out at a bound.
+/// Supplemental checked edges.
 #[derive(Debug, Default)]
 pub struct RustLspMacroReferenceEdges {
     /// Authored uses with one existing source owner and one admitted macro target.
     pub edges: Vec<StoredEdge>,
-    /// Observations or edges that did not fit the requested bound.
-    pub dropped_at_limit: usize,
 }
 
 impl PackageAnalyzer {
@@ -52,7 +51,6 @@ impl PackageAnalyzer {
     /// The language server must independently identify the exact original name in a retained
     /// unit. Source syntax distinguishes a call, a field write, a field read, and a reference
     /// to a checked macro-authored item such as a constant.
-    /// Established edges consume capacity first.
     #[must_use]
     pub fn rust_lsp_macro_reference_edges(
         publication: &PackagePublication,
@@ -61,11 +59,6 @@ impl PackageAnalyzer {
         limits: ExactPackageLimits,
     ) -> RustLspMacroReferenceEdges {
         let mut report = RustLspMacroReferenceEdges::default();
-        let maximum = limits.edges_max();
-        if observed.is_empty() || observed.len() > maximum {
-            report.dropped_at_limit = observed.len();
-            return report;
-        }
         let (source_paths, target_paths) = observed.iter().fold(
             (BTreeSet::new(), BTreeSet::new()),
             |(mut sources, mut targets), row| {
@@ -78,7 +71,6 @@ impl PackageAnalyzer {
         let targets = macro_targets(publication, &target_paths);
         let mut shapes = BTreeMap::new();
         let incumbent = incumbent_edges(publication);
-        let room = maximum.saturating_sub(publication.edges.len());
         let singleton = unique_uses(
             observed
                 .iter()
@@ -141,10 +133,6 @@ impl PackageAnalyzer {
                 if incumbent.contains(&key) {
                     continue;
                 }
-                if report.edges.len() >= room {
-                    report.dropped_at_limit += 1;
-                    continue;
-                }
                 report.edges.push(edge(
                     from.declaration,
                     target.declaration,
@@ -199,7 +187,7 @@ fn macro_targets<'a>(
             let identity = object.fqdn.as_ref()?;
             let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
             (owner.matches_namespace(&publication.namespace)
-                && object.language.name == "rust"
+                && ShippedLanguage::from_language(&object.language) == Some(ShippedLanguage::Rust)
                 && matches!(
                     object.kind.0.as_str(),
                     RustSymbolKind::ENUM
@@ -219,7 +207,7 @@ fn macro_targets<'a>(
         .filter_map(|unit| {
             if !paths.contains(unit.path.0.as_str())
                 || !unit.source_complete
-                || unit.language.name != "rust"
+                || ShippedLanguage::from_language(&unit.language) != Some(ShippedLanguage::Rust)
             {
                 return None;
             }
@@ -347,7 +335,7 @@ impl SourceShapes {
                 field_roles
                     .entry(*field)
                     .or_default()
-                    .push(crate::edge::role_kind(reference.role));
+                    .push(crate::static_resolution::role_kind(reference.role));
             }
         }
         let callees = facts
@@ -750,17 +738,6 @@ pub fn unrelated() -> u8 {
                 (row.occurrence.start(), row.occurrence.end())
             );
         }
-        let capacity = limits
-            .with_edges(publication.edges.len() + 1)
-            .expect("edge capacity");
-        let capped = PackageAnalyzer::rust_lsp_macro_reference_edges(
-            &publication,
-            &observed,
-            &producer(),
-            capacity,
-        );
-        assert_eq!(capped.edges, checked.edges[..1]);
-        assert_eq!(capped.dropped_at_limit, written.len() - 1);
         assert!(publication.edges.iter().any(|edge| {
             edge.to.as_str().ends_with("#Ordinary/Plain/value")
                 && edge.kinds.contains(&EdgeKind::Writes)
@@ -1041,16 +1018,6 @@ pub mod api {
                 .is_empty()
             );
         }
-        let tight = limits
-            .with_edges(publication.edges.len() + 1)
-            .expect("one remaining edge");
-        let report = PackageAnalyzer::rust_lsp_macro_reference_edges(
-            &publication,
-            &[base, slot],
-            &producer(),
-            tight,
-        );
-        assert_eq!((report.edges.len(), report.dropped_at_limit), (1, 1));
     }
 
     fn constant_range(context: &str, name: &str) -> SourceRange {
@@ -1144,25 +1111,15 @@ pub mod api {
                 (observed.occurrence.start(), observed.occurrence.end())
             );
         }
-        let tight = limits
-            .with_edges(publication.edges.len() + 1)
-            .expect("incumbent edge capacity");
         let explicit = observation(&path, "Node::Leaf { value: 7", known, "value");
         assert!(write.occurrence.start() < explicit.occurrence.start());
-        let incumbent = PackageAnalyzer::rust_lsp_macro_reference_edges(
+        let explicit_edges = PackageAnalyzer::rust_lsp_macro_reference_edges(
             &publication,
             &[explicit],
             &producer(),
             limits,
         );
-        let capped = PackageAnalyzer::rust_lsp_macro_reference_edges(
-            &publication,
-            &[write, read, explicit],
-            &producer(),
-            tight,
-        );
-        assert_eq!(capped.edges, incumbent.edges);
-        assert_eq!(capped.dropped_at_limit, 2);
+        assert_eq!(explicit_edges.edges.len(), 1);
     }
 
     #[test]

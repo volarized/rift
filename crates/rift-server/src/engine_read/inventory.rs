@@ -636,7 +636,12 @@ impl EngineInventoryAnswer {
                     .static_facts()
                     .is_some_and(|facts| facts.unsupported_bindings().is_empty()),
         )?;
-        let calls = calls::merge_calls(calls, definitions, sites);
+        let mut calls = calls::merge_calls(calls, definitions, sites);
+        for (_, answer) in &mut calls {
+            answer
+                .edges
+                .retain(|edge| edge.provider != EdgeProvider::Static);
+        }
         let references = resolve_references(
             reads,
             &self.workspace_root,

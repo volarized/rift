@@ -61,16 +61,6 @@ fn publication_with_configuration(
     modules: &[&str],
     configuration: rift_protocol::configuration::PackageConfiguration,
 ) -> PackagePublication {
-    python_publication_with_limits(files, prefix, modules, configuration, None)
-}
-
-fn python_publication_with_limits(
-    files: &[(&str, &str)],
-    prefix: Option<&str>,
-    modules: &[&str],
-    configuration: rift_protocol::configuration::PackageConfiguration,
-    edges_max: Option<usize>,
-) -> PackagePublication {
     let package = rift_protocol::read::PackageIdentity {
         manager: "pypi".to_owned(),
         registry: "pypi.org".to_owned(),
@@ -121,9 +111,6 @@ fn python_publication_with_limits(
     )
     .with_publication(configuration)
     .expect("validated publication bounds");
-    let limits = edges_max.map_or(limits, |edges| {
-        limits.with_edges(edges).expect("validated edge bound")
-    });
     let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
         .expect("bounded input")
         .with_import_roots(&roots)
@@ -922,15 +909,6 @@ fn assert_python_property_receiver_priority(
         .filter(|edge| !property_receiver(edge.to.as_str()))
         .cloned()
         .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior_edges.len()),
-    );
-    assert_eq!(limited.declarations, result.declarations);
-    assert_eq!(limited.edges, prior_edges);
     let limited = publication_with_configuration(
         files,
         None,
@@ -997,33 +975,10 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
                 .any(|edge| edge.to.as_str() == TYPE && edge.kinds == [kind])
         );
     }
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            edge.to.as_str() != ROOT
-                || edge.kinds != [EdgeKind::Reads]
-                || edge.occurrence.as_ref().is_none_or(|site| {
-                    &site.unit != unit || !sites[..3].contains(&site.range.start)
-                })
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(prior.len() + 2),
-    );
-    assert!(prior.iter().all(|edge| limited.edges.contains(edge)));
-    assert!(limited.edges.len() < complete.edges.len());
-    assert_eq!(limited.declarations, complete.declarations);
 }
 
 #[test]
 fn python_annotations_keep_checked_single_module_aliases() {
-    use rift_protocol::configuration::PackageConfiguration;
     use rift_protocol::read::EdgeKind;
 
     const SOURCE: &str = concat!(
@@ -1089,36 +1044,10 @@ fn python_annotations_keep_checked_single_module_aliases() {
             edge.to.as_str().ends_with("/demo/helpers#Item") && edge.kinds == [kind]
         }));
     }
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            !module_read(edge)
-                || edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|site| !sites[..3].contains(&site.range.start))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    let incumbent = prior
-        .into_iter()
-        .filter(|edge| !module_read(edge))
-        .collect::<Vec<_>>();
-    assert_eq!(limited.declarations, complete.declarations);
-    assert_eq!(limited.edges, incumbent);
 }
 
 #[test]
 fn python_wildcard_imports_keep_the_written_module_and_star() {
-    use rift_protocol::configuration::PackageConfiguration;
     use rift_protocol::read::EdgeKind;
 
     let files = [
@@ -1167,45 +1096,6 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
                     && (!site.unit.0.ends_with("/demo/relative.py") || site.range.start != 5)
             })
     }));
-
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            !target(edge, "/demo/wild.py", "/demo/leaf")
-                || edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|site| site.range.start != 5)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    let tight_incumbents = prior
-        .iter()
-        .filter(|edge| {
-            edge.kinds == [EdgeKind::Contains]
-                || target(edge, "/demo/named.py", "/demo/leaf#Item")
-                || target(edge, "/demo/relative.py", "/demo")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(limited.declarations, complete.declarations);
-    assert_eq!(limited.edges, tight_incumbents);
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior.len() + 1),
-    );
-    assert!(prior.iter().all(|edge| limited.edges.contains(edge)));
 }
 
 const LOOP_READ_SOURCE: &str = concat!(
@@ -1315,4 +1205,29 @@ fn python_loop_bodies_read_their_written_targets() {
             "{suffix}"
         );
     }
+}
+
+fn static_edges<'a>(
+    semantics: &'a WorkspaceSemantics,
+    revision: &'a rift_protocol::revision::Revision,
+) -> impl Iterator<Item = rift_protocol::index::StoredEdge> + 'a {
+    super::file_modules::owned_uses(semantics).map(move |used| {
+        let mut edge = super::file_modules::protocol_use(used);
+        if edge.target_revision.is_none() && revision.answers_for_symbol(&edge.to) {
+            edge.target_revision = Some(revision.clone());
+        }
+        edge
+    })
+}
+
+fn before_release_binding(
+    edge: &rift_protocol::index::StoredEdge,
+) -> rift_protocol::index::StoredEdge {
+    let mut edge = edge.clone();
+    if edge.target_revision.as_ref().is_some_and(|revision| {
+        revision.answers_for_symbol(&edge.from) && revision.answers_for_symbol(&edge.to)
+    }) {
+        edge.target_revision = None;
+    }
+    edge
 }

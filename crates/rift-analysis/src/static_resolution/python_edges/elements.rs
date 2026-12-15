@@ -249,12 +249,10 @@ impl<'source> Index<'source> {
             Type::Values(file, values) => {
                 let mut parts = Vec::new();
                 for value in values {
-                    if !work.charge() {
-                        return None;
-                    }
+                    work.charge();
                     let written = file.text(value)?;
                     let tuple = written.strip_prefix('(')?.strip_suffix(')')?;
-                    let members = top_level_parts(tuple, ',', work)?;
+                    let members = top_level_parts(tuple, ',', work);
                     if members.len() != count {
                         return None;
                     }
@@ -433,9 +431,7 @@ impl<'source> Index<'source> {
                     .iter()
                     .any(|range| range.contains(position) && range.contains(call.start))
             };
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if call.start < position || repeated() {
                 values.push(value);
             }
@@ -472,9 +468,7 @@ impl<'source> Index<'source> {
             .range(list.scope.start..list.scope.end)
             .flat_map(|(_, calls)| calls)
         {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let StaticCallee::Member { receiver, member } = call.callee else {
                 continue;
             };
@@ -507,7 +501,7 @@ impl<'source> Index<'source> {
             let annotation = self.python_stated_annotation(file, annotation, work)?;
             let written = file.text(annotation)?;
             let text = annotation_text(written);
-            let mut alternatives = top_level_parts(text, '|', work)?
+            let mut alternatives = top_level_parts(text, '|', work)
                 .into_iter()
                 .filter(|part| !PythonKeyword::None.matches(part));
             let (Some(text), None) = (alternatives.next(), alternatives.next()) else {
@@ -516,7 +510,7 @@ impl<'source> Index<'source> {
             let (head, inner) = text.strip_suffix(']')?.split_once('[')?;
             let container =
                 self.python_container(file, slice_range(annotation, written, head.trim())?, work)?;
-            let members = top_level_parts(inner, ',', work)?;
+            let members = top_level_parts(inner, ',', work);
             let repeated =
                 container == Container::Tuple && matches!(members.as_slice(), [_, repeated] if PythonKeyword::Ellipsis.matches(repeated));
             let expected = match container {
@@ -550,7 +544,7 @@ impl<'source> Index<'source> {
             .find(|(name, _)| name.matches(text))
         {
             return (!file.by_name.contains_key(text)
-                && !file.blocked(head.start, work)
+                && !file.blocked(head.start)
                 && matches!(
                     self.python_star(file, text, head.start, work),
                     StarName::None
@@ -587,7 +581,7 @@ fn single_argument(file: &File<'_>, call: &StaticCall, work: &mut Work) -> Optio
     };
     let written = file.text(arguments)?;
     let inner = written.trim().strip_prefix('(')?.strip_suffix(')')?;
-    let parts = top_level_parts(inner, ',', work)?;
+    let parts = top_level_parts(inner, ',', work);
     let [value] = parts.as_slice() else {
         return None;
     };

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{WORK_MAX, resolution};
+use super::resolution;
 use crate::static_resolution::StaticResolution;
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
@@ -29,12 +29,7 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
                   pub fn build() { let _ = Vec::<u8>::new(); let _ = renamed::open(); let _ = sibling::open(); }\n\
                   pub fn value() { serde_json::from_str::<u8>(\"1\").ok(); }\n\
                   pub fn draw(value: u8, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n    fmt::Display::fmt(&value, f)\n}\n";
-    let result = resolution(
-        "rust",
-        &[("src/lib.rs", source)],
-        &[("Cargo.toml", CARGO)],
-        WORK_MAX,
-    );
+    let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
     let calls = targets(&result, ReferenceRole::Call);
     assert!(
         calls.contains("rift://symbol/cargo/serde_json/~/rust/serde_json#to_string"),
@@ -92,7 +87,6 @@ fn rust_root_declared_by_a_selected_source_names_no_dependency() {
             ("src/serde_json.rs", "pub fn to_string() {}\n"),
         ],
         &[("Cargo.toml", CARGO)],
-        WORK_MAX,
     );
     assert!(result.external.is_empty(), "{:?}", result.external);
     assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&2));
@@ -112,7 +106,6 @@ fn python_sites_name_distributions_builtins_and_standard_modules() {
             "pyproject.toml",
             "[project]\nname = \"app\"\nversion = \"1\"\ndependencies = [\"Greeting>=1.0\", \"local @ file:///x\"]\n",
         )],
-        WORK_MAX,
     );
     let calls = targets(&result, ReferenceRole::Call);
     assert_eq!(
@@ -143,7 +136,7 @@ fn python_sites_name_distributions_builtins_and_standard_modules() {
 fn test_python_dotted_imports_retain_same_name_alias_targets() {
     let source = "import http.client as http\nimport http.server as server\n\
                   def run(): return http.HTTPConnection('host'), server.HTTPServer()\n";
-    let result = resolution("python", &[("app/main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("app/main.py", source)], &[]);
     assert_eq!(
         targets(&result, ReferenceRole::Import),
         BTreeSet::from([
@@ -166,7 +159,7 @@ fn test_python_dotted_imports_resolve_authored_external_module_paths() {
                   def run():\n    http.client.HTTPConnection('host')\n\
                   \x20   http.cookies.SimpleCookie()\n    unknown_module.sub.run()\n\
                   def shadowed(http): return http.client.unknown()\n";
-    let result = resolution("python", &[("app/main.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("app/main.py", source)], &[]);
     assert_eq!(
         targets(&result, ReferenceRole::Import),
         BTreeSet::from([
@@ -201,7 +194,6 @@ fn typescript_sites_name_packages_and_node_modules() {
             "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\",\"@scope/parser\":\"1.0.0\",\
              \"aliased\":\"npm:real@^2\",\"linked\":\"workspace:*\"}}",
         )],
-        WORK_MAX,
     );
     let calls = targets(&result, ReferenceRole::Call);
     assert_eq!(
@@ -259,7 +251,7 @@ export function scoped<Imported>(value: Imported): Imported { return value; }
         "package.json",
         r#"{"name":"app","dependencies":{"shape":"npm:zod@^4","linked":"workspace:*"}}"#,
     )];
-    let result = resolution("typescript", &sources, &metadata, WORK_MAX);
+    let result = resolution("typescript", &sources, &metadata);
     let external = result
         .external
         .iter()
@@ -295,9 +287,6 @@ export function scoped<Imported>(value: Imported): Imported { return value; }
     }));
     // `Missing`, `Linked`, and the ambiguous `Contested` name no owner.
     assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&3));
-    let exhausted = resolution("typescript", &sources, &metadata, 0);
-    assert!(exhausted.exhausted);
-    assert!(exhausted.external.is_empty());
 }
 
 #[test]
@@ -310,7 +299,6 @@ fn python_annotation_sites_name_owned_types_without_crossing_generic_bindings() 
             "pyproject.toml",
             "[project]\nname='app'\nversion='1.0.0'\ndependencies=['greeting']\n",
         )],
-        WORK_MAX,
     );
     let types = targets(&result, ReferenceRole::Type);
     assert!(
@@ -353,7 +341,6 @@ fn ecmascript_module_imports_and_reexports_name_the_package_module() {
         "typescript",
         &[("src/app.ts", source)],
         &[("package.json", ZOD)],
-        WORK_MAX,
     );
     let module = "rift://symbol/npm/zod/~/typescript/zod";
     assert_eq!(
@@ -385,7 +372,6 @@ fn commonjs_requires_name_the_package_module_and_its_members() {
         "javascript",
         &[("src/app.cjs", source)],
         &[("package.json", ZOD)],
-        WORK_MAX,
     );
     let prefix = "rift://symbol/npm/zod/~/javascript/zod";
     assert_eq!(
@@ -413,7 +399,6 @@ fn value_accesses_of_imports_name_dependency_declarations() {
         "javascript",
         &[("src/app.mjs", source)],
         &[("package.json", ZOD)],
-        WORK_MAX,
     );
     let prefix = "rift://symbol/npm/zod/~/javascript/zod";
     let reads = sites(&result, ReferenceRole::Read, source);
@@ -434,7 +419,6 @@ fn value_accesses_of_imports_name_dependency_declarations() {
             "pyproject.toml",
             "[project]\nname='app'\nversion='1.0.0'\ndependencies=['greeting']\n",
         )],
-        WORK_MAX,
     );
     let prefix = "rift://symbol/pypi/greeting/~/python/greeting/core";
     let reads = sites(&result, ReferenceRole::Read, source);
@@ -467,7 +451,6 @@ fn python_dotted_and_repeated_imports_spell_one_root() {
             "pyproject.toml",
             "[project]\nname='app'\nversion='1.0.0'\ndependencies=['greeting']\n",
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Call),
@@ -497,7 +480,6 @@ fn python_root_declared_by_a_selected_source_names_no_runtime() {
             ("email/inner.py", "value = 1\n"),
         ],
         &[],
-        WORK_MAX,
     );
     assert!(result.external.is_empty(), "{:?}", result.external);
     assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&2));
@@ -513,7 +495,6 @@ fn wildcard_imports_name_their_module_and_leave_names_under_them_unnamed() {
             "pyproject.toml",
             "[project]\nname='app'\nversion='1.0.0'\ndependencies=['greeting']\n",
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Import),
@@ -523,12 +504,7 @@ fn wildcard_imports_name_their_module_and_leave_names_under_them_unnamed() {
     assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&1));
 
     let source = "use serde_json::*;\nuse absent::*;\npub fn run() { to_string(&1); }\n";
-    let result = resolution(
-        "rust",
-        &[("src/lib.rs", source)],
-        &[("Cargo.toml", CARGO)],
-        WORK_MAX,
-    );
+    let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
     assert_eq!(
         targets(&result, ReferenceRole::Import),
         BTreeSet::from(["rift://symbol/cargo/serde_json/~/rust/serde_json"])
@@ -560,7 +536,6 @@ fn one_target_has_one_language_in_every_file_that_spells_it() {
                 "{\"name\":\"plain\",\"main\":\"index.js\"}",
             ),
         ],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Call),
@@ -589,7 +564,6 @@ fn packages_of_the_selection_and_other_sources_name_no_registry() {
                 "{\"name\":\"member\",\"version\":\"1.0.0\"}",
             ),
         ],
-        WORK_MAX,
     );
     assert!(result.external.is_empty(), "{:?}", result.external);
     assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&2));
@@ -605,7 +579,6 @@ fn packages_of_the_selection_and_other_sources_name_no_registry() {
              [tool.poetry.dependencies]\nprivate = { version = '1', source = 'internal' }\n\
              listed = [{ version = '1' }, { path = '../listed' }]\n",
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Import),
@@ -626,7 +599,6 @@ fn cargo_uses_the_package_name_as_published() {
             "Cargo.toml",
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\nInflector = \"0.11\"\n",
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Call),
@@ -651,7 +623,6 @@ fn omissions_are_counted_for_each_unit_and_kind() {
             ),
         ],
         &[("Cargo.toml", CARGO)],
-        WORK_MAX,
     );
     let by_unit = result
         .edge_calls
@@ -687,7 +658,6 @@ fn python_names_a_star_import_reexports_from_a_library_name_its_declarations() {
                 ("pkg/api.py", &api),
             ],
             &[("pyproject.toml", pyproject)],
-            WORK_MAX,
         );
         result
             .external
@@ -728,7 +698,7 @@ fn python_names_a_star_import_reexports_from_a_library_name_its_declarations() {
 #[test]
 fn typescript_type_uses_of_declared_values_are_counted_as_type_uses() {
     let source = "const plain = 1;\nexport type Held = plain;\n";
-    let result = resolution("typescript", &[("index.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("index.ts", source)], &[]);
     assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&1));
     let counted = result
         .edge_calls
@@ -742,7 +712,7 @@ fn typescript_type_uses_of_declared_values_are_counted_as_type_uses() {
 fn typescript_type_parameters_shadow_outer_declarations_of_their_name() {
     for outer in ["type T = number;", "const T = 1;"] {
         let source = format!("{outer}\nexport function g<T>(x: T): T {{ return x; }}\n");
-        let result = resolution("typescript", &[("index.ts", &source)], &[], WORK_MAX);
+        let result = resolution("typescript", &[("index.ts", &source)], &[]);
         assert_eq!(
             result.omitted.get(&EdgeKind::HasType),
             None,
@@ -755,7 +725,7 @@ fn typescript_type_parameters_shadow_outer_declarations_of_their_name() {
 fn typescript_type_uses_the_namespace_pass_resolves_are_not_counted() {
     let source = "interface Shape { size: number }\nnamespace Shape { export const unit = 1; }\n\
                   export type Held = Shape;\n";
-    let result = resolution("typescript", &[("index.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("index.ts", source)], &[]);
     let held = source.rfind("Shape").expect("type use");
     assert!(
         result.occurrences.iter().any(|occurrence| {
@@ -778,7 +748,7 @@ fn python_annotations_of_declared_values_are_counted_once() {
     // Python annotations never reach the declared-site count: `python_references` records
     // them apart and `named_type_references` alone counts the ones left without a target.
     let source = "plain = 1\n\ndef run(value: plain, other: Missing) -> None:\n    return None\n";
-    let result = resolution("python", &[("app.py", source)], &[], WORK_MAX);
+    let result = resolution("python", &[("app.py", source)], &[]);
     let plain = source.rfind("plain").expect("annotation");
     assert!(result.occurrences.iter().any(|occurrence| {
         occurrence.role == ReferenceRole::Type
@@ -797,7 +767,6 @@ fn javascript_jsdoc_types_name_external_require_bindings() {
             "package.json",
             r#"{"name":"app","dependencies":{"x":"1.0.0"}}"#,
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Type),
@@ -815,7 +784,6 @@ fn javascript_jsdoc_import_types_name_external_exports() {
             "package.json",
             r#"{"name":"app","dependencies":{"x":"1.0.0"}}"#,
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Type),
@@ -833,7 +801,6 @@ fn javascript_jsdoc_required_alias_uses_property_and_namespace_names_no_type() {
             "package.json",
             r#"{"name":"app","dependencies":{"x":"1.0.0"}}"#,
         )],
-        WORK_MAX,
     );
     assert_eq!(
         targets(&result, ReferenceRole::Type),

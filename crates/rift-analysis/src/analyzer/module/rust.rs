@@ -1119,7 +1119,7 @@ fn original_source_is_valid(
 }
 
 fn source_is_valid(syntax: &SyntaxFacts, source: &str) -> bool {
-    syntax.language().name == "rust"
+    syntax.shipped_language() == Some(ShippedLanguage::Rust)
         && syntax.language().dialect.is_none()
         && syntax.source_digest() == Some(&FileDigest::of(source.as_bytes()))
 }
@@ -2107,7 +2107,7 @@ fn external_target(
             continue;
         }
         let (identity, declaration, unit) =
-            dependency.target(path, &ShippedLanguage::Rust.language(), work, work_max)?;
+            dependency.target(path, &ShippedLanguage::Rust.language(), work)?;
         let name = SymbolFqdn::parse(identity.as_str())
             .ok()?
             .qualified_path()
@@ -2351,7 +2351,7 @@ pub(super) fn module_source_paths(
         }
     }
     for document in documents {
-        if document.syntax().language().name != "rust" {
+        if document.syntax().shipped_language() != Some(ShippedLanguage::Rust) {
             continue;
         }
         let path = document.path().as_str();

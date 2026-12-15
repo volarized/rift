@@ -268,6 +268,7 @@ pub(crate) struct Use {
     /// The package, runtime or file module symbol reached when the snapshot holds no member
     /// of it.
     unresolved: Option<SymbolFqdn>,
+    revision: Option<rift_protocol::revision::Revision>,
 }
 
 impl Use {
@@ -475,6 +476,7 @@ impl OccurrenceMembers {
             producer: None,
             provider: EdgeProvider::Static,
             owners,
+            revision: row.target_revision.cloned(),
             unresolved: unresolved(&row.target, &targets),
             targets,
         })
@@ -515,6 +517,7 @@ impl OccurrenceMembers {
                 .get(reference)
                 .cloned()
                 .unwrap_or_default(),
+            revision: None,
             unresolved: unresolved(edge.target(), &targets),
             targets,
         }))
@@ -550,6 +553,7 @@ impl OccurrenceMembers {
             producer: row.producer.clone(),
             provider: row.provider,
             owners,
+            revision: row.target_revision.clone(),
             unresolved: unresolved(&named, &targets),
             targets,
         }))
@@ -648,6 +652,7 @@ impl OccurrenceMembers {
         let members = found.targets.iter().map(|(target, scope)| {
             let target = &self.contributions[*target];
             Some(OccurrenceTarget {
+                revision: None,
                 candidate: OccurrenceCandidate::from(target.identity()),
                 symbol: target.address().clone(),
                 source: Some(target.source().uri.clone()),
@@ -663,6 +668,7 @@ impl OccurrenceMembers {
                 rift_provider::release_candidate(symbol).ok()?
             };
             Some(OccurrenceTarget {
+                revision: found.revision.clone(),
                 candidate,
                 symbol: rift_analysis::PackageAnalyzer::owner_address(symbol).ok()?,
                 source: None,

@@ -107,14 +107,14 @@ fn inline_import_type_qualifiers_use_checked_relative_declarations() {
 }
 
 #[test]
-fn inline_import_type_qualifiers_wait_for_remaining_publication_capacity() {
+fn inline_import_type_qualifiers_keep_all_checked_references() {
     let (publication, _, semantics, _) = analyze(INLINE, CONTRACT).into_parts();
     let (references, prior): (Vec<_>, Vec<_>) = publication.edges.into_iter().partition(|edge| {
         edge.kinds == [EdgeKind::HasType] && edge.to.as_str().ends_with("contract.d.ts#Shape")
     });
     assert_eq!(references.len(), 1);
     assert!(!prior.is_empty());
-    for spare in 0..=1 {
+    {
         let mut records = Records {
             objects: publication.objects.clone(),
             declarations: publication.declarations.clone(),
@@ -122,14 +122,14 @@ fn inline_import_type_qualifiers_wait_for_remaining_publication_capacity() {
             edges: prior.clone(),
             ..Records::default()
         };
-        records.retain_checked_inline_import_type_edges(&semantics, prior.len() + spare);
+        records.retain_checked_inline_import_type_edges(&semantics);
         assert_eq!(&records.edges[..prior.len()], prior.as_slice());
-        assert_eq!(records.edges.len(), prior.len() + spare);
-        assert!(
-            records.edges[prior.len()..]
+        assert_eq!(records.edges.len(), prior.len() + references.len());
+        assert!(records.edges[prior.len()..].iter().all(|edge| {
+            references
                 .iter()
-                .all(|edge| references.contains(edge))
-        );
+                .any(|reference| before_release_binding(reference) == *edge)
+        }));
     }
 }
 
@@ -197,16 +197,15 @@ fn inline_import_module_edges_keep_earlier_edges_and_require_complete_modules() 
     let (modules, prior): (Vec<_>, Vec<_>) = publication.edges.into_iter().partition(|edge| {
         edge.kinds == [EdgeKind::Imports] && edge.to.as_str().ends_with("/lib/contract.d.ts")
     });
+    let modules = modules
+        .iter()
+        .map(before_release_binding)
+        .collect::<Vec<_>>();
     let [module] = modules.as_slice() else {
         panic!("one checked inline import module");
     };
     assert!(!prior.is_empty());
-    for (spare, incomplete) in [
-        (0, None),
-        (1, None),
-        (1, Some(&module.from)),
-        (1, Some(&module.to)),
-    ] {
+    for incomplete in [None, Some(&module.from), Some(&module.to)] {
         let mut records = Records {
             objects: publication.objects.clone(),
             declarations: publication.declarations.clone(),
@@ -222,9 +221,9 @@ fn inline_import_module_edges_keep_earlier_edges_and_require_complete_modules() 
                 .expect("complete module before the control");
             row.source_complete = false;
         }
-        records.retain_checked_inline_import_modules(&semantics, prior.len() + spare);
+        records.retain_checked_inline_import_modules(&semantics);
         assert_eq!(&records.edges[..prior.len()], prior.as_slice());
-        let new = if spare == 0 || incomplete.is_some() {
+        let new = if incomplete.is_some() {
             &[][..]
         } else {
             modules.as_slice()
