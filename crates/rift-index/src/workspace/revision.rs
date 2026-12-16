@@ -462,11 +462,7 @@ impl BuildRead {
         held: Option<FileStat>,
     ) -> ReadRecord {
         if before != after {
-            return ReadRecord {
-                identity: FileIdentity::Stat(before),
-                stat: before,
-                proven: false,
-            };
+            return ReadRecord::unproven(before);
         }
         let stat_proven = self
             .proof

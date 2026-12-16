@@ -264,7 +264,11 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_compiler() {
     let source = root.path().join("Entry.java");
     let manifest = root.path().join("sources.json");
     let cache = root.path().join("checkpoints.sqlite");
-    std::fs::write(&source, "class Entry { int call() { return helper(); } }").expect("source");
+    std::fs::write(
+        &source,
+        "class Entry {\r\n int call() { return helper(); }\r\n}",
+    )
+    .expect("source");
     std::fs::write(
         &manifest,
         json!({
@@ -294,30 +298,26 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_compiler() {
     let body =
         json!({"jsonrpc": "2.0", "id": 1, "result": {"coverage": "complete", "observations": []}})
             .to_string();
-    let mut compiler = collect(root.path(), &manifest, None);
-    compiler.args([
-        "sh",
-        "-c",
-        r#"printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; exec cat >/dev/null"#,
-        "fixture",
-        &body,
-    ]);
-    let compiler = run(compiler).await;
+    let compiler_command = || {
+        let mut command = collect(root.path(), &manifest, None);
+        command.env("RIFT_COLLECT_TEST_RESPONSE", &body).args([
+            "sh",
+            "-c",
+            r#"printf 'Content-Length: %s\r\n\r\n%s' "${#RIFT_COLLECT_TEST_RESPONSE}" "$RIFT_COLLECT_TEST_RESPONSE"; exec cat >/dev/null"#,
+        ]);
+        command
+    };
+    let compiler = run(compiler_command()).await;
     assert!(compiler.status.success(), "{:?}", compiler.stderr);
     let compiler: Value = serde_json::from_slice(&compiler.stdout).expect("compiler batch");
     assert_ne!(compiler["context"], syntax["context"]);
     assert_eq!(compiler["batch"]["coverage"], "complete");
-    std::fs::write(&source, "class Entry { int call() { return helper(1); } }")
-        .expect("edit source");
-    let mut edited = collect(root.path(), &manifest, None);
-    edited.args([
-        "sh",
-        "-c",
-        r#"printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; exec cat >/dev/null"#,
-        "fixture",
-        &body,
-    ]);
-    let edited = run(edited).await;
+    std::fs::write(
+        &source,
+        "class Entry {\r\n int call() { return helper(1); }\r\n}",
+    )
+    .expect("edit source");
+    let edited = run(compiler_command()).await;
     assert!(edited.status.success(), "{:?}", edited.stderr);
     assert!(String::from_utf8_lossy(&edited.stderr).contains("reused=0 collected=1 partial=0"));
     let edited: Value = serde_json::from_slice(&edited.stdout).expect("edited publication");

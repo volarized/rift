@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fs;
 
 use rift_error::errors;
-use rift_history::fixture::{commit_all, git, init, merge_conflict};
+use rift_history::fixture::{commit_all, commit_settled, git, init, merge_conflict};
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
@@ -36,7 +36,11 @@ impl Fixture {
         let directory = tempfile::tempdir()?;
         write_all(directory.path(), base)?;
         init(directory.path());
-        commit_all(directory.path(), "baseline");
+        commit_settled(
+            directory.path(),
+            "baseline",
+            base.iter().map(|(path, _)| path),
+        );
         git(directory.path(), &["tag", "baseline"]);
         Ok(Self {
             directory,
@@ -1328,7 +1332,7 @@ fn contribution_fixture() -> TestResult<tempfile::TempDir> {
         ],
     )?;
     init(root.path());
-    commit_all(root.path(), "initial");
+    commit_settled(root.path(), "initial", ["Cargo.toml", "lib.rs"]);
     Ok(root)
 }
 

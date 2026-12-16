@@ -248,12 +248,14 @@ mod tests {
 
     #[test]
     fn stat_serialization_keeps_times_on_both_sides_of_the_epoch() {
+        // One tick of the coarsest platform clock: Windows counts file times in 100 ns.
+        let tick = std::time::Duration::from_nanos(100);
         let mut stat = FileStat::of(&std::fs::metadata(".").expect("metadata"));
-        stat.modified = Some(std::time::UNIX_EPOCH - std::time::Duration::from_nanos(1));
-        stat.created = Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1));
+        stat.modified = Some(std::time::UNIX_EPOCH - tick);
+        stat.created = Some(std::time::UNIX_EPOCH + tick);
         let captured = serde_json::to_value(stat).expect("stat identity");
-        assert_eq!(captured["modified"], serde_json::json!([true, 0, 1]));
-        assert_eq!(captured["created"], serde_json::json!([false, 0, 1]));
+        assert_eq!(captured["modified"], serde_json::json!([true, 0, 100]));
+        assert_eq!(captured["created"], serde_json::json!([false, 0, 100]));
     }
 
     #[test]

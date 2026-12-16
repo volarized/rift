@@ -319,6 +319,18 @@ pub(crate) struct ReadRecord {
     pub(crate) proven: bool,
 }
 
+impl ReadRecord {
+    /// A read keyed by the stat `stat`, which names no bytes: the next capture reads the
+    /// file again.
+    pub(crate) const fn unproven(stat: FileStat) -> Self {
+        Self {
+            identity: FileIdentity::Stat(stat),
+            stat,
+            proven: false,
+        }
+    }
+}
+
 impl TextSourceFile {
     /// A fixture source with its captured temporary file's raw stat identity.
     #[cfg(test)]
@@ -1553,10 +1565,12 @@ impl IndexContents {
                 .and_then(|index| index.raw_syntax.get(&path))
                 .map(|held| &held.syntax)
                 .filter(|facts| {
-                    file.capture_identity().is_some()
-                        && previous
-                            .and_then(|index| index.files.get(&path))
-                            .is_some_and(|held| held.capture_identity() == file.capture_identity())
+                    previous
+                        .and_then(|index| index.files.get(&path))
+                        .is_some_and(|held| {
+                            held.file_key() == file.file_key()
+                                && Arc::ptr_eq(held.source_content(), file.source_content())
+                        })
                         && facts.source_identity().is_some()
                         && facts.source_identity() == file.syntax().source_identity()
                         && facts.syntax_limits() == Some(limits)
@@ -2682,16 +2696,18 @@ impl IndexContents {
                     .collect::<Vec<_>>()
             };
             self.text_files.get(path).is_none_or(|file| {
-                file.capture_identity.is_some()
-                    && previous
-                        .text_files
+                previous.text_files.get(path).is_some_and(|old| {
+                    Arc::ptr_eq(&old.content, &file.content)
+                        || (file.capture_identity.is_some()
+                            && old.capture_identity == file.capture_identity)
+                })
+            }) && self.left_out.get(path).is_none_or(|file| {
+                file.read.is_none_or(|read| read.proven)
+                    || previous
+                        .left_out
                         .get(path)
-                        .is_some_and(|old| old.capture_identity == file.capture_identity)
-            }) && self
-                .left_out
-                .get(path)
-                .is_none_or(|file| file.read.is_none_or(|read| read.proven))
-                && state == previous.file_state(path)
+                        .is_some_and(|old| Arc::ptr_eq(&old.source, &file.source))
+            }) && state == previous.file_state(path)
                 && warnings(&self.warnings) == warnings(&previous.warnings)
         })
     }
@@ -8951,9 +8967,12 @@ fn catalog_file(
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
     let project_path = project_path_below(root, path)?;
-    let held = previous
+    let held_record = previous
         .filter(|index| index.root() == root)
-        .and_then(|index| index.held_record(&project_path)?.read)
+        .and_then(|index| index.held_record(&project_path));
+    let held = held_record
+        .as_ref()
+        .and_then(|record| record.read)
         .filter(|record| record.proven)
         .map(|record| record.stat);
     if let Some(file) = read.take_from_peer(&project_path, &handle, &metadata, held) {
@@ -8994,14 +9013,18 @@ fn catalog_file(
             },
         ));
     }
+    let before = FileStat::of(&metadata);
+    // Bytes other than those the publication read under this same stat: neither the
+    // stat nor a Git entry it matches names them, as where no status change time shows a
+    // same-length rewrite that restored the modification time.
+    let stat_names_other_bytes =
+        held_record.is_some_and(|record| record.holds(before) && record.bytes != bytes);
     let content = source_utf8(bytes, path)?;
-    let record = read.record(
-        &project_path,
-        &handle,
-        FileStat::of(&metadata),
-        FileStat::of(&after),
-        held,
-    );
+    let record = if stat_names_other_bytes {
+        ReadRecord::unproven(before)
+    } else {
+        read.record(&project_path, &handle, before, FileStat::of(&after), held)
+    };
     Ok(IndexRead::Included(TextSourceFile::from_identity(
         path,
         project_path,
@@ -9556,15 +9579,7 @@ mod tests {
     /// the Git index written after them is never racy and each clean file names its blob.
     pub(super) fn commit_settled(root: &Path, files: &[PathBuf]) {
         rift_history::fixture::init(root);
-        for file in files {
-            fs::File::options()
-                .write(true)
-                .open(file)
-                .expect("settled file")
-                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
-                .expect("settle the modification time");
-        }
-        rift_history::fixture::commit_all(root, "settled");
+        rift_history::fixture::commit_settled(root, "settled", files);
     }
 
     /// Clean workspaces sharing `source` as a committed blob, and one holding another source.
@@ -19555,6 +19570,40 @@ mod tests {
         next
     }
 
+    /// A publication that read other bytes under a file's current stat, as a same-length
+    /// rewrite restoring the modification time leaves it where no status change time moves:
+    /// the rebuild keeps the bytes it read under an unproven stat, never the Git blob the
+    /// unmoved stat still matches.
+    #[test]
+    fn other_bytes_under_an_unmoved_stat_name_neither_the_stat_nor_the_blob() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fs::write(root.join("notes.txt"), "gamma\n").expect("fixture source");
+        commit_settled(root, &[root.join("notes.txt")]);
+        let mut published = indexed(root, &TextFileInclusion::default());
+        let path = project("notes.txt");
+        let held = Arc::clone(&published.text_files[&path]);
+        assert!(matches!(
+            held.capture_identity,
+            Some(FileIdentity::Blob { .. })
+        ));
+        published.text_files.insert(
+            path.clone(),
+            Arc::new(TextSourceFile {
+                content: Arc::new("delta\n".to_owned()),
+                ..(*held).clone()
+            }),
+        );
+        let (captured, _) = captured_against(root, &published, &unverified_status_change_time());
+        let next = published.rebuilt(captured.changes()).expect("rebuild");
+        assert_publishes_as_cold(&next, root, "other bytes under an unmoved stat");
+        let stat = FileStat::of(&fs::metadata(root.join("notes.txt")).expect("stat"));
+        assert_eq!(
+            next.text_files[&path].read_record(),
+            Some(ReadRecord::unproven(stat))
+        );
+    }
+
     /// A scripted edit sequence publishes, after each step, what a cold build of the same
     /// tree publishes, including a stat move with identical bytes.
     #[test]
@@ -19735,7 +19784,13 @@ mod tests {
         let (captured, _) = captured_against(root, &index, &LastCapture::default());
         assert!(captured.is_current(), "{captured:?}");
 
-        fs::write(root.join("NOTES.txt"), "edited notes\n").expect("text");
+        fs::write(root.join("NOTES.txt"), "edited notes\r\n").expect("text");
+        fs::File::options()
+            .write(true)
+            .open(root.join("NOTES.txt"))
+            .expect("text handle")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("unproven text stat");
         let (text_moved, _) = captured_against(root, &index, &LastCapture::default());
         assert_eq!(
             text_moved.get(&project("NOTES.txt")),
@@ -19747,6 +19802,11 @@ mod tests {
             .expect("the text edit publishes");
         assert!(next.revision().serial() > index.revision().serial());
         assert!(next.tree_revision().starts_with(&origin));
+        assert!(
+            next.text_file(&project("NOTES.txt"))
+                .and_then(TextSourceFile::read_record)
+                .is_some_and(|read| !read.proven)
+        );
 
         let unchanged = next
             .rebuilt(text_moved.changes())
