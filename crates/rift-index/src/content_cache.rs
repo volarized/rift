@@ -459,6 +459,14 @@ mod tests {
         let first_key = capture(&first)?;
         let alias_key = capture(&alias)?;
         std::fs::write(&replacement, text)?;
+        // NTFS tunnels the creation time of a name replaced within seconds and may record the
+        // same modification tick, so the replacement carries a later modification time of its
+        // own: the keys must tell apart any stat that differs, on every platform.
+        let later = std::fs::metadata(&first)?.modified()? + std::time::Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(later)?;
         std::fs::rename(&replacement, &first)?;
         let replacement_key = capture(&first)?;
         let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
