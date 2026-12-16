@@ -340,9 +340,7 @@ pub(super) fn sync_running(directory: &Path) -> Result<bool, RiftError> {
 pub(super) fn spawn(
     root: &Path,
     directory: &Path,
-    mode: &'static str,
-
-    projects: bool,
+    sync: (&'static str, Option<u64>, bool),
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
     let path = directory.join(SYNC_LOG);
@@ -352,8 +350,7 @@ pub(super) fn spawn(
         .create(true)
         .open(&path)
         .map_err(|error| disk(&path, error))?;
-    crate::spawn::spawn_detached_index(root, (mode, projects), log)
-        .map_err(|error| disk(&path, error))
+    crate::spawn::spawn_detached_index(root, sync, log).map_err(|error| disk(&path, error))
 }
 
 fn disk(path: &Path, error: io::Error) -> RiftError {

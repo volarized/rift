@@ -323,7 +323,11 @@ async fn run_pass(
     work: &PassWork,
     pass: HistoryPass,
 ) -> Option<StoreFiller> {
-    let HistoryPass { full, answer } = pass;
+    let HistoryPass {
+        revisions,
+        full,
+        answer,
+    } = pass;
     let filler = match held {
         Some(filler) => Some(filler),
         None => take_fill_lock(&work.store).await,
@@ -331,7 +335,7 @@ async fn run_pass(
     let open = Arc::clone(&work.open);
     let Some(filler) = filler else {
         let store = Arc::clone(&work.store);
-        let observed = blocking(move || observed_selection(&store, &*open))
+        let observed = blocking(move || observed_selection(&store, &*open, revisions))
             .await
             .unwrap_or_else(|| Err("the history read panicked".to_owned()));
         let _ = answer.send(observed);
@@ -340,7 +344,9 @@ async fn run_pass(
     let stop = work.stop.clone();
     let done = blocking(move || {
         let mut filler = filler;
-        let outcome = write_pass(&mut filler, &*open, full, &|| stop.is_cancelled());
+        let outcome = write_pass(&mut filler, &*open, (revisions, full), &|| {
+            stop.is_cancelled()
+        });
         (filler, outcome)
     })
     .await;
@@ -352,15 +358,18 @@ async fn run_pass(
     Some(filler)
 }
 
-/// One served sync's history pass under the store's fill lock.
-/// `full` rewrites every selected commit the store holds.
+/// One served sync's history pass under the store's fill lock, written without trimming, so
+/// the configured window stays the store's retention policy. `revisions` bounds the selected
+/// commits in total; absent, the pass selects what the lane is configured for. `full`
+/// rewrites every selected commit the store holds.
 struct HistoryPass {
+    revisions: Option<u64>,
     full: bool,
     answer: oneshot::Sender<Result<usize, String>>,
 }
 
-/// Opens the lane's selected history for a pass.
-type AnalysisFactory = Arc<dyn Fn() -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
+/// Opens the lane's selected history for a pass, at most the given revisions in total.
+type AnalysisFactory = Arc<dyn Fn(Option<u64>) -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
 
 impl HistoryLane {
     /// The store handle a snapshot attaches.
@@ -369,13 +378,18 @@ impl HistoryLane {
     }
 
     /// Runs one history pass ahead of waiting fills and answers how many selected
-    /// commits the store holds. The lane plans its configured fill again afterwards.
+    /// commits the store holds: with `revisions`, never more than that many. The lane
+    /// plans its configured fill again afterwards.
     ///
     /// # Errors
     ///
     /// Reports a lane that stopped, another server holding the fill lock, or a failed
     /// plan, analysis, or write.
-    pub(crate) async fn sync(&self, full: bool) -> Result<usize, RiftError> {
+    pub(crate) async fn sync(
+        &self,
+        revisions: Option<u64>,
+        full: bool,
+    ) -> Result<usize, RiftError> {
         let (answer, answered) = oneshot::channel();
         let failed =
             |detail: String| crate::index_management::unavailable("sync index history", detail);
@@ -386,7 +400,11 @@ impl HistoryLane {
             .passes
             .send(PassRequest {
                 work: self.pass.clone(),
-                pass: HistoryPass { full, answer },
+                pass: HistoryPass {
+                    revisions,
+                    full,
+                    answer,
+                },
             })
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?;
@@ -461,7 +479,7 @@ impl HistoryLane {
             bounds: FillBounds::from_configuration(&history),
             activity,
             warned_tags: HashSet::new(),
-
+            warned_past_bound: 0,
             gate,
         };
         tokio::spawn(task.run(Arc::clone(&wake), cancellation));
@@ -513,8 +531,13 @@ impl OpenedStore {
                 HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), limits)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
-            let open: AnalysisFactory = Arc::new(move || {
-                HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), limits)
+            let open: AnalysisFactory = Arc::new(move |revisions| {
+                let policy = (&policy.0, &policy.1, &policy.2);
+                let analysis = HistoryAnalysis::open(&root, &history, policy, limits)?;
+                Ok(match revisions {
+                    Some(revisions) => analysis.with_selection_bound(revisions),
+                    None => analysis,
+                })
             });
             let location = StoreLocation::repository(&analysis.common_directory(), &revision);
             let store = HistoryStore::open(&location)
@@ -611,7 +634,7 @@ struct HistoryTask {
     bounds: FillBounds,
     activity: Arc<IdleTracker>,
     warned_tags: HashSet<String>,
-
+    warned_past_bound: usize,
     gate: Option<AnalysisGate>,
 }
 
@@ -968,6 +991,17 @@ impl HistoryTask {
                  so the history store leaves it out"
             );
         }
+        let past_bound = plan.releases_past_bound();
+        if past_bound > 0 && past_bound != self.warned_past_bound {
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.plan",
+                releases = past_bound,
+                "the release patterns select more releases than max_revisions, so the history \
+                 store keeps the newest"
+            );
+        }
+        self.warned_past_bound = past_bound;
     }
 }
 
@@ -1004,11 +1038,11 @@ fn fill_failed(error: &str) {
 /// transaction of its own, and answers how many selected commits the store then holds.
 fn write_pass(
     filler: &mut StoreFiller,
-    open: &(dyn Fn() -> Result<HistoryAnalysis, RiftError> + Send + Sync),
-    full: bool,
+    open: &(dyn Fn(Option<u64>) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
+    (revisions, full): (Option<u64>, bool),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<usize, String> {
-    let analysis = open().map_err(|error| error.to_string())?;
+    let analysis = open(revisions).map_err(|error| error.to_string())?;
     let held = if full {
         std::collections::HashMap::new()
     } else {
@@ -1038,9 +1072,10 @@ fn write_pass(
 /// connection while another server's task holds the fill lock.
 fn observed_selection(
     store: &HistoryStore,
-    open: &(dyn Fn() -> Result<HistoryAnalysis, RiftError> + Send + Sync),
+    open: &(dyn Fn(Option<u64>) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
+    revisions: Option<u64>,
 ) -> Result<usize, String> {
-    let analysis = open().map_err(|error| error.to_string())?;
+    let analysis = open(revisions).map_err(|error| error.to_string())?;
     let held = store
         .reader()
         .connect()

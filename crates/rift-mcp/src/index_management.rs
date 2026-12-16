@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rift_error::{RiftError, errors};
+use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::IndexCompactStep;
 use tokio_util::sync::CancellationToken;
@@ -231,9 +232,12 @@ pub struct SyncResult {
 }
 
 /// Builds the workspace index and analyzes the selected Git revisions in one pass.
+/// `max_revisions` bounds those revisions in total; absent, the sync selects what
+/// `[providers.history]` configures.
 ///
 /// # Errors
-/// Reports refused configuration, concurrent writers, or a failed publication or history write.
+/// Reports an invalid revision limit, refused configuration, concurrent writers, or a failed
+/// publication or history write.
 ///
 /// # Cancel safety
 /// Dropping the future cancels the history analysis between paths. The task keeps the sync
@@ -241,10 +245,10 @@ pub struct SyncResult {
 pub async fn sync(
     root: &Path,
     checkout: BuildCheckout,
-    mode: SyncMode,
-
+    (mode, max_revisions): (SyncMode, Option<u64>),
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<SyncResult, RiftError> {
+    accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
     let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&launch_root)?;
@@ -265,10 +269,21 @@ pub async fn sync(
     let _cancel = cancellation.clone().drop_guard();
     let history = tokio::task::spawn_blocking(move || {
         let _lock = history_lock;
-        history::sync(&history_root, &configuration, mode, &cancellation)
+        history::sync(
+            &history_root,
+            &configuration,
+            (mode, max_revisions),
+            &cancellation,
+        )
     });
     let (counts, revisions_written) = tokio::join!(
-        crate::server::maintenance::sync_workspace(root, storage.clone(), checkout, mode, progress),
+        crate::server::maintenance::sync_workspace(
+            root,
+            storage.clone(),
+            checkout,
+            (mode, max_revisions),
+            progress
+        ),
         history
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -293,7 +308,12 @@ pub async fn sync(
 ///
 /// # Errors
 /// Reports invalid revision limits, a held workspace election, or a failed launch.
-pub fn spawn_sync(root: &Path, mode: SyncMode, projects: bool) -> Result<u32, RiftError> {
+pub fn spawn_sync(
+    root: &Path,
+    (mode, max_revisions): (SyncMode, Option<u64>),
+    projects: bool,
+) -> Result<u32, RiftError> {
+    accept_revisions(max_revisions)?;
     let directory = state::state_directory(root)?;
     if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
         return Err((*error).clone());
@@ -308,7 +328,7 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, projects: bool) -> Result<u32, Ri
     if !projects && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, mode.argument(), projects)
+    state::spawn(root, &directory, (mode.argument(), max_revisions, projects))
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`
@@ -335,12 +355,11 @@ pub struct Pruned {
 }
 
 /// Removes stored Git revisions of the repository at `root` and its worktrees. Every
-/// worktree's checked-out commit stays; with `revisions`, so do that many in total of the
-/// commits a sync selects, the default branch's newest first and then each worktree's
-/// changes. Reports `progress` as each worktree's history store is visited, counted out of
-/// the worktrees. A project outside Git prunes nothing. A worktree whose configuration is
-/// refused is skipped with a warning that names it, and the prune goes on; its checked-out
-/// commit still stays.
+/// worktree's checked-out commit stays, and so do the commits its `[providers.history]`
+/// configuration selects. Reports `progress` as each worktree's history store is visited,
+/// counted out of the worktrees. A project outside Git prunes nothing. A worktree whose
+/// configuration is refused is skipped with a warning that names it, and the prune goes on;
+/// its checked-out commit still stays.
 ///
 /// # Errors
 /// Reports a refused repository or a refused configuration at `root`, a worktree whose
@@ -403,6 +422,17 @@ pub async fn compact(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let closed = database.shutdown(deadline).await;
     compacted.and(closed).map(|()| false)
+}
+
+/// Refuses a revision limit outside the range `providers.history.max_revisions` accepts.
+pub(crate) fn accept_revisions(revisions: Option<u64>) -> Result<(), RiftError> {
+    if revisions.is_some_and(|revisions| !(1..=HISTORY_REVISIONS_MAX).contains(&revisions)) {
+        return Err(unavailable(
+            "select Git revisions",
+            format!("expected a revision limit from 1 to {HISTORY_REVISIONS_MAX}"),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn unavailable(operation: &'static str, detail: impl std::fmt::Display) -> RiftError {

@@ -1201,19 +1201,20 @@ impl ReadService {
         self.index.repository_file_count()
     }
 
-    /// Saves source facts for the default branch's latest commits, counting the files it
-    /// writes in `files`.
+    /// Saves source facts for the default branch's newest `commits_max` commits, counting
+    /// the files it writes in `files`.
     ///
     /// # Errors
     /// Returns a repository, syntax, or database error if the seed cannot finish.
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
+        commits_max: usize,
         cache: &WorkspaceContentCache,
         progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, cache, progress)
+            .seed_repository_syntax(visibility, commits_max, cache, progress)
     }
 
     /// Derives lexical rows for retained commit file versions the served generation does
@@ -1244,7 +1245,7 @@ impl ReadService {
         bounds: rift_index::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: &SourceVisibility,
+        base: (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -1272,7 +1273,7 @@ impl ReadService {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: &SourceVisibility,
+        base: (&SourceVisibility, usize),
         progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         self.index.publish_repository_generation_on(
@@ -1293,7 +1294,7 @@ impl ReadService {
         self.index.repository_generation(policy)
     }
 
-    /// Imports the retained default-branch window into the shared repository index,
+    /// Imports the default branch's newest `commits_max` commits into the shared repository index,
     /// counting the file rows it writes in `files`.
     ///
     /// # Errors
@@ -1301,6 +1302,7 @@ impl ReadService {
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
+        commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
         (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
@@ -1308,7 +1310,7 @@ impl ReadService {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
             let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
             self.index
-                .seed_repository_generations(visibility, &view, cancelled)?;
+                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
         }
         files.grow(rift_index::WriteStep::Generations, 0);
         Ok(())

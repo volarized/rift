@@ -190,6 +190,11 @@ pub enum IndexSyncMode {
 pub struct IndexSyncRequest {
     /// Which rows the sync refreshes.
     pub mode: IndexSyncMode,
+    /// Most Git revisions the sync selects in total, 1 to 100000. Absent, the sync selects
+    /// what `providers.history` configures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 100_000))]
+    pub max_revisions: Option<u64>,
 }
 
 /// Where a server's index job, a sync or a compaction, stands.

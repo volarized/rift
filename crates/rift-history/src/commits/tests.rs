@@ -183,13 +183,13 @@ fn worktree_changes_stop_at_default_ancestry_outside_the_retained_window() {
         }
         let repo = Repository::open(root).expect("repository");
         let changes = repo
-            .worktree_changes(&side, &default)
+            .worktree_changes(&side, &default, 2)
             .expect("worktree changes");
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].revision(), &side);
         let old = repo.resolve("main~1").expect("older checkout");
         assert!(
-            repo.worktree_changes(&old, &default)
+            repo.worktree_changes(&old, &default, 2)
                 .expect("ancestor")
                 .is_empty()
         );
@@ -220,7 +220,7 @@ fn a_shallow_merge_parent_keeps_ancestors_reachable_through_its_sibling() {
         let repository = Repository::open(root).expect("shallow repository");
         assert!(
             repository
-                .worktree_changes(&base, &merge)
+                .worktree_changes(&base, &merge, 2)
                 .expect("worktree window")
                 .is_empty(),
             "{parent}"
@@ -240,7 +240,7 @@ fn merged_worktree_commits_are_already_reachable_from_the_default_branch() {
     let repo = Repository::open(root).expect("repository");
     let side = repo.resolve("side").expect("side");
     assert!(
-        repo.worktree_changes(&side, &head_of(&repo))
+        repo.worktree_changes(&side, &head_of(&repo), 2)
             .expect("merged")
             .is_empty()
     );
@@ -252,7 +252,7 @@ fn a_first_parent_window_lists_the_newest_commits_with_their_parents() {
     let repository = Repository::open(directory.path()).expect("repository");
     let head = head_of(&repository);
 
-    let window = repository.first_parent_window(&head).expect("window");
+    let window = repository.first_parent_window(&head, 10).expect("window");
 
     assert_eq!(window.len(), 3);
     assert_eq!(window[0].revision(), &head);
@@ -260,9 +260,14 @@ fn a_first_parent_window_lists_the_newest_commits_with_their_parents() {
     assert_eq!(window[2].parent(), None, "the root commit has no parent");
     assert!(window.iter().all(|commit| !commit.is_boundary()));
 
-    assert_eq!(
-        repository.first_parent_window(&head).expect("window"),
-        window
+    let bounded = repository.first_parent_window(&head, 2).expect("window");
+    assert_eq!(bounded.len(), 2);
+    assert_eq!(bounded[1].parent(), Some(window[2].revision()));
+    assert!(
+        repository
+            .first_parent_window(&head, 0)
+            .expect("window")
+            .is_empty()
     );
 }
 
@@ -279,7 +284,7 @@ fn a_first_parent_window_stops_at_a_shallow_boundary() {
     .expect("shallow file");
     let repository = Repository::open(directory.path()).expect("repository");
 
-    let window = repository.first_parent_window(&head).expect("window");
+    let window = repository.first_parent_window(&head, 10).expect("window");
 
     assert_eq!(window.len(), 2);
     assert!(window[1].is_boundary());
@@ -332,7 +337,7 @@ fn a_missing_commit_refuses_the_window_and_facts_until_the_object_is_restored() 
     let repository = Repository::open(root).expect("repository");
     let head = head_of(&repository);
     let middle = repository.resolve("HEAD~1").expect("middle");
-    let expected_window = repository.first_parent_window(&head).expect("window");
+    let expected_window = repository.first_parent_window(&head, 10).expect("window");
     let expected_facts = repository.commit_facts(&middle).expect("facts");
     assert_eq!(expected_window.len(), 3);
     assert_eq!(expected_window[0].parent(), Some(&middle));
@@ -348,7 +353,7 @@ fn a_missing_commit_refuses_the_window_and_facts_until_the_object_is_restored() 
     let detail = format!("An object with id {object_id} could not be found");
 
     let error = repository
-        .first_parent_window(&head)
+        .first_parent_window(&head, 10)
         .expect_err("missing parent");
     assert_storage_refusal(&error, "read commit", &detail);
     let error = repository
@@ -360,7 +365,7 @@ fn a_missing_commit_refuses_the_window_and_facts_until_the_object_is_restored() 
     fs::write(&path, bytes).expect("restore commit");
     let restored = Repository::open(root).expect("repository");
     assert_eq!(
-        restored.first_parent_window(&head).expect("window"),
+        restored.first_parent_window(&head, 10).expect("window"),
         expected_window
     );
     assert_eq!(
@@ -400,7 +405,7 @@ fn malformed_shallow_metadata_refuses_the_commit_window_until_removed() {
     let root = directory.path();
     let repository = Repository::open(root).expect("repository");
     let head = head_of(&repository);
-    let expected_window = repository.first_parent_window(&head).expect("window");
+    let expected_window = repository.first_parent_window(&head, 10).expect("window");
     assert_eq!(expected_window.len(), 3);
     drop(repository);
     let path = root.join(".git/shallow");
@@ -409,7 +414,7 @@ fn malformed_shallow_metadata_refuses_the_commit_window_until_removed() {
     let detail = "Could not decode a line in shallow file as hex-encoded object hash";
 
     let error = repository
-        .first_parent_window(&head)
+        .first_parent_window(&head, 10)
         .expect_err("invalid shallow boundary");
     assert_storage_refusal(&error, "read shallow file", detail);
     drop(repository);
@@ -417,7 +422,7 @@ fn malformed_shallow_metadata_refuses_the_commit_window_until_removed() {
     fs::remove_file(&path).expect("remove malformed shallow metadata");
     let restored = Repository::open(root).expect("repository");
     assert_eq!(
-        restored.first_parent_window(&head).expect("window"),
+        restored.first_parent_window(&head, 10).expect("window"),
         expected_window
     );
 }

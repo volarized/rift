@@ -103,7 +103,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         },
         false,
         None,
-        &visibility,
+        (&visibility, 1),
         &|| false,
     )?;
     let before = store.head()?.expect("first checkout");
@@ -118,7 +118,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         },
         false,
         None,
-        &visibility,
+        (&visibility, 1),
         &|| false,
     )?;
     let after = store.head()?.expect("cold checkout after component change");
@@ -180,7 +180,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
                 bounds,
                 false,
                 changed,
-                &visibility,
+                (&visibility, 1),
                 &|| false,
             )
         };
@@ -293,7 +293,7 @@ fn a_checkout_publishes_every_lexical_unit() -> TestResult {
             },
             false,
             None,
-            &visibility,
+            (&visibility, 1),
             &|| false,
         )
         .map_err(|error| error.to_string())?;
@@ -340,7 +340,7 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
         &visibility,
         &TextFileInclusion::default(),
     )?;
-    first.publish_repository_generation("p", bounds, false, None, &visibility, &|| false)?;
+    first.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
     let store = view(root, "p")?;
     let before = store.head()?.expect("first checkout");
 
@@ -354,7 +354,7 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
     let db = Connection::open(&store.store.path)?;
     let stored = [rows(&db, "repo_generations")?, rows(&db, "repo_paths")?];
     let inventory = store.inventory(before.id, 32)?;
-    again.publish_repository_generation("p", bounds, false, None, &visibility, &|| false)?;
+    again.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
     // The publication changes nothing over this checkout's own head, so the head takes
     // the new revision and the store gains no generation and no path row.
     let after = store.head()?.expect("second checkout");
@@ -378,7 +378,7 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
         bounds,
         false,
         Some((again.revision(), &changed)),
-        &visibility,
+        (&visibility, 1),
         &|| false,
     )?;
     let next = store.head()?.expect("edited checkout");
@@ -412,7 +412,7 @@ fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
         },
         false,
         None,
-        &visibility,
+        (&visibility, 1),
         &|| false,
     )?;
     let store = view(root, "p")?;
@@ -1132,7 +1132,7 @@ fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> T
             },
             false,
             None,
-            &visibility,
+            (&visibility, 1),
             &|| false,
         )?)
     };
@@ -1530,7 +1530,7 @@ fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
         ),
         false,
         None,
-        &visibility,
+        (&visibility, 1),
         (&files, &|| false),
     )?;
     // Two of the four steps ran over every file: half of each file is written.

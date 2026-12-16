@@ -10,6 +10,7 @@ use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{
     self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
 };
+use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
     IndexCompactStep, IndexJobState, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
@@ -46,6 +47,15 @@ pub(super) enum IndexCommand {
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
         full: bool,
+        /// Most Git revisions to index in total, newest first, across the default branch or
+        /// release window and every worktree. Without it, the sync indexes the revisions that
+        /// `max_revisions` in `[providers.history]` keeps, 100 by default.
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
+        )]
+        max_revisions: Option<u64>,
         /// Run the sync in a detached process.
         #[arg(long)]
         background: bool,
@@ -537,7 +547,7 @@ pub(super) async fn run(
         IndexCommand::Sync {
             initial: _,
             full,
-
+            max_revisions,
             background,
             selection,
         } => {
@@ -546,15 +556,16 @@ pub(super) async fn run(
             } else {
                 SyncMode::Initial
             };
+            let sync = (mode, max_revisions);
             if !selection.projects {
-                return sync_index(root, mode, background, output, readings)
+                return sync_index(root, sync, background, output, readings)
                     .await
                     .map(IndexOutcome::from);
             }
             if background {
-                return launch_projects(mode).await;
+                return launch_projects(sync).await;
             }
-            sync_projects(mode, output, readings).await
+            sync_projects(sync, output, readings).await
         }
         IndexCommand::Prune { all } => {
             if !all {
@@ -600,8 +611,7 @@ pub(super) async fn run(
 /// Syncs the index at `root`: in the server that serves it, else in this process.
 async fn sync_index(
     root: &Path,
-    mode: SyncMode,
-
+    (mode, max_revisions): (SyncMode, Option<u64>),
     background: bool,
     output: &Output,
     readings: Option<Readings>,
@@ -612,13 +622,14 @@ async fn sync_index(
                 SyncMode::Full => IndexSyncMode::Full,
                 SyncMode::Initial => IndexSyncMode::Initial,
             },
+            max_revisions,
         };
         return served_sync((&lock, root), request, background, output).await;
     }
     if background {
         let launch = root.to_path_buf();
         return super::update::run_blocking(move || {
-            index_management::spawn_sync(&launch, mode, false)
+            index_management::spawn_sync(&launch, (mode, max_revisions), false)
         })
         .await
         .map(|pid| SyncOutcome::Launched { pid, served: false })
@@ -631,7 +642,7 @@ async fn sync_index(
     let result = Box::pin(index_management::sync(
         root,
         super::BUILD_CHECKOUT,
-        mode,
+        (mode, max_revisions),
         &report,
     ))
     .await;
@@ -656,14 +667,13 @@ async fn sync_index(
 /// holds memory at a time. A failed index leaves the others to sync; the outcome is
 /// printed whole before the error that names each failed index.
 async fn sync_projects(
-    mode: SyncMode,
-
+    sync: (SyncMode, Option<u64>),
     output: &Output,
     readings: Option<Readings>,
 ) -> Result<IndexOutcome, RiftError> {
     let started = Instant::now();
     let entries = each::for_each_index(output, async |root: &Path| {
-        Box::pin(sync_index(root, mode, false, output, readings.clone())).await
+        Box::pin(sync_index(root, sync, false, output, readings.clone())).await
     })
     .await?;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
@@ -677,9 +687,9 @@ async fn sync_projects(
 
 /// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
-async fn launch_projects(mode: SyncMode) -> Result<IndexOutcome, RiftError> {
+async fn launch_projects(sync: (SyncMode, Option<u64>)) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
-    super::update::run_blocking(move || index_management::spawn_sync(&root, mode, true))
+    super::update::run_blocking(move || index_management::spawn_sync(&root, sync, true))
         .await
         .map(|pid| IndexOutcome::Launched { pid, served: false })
 }
@@ -2180,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_defaults_to_initial() {
+    fn sync_defaults_to_initial_and_the_configured_revisions() {
         let default = Cli::try_parse_from(["rift", "index", "sync"]).expect("default sync");
         assert!(matches!(
             default.command,
@@ -2188,7 +2198,7 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: false,
                     full: false,
-
+                    max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
                 }
@@ -2202,7 +2212,7 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: true,
                     full: false,
-
+                    max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
                 }
@@ -2213,6 +2223,7 @@ mod tests {
             "index",
             "sync",
             "--full",
+            "--max-revisions=7",
             "--background",
             "--projects",
         ])
@@ -2223,13 +2234,18 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: false,
                     full: true,
-
+                    max_revisions: Some(7),
                     background: true,
                     selection: IndexSelection { projects: true },
                 }
             })
         ));
-        for flags in [vec!["--initial", "--full"], vec!["--full", "--initial"]] {
+        for flags in [
+            vec!["--initial", "--full"],
+            vec!["--full", "--initial"],
+            vec!["--max-revisions=0"],
+            vec!["--max-revisions=100001"],
+        ] {
             assert!(
                 Cli::try_parse_from(["rift", "index", "sync"].into_iter().chain(flags)).is_err()
             );

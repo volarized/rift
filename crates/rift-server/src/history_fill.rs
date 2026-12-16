@@ -63,6 +63,7 @@ pub struct FillPlan {
     pending: Vec<PendingCommit>,
     needs_trim: bool,
     unversioned: Vec<UnversionedTag>,
+    releases_past_bound: usize,
 }
 
 impl FillPlan {
@@ -90,6 +91,26 @@ impl FillPlan {
     #[must_use]
     pub fn unversioned(&self) -> &[UnversionedTag] {
         &self.unversioned
+    }
+
+    /// Releases the patterns selected past `max_revisions`, which the store
+    /// does not hold.
+    #[must_use]
+    pub const fn releases_past_bound(&self) -> usize {
+        self.releases_past_bound
+    }
+
+    /// Selects each commit of `window` the plan does not hold yet.
+    fn include(&mut self, window: Vec<rift_history::WindowCommit>) {
+        for commit in window {
+            if self.keep.insert(commit.revision().commit_id()) {
+                self.pending.push(PendingCommit {
+                    revision: commit.revision().clone(),
+                    base: commit.parent().cloned(),
+                    boundary: commit.is_boundary(),
+                });
+            }
+        }
     }
 }
 
@@ -210,6 +231,10 @@ pub struct HistoryAnalysis {
     visible: rift_index::RevisionPaths,
     language: rift_index::WorkspaceLanguagePolicy,
     strategy: HistoryStrategy,
+    revisions_max: usize,
+    /// Commits one plan selects in total, across the default branch and every live
+    /// worktree; unbounded unless [`Self::with_selection_bound`] sets it.
+    selected_max: usize,
     releases: Option<ReleasePatterns>,
 }
 
@@ -254,8 +279,21 @@ impl HistoryAnalysis {
                 text_inclusion,
             )?,
             strategy: history.strategy,
+            revisions_max: usize::try_from(history.max_revisions).unwrap_or(usize::MAX),
+            selected_max: usize::MAX,
             releases,
         })
+    }
+
+    /// The same analysis whose plan selects at most `revisions` commits in total, in place
+    /// of the configured `max_revisions`: the first ones in selection order, the default
+    /// branch's newest first, then each live worktree's changes. The store keeps only those.
+    #[must_use]
+    pub fn with_selection_bound(mut self, revisions: u64) -> Self {
+        let revisions = usize::try_from(revisions).unwrap_or(usize::MAX);
+        self.revisions_max = revisions;
+        self.selected_max = revisions;
+        self
     }
 
     /// The common git directory the history store of this repository lives
@@ -272,8 +310,10 @@ impl HistoryAnalysis {
 
     /// What the store owes the strategy, given what it `held`.
     ///
-    /// Keeps first-parent history from the default branch and live worktrees, or every
-    /// selected release in version order.
+    /// Under `everything` the store keeps the default branch's newest `max_revisions`
+    /// first-parent commits, each live worktree's newest commits outside the default branch
+    /// up to the same bound, and each live worktree's checked-out commit. Under `selective`
+    /// it keeps the newest `max_revisions` releases in version order.
     ///
     /// # Errors
     ///
@@ -284,6 +324,14 @@ impl HistoryAnalysis {
             _ => self.default_branch_window()?,
         };
         let mut plan = selected;
+        if plan.pending.len() > self.selected_max {
+            plan.pending.truncate(self.selected_max);
+            plan.keep = plan
+                .pending
+                .iter()
+                .map(|pending| pending.revision.commit_id())
+                .collect();
+        }
         plan.needs_trim = held.keys().any(|id| !plan.keep.contains(id));
         plan.pending
             .retain(|pending| held.get(&pending.revision.commit_id()) != Some(&pending.held()));
@@ -291,35 +339,29 @@ impl HistoryAnalysis {
     }
 
     /// The default branch window first, followed by each live worktree's changes.
+    ///
+    /// A history read waits until the store holds its checkout's `HEAD`, so a live worktree's
+    /// checked-out commit stays selected when the default branch reaches it past the window.
     fn default_branch_window(&self) -> Result<FillPlan, RiftError> {
         let repository = self.repository()?;
         let default = repository.default_branch_head()?;
         let mut plan = FillPlan::default();
-        let mut include = |window: Vec<rift_history::WindowCommit>| {
-            for commit in window {
-                if plan.keep.insert(commit.revision().commit_id()) {
-                    plan.pending.push(PendingCommit {
-                        revision: commit.revision().clone(),
-                        base: commit.parent().cloned(),
-                        boundary: commit.is_boundary(),
-                    });
-                }
-            }
-        };
         if let Some(default) = &default {
-            include(repository.first_parent_window(default)?);
+            plan.include(repository.first_parent_window(default, self.revisions_max)?);
         }
         for head in repository.live_heads()? {
-            let window = match &default {
-                Some(default) => repository.worktree_changes(&head, default)?,
-                None => repository.first_parent_window(&head)?,
-            };
-            include(window);
+            plan.include(match &default {
+                Some(default) => repository.worktree_changes(&head, default, self.revisions_max)?,
+                None => repository.first_parent_window(&head, self.revisions_max)?,
+            });
+            if !plan.keep.contains(&head.commit_id()) {
+                plan.include(repository.first_parent_window(&head, 1)?);
+            }
         }
         Ok(plan)
     }
 
-    /// Every release `releases` selects, each compared
+    /// The newest `max_revisions` releases `releases` selects, each compared
     /// with the one before it in version order, the oldest with nothing.
     fn selected_releases(&self, releases: &ReleasePatterns) -> Result<FillPlan, RiftError> {
         let tagged = self.repository()?.tagged_commits()?;
@@ -340,8 +382,10 @@ impl HistoryAnalysis {
         versioned.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         let mut seen: HashSet<String> = HashSet::new();
         versioned.retain(|(_, _, revision)| seen.insert(revision.commit_id()));
+        plan.releases_past_bound = versioned.len().saturating_sub(self.revisions_max);
+        let kept = &versioned[plan.releases_past_bound..];
         let mut base: Option<&ResolvedRevision> = None;
-        for (_, _, revision) in &versioned {
+        for (_, _, revision) in kept {
             plan.keep.insert(revision.commit_id());
             plan.pending.push(PendingCommit {
                 revision: revision.clone(),

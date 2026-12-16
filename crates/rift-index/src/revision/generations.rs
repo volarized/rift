@@ -27,8 +27,9 @@ fn committed_digest(file: &TreeFile, text: &str) -> FileKey {
 }
 
 impl WorkspaceIndex {
-    /// Imports the retained default branch commits oldest first. The first generation
-    /// holds a complete inventory. Later generations replace only changed paths.
+    /// Imports the newest `commits_max` first-parent commits of the default branch, oldest
+    /// first, and retains no other commit. The first generation holds a complete inventory.
+    /// Later generations replace only changed paths.
     /// Returns the newest generation selected while holding the seed lock.
     ///
     /// # Errors
@@ -36,6 +37,7 @@ impl WorkspaceIndex {
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
+        commits_max: usize,
         view: &RepositoryView,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<GenerationHead>, RiftError> {
@@ -44,7 +46,7 @@ impl WorkspaceIndex {
         let Some(head) = repository.default_branch_head()? else {
             return Ok(None);
         };
-        let window = repository.first_parent_window(&head)?;
+        let window = repository.first_parent_window(&head, commits_max)?;
         let paths = RevisionPaths::build(self.root(), visibility)?;
         let mut prior: Option<(ResolvedRevision, GenerationHead)> = None;
         let mut previous_tree = None;
@@ -422,7 +424,7 @@ mod tests {
             bounds,
             false,
             None,
-            &visibility,
+            (&visibility, 2),
             &|| false
         )?);
         let view = WorkspaceContentCache::default()
@@ -505,7 +507,7 @@ mod tests {
                 bounds,
                 false,
                 None,
-                &visibility,
+                (&visibility, 2),
                 &|| false,
             )?;
             Ok(index)
@@ -574,7 +576,7 @@ mod tests {
                 .for_workspace(root)?
                 .repository_view(&SymbolNamespace::Local, "policy")?
                 .expect("versioned root");
-            index.seed_repository_generations(&visibility, &view, &|| false)?;
+            index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
             Ok(view)
         };
         drop(seed()?);
@@ -632,8 +634,8 @@ mod tests {
             .expect("versioned root");
         // The wider window adds the oldest commit after the two newer ones: its generation
         // id is the largest, its position the smallest.
-        index.seed_repository_generations(&visibility, &view, &|| false)?;
-        index.seed_repository_generations(&visibility, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
         };
@@ -642,7 +644,7 @@ mod tests {
             bounds,
             false,
             None,
-            &visibility,
+            (&visibility, 3),
             &|| false
         )?);
         index.fill_commit_history(&view, (65_536, None), &|| false)?;
@@ -713,7 +715,7 @@ mod tests {
             bounds,
             false,
             None,
-            &visibility,
+            (&visibility, 4),
             &|| false
         )?);
         let view = WorkspaceContentCache::default()
@@ -774,7 +776,7 @@ mod tests {
         let peer = scope(&linked)?;
         let repo = Repository::open(&root)?;
         let previous = repo.resolve("HEAD")?.commit_id();
-        index.seed_repository_generations(&visibility, &peer, &|| false)?;
+        index.seed_repository_generations(&visibility, 1, &peer, &|| false)?;
         let active = Cell::new(Some(main.claim_commit_seed(&|| false)?));
         let polls = Cell::new(0);
         let cancelled = peer
@@ -785,7 +787,7 @@ mod tests {
             .expect_err("cancellation while another checkout owns the seed");
         assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
         polls.set(0);
-        let selected = index.seed_repository_generations(&visibility, &peer, &|| {
+        let selected = index.seed_repository_generations(&visibility, 1, &peer, &|| {
             polls.set(polls.get() + 1);
             if polls.get() == 2 {
                 std::fs::write(root.join("second.rs"), "fn second() {}").expect("fixture");
@@ -797,7 +799,7 @@ mod tests {
         let current = repo.resolve("HEAD")?.commit_id();
         assert!(selected.is_some());
         assert_eq!(selected, peer.commit(&current)?);
-        assert!(main.commit(&previous)?.is_some());
+        assert!(main.commit(&previous)?.is_none());
         Ok(())
     }
 
@@ -824,7 +826,7 @@ mod tests {
             .for_workspace(root)?
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
-        index.seed_repository_generations(&visibility, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, 1, &view, &|| false)?;
         let seeded = view.commit(&commit)?.expect("seeded commit");
         assert!(
             view.file(seeded.id, &ProjectPath::new("blob.rs")?)?
@@ -869,11 +871,11 @@ mod tests {
         let lib = ProjectPath::new("lib.rs")?;
         let gone = ProjectPath::new("gone.rs")?;
         let error = index
-            .seed_repository_generations(&visibility, &view, &|| true)
+            .seed_repository_generations(&visibility, 3, &view, &|| true)
             .expect_err("cancelled");
         assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
         assert!(view.commit(&base)?.is_none());
-        index.seed_repository_generations(&visibility, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
         let a = view.commit(&base)?.expect("base");
         let b = view.commit(&middle)?.expect("second commit");
         let c = view.commit(&newest)?.expect("latest commit");
@@ -896,8 +898,8 @@ mod tests {
                 changes
             );
         }
-        index.seed_repository_generations(&visibility, &view, &|| false)?;
-        assert_eq!(view.commit(&base)?, Some(a));
+        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+        assert!(view.commit(&base)?.is_none());
         assert_eq!(view.commit(&newest)?, Some(c));
         Ok(())
     }

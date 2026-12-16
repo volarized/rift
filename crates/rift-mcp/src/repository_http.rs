@@ -1580,6 +1580,7 @@ mod tests {
         for root in [&linked, &main] {
             let request = IndexSyncRequest {
                 mode: IndexSyncMode::Initial,
+                max_revisions: Some(1),
             };
             let mut status = crate::request_index_sync(&lock, root, request)
                 .await

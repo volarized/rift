@@ -179,8 +179,7 @@ pub(crate) async fn sync_workspace(
     root: &Path,
     storage: WorkspaceStorage,
     checkout: BuildCheckout,
-    mode: SyncMode,
-
+    (mode, max_revisions): (SyncMode, Option<u64>),
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
     let mut assembled = RiftMcp::assemble_with_executor(
@@ -235,7 +234,7 @@ pub(crate) async fn sync_workspace(
                 assembled.context.validation.cancellation.clone(),
             ),
             (&lane, &index, &files),
-            mode,
+            (mode, max_revisions),
             None,
             (&pages, &report),
         )
@@ -269,7 +268,8 @@ fn start_writing(
 impl RiftMcp {
     /// Runs a sync in this serving process over the publication it serves: waits for its
     /// preparation, commits the publication's rows in `mode`, and catches the source text
-    /// index up. The history lane fills every selected revision alongside.
+    /// index up. The history lane fills the selected revisions alongside, at most
+    /// `max_revisions` in total when given.
     ///
     /// # Errors
     ///
@@ -282,8 +282,7 @@ impl RiftMcp {
     /// later sync resumes from them.
     pub(crate) async fn sync_served(
         &self,
-        mode: SyncMode,
-
+        (mode, max_revisions): (SyncMode, Option<u64>),
         progress: &(impl Fn(IndexProgress) + Sync),
     ) -> Result<SyncResult, RiftError> {
         let root = self.root.clone();
@@ -302,7 +301,7 @@ impl RiftMcp {
             let index = self.search_index_handle();
             let history = async {
                 match &self.history {
-                    Some(history) => history.sync(mode == SyncMode::Full).await,
+                    Some(history) => history.sync(max_revisions, mode == SyncMode::Full).await,
                     None => Ok(0),
                 }
             };
@@ -311,7 +310,7 @@ impl RiftMcp {
                     &published,
                     (&self.blocking, cancellation),
                     (lane, &index, &files),
-                    mode,
+                    (mode, max_revisions),
                     Some(&*self.published),
                     (&pages, progress),
                 ),
@@ -416,11 +415,15 @@ async fn write_publication(
         &Arc<rift_search::SearchIndex>,
         &Arc<FileProgress>,
     ),
-    mode: SyncMode,
+    (mode, max_revisions): (SyncMode, Option<u64>),
     current: Option<&RwLock<IndexState>>,
     (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
 ) -> Result<(Arc<PublishedWorkspace>, Vec<SyncWarning>), RiftError> {
     let content_cache = blocking.content_cache();
+    let commits_max = max_revisions.map_or_else(
+        || published.configuration.revisions_max(),
+        |revisions| usize::try_from(revisions).unwrap_or(usize::MAX),
+    );
     let visibility = published.configuration.source_visibility();
     let derivation = crate::validation::derivation_revision(
         &rift_analysis::analyzer_revision().0,
@@ -438,6 +441,7 @@ async fn write_publication(
             move |token| {
                 seed_reads.seed_repository_generations(
                     &seed_visibility,
+                    commits_max,
                     &derivation,
                     &seed_cache,
                     (&seed_files, &|| token.is_cancelled()),
@@ -478,6 +482,7 @@ async fn write_publication(
                 content_cache.flush_repository()?;
                 reads.seed_repository_syntax(
                     &visibility,
+                    commits_max,
                     &content_cache,
                     (&syntax_files, &|| token.is_cancelled()),
                 )

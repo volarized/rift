@@ -102,6 +102,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
         warned_tags: HashSet::new(),
+        warned_past_bound: 0,
         gate,
     })
 }
@@ -248,6 +249,7 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
     let task = history_task(root, None)?;
     let (answer, answered) = tokio::sync::oneshot::channel();
     let pass = super::HistoryPass {
+        revisions: None,
         full: false,
         answer,
     };
@@ -328,7 +330,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
     tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
     let pass = tokio::spawn({
         let lane = lane.clone();
-        async move { lane.sync(false).await }
+        async move { lane.sync(None, false).await }
     });
     while !lane.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -432,7 +434,7 @@ async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> Test
         &cancellation,
     )
     .await?;
-    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync(false)).await??;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync(None, false)).await??;
 
     assert_eq!(revisions, 3, "the pass wrote every commit it selects");
     assert!(Arc::ptr_eq(&first.writer, &second.writer));
@@ -440,6 +442,12 @@ async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> Test
     assert!(
         reads.commit(&linked_head)?.is_some(),
         "the linked worktree's pass wrote its own commit"
+    );
+    let bounded = tokio::time::timeout(FILL_WAIT_MAX, second.sync(Some(2), false)).await??;
+    assert_eq!(bounded, 2, "the limit counts every worktree in one total");
+    assert!(
+        reads.commit(&linked_head)?.is_some(),
+        "a bounded pass leaves the configured window stored"
     );
     cancellation.cancel();
     Ok(())
@@ -495,7 +503,7 @@ async fn a_lane_that_stops_with_a_pass_waiting_leaves_the_other_lanes_filling() 
     let second = start(&linked, ANALYZER_A, Arc::new(IdleTracker::new()), &stopped).await?;
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync(false).await }
+        async move { second.sync(None, false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -581,7 +589,7 @@ async fn a_pass_writes_after_another_lane_stopped_in_the_middle_of_a_batch() -> 
     stopped.cancel();
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync(false).await }
+        async move { second.sync(None, false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;

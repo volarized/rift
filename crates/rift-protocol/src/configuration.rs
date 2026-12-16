@@ -122,6 +122,10 @@ pub const EXECUTION_TIMEOUT_MS_MAX: u64 = 86_400_000;
 pub const EXECUTION_OUTPUT_BYTES_MAX: u64 = 16 << 10;
 /// Evaluations running concurrently across the workspace, at most.
 pub const EXECUTION_CONCURRENT_MAX: u64 = 64;
+/// Revisions `providers.history.max_revisions` may select, at most.
+pub const HISTORY_REVISIONS_MAX: u64 = 100_000;
+/// Revisions selected when `providers.history.max_revisions` is absent.
+pub const HISTORY_REVISIONS_DEFAULT: u64 = 100;
 /// Commits one history store batch writes when `providers.history.batch_commits` is absent.
 pub const HISTORY_BATCH_COMMITS_DEFAULT: u64 = 25;
 /// Commits `providers.history.batch_commits` may allow, at most.
@@ -1286,7 +1290,8 @@ impl SyntaxConfiguration {
 
 /// The `[providers.history]` table. The history provider analyzes the revisions its
 /// strategy selects into the history store, one repository-wide store every worktree
-/// reads, and fills it in the background. Batch and CPU-share keys control fill work. The server
+/// reads, and fills it in the background. `max_revisions` bounds how many revisions the
+/// strategy selects; the batch and CPU-share keys control fill work. The server
 /// reads the table at startup, so a change applies on the next start.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1294,6 +1299,12 @@ impl SyntaxConfiguration {
 pub struct HistoryConfiguration {
     /// Whether the history provider runs at all.
     pub enabled: bool,
+    /// Revisions to keep, newest first, 1 to 100000. Under `everything` the bound applies
+    /// to the default branch and to the commits each live worktree adds, apiece; a live
+    /// worktree's checked-out commit stays past the bound. Under `selective` it applies to
+    /// releases.
+    #[schemars(range(min = 1, max = 100_000))]
+    pub max_revisions: u64,
     /// Which revisions the history store analyzes.
     pub strategy: HistoryStrategy,
     /// Tag names or tag patterns naming the releases `selective` analyzes, such as `v1.*`,
@@ -1318,7 +1329,7 @@ impl Default for HistoryConfiguration {
     fn default() -> Self {
         Self {
             enabled: true,
-
+            max_revisions: HISTORY_REVISIONS_DEFAULT,
             strategy: HistoryStrategy::Everything,
             releases: Vec::new(),
             batch_commits: HISTORY_BATCH_COMMITS_DEFAULT,
@@ -1332,10 +1343,11 @@ impl Default for HistoryConfiguration {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryStrategy {
-    /// Every first-parent commit on the default branch and each live worktree.
+    /// The newest first-parent commits on the default branch and the newest first-parent
+    /// commits each live worktree adds outside its history, up to `max_revisions` apiece.
     #[default]
     Everything,
-    /// Every release `releases` names, in version order, each
+    /// The newest `max_revisions` of the releases `releases` names, in version order, each
     /// compared with the release before it.
     Selective,
 }
@@ -1344,6 +1356,12 @@ impl HistoryConfiguration {
     /// The table's bounds in key order, then the release rules.
     fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
+            (
+                "providers.history.max_revisions",
+                self.max_revisions,
+                1,
+                HISTORY_REVISIONS_MAX,
+            ),
             (
                 "providers.history.releases",
                 self.releases.len() as u64,
@@ -3900,6 +3918,7 @@ mod tests {
             "providers": {"history": {
                 "strategy": "selective",
                 "releases": ["v1.*", "1.80.0"],
+                "max_revisions": 7,
                 "batch_commits": 5,
                 "batch_size": "2mb",
                 "cpu_share": 0.5
@@ -3909,10 +3928,40 @@ mod tests {
         let history = &configuration.providers.history;
         assert_eq!(history.strategy, HistoryStrategy::Selective);
         assert_eq!(history.releases, ["v1.*", "1.80.0"]);
+        assert_eq!(history.max_revisions, 7);
         assert_eq!(history.batch_commits, 5);
         assert_eq!(history.batch_size, ByteSize::from_bytes(2 << 20));
         assert!(is_weight(history.cpu_share, 0.5));
         assert_eq!(configuration.validate(), Ok(()));
+    }
+
+    #[test]
+    fn test_history_revision_bound_matches_schema_and_runtime() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
+        let key = &schema["$defs"]["HistoryConfiguration"]["properties"]["max_revisions"];
+        assert_eq!(key["default"], json!(HISTORY_REVISIONS_DEFAULT));
+        assert_eq!(key["minimum"], json!(1));
+        assert_eq!(key["maximum"], json!(HISTORY_REVISIONS_MAX));
+        let validated = |value| {
+            let mut configuration = WorkspaceConfiguration::default();
+            configuration.providers.history.max_revisions = value;
+            configuration.validate()
+        };
+        for value in [1, HISTORY_REVISIONS_DEFAULT, HISTORY_REVISIONS_MAX] {
+            assert_eq!(validated(value), Ok(()));
+        }
+        for value in [0, HISTORY_REVISIONS_MAX + 1] {
+            assert_eq!(
+                validated(value),
+                Err(ConfigurationViolation::LimitOutOfRange {
+                    field: "providers.history.max_revisions",
+                    value,
+                    min: 1,
+                    max: HISTORY_REVISIONS_MAX
+                })
+            );
+        }
     }
 
     #[test]
