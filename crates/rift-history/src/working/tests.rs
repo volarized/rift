@@ -314,3 +314,43 @@ fn a_workspace_below_the_repository_root_reads_its_own_paths() {
         );
     }
 }
+
+#[test]
+fn repository_forms_follow_git_input_conversions_and_the_index() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    init(root);
+    write(
+        root,
+        &[
+            ("lf.rs", "first\nsecond\n"),
+            ("crlf.rs", "first\r\nsecond\r\n"),
+        ],
+    );
+    commit_all(root, "line endings");
+    git(root, &["config", "core.autocrlf", "true"]);
+    let repository = Repository::open(root).expect("repository");
+    let mut forms = repository.working_forms().expect("converter");
+    for (path, input, expected) in [
+        ("lf.rs", "first\nsecond\n", "first\nsecond\n"),
+        ("lf.rs", "first\r\nsecond\r\n", "first\nsecond\n"),
+        ("crlf.rs", "first\r\nsecond\r\n", "first\r\nsecond\r\n"),
+    ] {
+        assert_eq!(
+            forms
+                .repository_form(path, input.as_bytes())
+                .expect("repository form"),
+            WorkingForm::Converted(expected.as_bytes().to_vec()),
+            "{path}: {input:?}",
+        );
+    }
+    write(root, &[(".gitattributes", "*.rs text eol=crlf ident\n")]);
+    let repository = Repository::open(root).expect("repository");
+    let mut forms = repository.working_forms().expect("converter");
+    assert_eq!(
+        forms
+            .repository_form("lf.rs", b"$Id: expanded $\r\nsecond\r\n")
+            .expect("repository form"),
+        WorkingForm::Converted(b"$Id$\nsecond\n".to_vec()),
+    );
+}

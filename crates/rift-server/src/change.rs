@@ -158,12 +158,12 @@ impl SelectedSide {
         current: &'a ReadService,
         limits: WorkspaceIndexLimits,
         paths: &std::collections::BTreeSet<String>,
-        working_form: bool,
+        repository_form: bool,
     ) -> Result<Side<'a>, RiftError> {
         self.read_with(
             limits,
             paths,
-            working_form,
+            repository_form,
             Some(current.index()),
             current.index().content_cache(),
         )
@@ -174,7 +174,7 @@ impl SelectedSide {
         &self,
         limits: WorkspaceIndexLimits,
         paths: &std::collections::BTreeSet<String>,
-        working_form: bool,
+        repository_form: bool,
         published: Option<&'a WorkspaceIndex>,
         cache: &rift_index::WorkspaceContentCache,
     ) -> Result<Side<'a>, RiftError> {
@@ -203,17 +203,15 @@ impl SelectedSide {
             SideIndex::Selected(self.read_saved(limits, paths, cache)?)
         };
         let mut working = BTreeMap::new();
-        if working_form && let Some(selected) = &self.selected {
-            let mut forms = selected.repository().working_forms()?;
+        if repository_form && self.selected.is_none() {
+            let repository = Repository::open(&self.root)?;
+            let mut forms = repository.working_forms()?;
             for path in paths {
                 let project_path = ProjectPath::new(path.clone())?;
                 let Some(file) = index.index().file(&project_path) else {
                     continue;
                 };
-                let Some(entry) = selected.entry(path)? else {
-                    continue;
-                };
-                let transformed = match forms.form(&entry, file.source().len())? {
+                let transformed = match forms.repository_form(path, file.source().as_bytes())? {
                     rift_history::WorkingForm::Converted(bytes) => {
                         WorkingFile::parse(index.index(), file, bytes)
                     }
@@ -610,6 +608,17 @@ struct Row<'a> {
     identity: ChangeIdentity,
 }
 impl Row<'_> {
+    fn order_key(&self) -> impl Ord + '_ {
+        (
+            self.matched.file.path(),
+            self.matched.symbol.range.start,
+            self.matched.symbol.range.end,
+            &self.matched.symbol.name,
+            self.owner,
+            self.reference(),
+        )
+    }
+
     fn reference(&self) -> &ContributionReference {
         self.member.key().reference()
     }
@@ -743,6 +752,13 @@ fn compare(
                 },
             });
         }
+        changes.sort_by_key(|change| {
+            change
+                .after
+                .map(|position| &after[position])
+                .or_else(|| change.before.map(|position| &before[position]))
+                .map(Row::order_key)
+        });
         changes
     })
 }
@@ -828,20 +844,20 @@ impl<'a> Comparison<'a> {
                     .cloned(),
             );
         }
-        let before_working = after.selected.is_none();
-        let after_working = before.selected.is_none();
-        let left = before.read(current, limits, &paths, before_working)?;
-        let right = after.read(current, limits, &paths, after_working)?;
+        let before_repository_form = after.selected.is_some();
+        let after_repository_form = before.selected.is_some();
+        let left = before.read(current, limits, &paths, before_repository_form)?;
+        let right = after.read(current, limits, &paths, after_repository_form)?;
         paths.extend(left.paths.iter().chain(right.paths.iter()).cloned());
         let before = if left.paths == paths {
             left
         } else {
-            before.read(current, limits, &paths, before_working)?
+            before.read(current, limits, &paths, before_repository_form)?
         };
         let after = if right.paths == paths {
             right
         } else {
-            after.read(current, limits, &paths, after_working)?
+            after.read(current, limits, &paths, after_repository_form)?
         };
         Ok(Self { before, after })
     }
@@ -1070,7 +1086,6 @@ pub fn search_change(
     if params.target == rift_protocol::read::SearchParamsTarget::File {
         results.clear();
     }
-    order_change_hits(&mut results, params.order);
     let mut warnings = Vec::new();
     for side in [&compared.before, &compared.after] {
         warnings.extend(crate::read::selected_source_warnings(
@@ -1090,18 +1105,6 @@ pub fn search_change(
         pagination,
         warnings,
     })
-}
-
-fn order_change_hits(results: &mut [SearchHit], order: rift_protocol::read::ResultOrder) {
-    let order = match order {
-        rift_protocol::read::ResultOrder::Relevance => rift_protocol::read::ResultOrder::Path,
-        order => order,
-    };
-    results.sort_by(|left, right| {
-        crate::search::hit_ordering(left, right, order)
-            .then_with(|| left.range.cmp(&right.range))
-            .then_with(|| left.path.cmp(&right.path))
-    });
 }
 
 #[cfg(test)]
