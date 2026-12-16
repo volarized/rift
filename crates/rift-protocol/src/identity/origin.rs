@@ -43,21 +43,6 @@ impl ReleaseOrigin {
         }
     }
 
-    pub(crate) fn valid_selection(
-        package: bool,
-        origin: Option<&Self>,
-        registry: Option<&Registry>,
-    ) -> bool {
-        match (package, origin) {
-            (true, Some(origin)) => {
-                origin.is_valid()
-                    && registry.is_none_or(|selected| origin.registry() == Some(selected))
-            }
-            (false, None) => registry.is_none(),
-            _ => false,
-        }
-    }
-
     /// Whether this value identifies one accepted origin.
     #[must_use]
     pub fn is_valid(&self) -> bool {

@@ -370,7 +370,10 @@ pub fn choose(pair: (u8, u8)) -> u8 {
         .expect("open exact source");
     let mut bindings = Vec::new();
     for _ in 0..READINESS_PROBES_MAX {
-        if let Ok(Some(reply)) = session.rust_declarations(&file, SOURCE).await {
+        if let Ok(Some(reply)) = session
+            .rust_declarations(&file, session.document_version(), SOURCE)
+            .await
+        {
             bindings = reply
                 .tokens()
                 .iter()

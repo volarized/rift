@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
 use rift_protocol::read::ReadWarning;
-use rift_protocol::search_read::SearchUnavailable;
-use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 use super::RiftMcp;
 
@@ -29,6 +27,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -53,39 +52,28 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
             answer.warnings
         );
     }
-    let input = published.reads.local_search_view_input(true)?;
-    assert!(!input.semantic_seeds(100)?.is_empty());
-    assert!(input.semantic_seeds(1).is_err(), "seed bounds still apply");
+    let input = published.reads.local_search_view_input()?;
     let (seeds, coverage) = input.inventory_seeds()?;
-    assert!(!seeds.is_empty());
+    assert_eq!(input.semantic_seeds()?, seeds);
     assert_eq!(coverage, rift_server::InventoryCoverage::Complete);
     Ok(())
 }
 
-/// An inventory that left a capture out answers its rows, but an absence or an aggregate over
-/// it is a claim the left-out capture may contradict, so those refuse.
+/// Captured facts remain available to aggregates beside an unreadable declaration.
 #[tokio::test]
-async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_captures()
--> TestResult {
+async fn edge_inventory_aggregates_keep_captured_facts() -> TestResult {
     let (_directory, server) = fixture().await?;
     assert_unestablished_capture(&server).await?;
-    let caller = super::tests::static_endpoint(&server, "caller").await?;
     let target = super::tests::static_endpoint(&server, "target").await?;
     for query in [
-        format!("ASK {{ <{target}> :calls <{caller}> }}"),
-        "ASK { ?a :calls ?a }".to_owned(),
-        format!("SELECT ?b {{ <{target}> :calls ?b }}"),
         "SELECT (COUNT(?b) AS ?n) { ?a :calls ?b }".to_owned(),
         "SELECT (COUNT(?b) AS ?n) { ?a :references ?b }".to_owned(),
         "SELECT ?a (COUNT(?b) AS ?n) { ?a :imports ?b } GROUP BY ?a".to_owned(),
-        format!(
-            "ASK {{ <{caller}> :name 'caller' . FILTER NOT EXISTS {{ <{caller}> :calls ?b }} }}"
-        ),
-        format!("SELECT ?a {{ ?a :calls <{target}> . FILTER NOT EXISTS {{ ?a :imports ?b }} }}"),
         format!("SELECT ?a ?b {{ ?a :calls <{target}> OPTIONAL {{ ?a :extends ?b }} }}"),
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -93,23 +81,13 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
             .map_err(|error| format!("{error:?}"))?
             .0
             .result;
-        let QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-            reason, warnings, ..
-        }) = &result
-        else {
+        let QueryReadResult::Results(answer) = result else {
             return Err(format!("{query}: {result:?}").into());
         };
-        assert_eq!(
-            *reason,
-            SymbolUnavailableReason::InsufficientCoverage,
-            "{query}"
-        );
-        assert!(
-            warnings.iter().any(|warning| matches!(warning,
-            ReadWarning::EdgeCoverageMissing { detail, .. }
-                if detail.contains("identities: 1;"))),
-            "{query}: {warnings:?}"
-        );
+        let QueryAnswer::Bindings { bindings, .. } = answer.answer else {
+            return Err(format!("expected bindings: {query}").into());
+        };
+        assert!(!bindings.is_empty(), "{query}");
     }
     Ok(())
 }
@@ -117,6 +95,7 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
 async fn assert_unestablished_capture(server: &RiftMcp) -> TestResult {
     let broken = server
         .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?s { ?s a :Symbol; :name 'Broken' }".to_owned(),
             ..Default::default()
         })

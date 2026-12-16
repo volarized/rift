@@ -70,6 +70,10 @@ fn language(name: &str) -> Language {
     }
 }
 
+fn read_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(30)
+}
+
 fn document() -> ProjectPath {
     ProjectPath::new("src/lib.rs").expect("fixture path is valid")
 }
@@ -88,18 +92,21 @@ async fn references_through(pool: &EnginePool, name: &str) -> Result<(), RiftErr
         .engine_for(&language(name))
         .expect("the language is served");
     let target = document();
-    slot.request(move |session: &mut EngineSession| {
-        let target = target.clone();
-        Box::pin(async move {
-            session
-                .open(&target, "rust", "fn beacon() {}\n".to_owned())
-                .await?;
-            session
-                .references(&target, start_position())
-                .await
-                .map(|_locations| ())
-        })
-    })
+    slot.request(
+        move |session: &mut EngineSession| {
+            let target = target.clone();
+            Box::pin(async move {
+                session
+                    .open(&target, "rust", "fn beacon() {}\n".to_owned())
+                    .await?;
+                session
+                    .references(&target, start_position())
+                    .await
+                    .map(|_locations| ())
+            })
+        },
+        read_deadline(),
+    )
     .await
 }
 
@@ -338,15 +345,18 @@ async fn refusal_leaves_the_engine_serving_without_a_restart() {
         .engine_for(&language("rust"))
         .expect("the language is served");
     let target = document();
-    slot.request(move |session: &mut EngineSession| {
-        let target = target.clone();
-        Box::pin(async move {
-            session
-                .references(&target, start_position())
-                .await
-                .map(|_verdict| ())
-        })
-    })
+    slot.request(
+        move |session: &mut EngineSession| {
+            let target = target.clone();
+            Box::pin(async move {
+                session
+                    .references(&target, start_position())
+                    .await
+                    .map(|_verdict| ())
+            })
+        },
+        read_deadline(),
+    )
     .await
     .expect("the refusal left the engine serving");
     pool.shutdown().await;

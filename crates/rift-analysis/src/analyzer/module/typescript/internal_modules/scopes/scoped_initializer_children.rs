@@ -1,9 +1,10 @@
 //! Initializer children of already separated JavaScript local bindings.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{ByteRange, ScopedIdentityAnchors, StaticBindingKind, SyntaxSymbol};
 
 use super::{FileScopes, SelectedFile, literal_property_identity, ordinary_private_property};
@@ -14,10 +15,10 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
-        if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str() {
+        if ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript) {
             return;
         }
         let Some(facts) = file.syntax.static_facts().filter(|_| !scoped.is_empty()) else {
@@ -34,7 +35,7 @@ impl<'source> FileScopes<'source> {
             .filter(|b| b.kind == StaticBindingKind::Local)
             .map(|b| (b.name, b.scope))
             .collect::<BTreeSet<_>>();
-        let mut holders = BTreeMap::<ByteRange, (&SyntaxSymbol, ByteRange, SymbolFqdn)>::new();
+        let mut holders = BTreeMap::<ByteRange, (&SyntaxSymbol, ByteRange, SymbolAddress)>::new();
         for symbol in file.syntax.symbols() {
             if symbol.kind != EcmaScriptSymbolKind::Variable.as_str()
                 || symbol.syntax_element_kind
@@ -55,7 +56,7 @@ impl<'source> FileScopes<'source> {
             else {
                 continue;
             };
-            let Ok(identity) = SymbolFqdn::parse(physical.as_str()) else {
+            let Ok(identity) = SymbolAddress::parse(physical.as_str()) else {
                 continue;
             };
             if scope.encloses(symbol.item_range)

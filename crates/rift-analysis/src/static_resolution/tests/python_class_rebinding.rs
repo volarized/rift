@@ -1,23 +1,23 @@
 //! Python class names assigned again after their class statement.
 
-use super::{WORK_MAX, labelled, resolution};
+use super::{labelled, resolution};
 
 const BASES: &str = "class Base:\n    def connect(self) -> int: return 1\nclass Secure(Base):\n    def connect(self) -> int: return 2\n";
 
 fn facts(sources: &[(&str, &str)]) -> Vec<(String, String, String)> {
-    labelled(&resolution("python", sources, &[], WORK_MAX))
+    labelled(&resolution("python", sources, &[]))
 }
 
 fn fact(label: &str, from: &str, to: &str) -> (String, String, String) {
     (
         label.to_owned(),
-        format!("rift://symbol/local/~/python/{from}"),
-        format!("rift://symbol/local/~/python/{to}"),
+        format!("rift://symbol/python/{from}"),
+        format!("rift://symbol/python/{to}"),
     )
 }
 
 fn sources_from(facts: &[(String, String, String)], from: &str) -> Vec<(String, String, String)> {
-    let from = format!("rift://symbol/local/~/python/{from}");
+    let from = format!("rift://symbol/python/{from}");
     facts
         .iter()
         .filter(|(_, source, _)| source.starts_with(&from))

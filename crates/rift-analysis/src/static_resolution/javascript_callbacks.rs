@@ -2,19 +2,18 @@
 
 mod returned_locals;
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
-use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticCall, StaticCallee, StaticFacts, StaticFunctionContext,
     StaticMemberCallback,
 };
 
-use super::javascript_members::DECLARED_TYPE_DEPTH_MAX;
 use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
 
 /// One entry of a declared return type: the member of an inline object type, or none for
@@ -88,19 +87,17 @@ impl<'source> Callbacks<'source> {
     pub(super) fn has_named_member_call(
         &self,
         receiver: ByteRange,
-        work: &mut Work,
         accepts: impl Fn(ByteRange) -> bool,
     ) -> bool {
         self.calls
             .range(receiver..)
             .take_while(|(range, _)| range.start == receiver.start)
             .any(|(_, call)| {
-                work.charge()
-                    && matches!(
-                        call.callee,
-                        rift_syntax::StaticCallee::Member { receiver: found, member: property }
-                            if found == receiver && accepts(property)
-                    )
+                matches!(
+                    call.callee,
+                    rift_syntax::StaticCallee::Member { receiver: found, member: property }
+                        if found == receiver && accepts(property)
+                )
             })
     }
 
@@ -113,13 +110,11 @@ impl<'source> Callbacks<'source> {
         self.member_type_shapes.get(&name).copied()
     }
 
-    pub(super) fn index(facts: &'source StaticFacts, work: &mut Work) -> Option<Self> {
+    pub(super) fn index(facts: &'source StaticFacts, work: &mut Work) -> Self {
         let mut callbacks = Self::default();
         let mut owners = BTreeMap::<ByteRange, Option<ByteRange>>::new();
         for parameter in facts.parameters() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks
                 .positions
                 .insert(parameter.name, (parameter.function, parameter.index));
@@ -148,35 +143,25 @@ impl<'source> Callbacks<'source> {
             .owned
             .retain(|(owner, _), _| owners.get(owner).copied().flatten().is_some());
         for &(function, context) in facts.function_contexts() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks.contexts.insert(function, context);
         }
         for context in facts.member_callbacks() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks
                 .member_initializers
                 .insert(context.parameter, context);
         }
         for &(name, body) in facts.member_type_shapes() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks.member_type_shapes.insert(name, body);
         }
         for &(function, annotation) in facts.return_types() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks.return_types.insert(function, annotation);
         }
         for &(name, written) in facts.function_types() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks
                 .function_types
                 .entry(name)
@@ -184,23 +169,17 @@ impl<'source> Callbacks<'source> {
                 .or_insert(Some(written));
         }
         for call in facts.calls() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks.calls.insert(call.range, call);
         }
         for &(name, key, call) in facts.destructured() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             callbacks.destructured.insert(name, (key, call));
         }
-        callbacks.index_returns(facts, work)?;
+        callbacks.index_returns(facts, work);
         let mut writers = BTreeMap::<ByteRange, ByteRange>::new();
         for declared in facts.declared_returns() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             // Two functions under one name are overloads: neither types the result.
             let single =
                 *writers.entry(declared.owner).or_insert(declared.function) == declared.function;
@@ -214,34 +193,27 @@ impl<'source> Callbacks<'source> {
                 entries.push((declared.member, declared.annotation));
             }
         }
-        Some(callbacks)
+        callbacks
     }
 
     /// Indexes what each function returns: the object literals of its `return`s and the
     /// element type of a written array return type.
-    fn index_returns(&mut self, facts: &'source StaticFacts, work: &mut Work) -> Option<()> {
+    fn index_returns(&mut self, facts: &'source StaticFacts, work: &mut Work) {
         for &(owner, object) in facts.returned_objects() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             self.returned_objects.entry(owner).or_default().push(object);
         }
         for &object in facts.plain_return_objects() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             self.plain_return_objects.insert(object);
         }
         for &(owner, element) in facts.element_returns() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             self.element_returns
                 .entry(owner)
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some(element));
         }
-        Some(())
     }
 }
 
@@ -340,9 +312,7 @@ impl<'source> Index<'source> {
                 .get(&callee.symbol.name_range?)?
                 .as_ref()?;
             for &(member, annotation) in entries {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 match (member, key) {
                     (Some(member), Some(key)) if declared.text(member) == Some(key) => {
                         return self.javascript_declared_type(declared, annotation, work);
@@ -441,18 +411,17 @@ impl<'source> Index<'source> {
         self.javascript_named_function_type(file, annotation, work)
     }
 
-    /// The function type a named type writes, through at most
-    /// `DECLARED_TYPE_DEPTH_MAX` aliases.
+    /// The function type a named type writes, through its aliases. An alias cycle writes
+    /// none.
     fn javascript_named_function_type<'index>(
         &'index self,
         mut file: &'index File<'source>,
         mut annotation: ByteRange,
         work: &mut Work,
     ) -> Option<(&'index File<'source>, ByteRange)> {
-        for _ in 0..DECLARED_TYPE_DEPTH_MAX {
-            if !work.charge() {
-                return None;
-            }
+        let mut visited = BTreeSet::new();
+        while visited.insert((file.document.path.as_str(), annotation)) {
+            work.charge();
             let named = self.javascript_target(file, annotation, ReferenceRole::Type, work)?;
             let owner = self.files.get(named.file.path.as_str())?;
             let name = named.symbol.name_range?;
@@ -591,9 +560,7 @@ impl<'source> Index<'source> {
         }
         let mut found = None;
         for &(written, element) in file.facts.element_types() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             // The written name is the property of `this.name`.
             let receiver = ByteRange {
                 start: written.start.saturating_sub(5),
@@ -623,16 +590,15 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self.files.values() {
-            if !EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+        for file in self.files.values() {
+            if ShippedLanguage::of(file.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
                 || !file.document.facts.declaration_syntax_complete()
             {
                 continue;
             }
             for &(key, call) in file.facts.call_object_selectors() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 result.record(self.javascript_call_object_selector(file, key, call, work));
             }
         }
@@ -660,7 +626,8 @@ impl<'source> Index<'source> {
             let [Some(object)] = objects else {
                 return None;
             };
-            if !EcmaScriptLanguage::JavaScript.matches(&declared.document.facts.language().name)
+            if ShippedLanguage::of(declared.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
                 || !declared.document.facts.declaration_syntax_complete()
                 || !declared.callbacks.plain_return_objects.contains(object)
             {
@@ -754,8 +721,10 @@ impl<'source> Index<'source> {
             let mut pair_target: Option<Target<'source>> = None;
             let mut resolve_pair = pair_unchanged
                 && role == ReferenceRole::Call
-                && EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
-                && EcmaScriptLanguage::JavaScript.matches(&declared.document.facts.language().name);
+                && (ShippedLanguage::of(file.document.facts.language())
+                    == Some(ShippedLanguage::JavaScript))
+                && (ShippedLanguage::of(declared.document.facts.language())
+                    == Some(ShippedLanguage::JavaScript));
             for object in objects {
                 let object = (*object)?;
                 let target = Self::javascript_literal_member(declared, object, member, work)?;

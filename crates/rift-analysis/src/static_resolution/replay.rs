@@ -12,14 +12,13 @@ pub(super) use rust_late::{
     AfterExtern as LateAfterExtern, Before as LateBefore, Recovered, RustLate,
 };
 
+use rift_syntax::ShippedLanguage;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 
-use rift_core::{
-    ContributionReference, DeclarationBinding, FileDigest, LoopBudget, ProjectPath, SourceUnitId,
-};
+use rift_core::{ContributionReference, DeclarationBinding, FileKey, ProjectPath, SourceUnitId};
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
 use rift_syntax::{ByteRange, DocumentPlacement, StaticCall, SyntaxFacts, SyntaxLimits};
@@ -38,7 +37,7 @@ use super::{
     Index, RustReferencePass, StaticOccurrence, StaticResolution, StaticSource, Target, Work,
     binding_matches,
 };
-pub(crate) use codec::StaticReplaySource;
+pub(crate) use crate::StaticReplaySource;
 use ecmascript_tier::EcmascriptTier;
 use occurrences::Occurrences;
 use probes::Probes;
@@ -226,48 +225,28 @@ impl<'source> Files<'source> {
     }
 }
 
-#[derive(Debug)]
-enum SourceContent {
-    Shared(Weak<String>),
-    Digest(FileDigest),
-}
-
-impl SourceContent {
-    fn captured(document: &StaticSource<'_>) -> Self {
-        match document
-            .replay_content
-            .filter(|source| std::ptr::eq(source.as_str(), document.source))
-        {
-            Some(source) => Self::Shared(Arc::downgrade(source)),
-            None => Self::Digest(FileDigest::of(document.source.as_bytes())),
-        }
-    }
-
-    fn matches(&self, document: &StaticSource<'_>) -> bool {
-        match self {
-            Self::Shared(prior) => document.replay_content.is_some_and(|source| {
-                std::ptr::eq(prior.as_ptr(), Arc::as_ptr(source))
-                    && std::ptr::eq(source.as_str(), document.source)
-            }),
-            Self::Digest(digest) => *digest == FileDigest::of(document.source.as_bytes()),
-        }
-    }
-
-    fn digest(&self) -> Option<FileDigest> {
-        match self {
-            Self::Shared(source) => Some(FileDigest::of(source.upgrade()?.as_bytes())),
-            Self::Digest(digest) => Some(*digest),
-        }
-    }
-}
-
+/// The captured file's content key, and its shared text while the index holds it.
+///
+/// The key is the index's file identity key: a Git blob or the stat record a read proved.
+/// Equal keys name equal bytes, so replay compares keys and never reads the bytes again.
 #[derive(Debug)]
 struct Source {
     facts: Weak<SyntaxFacts>,
-    content: SourceContent,
+    content: Weak<String>,
     placement: Arc<DocumentPlacement>,
     package_binding_admission: Vec<bool>,
-    portable: OnceLock<Option<[u8; 32]>>,
+    identity: Option<FileKey>,
+    portable: OnceLock<Option<Box<serde_json::value::RawValue>>>,
+}
+
+fn capture_key(document: &StaticSource<'_>) -> FileKey {
+    document
+        .capture_identity
+        .filter(|identity| Some(*identity) != document.identity.capture_identity())
+        .map_or_else(
+            || document.identity.clone(),
+            |identity| FileKey::captured(std::path::Path::new(document.path.as_str()), identity),
+        )
 }
 
 impl Source {
@@ -276,17 +255,36 @@ impl Source {
         let facts = document
             .replay_facts
             .filter(|facts| std::ptr::eq(facts.as_ref(), document.facts))?;
+        let content = document
+            .replay_content
+            .filter(|source| std::ptr::eq(source.as_str(), document.source))?;
         let placement = document
             .replay_placement
             .filter(|placement| std::ptr::eq(placement.as_ref(), document.placement))
             .map_or_else(|| Arc::new(document.placement.clone()), Arc::clone);
         Some(Self {
             facts: Arc::downgrade(facts),
-            content: SourceContent::captured(document),
+            content: Arc::downgrade(content),
             placement,
             package_binding_admission: file.package_binding_admission.clone(),
+            identity: Some(capture_key(document)),
             portable: OnceLock::new(),
         })
+    }
+
+    fn recaptured(self: &Arc<Self>, identity: Option<FileKey>) -> Arc<Self> {
+        if self.identity == identity {
+            Arc::clone(self)
+        } else {
+            Arc::new(Self {
+                identity,
+                facts: Weak::clone(&self.facts),
+                content: Weak::clone(&self.content),
+                placement: Arc::clone(&self.placement),
+                package_binding_admission: self.package_binding_admission.clone(),
+                portable: OnceLock::new(),
+            })
+        }
     }
 
     fn same_syntax_and_content(&self, document: &StaticSource<'_>) -> bool {
@@ -294,21 +292,21 @@ impl Source {
             && document
                 .replay_facts
                 .is_some_and(|facts| std::ptr::eq(facts.as_ref(), document.facts))
-            && self.content.matches(document)
+            && document.replay_content.is_some_and(|source| {
+                std::ptr::eq(self.content.as_ptr(), Arc::as_ptr(source))
+                    && std::ptr::eq(source.as_str(), document.source)
+            })
     }
 
     /// Whether `file` differs from the source this was captured from by a body edit
     /// (`SyntaxFacts::body_edit`) under the same package binding admissions. The earlier
-    /// facts and the earlier shared text must still be held; a digest alone answers no.
+    /// facts and the earlier shared text must still be held.
     fn body_edit(&self, file: &File<'_>) -> bool {
-        let SourceContent::Shared(text) = &self.content else {
-            return false;
-        };
         self.package_binding_admission == file.package_binding_admission
             && self
                 .facts
                 .upgrade()
-                .zip(text.upgrade())
+                .zip(self.content.upgrade())
                 .is_some_and(|(facts, old)| {
                     facts
                         .body_edit(&old, file.document.facts, file.document.source)
@@ -329,14 +327,14 @@ impl Source {
 #[derive(Debug, PartialEq, Eq)]
 struct JavaScriptContext {
     modules: ModuleContext,
-    dependencies: Vec<(String, BTreeMap<String, String>)>,
+    owners: super::external::JavaScriptOwners,
 }
 
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
 /// requires the same complete selection for those namespace lookups.
 #[derive(Debug, PartialEq, Eq)]
 struct RustContext {
-    manifests: Vec<(ProjectPath, FileDigest)>,
+    manifests: Vec<(ProjectPath, FileKey)>,
     configuration: Option<(ProjectPath, Vec<String>)>,
     target: Option<RustTarget>,
     syntax: SyntaxLimits,
@@ -354,8 +352,8 @@ impl RustContext {
                 let path = source.path().as_str();
                 path == "Cargo.toml" || path.ends_with("/Cargo.toml")
             })
-            .map(|source| (source.path().clone(), source.source_digest()))
-            .collect();
+            .map(|source| Some((source.path().clone(), source.identity()?.clone())))
+            .collect::<Option<Vec<_>>>()?;
         let configuration = namespace.rust_configuration().map(|(manifest, flags)| {
             (
                 manifest.clone(),
@@ -414,8 +412,6 @@ pub(super) struct Entry {
     targets: Box<[Arc<GraphRead>]>,
     primary: Arc<Primary>,
     used: usize,
-    budget: usize,
-    exhausted: bool,
     #[serde(skip)]
     bytes: usize,
     #[serde(skip)]
@@ -441,12 +437,7 @@ impl PrimaryWitness {
 }
 
 impl Entry {
-    fn capture(
-        file: &File<'_>,
-        result: &FileResolution<'_>,
-        reads: Reads,
-        budget: usize,
-    ) -> Option<Arc<Self>> {
+    fn capture(file: &File<'_>, result: &FileResolution<'_>, reads: Reads) -> Option<Arc<Self>> {
         if reads.uncached {
             return None;
         }
@@ -466,8 +457,6 @@ impl Entry {
             targets,
             primary,
             used: result.used,
-            exhausted: result.exhausted,
-            budget,
             bytes: 0,
             direct_bytes: 0,
             primary_rows: None,
@@ -487,7 +476,7 @@ impl Entry {
         let mut rows = Vec::with_capacity(self.primary.occurrences.primary_len());
         self.primary.occurrences.append(
             file.document.placement.unit(),
-            self.primary.source_digest,
+            &self.primary.source_identity,
             &self.targets,
             [Some(&mut rows), None, None, None],
         );
@@ -585,9 +574,12 @@ impl Entry {
             entry.targets = targets.into_boxed_slice();
         }
         let primary = Arc::make_mut(&mut entry.primary);
-        primary
-            .occurrences
-            .repack_primary(&rows, unit, primary.source_digest, &entry.targets)?;
+        primary.occurrences.repack_primary(
+            &rows,
+            unit,
+            &primary.source_identity,
+            &entry.targets,
+        )?;
         Some(Cow::Owned(entry))
     }
 
@@ -595,39 +587,27 @@ impl Entry {
         &self,
         file: &File<'source>,
         resolution: &mut StaticResolution,
-        over_share: bool,
     ) -> Option<DeferredReferences<'source>> {
         self.primary
-            .append_into(file, &self.targets, resolution, over_share, false)
+            .append_into(file, &self.targets, resolution, false)
     }
 
     fn append_into<'source>(
         &self,
         file: &File<'source>,
         resolution: &mut StaticResolution,
-        over_share: bool,
     ) -> Option<DeferredReferences<'source>> {
         self.primary
-            .append_into(file, &self.targets, resolution, over_share, true)
+            .append_into(file, &self.targets, resolution, true)
     }
 
-    fn budget_matches(&self, budget: usize) -> bool {
-        budget == self.budget || (!self.exhausted && budget >= self.used)
-    }
-
-    fn matches(
-        &self,
-        changed: &BTreeSet<&str>,
-        checks: &GraphChecks<'_, '_>,
-        budget: usize,
-    ) -> bool {
+    fn matches(&self, changed: &BTreeSet<&str>, checks: &GraphChecks<'_, '_>) -> bool {
         // A pass that ended early can only be reproduced at the same bound. A complete
         // pass can also be replayed at any bound covering the same charged work.
-        self.budget_matches(budget)
-            && !self
-                .files
-                .iter()
-                .any(|path| changed.contains(path.as_ref()))
+        !self
+            .files
+            .iter()
+            .any(|path| changed.contains(path.as_ref()))
             && !self
                 .targets
                 .iter()
@@ -789,8 +769,8 @@ pub(crate) struct StaticReplay {
     /// the previous one, so the late Rust output held there may repeat here.
     pub(super) rust_settled: bool,
     bytes: usize,
-    portable_javascript: OnceLock<Option<[u8; 32]>>,
-    portable_rust: OnceLock<Option<[u8; 32]>>,
+    portable_javascript: OnceLock<Option<Arc<crate::StaticReplayContext>>>,
+    portable_rust: OnceLock<Option<Arc<crate::StaticReplayContext>>>,
     #[cfg(test)]
     pub(super) reused: usize,
     #[cfg(test)]
@@ -943,10 +923,10 @@ impl FileOutput<'_> {
         Some(Self::Held(entry, origin, rows))
     }
 
-    pub(super) fn work(&self) -> (usize, bool) {
+    pub(super) fn work(&self) -> usize {
         match self {
-            Self::Computed(apart, _, _) => (apart.used, apart.exhausted),
-            Self::Held(entry, _, _) => (entry.used, entry.exhausted),
+            Self::Computed(apart, _, _) => apart.used,
+            Self::Held(entry, _, _) => entry.used,
         }
     }
 }
@@ -993,12 +973,17 @@ struct PrimaryLanguages {
 }
 
 impl PrimaryLanguages {
-    fn for_language(&mut self, language: &str) -> Option<&mut PrimaryMeasurements> {
-        match language {
-            "javascript" => Some(&mut self.javascript),
-            "typescript" => Some(&mut self.typescript),
-            "rust" => Some(&mut self.rust),
-            "python" => Some(&mut self.python),
+    fn for_language(
+        &mut self,
+        language: Option<ShippedLanguage>,
+    ) -> Option<&mut PrimaryMeasurements> {
+        match language? {
+            ShippedLanguage::JavaScript => Some(&mut self.javascript),
+            ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
+                Some(&mut self.typescript)
+            }
+            ShippedLanguage::Rust => Some(&mut self.rust),
+            ShippedLanguage::Python => Some(&mut self.python),
             _ => None,
         }
     }
@@ -1015,7 +1000,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     ) -> Self {
         let javascript = JavaScriptContext {
             modules: index.javascript.context(),
-            dependencies: index.owners.javascript_dependencies().to_vec(),
+            owners: index.owners.javascript_owners(),
         };
         let rust = no_shared_sources
             .then(|| RustContext::captured(namespace))
@@ -1031,7 +1016,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             .0
             .iter()
             .map(|(&path, file)| {
-                if file.document.facts.language().name == "rust" {
+                if file.language == Some(ShippedLanguage::Rust) {
                     rust_paths.push(file.document.path.clone());
                 }
                 let held = previous
@@ -1039,7 +1024,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                     .and_then(Option::as_ref);
                 let prior = held.filter(|prior| prior.matches(file));
                 let source = if let Some(prior) = prior {
-                    Some(Arc::clone(prior))
+                    Some(prior.recaptured(Some(capture_key(file.document))))
                 } else {
                     changed.insert(path);
                     if held.is_some_and(|held| held.body_edit(file)) {
@@ -1133,26 +1118,25 @@ impl<'index, 'source> Replay<'index, 'source> {
     pub(super) fn file(
         &self,
         file: &File<'source>,
-        budget: usize,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     ) -> FileOutput<'source> {
         let path = file.document.path;
-        let context_matches = match file.document.facts.language().name.as_str() {
-            "javascript" | "typescript" => Some(self.javascript_matches),
-            "rust" if self.current.rust.is_some() => Some(self.rust_matches),
+        let context_matches = match file.language {
+            Some(language) if language.is_ecmascript() => Some(self.javascript_matches),
+            Some(ShippedLanguage::Rust) if self.current.rust.is_some() => Some(self.rust_matches),
             _ => None,
         };
         let Some(context_matches) =
             context_matches.filter(|_| self.current.sources.get(path).is_some_and(Option::is_some))
         else {
-            return self.compute_unrecorded(file, budget, edge_calls);
+            return self.compute_unrecorded(file, edge_calls);
         };
         if context_matches && !self.changed.contains(path.as_str()) {
             let prior = self
                 .previous
                 .and_then(|previous| previous.entries.get(path));
             match prior {
-                Some(prior) if prior.matches(&self.changed, &self.checks, budget) => {
+                Some(prior) if prior.matches(&self.changed, &self.checks) => {
                     if let Some(output) =
                         FileOutput::held(Arc::clone(prior), FileWorkOrigin::Replayed, file)
                     {
@@ -1160,42 +1144,42 @@ impl<'index, 'source> Replay<'index, 'source> {
                     }
                 }
                 None if self.reuse_primary_selection && self.artifacts.is_none() => {
-                    return self.compute_unrecorded(file, budget, edge_calls);
+                    return self.compute_unrecorded(file, edge_calls);
                 }
                 _ => {}
             }
         }
-        if let Some(bytes) = self.artifacts.and_then(|load| load(path))
-            && let Some(entry) = codec::restore(&bytes, &self.current, self.index, file, budget)
+        if let Some(bytes) = self.artifacts.and_then(|load| {
+            let context = self
+                .current
+                .portable_context(file.document.facts.shipped_language())?;
+            load(path, &context)
+        }) && let Some(entry) = codec::restore(&bytes, &self.current, self.index, file)
             && let Some(output) = FileOutput::held(entry, FileWorkOrigin::Restored, file)
         {
             return output;
         }
         let (result, reads) = record(path.as_str(), || {
-            self.index.resolve_file_apart(file, budget, edge_calls)
+            self.index.resolve_file_apart(file, edge_calls)
         });
         let location_hits = reads.location_hits;
-        let entry = Entry::capture(file, &result, reads, budget);
+        let entry = Entry::capture(file, &result, reads);
         FileOutput::Computed(result, entry, location_hits)
     }
 
     fn compute_unrecorded(
         &self,
         file: &File<'source>,
-        budget: usize,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     ) -> FileOutput<'source> {
         let (result, location_hits) =
-            unrecorded(|| self.index.resolve_file_apart(file, budget, edge_calls));
+            unrecorded(|| self.index.resolve_file_apart(file, edge_calls));
         FileOutput::Computed(result, None, location_hits)
     }
 
     /// Counts which computed files produced rows without collecting per-file traces.
     pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput<'_>) {
-        let Some(measures) = self
-            .primary
-            .for_language(file.document.facts.language().name.as_str())
-        else {
+        let Some(measures) = self.primary.for_language(file.language) else {
             return;
         };
         match output {
@@ -1252,7 +1236,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         resolution: &mut StaticResolution,
     ) -> Option<DeferredReferences<'source>> {
         let path = file.document.path;
-        let budget = work.budget.remaining();
+        let before = work.used;
         let index = self.index;
         if self.current.rust.is_none() || self.current.sources.get(path).is_none_or(Option::is_none)
         {
@@ -1269,34 +1253,32 @@ impl<'index, 'source> Replay<'index, 'source> {
             .and_then(|previous| previous.rust_references.get(&(path.clone(), pass)))
             .filter(|prior| {
                 prior.macro_imports.as_ref() == macro_imports.as_slice()
-                    && prior.result.matches(&self.changed, &self.checks, budget)
+                    && prior.result.matches(&self.changed, &self.checks)
             })
             .cloned();
         if let Some(prior) = prior {
             let entry = &prior.result;
-            work.budget = LoopBudget::new(budget.saturating_sub(entry.used));
-            work.exhausted = entry.exhausted;
+            work.used = work.used.saturating_add(entry.used);
             self.reused_rust_paths += usize::from(pass == RustReferencePass::Paths);
             self.reused_rust_passes += 1;
             let next = if pass == RustReferencePass::MacroImports {
                 let mut rows = Vec::with_capacity(prior.import_charges.len());
                 entry.primary.occurrences.append(
                     file.document.placement.unit(),
-                    entry.primary.source_digest,
+                    &entry.primary.source_identity,
                     &entry.targets,
                     [Some(&mut rows), None, None, None],
                 );
                 let found = rows
                     .into_iter()
                     .zip(&prior.import_charges)
-                    .map(|(row, &charged)| (row, budget.saturating_sub(charged)));
+                    .map(|(row, &charged)| (row, charged));
                 if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
-                    work.budget = LoopBudget::new(left);
-                    work.exhausted = false;
+                    work.used = work.used.saturating_add(left);
                 }
                 entry.primary.deferred.clone().map(Deferred::replay)
             } else {
-                entry.append_into(file, resolution, false)
+                entry.append_into(file, resolution)
             };
             self.retain_rust_pass(path, pass, prior);
             return next;
@@ -1314,11 +1296,10 @@ impl<'index, 'source> Replay<'index, 'source> {
                     pass,
                     macro_imports: macro_imports.clone(),
                 }),
-                used: budget.saturating_sub(work.budget.remaining()),
-                exhausted: work.exhausted,
+                used: work.used.saturating_sub(before),
             }
         });
-        if let Some(result) = Entry::capture(file, &apart, reads, budget) {
+        if let Some(result) = Entry::capture(file, &apart, reads) {
             self.retain_rust_pass(
                 path,
                 pass,
@@ -1329,7 +1310,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 },
             );
         }
-        resolution.join(file, apart.resolution, false);
+        resolution.join(file, apart.resolution);
         apart.deferred_references
     }
 
@@ -1344,7 +1325,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     ) -> Option<DeferredReferences<'source>> {
         let path = file.document.path;
         let pass = RustReferencePass::MacroImports;
-        let budget = work.budget.remaining();
+        let before = work.used;
         let index = self.index;
         let (found, reads) = record(path.as_str(), || {
             index.rust_macro_import_rows(file, &macro_imports, work)
@@ -1360,14 +1341,13 @@ impl<'index, 'source> Replay<'index, 'source> {
                 pass,
                 macro_imports: macro_imports.clone(),
             }),
-            used: budget.saturating_sub(work.budget.remaining()),
-            exhausted: work.exhausted,
+            used: work.used.saturating_sub(before),
         };
         let import_charges = found
             .iter()
-            .map(|&(_, left)| budget.saturating_sub(left))
+            .map(|&(_, used)| used.saturating_sub(before))
             .collect::<Box<_>>();
-        if let Some(result) = Entry::capture(file, &apart, reads, budget) {
+        if let Some(result) = Entry::capture(file, &apart, reads) {
             self.retain_rust_pass(
                 path,
                 pass,
@@ -1379,8 +1359,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             );
         }
         if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
-            work.budget = LoopBudget::new(left);
-            work.exhausted = false;
+            work.used = work.used.saturating_add(left);
         }
         apart.deferred_references
     }
@@ -1415,7 +1394,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         } else {
             self.recomputed_work = self.recomputed_work.saturating_add(used);
         }
-        let rust = file.document.facts.language().name == "rust";
+        let rust = file.language == Some(ShippedLanguage::Rust);
         self.reused_rust += usize::from(reused && rust);
         self.rust_recomputed += usize::from(!reused && rust);
         self.reused += usize::from(reused);
@@ -1431,10 +1410,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             {
                 Entry::compact_units(&mut entry, &self.checks.units);
             }
-            if matches!(
-                file.document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            ) {
+            if file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+            {
                 self.ecmascript_tier.offer(path, &entry);
             }
             if self.admit(path, Pass::Primary, &mut entry, 0, false) {
@@ -1557,10 +1537,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut omitted_packed_bytes = 0_usize;
         for (path, entry) in &self.current.entries {
             let file = &self.index.files.0[path.as_str()];
-            if let Some(measures) = self
-                .primary
-                .for_language(file.document.facts.language().name.as_str())
-            {
+            if let Some(measures) = self.primary.for_language(file.language) {
                 measures.retained += 1;
             }
             if let Some(anchor) = &entry.primary_rows {
@@ -1713,25 +1690,6 @@ impl<'index, 'source> Replay<'index, 'source> {
 }
 
 impl StaticReplay {
-    /// Pointer addresses are scoped to the current retained entries and their output.
-    pub(crate) fn anchored_primary_rows(&self) -> HashSet<usize> {
-        self.entries
-            .values()
-            .filter_map(|entry| {
-                entry
-                    .primary_rows
-                    .as_ref()
-                    .map(|anchor| anchor.rows.as_ptr().addr())
-            })
-            .chain(
-                self.rust_late
-                    .as_ref()
-                    .and_then(|late| late.rows())
-                    .map(|rows| Arc::as_ptr(rows).addr()),
-            )
-            .collect()
-    }
-
     /// Whether this publication records the Rust context its late Rust passes read.
     pub(super) fn records_rust(&self) -> bool {
         self.rust.is_some()
@@ -1800,7 +1758,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -1851,7 +1809,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -1907,10 +1865,7 @@ impl StaticReplay {
     pub(super) fn scopes_for(&self, file: &File<'_>, work: &mut Work) -> Option<&Arc<Scopes>> {
         let path = file.document.path;
         let scopes = self.scopes.get(path)?;
-        let left = work.budget.remaining();
-        if work.exhausted
-            || scopes.used > left
-            || !Scopes::reusable(file)
+        if !Scopes::reusable(file)
             || !self
                 .sources
                 .get(path)?
@@ -1919,7 +1874,7 @@ impl StaticReplay {
         {
             return None;
         }
-        work.budget = LoopBudget::new(left.saturating_sub(scopes.used));
+        work.used = work.used.saturating_add(scopes.used);
         Some(scopes)
     }
 
@@ -1997,12 +1952,6 @@ impl StaticReplay {
                 .all(|((path, entry), (old_path, old))| {
                     path == old_path && Arc::ptr_eq(&entry.result, &old.result)
                 })
-    }
-
-    /// Records no work for the Rust namespaces, so a build on first use cannot fit it.
-    #[cfg(test)]
-    pub(crate) fn record_no_rust_namespace_work(&mut self) {
-        self.rust_namespace_used = Some(0);
     }
 
     #[cfg(test)]
@@ -2281,10 +2230,9 @@ fn validate_graph_reads<'index>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Primary {
-    #[serde(with = "codec::source_digest")]
-    source_digest: FileDigest,
+    source_identity: FileKey,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,
@@ -2354,7 +2302,7 @@ impl Primary {
         };
         let resolution = &result.resolution;
         let unit = file.document.placement.unit();
-        let source_digest = *file.document.facts.source_digest()?;
+        let source_identity = file.document.facts.source_identity()?.clone();
         let occurrences = Occurrences::capture(
             [
                 resolution.occurrences.unsealed(),
@@ -2363,11 +2311,11 @@ impl Primary {
                 &resolution.deferred_typescript_union_properties,
             ],
             unit,
-            source_digest,
+            &source_identity,
             probes,
         )?;
         Some(Self {
-            source_digest,
+            source_identity,
             occurrences,
             rust_pattern_locals: resolution.rust_pattern_locals.clone(),
             external: resolution.external.clone(),
@@ -2407,7 +2355,7 @@ impl Primary {
             && self.external.iter().all(|external| {
                 let span = external.binding.range();
                 external.binding.unit() == unit
-                    && external.source_digest == self.source_digest
+                    && external.source_identity == self.source_identity
                     && codec::valid_range(source, span.start(), span.end())
                     && range(&external.callee_range)
             })
@@ -2448,7 +2396,6 @@ impl Primary {
         file: &File<'source>,
         probes: &[Arc<GraphRead>],
         resolution: &mut StaticResolution,
-        over_share: bool,
         include_primary: bool,
     ) -> Option<DeferredReferences<'source>> {
         let unit = file.document.placement.unit();
@@ -2459,7 +2406,7 @@ impl Primary {
         });
         self.occurrences.append(
             unit,
-            self.source_digest,
+            &self.source_identity,
             probes,
             [
                 include_primary.then_some(&mut primary),
@@ -2509,7 +2456,6 @@ impl Primary {
             self.omitted.iter().map(|(&kind, &count)| (kind, count)),
             self.analyzed_sources,
             self.unresolved_sites,
-            over_share,
         );
         if let Some(coverage) = resolution.edge_calls.get_mut(unit) {
             if let Some(held) = &self.edge_calls {
@@ -2518,7 +2464,6 @@ impl Primary {
             for (&kind, &count) in &self.omitted {
                 coverage.add_omission(kind, count);
             }
-            coverage.unavailable |= over_share;
         }
         self.deferred.clone().map(Deferred::replay)
     }
@@ -2537,5 +2482,46 @@ fn one_unit<K: Ord, V: Clone>(values: &BTreeMap<K, V>, unit: &K) -> Result<Optio
 fn append_unit<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, unit: &K, value: Option<&V>) {
     if let Some(value) = value {
         map.insert(unit.clone(), value.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_replay_context_keys_manifests_by_captured_identity() -> Result<(), rift_error::RiftError>
+    {
+        let path = ProjectPath::new("Cargo.toml")?;
+        let language = ShippedLanguage::Rust.language();
+        let namespace = rift_protocol::identity::SymbolNamespace::Local;
+        let source = crate::PackageSource::new(&path, "[package]\nname='app'\nversion='0.1.0'\n");
+        let digest = crate::test_capture::digest(source.text());
+        let files = [source.with_identity(&digest)];
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &files,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        let context = RustContext::captured(&input).expect("captured manifest");
+        assert_eq!(context.manifests, [(path.clone(), digest.clone())]);
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &[],
+            &files,
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        assert_eq!(
+            RustContext::captured(&input)
+                .expect("context manifest")
+                .manifests,
+            [(path, digest)]
+        );
+        Ok(())
     }
 }

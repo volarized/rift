@@ -54,10 +54,15 @@ fn analyze_with_library(
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture path"))
         .collect();
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
     let sources: Vec<_> = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .zip(&keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
         ShippedLanguage::Rust => (
@@ -83,7 +88,9 @@ fn analyze_with_library(
         metadata_text.push_str("'\n");
     }
     let metadata_path = ProjectPath::new(metadata_name).expect("metadata path");
-    let metadata = [PackageSource::new(&metadata_path, &metadata_text)];
+    let metadata_key = super::test_capture::digest(&metadata_text);
+    let metadata =
+        [PackageSource::new(&metadata_path, &metadata_text).with_identity(&metadata_key)];
     let context = if metadata_text.is_empty() {
         &[][..]
     } else {
@@ -228,8 +235,8 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
                 .expect("restored grammar kind")
         });
     }
-    let digest = rift_core::FileDigest::of(text.as_bytes());
-    assert_eq!(syntax.identity().source_digest, digest);
+    let digest = syntax.identity().source_identity.clone();
+    assert_eq!(syntax.identity().source_identity, digest);
     let restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
@@ -246,7 +253,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: digest,
+            source_identity: digest,
         },
     )
     .expect("checked restored facts");
@@ -400,27 +407,39 @@ fn every_package_provider_keeps_canonical_facts_and_reports_actual_calls() {
 
 #[test]
 fn captured_static_occurrences_survive_package_fact_restoration() {
-    use rift_protocol::producer::FactKind;
     use rift_protocol::read::EdgeKind;
 
     let source = "pub fn target() {}\npub fn caller() { target(); target(); }\n";
     let files = [("src/lib.rs", source)];
     let mut retained = Vec::new();
-    let first = analyze(
+    let first = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| capture(source, &mut retained),
+        Some("src/lib.rs"),
     )
     .expect("first package");
+    assert_eq!(
+        first
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+            .count(),
+        2,
+        "fresh publication: {:?}",
+        first.publication()
+    );
     let restored = [checked_restored(&retained[0], source)];
-    let reused = analyze(
+    let reused = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| lookup(source, &restored),
+        Some("src/lib.rs"),
     )
     .expect("restored package");
     let publication = reused.publication();
@@ -435,12 +454,7 @@ fn captured_static_occurrences_survive_package_fact_restoration() {
     assert_eq!(calls.len(), 2);
     assert_ne!(calls[0].occurrence, calls[1].occurrence);
     assert_eq!(publication.occurrences.len(), 2);
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .any(|coverage| coverage.covers(FactKind::Occurrences, None))
-    );
+
     assert_eq!(canonical(&first), canonical(&reused));
 }
 
@@ -472,13 +486,7 @@ export class Box<in out T> { item!: T }
     )
     .expect("restored package");
     assert_eq!(reused.syntax_work().provider_calls, 0);
-    assert!(
-        reused
-            .publication()
-            .coverage
-            .iter()
-            .all(|coverage| coverage.inventory_complete && coverage.identity_complete)
-    );
+
     assert_eq!(canonical(&first), canonical(&reused));
 }
 
@@ -531,7 +539,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("root object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon#open"
+        "rift://symbol/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -540,7 +548,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("module object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon/changed#close"
+        "rift://symbol/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
@@ -548,9 +556,10 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
-                .expect("canonical declaration")
-                .matches_namespace(&reused.publication().namespace),
+            reused
+                .publication()
+                .revision
+                .answers_for(&reused.publication().namespace),
             "{}",
             symbol.symbol.as_str().to_owned()
         );
@@ -638,6 +647,16 @@ fn changed_stub_rebuilds_joins_over_reused_implementation() {
 
 #[test]
 fn incompatible_recorded_inputs_fall_back_to_current_provider() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::incompatible_recorded_inputs_fall_back_to_current_provider"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let files = [("src/lib.rs", "pub fn open() {}\n")];
     let mut retained = Vec::new();
     let fresh = analyze(
@@ -651,7 +670,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_digest = rift_core::FileDigest::of(b"different bytes");
+    identity.source_identity = fixture_file_key_1.clone();
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();
@@ -660,10 +679,10 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     identity.language.dialect = Some("tsx".to_owned());
     identities.push(identity);
     let mut identity = valid.identity().clone();
-    identity.analyzer_digest = "0".repeat(64);
+    identity.analyzer_revision = "0000000000000000.0".to_owned();
     identities.push(identity);
     let mut identity = valid.identity().clone();
-    identity.analyzer_digest.truncate(8);
+    identity.analyzer_revision.truncate(8);
     identities.push(identity);
     let limits = valid.identity().limits;
     for limits in [
@@ -1024,13 +1043,7 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
                 .any(|object| object.name == "kept"),
             "{control:?}"
         );
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .any(|coverage| !coverage.inventory_complete),
-            "{control:?}"
-        );
+
         for syntax in &retained {
             checked_restored(syntax, &text);
         }

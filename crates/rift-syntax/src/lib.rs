@@ -23,7 +23,6 @@ mod python;
 pub mod registry;
 mod rust;
 mod static_analysis;
-mod tailwind;
 mod text;
 mod toml;
 mod typescript;
@@ -33,9 +32,8 @@ mod yaml;
 pub use angular::{AngularComponent, AngularTemplate, angular_components};
 pub use codec::SYNTAX_FACTS_BYTES_MAX;
 pub use contribution::{
-    DocumentPlacement, LogicalDeclaration, PackageBindingSlots, PlacedAlias, RustReplacedScopes,
-    SYNTAX_PROVIDER_ID, ScopedIdentityAnchors, SyntaxPublicationBuilder, source_unit,
-    source_unit_for_path,
+    DocumentPlacement, LogicalDeclaration, PlacedAlias, RustReplacedScopes, SYNTAX_PROVIDER_ID,
+    ScopedIdentityAnchors, SyntaxPublicationBuilder, source_unit, source_unit_for_path,
 };
 pub use css::CssSyntaxProvider;
 pub use document::{
@@ -45,9 +43,9 @@ pub use document::{
 };
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
-    EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptLanguage,
-    EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind,
-    EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
+    EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind,
+    EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
+    EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
@@ -61,7 +59,8 @@ pub use markdown::{
 };
 pub use provider::{SyntaxBound, SyntaxLimits, SyntaxProvider, SyntaxSource};
 pub use python::{
-    PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonNodeKind, PythonSyntaxProvider,
+    PythonBuiltin, PythonExtension, PythonKeyword, PythonModule, PythonName, PythonNodeKind,
+    PythonSyntaxProvider,
 };
 pub use rust::{
     RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
@@ -92,7 +91,5 @@ pub struct SyntaxLayer;
 
 mod restore;
 pub use restore::{MarkdownFactsParts, SyntaxFactsParts, SyntaxNames};
-
-pub use tailwind::{TailwindFacts, append_framework_symbols, tailwind_symbols};
 
 pub use document::rust_macros::tokens;

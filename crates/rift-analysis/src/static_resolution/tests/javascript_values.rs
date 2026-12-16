@@ -1,7 +1,7 @@
 //! JavaScript and TypeScript values static resolution proves through modules, receivers,
 //! returned calls and written types, and the sites it refuses to resolve.
 
-use super::{WORK_MAX, resolution, source_of, target};
+use super::{resolution, source_of, target};
 use crate::static_resolution::StaticResolution;
 use rift_core::ReferenceRole;
 
@@ -11,7 +11,7 @@ fn written<'source>(
     path: &str,
     source: &'source str,
 ) -> Vec<(&'source str, ReferenceRole, String)> {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     result
         .occurrences
         .iter()
@@ -48,9 +48,8 @@ fn javascript_imports_follow_the_extension_mode_of_their_file() {
             ("tasks.mjs", tasks),
         ],
         &[],
-        WORK_MAX,
     );
-    let run = "rift://symbol/local/~/javascript/@file/tasks.mjs#run";
+    let run = "rift://symbol/javascript/tasks#run";
     let view = written(&result, "view.jsx", source);
     assert_eq!(
         call_target(&view, "run()").as_deref(),
@@ -73,12 +72,11 @@ fn javascript_documented_type_imports_name_types_and_never_values() {
         "javascript",
         &[("main.mjs", source), ("task.mjs", task)],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "main.mjs", source);
     assert_eq!(
         call_target(&found, "task.run()").as_deref(),
-        Some("rift://symbol/local/~/javascript/@file/task.mjs#Task/run"),
+        Some("rift://symbol/javascript/task#Task/run"),
         "{found:?}"
     );
     assert_eq!(call_target(&found, "Task()"), None, "{found:?}");
@@ -94,14 +92,13 @@ fn javascript_jsdoc_import_types_resolve_to_the_exported_type() {
             ("types.mjs", "export class Thing {}\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "main.mjs", source);
     assert!(
         found.iter().any(|(text, role, target)| {
             *text == "Thing"
                 && *role == ReferenceRole::Type
-                && target == "rift://symbol/local/~/javascript/@file/types.mjs#Thing"
+                && target == "rift://symbol/javascript/types#Thing"
         }),
         "{found:?}"
     );
@@ -117,14 +114,13 @@ fn javascript_jsdoc_types_resolve_through_destructured_require_bindings() {
             ("types.cjs", "exports.Thing = class Thing {};\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "main.cjs", source);
     assert!(
         found.iter().any(|(text, role, target)| {
             *text == "Thing"
                 && *role == ReferenceRole::Type
-                && target == "rift://symbol/local/~/javascript/@file/types.cjs#Thing"
+                && target == "rift://symbol/javascript/types#Thing"
         }),
         "{found:?}"
     );
@@ -139,7 +135,6 @@ fn javascript_unbound_jsdoc_names_are_unresolved_type_sites() {
             "/** @param {Missing} value */\nfunction use(value) {}\n",
         )],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
@@ -157,11 +152,11 @@ fn javascript_instances_of_unknown_classes_and_missing_members_stay_unresolved()
                     const lost = new Missing();\n\
                     lost.run();\n\
                   }\n";
-    let result = resolution("javascript", &[("main.mjs", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.mjs", source)], &[]);
     let found = written(&result, "main.mjs", source);
     assert_eq!(
         call_target(&found, "new Task().run()").as_deref(),
-        Some("rift://symbol/local/~/javascript/@file/main.mjs#Task/run"),
+        Some("rift://symbol/javascript/main#Task/run"),
         "{found:?}"
     );
     assert_eq!(
@@ -178,7 +173,7 @@ fn javascript_members_of_assigned_call_results_need_one_settled_local() {
                   function settled() { let value; value = make(); value.run(); }\n\
                   function global() { stray = make(); stray.run(); }\n\
                   function shaped() { let held = () => 0; held = make(); held.run(); }\n";
-    let result = resolution("javascript", &[("main.mjs", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.mjs", source)], &[]);
     let found = written(&result, "main.mjs", source);
     assert!(
         call_target(&found, "value.run()").is_some_and(|target| target.contains("#make")),
@@ -194,7 +189,7 @@ fn javascript_shorthand_members_call_only_names_bound_to_functions() {
                   function bound() { const api = { run }; api.run(); }\n\
                   function unbound() { const api = { missing }; api.missing(); }\n\
                   function parameter(given) { const api = { given }; api.given(); }\n";
-    let result = resolution("javascript", &[("main.mjs", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.mjs", source)], &[]);
     let found = written(&result, "main.mjs", source);
     assert!(call_target(&found, "api.run()").is_some(), "{found:?}");
     assert_eq!(call_target(&found, "api.missing()"), None, "{found:?}");
@@ -217,7 +212,6 @@ fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
             ("lib.cjs", library),
         ],
         &[],
-        WORK_MAX,
     );
     let reads = |path: &str, source: &str, text: &str| {
         written(&result, path, source)
@@ -228,7 +222,7 @@ fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
     };
     assert_eq!(
         reads("closed.cjs", closed, "lib.run"),
-        ["rift://symbol/local/~/javascript/@file/lib.cjs#default/run"]
+        ["rift://symbol/javascript/lib#default/run"]
     );
     // A method definition is not a settled pair a new literal member can name.
     assert_eq!(reads("method.cjs", method, "lib.go"), Vec::<String>::new());
@@ -264,9 +258,9 @@ fn typescript_destructured_and_returned_values_take_only_declared_types() {
                     stray.items.forEach((entry) => entry.run());\n\
                     pair().run();\n\
                   }\n";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let found = written(&result, "main.ts", source);
-    let run = "rift://symbol/local/~/typescript/@file/main.ts#Task/run";
+    let run = "rift://symbol/typescript/main#Task/run";
     assert_eq!(
         call_target(&found, "item.run()").as_deref(),
         Some(run),
@@ -276,7 +270,7 @@ fn typescript_destructured_and_returned_values_take_only_declared_types() {
     assert_eq!(call_target(&found, "changed()"), None, "{found:?}");
     assert_eq!(
         call_target(&found, "kept()").as_deref(),
-        Some("rift://symbol/local/~/typescript/@file/main.ts#kept"),
+        Some("rift://symbol/typescript/main#kept"),
         "{found:?}"
     );
     // A write of the same name anywhere in the file leaves the call result unknown.
@@ -300,7 +294,7 @@ fn javascript_destructured_call_keys_read_only_undocumented_returned_literals() 
                     const { second } = documented();\n\
                     return first + second;\n\
                   }\n";
-    let result = resolution("javascript", &[("main.mjs", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.mjs", source)], &[]);
     let found = written(&result, "main.mjs", source);
     let reads = |name: &str| {
         found
@@ -329,18 +323,18 @@ fn typescript_class_members_refuse_mixed_kinds_and_keep_base_members() {
                   class Mixed { run() {} run = 1; }\n\
                   class Child extends Base { go() { super.run(); } }\n\
                   export function go() { new Mixed().run(); }\n";
-    let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
     let found = written(&result, "main.ts", source);
     assert_eq!(call_target(&found, "new Mixed().run()"), None, "{found:?}");
     assert_eq!(
         call_target(&found, "super.run()").as_deref(),
-        Some("rift://symbol/local/~/typescript/@file/main.ts#Base/run"),
+        Some("rift://symbol/typescript/main#Base/run"),
         "{found:?}"
     );
 }
 
 #[test]
-fn typescript_type_parameter_constraints_stop_at_the_declared_depth() {
+fn typescript_type_parameter_constraints_resolve_through_every_level() {
     let deep = (0..40)
         .map(|index| format!("T{index} extends T{}", index + 1))
         .collect::<Vec<_>>()
@@ -350,13 +344,13 @@ fn typescript_type_parameter_constraints_stop_at_the_declared_depth() {
          export function near<T extends Task>(value: T) {{ value.run(); }}\n\
          export function far<{deep}, T40 extends Task>(value: T0) {{ value.run(); }}\n"
     );
-    let result = resolution("typescript", &[("main.ts", &source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("main.ts", &source)], &[]);
     let found = written(&result, "main.ts", &source);
     let targets = found
         .iter()
         .filter(|(text, role, _)| *text == "value.run()" && *role == ReferenceRole::Call)
         .count();
-    assert_eq!(targets, 1, "{found:?}");
+    assert_eq!(targets, 2, "{found:?}");
 }
 
 #[test]
@@ -374,7 +368,6 @@ fn javascript_namespace_member_reads_name_a_module_only_for_a_module_export() {
             ("sub.mjs", "export function inner() {}\n"),
         ],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "main.mjs", source);
     let reads = |text: &str| {
@@ -386,11 +379,11 @@ fn javascript_namespace_member_reads_name_a_module_only_for_a_module_export() {
     };
     assert_eq!(
         reads("ns.sub"),
-        ["rift://symbol/local/~/javascript/@file/sub.mjs"],
+        ["rift://symbol/javascript/sub"],
         "{found:?}"
     );
     assert!(
-        !reads("ns.run").contains(&"rift://symbol/local/~/javascript/@file/lib.mjs"),
+        !reads("ns.run").contains(&"rift://symbol/javascript/lib"),
         "{found:?}"
     );
 }
@@ -415,14 +408,13 @@ fn javascript_exports_follow_only_values_their_module_can_bind() {
             ("lib.cjs", "exports.run = function run() {};\n"),
         ],
         &[],
-        WORK_MAX,
     );
     // An ES module binds no `require`, so it exports no required value again.
     let found = written(&result, "main.mjs", main);
     assert_eq!(call_target(&found, "lib.run()"), None, "{found:?}");
     let found = written(&result, "consumer.cjs", consumer);
     assert!(
-        call_target(&found, "forwarded.name()").is_some_and(|target| target.contains("inner.cjs")),
+        call_target(&found, "forwarded.name()").is_some_and(|target| target.contains("/inner#")),
         "{found:?}"
     );
     assert_eq!(call_target(&found, "forwarded.other()"), None, "{found:?}");
@@ -439,7 +431,6 @@ fn commonjs_writes_through_undeclared_exports_keep_declared_members() {
         "javascript",
         &[("consumer.cjs", consumer), ("lib.cjs", library)],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "consumer.cjs", consumer);
     assert!(
@@ -454,11 +445,11 @@ fn javascript_member_writes_change_a_class_only_through_a_receiver_that_denotes_
     let source = "class Task { run() {} }\n\
                   stray.run = null;\n\
                   function go() { new Task().run(); }\n";
-    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.js", source)], &[]);
     let found = written(&result, "main.js", source);
     assert_eq!(
         call_target(&found, "new Task().run()").as_deref(),
-        Some("rift://symbol/local/~/javascript/@file/main.js#Task/run"),
+        Some("rift://symbol/javascript/main#Task/run"),
         "{found:?}"
     );
 }
@@ -474,7 +465,6 @@ fn javascript_a_member_write_written_before_its_object_leaves_the_object_unknown
         "javascript",
         &[("after.js", &after), ("before.js", &before)],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "after.js", &after);
     assert!(
@@ -490,7 +480,7 @@ fn javascript_a_member_write_written_before_its_object_leaves_the_object_unknown
 fn javascript_a_name_declared_twice_and_written_again_calls_nothing() {
     let source = "function kept() { var run = () => 0; run(); }\n\
                   function twice() { var run = () => 0; var run = () => 1; run = null; run(); }\n";
-    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.js", source)], &[]);
     let found = written(&result, "main.js", source);
     let calls = found
         .iter()
@@ -512,11 +502,10 @@ fn commonjs_required_nested_members_resolve_no_literal_property() {
             ),
         ],
         &[],
-        WORK_MAX,
     );
     let found = written(&result, "consumer.cjs", consumer);
     assert!(
-        call_target(&found, "run()").is_some_and(|target| target.ends_with("lib.cjs#run")),
+        call_target(&found, "run()").is_some_and(|target| target.ends_with("lib#run")),
         "{found:?}"
     );
     assert_eq!(call_target(&found, "add()"), None, "{found:?}");
@@ -525,21 +514,21 @@ fn commonjs_required_nested_members_resolve_no_literal_property() {
 #[test]
 fn javascript_jsdoc_declarations_bind_in_their_declaration_scope() {
     let source = "/** @template T @param {T} x */\nfunction identity(x) {}\n/** @typedef {{ value: string }} Foo */\n/** @callback Handler */\n/** @param {Foo} x @param {Handler} h */\nfunction use(x,h) {}";
-    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.js", source)], &[]);
     assert_eq!(
         result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
         None
     );
     let values = "function Foo() {}\n/** @typedef {{ value: string }} Foo */\n/** @callback Handler */\nfunction Handler() {}\nfunction run() { Foo(); Handler(); }";
-    let result = resolution("javascript", &[("main.js", values)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.js", values)], &[]);
     let found = written(&result, "main.js", values);
     assert_eq!(
         call_target(&found, "Foo()").as_deref(),
-        Some("rift://symbol/local/~/javascript/@file/main.js#Foo")
+        Some("rift://symbol/javascript/main#Foo")
     );
     assert_eq!(
         call_target(&found, "Handler()").as_deref(),
-        Some("rift://symbol/local/~/javascript/@file/main.js#Handler")
+        Some("rift://symbol/javascript/main#Handler")
     );
     let scoped = resolution(
         "javascript",
@@ -548,7 +537,6 @@ fn javascript_jsdoc_declarations_bind_in_their_declaration_scope() {
             "/** @template T @param {T} x */\nfunction identity(x) { /** @param {T} value */ function inside(value) {} }\n/** @param {T} x */\nfunction outside(x) {}",
         )],
         &[],
-        WORK_MAX,
     );
     assert_eq!(
         scoped.omitted.get(&rift_protocol::read::EdgeKind::HasType),
@@ -559,7 +547,7 @@ fn javascript_jsdoc_declarations_bind_in_their_declaration_scope() {
         "/** @template T */ class Cache { /** @param {T} initial */ constructor(initial) {} /** @returns {T} */ get() {} }",
         "/** @template T */ const identity = function(x) { /** @type {T} */ let inner; };",
     ] {
-        let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+        let result = resolution("javascript", &[("main.js", source)], &[]);
         assert_eq!(result.unresolved_sites, 0, "{source}");
         assert_eq!(
             result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
@@ -572,7 +560,7 @@ fn javascript_jsdoc_declarations_bind_in_their_declaration_scope() {
 #[test]
 fn javascript_jsdoc_unbound_type_names_are_counted() {
     let source = "/** @param {Object} a @param {Array<string>} b @param {Promise<string>} c @param {Error} d @param {Map<string, Date>} e */ function use(a,b,c,d,e) {}";
-    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+    let result = resolution("javascript", &[("main.js", source)], &[]);
     assert_eq!(
         result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
         Some(&6)
@@ -586,7 +574,7 @@ fn javascript_jsdoc_typedef_templates_bind_inside_their_own_comment() {
         "/** @template T\n * @callback Handle\n * @param {T} value\n * @returns {T}\n */",
     ] {
         let source = format!("{comment}\n/** @param {{T}} value */\nfunction next(value) {{}}");
-        let result = resolution("javascript", &[("main.js", &source)], &[], WORK_MAX);
+        let result = resolution("javascript", &[("main.js", &source)], &[]);
         assert_eq!(result.unresolved_sites, 1, "{source}");
         assert_eq!(
             result.omitted.get(&rift_protocol::read::EdgeKind::HasType),

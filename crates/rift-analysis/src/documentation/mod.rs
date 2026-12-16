@@ -1,4 +1,4 @@
-//! Bounded documentation collection over source bytes selected by a caller.
+//! Documentation collection over source bytes selected by a caller.
 
 #[cfg(feature = "collector")]
 mod collect;
@@ -12,9 +12,6 @@ pub(crate) mod failure;
 mod field_tests;
 mod identity;
 mod input;
-mod limits;
-#[cfg(all(test, feature = "collector"))]
-mod limits_tests;
 mod links;
 #[cfg(feature = "collector")]
 pub mod notebook;
@@ -28,13 +25,9 @@ mod rst;
 
 #[cfg(test)]
 pub use failure::DocumentationViolation;
-pub use input::{DocumentationInput, DocumentationSourceSet, check_documentation_source_count};
-pub use limits::DocumentationLimits;
+pub use input::{DocumentationInput, DocumentationSourceSet};
 pub use links::{DocumentationFragment, linked_blocks, resolve_links};
-pub use projection::{
-    DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget, LAYER_BLOCKS_MAX,
-    LAYER_MAPPINGS_MAX,
-};
+pub use projection::{DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget};
 pub use publication::{
     DocumentationChanges, DocumentationCollection, DocumentationLinkChanges,
     DocumentationLinkReplacement, DocumentationRecordChanges, DocumentationSourceChanges,
@@ -48,7 +41,9 @@ pub use references::{
 pub use crate::analyzer_revision as documentation_revision;
 #[cfg(feature = "collector")]
 pub use collect::{collect_documentation, collect_documentation_incremental};
-pub use context::{documentation_context, documentation_context_with_budget};
-pub use identity::{content_chunk_identity, content_digest, content_owner_identity};
+pub use context::documentation_context;
+#[cfg(test)]
+pub(crate) use identity::fixture_key;
+pub use identity::{content_chunk_identity, content_owner_identity};
 #[cfg(feature = "collector")]
 pub use resolution::DocumentationDeclarationDependencies;

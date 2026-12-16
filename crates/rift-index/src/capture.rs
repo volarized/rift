@@ -5,8 +5,8 @@
 //! holds the bytes the publication's record there names. A record whose stat the build
 //! proved older than its read names those bytes while the stat stays put, so the capture
 //! stats each path and reads only the paths whose stat moved or was never proven. A read
-//! compares the file byte for byte with the bytes the publication holds. A visible
-//! file without a held record or a verified status change time is keyed by its bytes.
+//! validates a changed path under its captured stat. Visible files without held records
+//! use that same stat identity; file contents are never an identity fallback.
 
 mod selection;
 pub(crate) use selection::{DiscoveryInputs, SelectionInputs};
@@ -21,17 +21,23 @@ use rift_core::ProjectPath;
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use tempfile::NamedTempFile;
 
-use crate::change_set::FileDigest;
-use crate::workspace::{WorkspaceIndexLimits, read_file_bytes};
+use crate::workspace::{ReadRecord, WorkspaceIndexLimits, read_file_bytes};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::sys::statfs::statfs;
 pub(crate) use rift_core::FileStat;
+use rift_core::FileState;
 use rift_error::{RiftError, errors};
 use same_file::Handle;
 
 /// Root identity retained while metadata observations are reused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RootIdentity(Arc<Handle>);
+
+impl RootIdentity {
+    pub(crate) fn from_file(file: fs::File) -> std::io::Result<Self> {
+        Handle::from_file(file).map(|handle| Self(Arc::new(handle)))
+    }
+}
 
 /// Whether file metadata on the workspace filesystem records a status change time that
 /// every write moves.
@@ -308,7 +314,7 @@ impl LastCapture {
         &self,
         path: &Path,
         stat: FileStat,
-        held: Option<FileDigest>,
+        held: Option<&FileState>,
         limits: WorkspaceIndexLimits,
         (boundary, root_identity): (Option<CaptureBoundary>, Option<&RootIdentity>),
     ) -> Option<CapturedPath> {
@@ -328,16 +334,18 @@ impl LastCapture {
             .map(|recorded| &recorded.capture)
             .filter(|captured| {
                 captured.stat == stat
-                    && captured.compared() == held
+                    && captured.compared().as_ref() == held
                     && captured
                         .boundary
                         .is_some_and(|proof| proof.proves_old_file(stat))
             })
-            .copied()
+            .cloned()
     }
 
     pub(crate) fn captured(&self, path: &Path) -> Option<CapturedPath> {
-        self.paths.get(path).map(|recorded| recorded.capture)
+        self.paths
+            .get(path)
+            .map(|recorded| recorded.capture.clone())
     }
 
     pub(crate) fn project_path(&self, root: &Path, path: &Path) -> Option<&Arc<ProjectPath>> {
@@ -380,24 +388,21 @@ impl std::fmt::Debug for LastCapture {
 }
 
 /// What a publication holds at one path, as a capture compares the file against it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct HeldRecord<'a> {
-    /// The stat the build observed when it read the bytes, when it read them from disk.
-    pub(crate) stat: Option<FileStat>,
-    /// Whether the build's boundary proved `stat` older than its read.
-    pub(crate) proven: bool,
+    /// The identity, stat and proof observed when the build read from disk.
+    pub(crate) read: Option<&'a ReadRecord>,
     /// The record's identity key with its executable bit, what observations compare.
-    pub(crate) state: FileDigest,
-    /// The bytes the publication holds.
-    pub(crate) content: &'a [u8],
-    /// Whether the file was executable when the build read it.
-    pub(crate) executable: bool,
+    pub(crate) state: FileState,
+    /// Source bytes already held by the publication.
+    pub(crate) bytes: &'a [u8],
 }
 
 impl HeldRecord<'_> {
-    /// Whether `bytes`, read under `stat`, are what this record names.
-    pub(crate) fn holds(&self, bytes: &[u8], stat: FileStat) -> bool {
-        self.content == bytes && self.executable == stat.executable()
+    /// Whether the path still holds the stat recorded by the publication.
+    pub(crate) fn holds(&self, stat: FileStat) -> bool {
+        self.read.is_some_and(|read| read.stat == stat)
+            && self.state.executable() == stat.executable()
     }
 }
 
@@ -409,14 +414,11 @@ pub(crate) struct CaptureProof<'a> {
     /// Whether the publication's own proven records hold for this capture: the build's
     /// boundary precedes this capture's and the root is the one the build read.
     pub(crate) trusts_records: bool,
-    /// Visible files without a held record need a content key when their stat cannot
-    /// identify their bytes.
-    pub(crate) key_unheld_content: bool,
 }
 
 /// Captures `path` against `held`, the publication's record there: the record itself when
 /// its proven stat still matches, the verdict `last` recorded when its stat did not move,
-/// otherwise a fresh read compared byte for byte with the held bytes. The flag says whether
+/// otherwise a fresh read validated under its stat. The flag says whether
 /// the path was read.
 pub(crate) fn capture_path(
     path: &Path,
@@ -443,27 +445,28 @@ fn capture_path_with(
             .fail();
     }
     let stat = FileStat::of(&metadata);
-    if let Some(record) = held
+    if let Some(record) = &held
         && proof.trusts_records
-        && record.proven
-        && record.stat == Some(stat)
+        && record
+            .read
+            .is_some_and(|read| read.proven && read.stat == stat)
     {
         return Ok((
             CapturedPath {
                 stat,
                 verdict: Verdict::Held,
-                length: record.content.len(),
-                key: CapturedKey::Compared(record.state),
+                length: record.bytes.len(),
+                compared: Some(record.state.clone()),
                 boundary: None,
             },
             false,
         ));
     }
-    let compared = held.map(|record| record.state);
+    let compared = held.as_ref().map(|record| record.state.clone());
     if let Some(captured) = last.reusable(
         path,
         stat,
-        compared,
+        compared.as_ref(),
         limits,
         (proof.boundary, proof.root_identity),
     ) {
@@ -476,34 +479,24 @@ fn capture_path_with(
 /// What one capture found at a path, compared with the publication's record there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The file holds the bytes and executable bit the publication's record names.
+    /// The file holds the identity, bytes and executable bit the publication names.
     Held,
     /// The file reads as one the index leaves out: past `file_bytes_max`, holding a NUL
     /// byte, or not UTF-8.
     LeftOut,
-    /// The file is one the index reads, and the publication holds other bytes there or no
-    /// record at all.
+    /// The file has another identity or bytes, or the publication holds no record there.
     Differs,
 }
 
 /// One path's stat and what capturing it found.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct CapturedPath {
     stat: FileStat,
     verdict: Verdict,
     /// The bytes the file counts against `workspace_bytes_max` when the index reads it.
     length: usize,
-    key: CapturedKey,
+    compared: Option<FileState>,
     boundary: Option<CaptureBoundary>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CapturedKey {
-    None,
-    /// The publication record's identity key the bytes were compared against.
-    Compared(FileDigest),
-    /// A content key for a visible file whose bytes no publication record holds.
-    Content(FileDigest),
 }
 
 impl CapturedPath {
@@ -527,19 +520,8 @@ impl CapturedPath {
     }
 
     /// The publication record's identity key the bytes were compared against.
-    pub(crate) const fn compared(&self) -> Option<FileDigest> {
-        match self.key {
-            CapturedKey::Compared(key) => Some(key),
-            CapturedKey::None | CapturedKey::Content(_) => None,
-        }
-    }
-
-    /// The content key computed from the bytes this capture had to read.
-    pub(crate) const fn content_key(&self) -> Option<FileDigest> {
-        match self.key {
-            CapturedKey::Content(key) => Some(key),
-            CapturedKey::None | CapturedKey::Compared(_) => None,
-        }
+    pub(crate) fn compared(&self) -> Option<FileState> {
+        self.compared.clone()
     }
 }
 
@@ -547,8 +529,8 @@ impl CapturedPath {
 pub(crate) struct CapturedFile;
 
 impl CapturedFile {
-    /// Reads the file at `path` under the stat its open handle reports first and compares
-    /// its bytes with `held`. The file is left out when the index leaves it out: past
+    /// Reads the file under its open handle's stat and compares with the held bytes.
+    /// The file is left out when the index leaves it out: past
     /// `file_bytes_max`, holding a NUL byte, or not UTF-8.
     fn read(
         path: &Path,
@@ -561,23 +543,20 @@ impl CapturedFile {
         let verdict = if !within_bound || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
         {
             Verdict::LeftOut
-        } else if held.is_some_and(|record| record.holds(&bytes, stat)) {
+        } else if held
+            .as_ref()
+            .is_some_and(|record| record.holds(stat) && record.bytes == bytes)
+        {
             Verdict::Held
         } else {
             Verdict::Differs
         };
-        let key = match held {
-            Some(record) => CapturedKey::Compared(record.state),
-            None if proof.key_unheld_content && within_bound => {
-                CapturedKey::Content(FileDigest::of(&bytes))
-            }
-            None => CapturedKey::None,
-        };
+        let compared = held.map(|record| record.state);
         Ok(CapturedPath {
             stat,
             verdict,
             length: bytes.len(),
-            key,
+            compared,
             boundary: proof
                 .boundary
                 .filter(|boundary| boundary.proves_old_file(stat)),
@@ -1070,7 +1049,6 @@ mod tests {
                 boundary: None,
                 root_identity: None,
                 trusts_records: false,
-                key_unheld_content: false,
             },
             || fs::remove_file(&path).expect("remove after stat, before open"),
         );

@@ -22,8 +22,7 @@ impl<'source> Index<'source> {
             return None;
         }
         for &binding in file.by_name.get(name)? {
-            if !work.charge()
-                || (scope.module && binding.kind == StaticBindingKind::PythonGlobal)
+            if (scope.module && binding.kind == StaticBindingKind::PythonGlobal)
                 || (Scope::of(file, binding) == scope
                     && binding.name.start > guarded
                     && binding.name.start < position)
@@ -44,9 +43,7 @@ impl File<'_> {
             })
             .map(|owner| owner.symbol.item_range);
         for &(checked, consequence) in self.python_non_none.get(name)?.iter().rev() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if !consequence.contains(position) {
                 continue;
             }
@@ -62,9 +59,7 @@ impl File<'_> {
                 .iter()
                 .chain(self.facts.loops())
             {
-                if !work.charge()
-                    || (expression.contains(position) && !expression.encloses(checked))
-                {
+                if expression.contains(position) && !expression.encloses(checked) {
                     return None;
                 }
             }

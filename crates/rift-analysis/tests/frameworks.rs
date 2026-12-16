@@ -7,19 +7,24 @@ use rift_analysis::{
     ExactPackageInput, ExactPackageLimits, FrameworkContext, PackageAnalysis, PackageAnalyzer,
     PackageSource, PackageSyntax, PackageSyntaxSource,
 };
-use rift_core::{ContributionOrigin, FileDigest, ProjectPath, SourceKind, SourceLocation};
+use rift_core::{ContributionOrigin, FileKey, ProjectPath, SourceKind, SourceLocation};
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion};
+use rift_protocol::configuration::SyntaxFrameworkConfiguration;
 use rift_protocol::read::{PackageIdentity, PathPattern, ReadWarning, SyntaxFramework};
 use rift_syntax::{
     ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxNames, SyntaxSource,
 };
 
-fn sources<'a>(paths: &'a [ProjectPath], files: &'a [(&str, &str)]) -> Vec<PackageSource<'a>> {
+fn sources<'a>(
+    paths: &'a [ProjectPath],
+    files: &'a [(&str, &str)],
+    keys: &'a [rift_core::FileKey],
+) -> Vec<PackageSource<'a>> {
     paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .zip(keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect()
 }
 
@@ -61,7 +66,11 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         ("apps/beacon/stylesheet.css", "p {color:red;}"),
     ];
     let paths = paths(&files);
-    let sources = sources(&paths, &files);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, &files, &keys);
     let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
         .expect("component context");
     assert!(context.for_path(&paths[2]).expect("owned template").angular);
@@ -76,6 +85,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
     assert!(context.for_path(&paths[3]).is_none());
     assert!(context.for_path(&paths[5]).is_none());
     assert!(context.for_path(&paths[9]).is_none());
+    assert!(context.retains_edited_source(&paths[9], files[9].1, "p {color:blue;}"));
     for path in &paths[7..9] {
         assert_eq!(
             context
@@ -91,6 +101,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         let source = SyntaxSource {
             path: &paths[index],
             text: files[index].1,
+            identity: Some(&keys[index]),
         };
         let provider =
             rift_syntax::registry::provider_for_extension(if index == 1 { "ts" } else { "html" })
@@ -101,10 +112,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         let (document, _, _) = context
             .apply(source, SyntaxLimits::default(), raw)
             .expect("component syntax");
-        assert_eq!(
-            document.source_digest(),
-            Some(&FileDigest::of(source.text.as_bytes()))
-        );
+        assert_eq!(document.source_identity(), Some(&keys[index]));
         assert_eq!(
             document.language().identity_segment(),
             if index == 2 {
@@ -126,185 +134,29 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
     }
 }
 
-const TAILWIND_PACKAGE_FILES: [(&str, &str); 16] = [
-    (
-        "apps/beacon/package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"^4.0.0\"}}",
-    ),
-    (
-        "apps/beacon/package-lock.json",
-        "{\"lockfileVersion\":3,\"packages\":{\"node_modules/tailwindcss\":{\"version\":\"4.1.0\"}}}",
-    ),
-    (
-        "apps/beacon/theme.css",
-        "@import 'tailwindcss'; @reference './base.css'; @theme {--color-beacon: red;} @utility beacon {color:red;} @custom-variant selected (&:hover); @config './tailwind.config.js';",
-    ),
-    ("apps/beacon/view.html", "<p class=\"md:beacon\"></p>"),
-    (
-        "apps/beacon/view.tsx",
-        "export const Beacon = <p className=\"md:beacon\"/>; const dynamic=<p className={selected}/>;",
-    ),
-    (
-        "apps/beacon/view.vue",
-        "<template><p class=\"md:beacon\" v-bind:class=\"selected\"/></template>",
-    ),
-    (
-        "apps/beacon/view.svelte",
-        "<p class=\"md:beacon\"/><p class={selected}/>",
-    ),
-    (
-        "apps/beacon/component.ts",
-        "import {Component} from '@angular/core'; @Component({templateUrl:'./angular.html'}) class Beacon {}",
-    ),
-    (
-        "apps/beacon/angular.html",
-        "<p class=\"md:beacon\" [attr.class]=\"selected\"></p>",
-    ),
-    ("apps/beacon/nested/package.json", "{}"),
-    (
-        "apps/beacon/nested/plain.html",
-        "<p class=\"md:beacon\"></p>",
-    ),
-    (
-        "apps/legacy/package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"3.4.1\"}}",
-    ),
-    ("apps/legacy/tailwind.config.js", "export default {};"),
-    (
-        "apps/legacy/theme.css",
-        "@layer utilities {.beacon {color:red;}} @apply hover:flex; @reference './base.css';",
-    ),
-    (
-        "apps/beacon/module.cjs",
-        "const panel=<p className=\"md:beacon\"/>;",
-    ),
-    (
-        "apps/beacon/module.mjs",
-        "const panel=<p className=\"md:beacon\"/>;",
-    ),
-];
-
 #[test]
-fn tailwind_versions_follow_nearest_package_and_all_template_hosts() {
-    let files = TAILWIND_PACKAGE_FILES;
+fn explicit_angular_context_detects_conflicting_selections() {
+    let files = [("view.html", "<p>{{ title }}</p>")];
     let paths = paths(&files);
-    let sources = sources(&paths, &files);
-    let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
-        .expect("package framework context");
-    assert!(context.for_path(&paths[10]).is_none());
-    assert_eq!(
-        context
-            .for_path(&paths[13])
-            .expect("legacy context")
-            .tailwind,
-        Some(TailwindVersion::V3)
-    );
-    for index in [2, 3, 4, 5, 6, 8, 13, 14, 15] {
-        let source = SyntaxSource {
-            path: &paths[index],
-            text: files[index].1,
-        };
-        let extension = paths[index]
-            .as_str()
-            .rsplit('.')
-            .next()
-            .expect("source extension");
-        let raw = rift_syntax::registry::provider_for_extension(extension)
-            .expect("source provider")
-            .analyze(source, SyntaxLimits::default())
-            .expect("raw syntax");
-        let raw_language = raw.language().clone();
-        let (document, warnings, _) = context
-            .apply(source, SyntaxLimits::default(), raw)
-            .expect("Tailwind syntax");
-        assert!(
-            document
-                .symbols()
-                .iter()
-                .any(|symbol| symbol.kind == "utility" && symbol.name == "beacon"),
-            "{}",
-            paths[index].as_str()
-        );
-        assert_eq!(
-            document.source_digest(),
-            Some(&FileDigest::of(source.text.as_bytes()))
-        );
-        if index != 8 {
-            assert_eq!(document.language(), &raw_language);
-        }
-        if [4, 5, 6, 8].contains(&index) {
-            assert!(has_warning(&warnings, SyntaxFramework::Tailwind));
-        }
-        if index == 13 {
-            assert!(
-                !document
-                    .symbols()
-                    .iter()
-                    .any(|symbol| symbol.kind == "configuration" && symbol.name == "./base.css")
-            );
-        }
-        if index == 2 {
-            let reference = document
-                .symbols()
-                .iter()
-                .find(|symbol| symbol.kind == "configuration" && symbol.name == "./base.css")
-                .expect("contextual stylesheet reference");
-            let start = usize::try_from(reference.range.start).expect("reference offset");
-            let end = usize::try_from(reference.range.end).expect("reference offset");
-            assert_eq!(&source.text[start..end], "./base.css");
-            for (kind, name) in [
-                ("variant", "selected"),
-                ("theme", "--color-beacon"),
-                ("configuration", "./tailwind.config.js"),
-                ("configuration", "./base.css"),
-            ] {
-                assert!(
-                    document
-                        .symbols()
-                        .iter()
-                        .any(|symbol| symbol.kind == kind && symbol.name == name),
-                    "{kind}: {name}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn explicit_context_and_unresolved_versions_keep_original_facts() {
-    let files = [
-        (
-            "package.json",
-            "{\"devDependencies\":{\"tailwindcss\":\"^4.0.0\"}}",
-        ),
-        ("theme.css", "@import 'tailwindcss';"),
-        ("view.html", "<p class=\"flex\">{{ title }}</p>"),
-    ];
-    let paths = paths(&files);
-    let sources = sources(&paths, &files);
-    let unresolved = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
-        .expect("unresolved context");
-    assert!(unresolved.for_path(&paths[2]).is_none());
-    assert!(has_warning(
-        unresolved.warnings(),
-        SyntaxFramework::Tailwind
-    ));
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, &files, &keys);
     let selections = [SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.html".to_owned())],
         angular: true,
-        tailwind: Some(TailwindVersion::V4),
     }];
     let explicit =
         FrameworkContext::resolve(&sources, &selections, SyntaxLimits::default(), &|| false)
             .expect("explicit context");
-    let context = explicit.for_path(&paths[2]).expect("selected source");
+    let context = explicit.for_path(&paths[0]).expect("selected source");
     assert!(context.angular);
-    assert_eq!(context.tailwind, Some(TailwindVersion::V4));
     let conflict = [selections[0].clone(), selections[0].clone()];
     let conflicted =
         FrameworkContext::resolve(&sources, &conflict, SyntaxLimits::default(), &|| false)
             .expect("conflicting context warning");
-    assert!(conflicted.for_path(&paths[2]).is_none());
+    assert!(conflicted.for_path(&paths[0]).is_none());
     assert!(has_warning(conflicted.warnings(), SyntaxFramework::Angular));
     assert!(FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| true).is_err());
 }
@@ -331,8 +183,16 @@ fn analyze_package(
     .expect("package origin");
     let paths = paths(files);
     let metadata_paths = self::paths(metadata);
-    let sources = sources(&paths, files);
-    let metadata_sources = self::sources(&metadata_paths, metadata);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, files, &keys);
+    let metadata_keys = metadata
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let metadata_sources = self::sources(&metadata_paths, metadata, &metadata_keys);
     let bytes = files
         .iter()
         .chain(metadata)
@@ -370,13 +230,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             "<template><p class=\"flex\"/></template><script setup lang=\"ts\">const beacon = 1;</script>",
         ),
     ];
-    let metadata = [
-        (
-            "package.json",
-            "{\"devDependencies\":{\"tailwindcss\":\"4.1.0\"}}",
-        ),
-        ("theme.css", "@import 'tailwindcss';"),
-    ];
+    let metadata = [("package.json", "{}"), ("theme.css", "p { color: red; }")];
     let fresh = analyze_package(&files, &metadata, |_| None);
     let mut retained = Vec::new();
     let supplied = analyze_package(&files, &metadata, |source| {
@@ -390,7 +244,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             let text = files
                 .iter()
                 .find(|(_, text)| {
-                    FileDigest::of(text.as_bytes()) == syntax.identity().source_digest
+                    super::test_capture::static_digest(text) == syntax.identity().source_identity
                 })
                 .expect("source witness")
                 .1;
@@ -421,7 +275,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_digest: syntax.identity().source_digest,
+                    source_identity: syntax.identity().source_identity.clone(),
                 },
             )
             .expect("restored raw facts");
@@ -441,7 +295,6 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
     assert_eq!(canonical(&fresh), canonical(&reused));
     assert_eq!(fresh.warnings(), supplied.warnings());
     assert_eq!(fresh.warnings(), reused.warnings());
-    assert!(has_warning(fresh.warnings(), SyntaxFramework::Tailwind));
     assert_eq!(fresh.publication().units.len(), files.len());
     for unit in &fresh.publication().units {
         let (_, text) = files
@@ -455,13 +308,16 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
 
 #[test]
 fn framework_application_checks_source_witness_and_aggregate_bounds() {
-    let files = [("view.html", "<p class=\"flex\"></p>")];
+    let files = [("view.html", "<p>{{title}}</p>")];
     let paths = paths(&files);
-    let sources = sources(&paths, &files);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, &files, &keys);
     let explicit = [SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.html".to_owned())],
-        angular: false,
-        tailwind: Some(TailwindVersion::V4),
+        angular: true,
     }];
     let limits = SyntaxLimits::default();
     let context = FrameworkContext::resolve(&sources, &explicit, limits, &|| false)
@@ -470,6 +326,7 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let source = SyntaxSource {
         path: &paths[0],
         text: files[0].1,
+        identity: Some(&keys[0]),
     };
     let raw = provider.analyze(source, limits).expect("raw syntax");
     let limited = SyntaxLimits::new(
@@ -481,7 +338,12 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     assert!(context.apply(source, limited, raw).is_err());
     let changed = SyntaxSource {
         path: &paths[0],
-        text: "<p class=\"grid\"></p>",
+        text: "<p>{{other}}</p>",
+        identity: Some(&rift_core::FileKey::released(
+            "fixture-record".into(),
+            "1".into(),
+            "source".into(),
+        )),
     };
     let changed_raw = provider
         .analyze(changed, limits)
@@ -491,13 +353,7 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
         .apply(changed, limits, changed_raw)
         .expect("stale context retains source");
     assert_eq!(unchanged.facts(), &changed_facts);
-    assert!(has_warning(&warnings, SyntaxFramework::Tailwind));
-    assert!(
-        !unchanged
-            .symbols()
-            .iter()
-            .any(|symbol| symbol.kind == "utility")
-    );
+    assert!(has_warning(&warnings, SyntaxFramework::Angular));
 }
 
 #[test]
@@ -549,25 +405,48 @@ fn package_context_metadata_shares_source_count_bytes_and_distinct_path_bounds()
 }
 
 #[test]
-fn tailwind_lockfile_pin_does_not_fall_back_to_conflicting_declared_version() {
-    for lockfile in [
-        "{\"lockfileVersion\":3,\"packages\":{\"node_modules/tailwindcss\":{\"version\":\"5.0.0\"}}}",
-        "{\"lockfileVersion\":3,\"packages\":{\"node_modules/tailwindcss\":{\"version\":\"unresolved\"}}}",
+fn framework_selection_uses_captured_git_and_stat_identities() {
+    use rift_core::{FileIdentity, FileStat, GitBlobId};
+    let path = ProjectPath::new("view.html").expect("path");
+    let text = "<p>{{title}}</p>";
+    let source = PackageSource::new(&path, text);
+    let explicit = [SyntaxFrameworkConfiguration {
+        include: vec![PathPattern("view.html".into())],
+        angular: true,
+    }];
+    let fixture = tempfile::NamedTempFile::new().expect("file");
+    std::fs::write(fixture.path(), text).expect("source");
+    let stat = FileStat::of(&std::fs::metadata(fixture.path()).expect("metadata"));
+    let changed = FileIdentity::Blob {
+        id: GitBlobId::from_bytes([2; 20]),
+        length: text.len() as u64,
+    };
+    for identity in [
+        FileIdentity::Blob {
+            id: GitBlobId::from_bytes([1; 20]),
+            length: text.len() as u64,
+        },
+        FileIdentity::Stat(stat),
     ] {
-        let files = [
-            (
-                "package.json",
-                "{\"devDependencies\":{\"tailwindcss\":\"4.1.0\"}}",
-            ),
-            ("package-lock.json", lockfile),
-            ("theme.css", "@import 'tailwindcss';"),
-            ("view.html", "<p class=\"flex\"></p>"),
-        ];
-        let paths = paths(&files);
-        let sources = sources(&paths, &files);
-        let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
-            .expect("unsupported lock pin context");
-        assert!(context.for_path(&paths[3]).is_none());
-        assert!(has_warning(context.warnings(), SyntaxFramework::Tailwind));
+        let digest = FileKey::captured(std::path::Path::new(path.as_str()), identity);
+        let context = FrameworkContext::resolve(
+            &[source.with_identity(&digest)],
+            &explicit,
+            SyntaxLimits::default(),
+            &|| false,
+        )
+        .expect("context");
+        assert!(context.for_source(&path, Some(&digest)).is_some());
+        assert!(
+            context
+                .for_source(
+                    &path,
+                    Some(&FileKey::captured(
+                        std::path::Path::new(path.as_str()),
+                        changed
+                    ))
+                )
+                .is_none()
+        );
     }
 }

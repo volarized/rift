@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
-use rift_protocol::canonical::canonical_json;
+use rift_protocol::file_identity::FileStat;
 use rift_protocol::identity::SymbolNamespace;
-use sha2::{Digest as _, Sha256};
+use rusqlite::OptionalExtension as _;
+use std::sync::Mutex;
 
 /// Selects storage for one existing project root and its fixed local owner.
 ///
@@ -13,7 +14,8 @@ use sha2::{Digest as _, Sha256};
 /// keyed by its canonical root and accepted owner.
 ///
 /// # Errors
-/// Returns the existing election storage error for an invalid owner or root.
+/// Returns an election storage error when the owner, root, or owner registry cannot
+/// be read or registered.
 pub fn workspace_state_directory(
     root: &Path,
     owner: &SymbolNamespace,
@@ -23,7 +25,7 @@ pub fn workspace_state_directory(
     if matches!(owner, SymbolNamespace::Local) {
         return Ok(state);
     }
-    Ok(state.join(identity_digest(&canonical, owner)?))
+    owner_directory(&canonical, owner, &state)
 }
 
 /// The full root and owner identity used by independently stored history.
@@ -31,7 +33,9 @@ pub(crate) fn workspace_identity(
     root: &Path,
     owner: &SymbolNamespace,
 ) -> Result<String, RiftError> {
-    identity_digest(&validated_root(root, owner)?, owner)
+    let root = validated_root(root, owner)?;
+    serde_json::to_string(&(root.as_os_str().as_encoded_bytes(), owner))
+        .map_err(|error| invalid(&root, io::Error::other(error)))
 }
 
 pub(crate) fn validated_root(root: &Path, owner: &SymbolNamespace) -> Result<PathBuf, RiftError> {
@@ -60,10 +64,105 @@ pub(crate) fn validated_root(root: &Path, owner: &SymbolNamespace) -> Result<Pat
     Ok(canonical)
 }
 
-fn identity_digest(root: &Path, owner: &SymbolNamespace) -> Result<String, RiftError> {
-    let canonical =
-        canonical_json(&(root, owner)).map_err(|error| invalid(root, io::Error::other(error)))?;
-    Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(canonical.as_bytes())))
+/// Recently selected owner directories; registry stat changes invalidate a selection.
+struct OwnerDirectory {
+    root: PathBuf,
+    owner: SymbolNamespace,
+    stat: FileStat,
+    path: PathBuf,
+}
+
+fn owner_directory(
+    root: &Path,
+    owner: &SymbolNamespace,
+    state: &Path,
+) -> Result<PathBuf, RiftError> {
+    // Eviction releases only cached selections. Every owner remains in the registry.
+    const CACHED_OWNERS: usize = 64;
+    static DIRECTORIES: Mutex<Vec<OwnerDirectory>> = Mutex::new(Vec::new());
+    let database = state.join("owners.db");
+    let mut directories = DIRECTORIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(metadata) = std::fs::metadata(&database) {
+        let stat = FileStat::of(&metadata);
+        if let Some(position) = directories
+            .iter()
+            .position(|row| row.root == root && row.owner == *owner && row.stat == stat)
+        {
+            let row = directories.remove(position);
+            let path = row.path.clone();
+            directories.push(row);
+            return Ok(path);
+        }
+    }
+    drop(directories);
+    std::fs::create_dir_all(state).map_err(|error| invalid(root, error))?;
+    let selected =
+        register_owner(&database, owner).map_err(|error| invalid(root, io::Error::other(error)))?;
+    let path = state.join(selected);
+    let stat = std::fs::metadata(&database)
+        .map(|metadata| FileStat::of(&metadata))
+        .map_err(|error| invalid(root, error))?;
+    let mut directories = DIRECTORIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    directories.retain(|row| row.root != root || row.owner != *owner);
+    if directories.len() == CACHED_OWNERS {
+        directories.remove(0);
+    }
+    directories.push(OwnerDirectory {
+        root: root.to_owned(),
+        owner: owner.clone(),
+        stat,
+        path: path.clone(),
+    });
+    Ok(path)
+}
+
+fn register_owner(
+    database: &Path,
+    owner: &SymbolNamespace,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let owner = serde_json::to_string(owner)?;
+    let mut db = rusqlite::Connection::open(database)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS registry(singleton INTEGER PRIMARY KEY CHECK(singleton=1),origin TEXT NOT NULL);")?;
+    let origin: Option<String> = tx
+        .query_row("SELECT origin FROM registry WHERE singleton=1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let origin = if let Some(origin) = origin {
+        origin
+    } else {
+        let entropy = crate::http::token_entropy("owner registry origin")?;
+        let origin = data_encoding::HEXLOWER.encode(&entropy[..8]);
+        tx.execute(
+            "INSERT INTO registry(singleton,origin) VALUES(1,?1)",
+            [&origin],
+        )?;
+        origin
+    };
+    if origin.len() != 16
+        || !origin
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "invalid owner registry origin").into(),
+        );
+    }
+    tx.execute("INSERT OR IGNORE INTO owners(owner) VALUES(?1)", [&owner])?;
+    let id: i64 = tx.query_row("SELECT id FROM owners WHERE owner=?1", [&owner], |row| {
+        row.get(0)
+    })?;
+    if id <= 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid owner registry ID").into());
+    }
+    tx.commit()?;
+    Ok(format!("{origin}-{id}"))
 }
 
 fn invalid(root: &Path, source: io::Error) -> RiftError {
@@ -112,11 +211,17 @@ mod tests {
             workspace_state_directory(first.path(), &other).expect("other owner")
         );
         let identity = workspace_identity(first.path(), &api).expect("identity");
-        assert_eq!(identity.len(), 64);
-        assert!(
-            identity
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&identity).expect("raw identity"),
+            serde_json::json!([
+                first
+                    .path()
+                    .canonicalize()
+                    .expect("root")
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                api
+            ])
         );
         assert_ne!(
             identity,
@@ -126,7 +231,7 @@ mod tests {
             identity,
             workspace_identity(&first.path().join("."), &api).expect("same root")
         );
-        assert!(!state.exists(), "selection must not allocate storage");
+        assert!(!state.exists(), "selection creates only the owner registry");
     }
 
     #[test]
@@ -170,7 +275,7 @@ mod tests {
                     .contains("owner is not local")
             );
         }
-        assert!(!root.path().join(".rift").exists());
+        assert!(root.path().join(".rift/owners.db").is_file());
     }
 
     #[test]
@@ -188,5 +293,78 @@ mod tests {
         );
         assert!(!missing.exists());
         assert!(!root.path().join(".rift").exists());
+    }
+    #[test]
+    fn long_owner_names_keep_stable_bounded_directories_and_registry_replacement_is_distinct() {
+        let root = tempfile::tempdir().expect("workspace");
+        let owner = SymbolNamespace::NamedLocal {
+            name: "owner".repeat(1024),
+        };
+        owner.validate().expect("long valid owner");
+        let first = workspace_state_directory(root.path(), &owner).expect("registered owner");
+        assert!(first.file_name().expect("directory name").len() < 64);
+        assert_eq!(
+            first,
+            workspace_state_directory(root.path(), &owner).expect("cached owner")
+        );
+        let profile = SymbolNamespace::ProfileLocal {
+            name: "owner".repeat(1024),
+        };
+        assert_ne!(
+            first,
+            workspace_state_directory(root.path(), &profile).expect("profile")
+        );
+        assert_eq!(
+            first,
+            workspace_state_directory(root.path(), &owner).expect("registered owner again")
+        );
+        std::fs::remove_file(root.path().join(".rift/owners.db")).expect("replace registry");
+        assert_ne!(
+            first,
+            workspace_state_directory(root.path(), &owner).expect("new registry")
+        );
+    }
+    #[test]
+    fn owner_registry_keeps_selections_after_cache_eviction_and_refuses_invalid_rows() {
+        let root = tempfile::tempdir().expect("workspace");
+        let owner = SymbolNamespace::NamedLocal {
+            name: "first".to_owned(),
+        };
+        let first = workspace_state_directory(root.path(), &owner).expect("first owner");
+        for number in 0..65 {
+            workspace_state_directory(
+                root.path(),
+                &SymbolNamespace::NamedLocal {
+                    name: format!("owner{number}"),
+                },
+            )
+            .expect("another owner");
+        }
+        assert_eq!(
+            first,
+            workspace_state_directory(root.path(), &owner).expect("owner after eviction")
+        );
+        let database = root.path().join(".rift/owners.db");
+        let db = rusqlite::Connection::open(&database).expect("registry");
+        db.execute("UPDATE registry SET origin='../outside'", [])
+            .expect("invalid stored origin");
+        let error =
+            workspace_state_directory(root.path(), &owner).expect_err("invalid origin refused");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::mcp::election_storage_failed::SLUG
+        );
+        db.execute("UPDATE registry SET origin='aaaaaaaaaaaaaaaa'", [])
+            .expect("valid origin");
+        db.execute(
+            "UPDATE owners SET id=0 WHERE owner=?1",
+            [serde_json::to_string(&owner).expect("owner identity")],
+        )
+        .expect("invalid stored ID");
+        assert!(workspace_state_directory(root.path(), &owner).is_err());
+        drop(db);
+        std::fs::remove_file(&database).expect("remove registry");
+        std::fs::create_dir(&database).expect("unreadable registry path");
+        assert!(workspace_state_directory(root.path(), &owner).is_err());
     }
 }

@@ -5,18 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "collector")]
 use rift_protocol::documentation::DocumentationStage;
 use rift_protocol::documentation::{
-    DOCUMENTATION_BLOCKS_CEILING, DOCUMENTATION_HEADING_DEPTH_CEILING,
-    DOCUMENTATION_REFERENCES_CEILING, DOCUMENTATION_SOURCES_CEILING,
-    DOCUMENTATION_TEXT_BYTES_CEILING, DOCUMENTATION_TOTAL_BYTES_CEILING,
-    DOCUMENTATION_WARNINGS_CEILING, DocumentationBlock, DocumentationBlockKind,
-    DocumentationContentIdentity, DocumentationDigest, DocumentationIndex, DocumentationLink,
-    DocumentationLinkResolution, DocumentationReference, DocumentationSource, DocumentationTarget,
-    DocumentationWarning, DocumentationWarningKind,
+    DocumentationBlock, DocumentationBlockKind, DocumentationContentIdentity, DocumentationIndex,
+    DocumentationLink, DocumentationLinkResolution, DocumentationRecordKey, DocumentationReference,
+    DocumentationSource, DocumentationTarget, DocumentationWarning, DocumentationWarningKind,
 };
-use rift_protocol::read::{Digest, SymbolFqdn, TextRange};
+use rift_protocol::read::{DerivationRevision, SymbolAddress, TextRange};
 
-use super::identity::{is_digest, is_revision_digest};
-use super::input::{source_selection_digest, validate_identity, validate_source_metadata};
+use super::identity::{is_derivation_revision, is_record_key};
+use super::input::{validate_identity, validate_source_metadata};
 use rift_error::{RiftError, errors};
 
 /// Validates one read payload without requiring its remote revision to equal this build.
@@ -25,43 +21,39 @@ use rift_error::{RiftError, errors};
 ///
 /// # Errors
 ///
-/// Refuses source, block, identity, range, digest, and count violations.
+/// Refuses source, block, identity, range, and count violations.
 pub fn validate_documentation_hit(
     hit: &rift_protocol::documentation::DocumentationHit,
 ) -> Result<(), RiftError> {
-    if !is_revision_digest(&hit.documentation_revision) || hit.block.source != hit.source.identity {
+    if !is_derivation_revision(&hit.documentation_revision)
+        || hit.block.source != hit.source.identity
+    {
         return errors::analysis::documentation_identity_invalid()
             .field("documentation")
             .fail();
     }
     validate_source_metadata(&hit.source)?;
-    validate_block(&hit.block, &hit.source, None)
+    validate_block(&hit.block, &hit.source)
 }
 
-/// Validates exact-symbol context, source facts, reference ordering, and total excerpt bytes.
+/// Validates exact-symbol context, source facts, reference ordering, and excerpt ranges.
 ///
 /// # Errors
 ///
-/// Refuses mismatched references, revisions, duplicate identities, and output bounds.
+/// Refuses mismatched references, revisions, duplicate identities, and excerpts longer than
+/// their block.
 pub fn validate_documentation_context(
     context: &rift_protocol::documentation::DocumentationContext,
-    symbol: &SymbolFqdn,
+    symbol: &SymbolAddress,
 ) -> Result<(), RiftError> {
-    use rift_protocol::documentation::{
-        DOCUMENTATION_EXCERPT_BYTES_MAX, DOCUMENTATION_SYMBOL_REFERENCES_MAX,
-    };
-    if !is_revision_digest(&context.documentation_revision)
-        || context.references.len() > DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize
-        || context.warnings.len() > DOCUMENTATION_WARNINGS_CEILING as usize
-    {
-        return errors::analysis::documentation_limit_exceeded()
+    if !is_derivation_revision(&context.documentation_revision) {
+        return errors::analysis::documentation_identity_invalid()
             .field("documentation")
             .fail();
     }
     let mut identities = BTreeSet::new();
     let mut sources = BTreeMap::new();
     let mut previous = None;
-    let mut excerpt_bytes = 0_usize;
     for hit in &context.references {
         validate_documentation_hit(&hit.documentation)?;
         let reference = &hit.reference;
@@ -70,9 +62,9 @@ pub fn validate_documentation_context(
         if reference.target != *symbol
             || reference.block != block.identity
             || block.symbol.is_some()
-            || !is_digest(&reference.identity)
+            || !is_record_key(&reference.identity)
             || !identities.insert(&reference.identity)
-            || !valid_text(&reference.authored, None)
+            || !valid_text(&reference.authored)
             || !contains(&block.range, &reference.range)
             || hit.documentation.documentation_revision != context.documentation_revision
         {
@@ -101,32 +93,21 @@ pub fn validate_documentation_context(
         }
         previous = Some(order);
         let bytes = hit.excerpt.as_ref().map_or(0, String::len);
-        excerpt_bytes = excerpt_bytes
-            .checked_add(bytes)
-            .filter(|total| *total <= DOCUMENTATION_EXCERPT_BYTES_MAX as usize)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("excerpt")
-                    .error()
-            })?;
         if bytes as u64 > block.range.end - block.range.start {
             return errors::analysis::documentation_range_invalid()
                 .field("excerpt")
                 .fail();
         }
     }
-    // A bounded read may warn about the first reference outside its returned prefix.
     validate_warnings(&context.warnings, &sources, false)
 }
 
 /// A validated documentation index with exact-symbol reverse references.
 #[derive(Debug)]
 pub struct DocumentationCollection {
-    #[cfg(feature = "collector")]
-    limits: super::DocumentationLimits,
     index: DocumentationIndex,
-    references: BTreeMap<SymbolFqdn, Vec<usize>>,
-    blocks: BTreeMap<DocumentationDigest, usize>,
+    references: BTreeMap<SymbolAddress, Vec<usize>>,
+    blocks: BTreeMap<DocumentationRecordKey, usize>,
     sources: BTreeMap<DocumentationContentIdentity, usize>,
     #[cfg(feature = "collector")]
     extraction_cache: Option<super::collect::ExtractionCache>,
@@ -137,28 +118,21 @@ pub struct DocumentationCollection {
 mod retained_size;
 
 impl DocumentationCollection {
-    /// Validates a bounded set of stored blocks and their source facts for search projection.
+    /// Validates stored blocks and their source facts for search projection.
     ///
     /// The caller reads every record from one immutable publication set and checks its
     /// captured revision before this call. That revision can differ from this build.
     /// This view contains no links or reverse references;
-    /// it does not replace the persisted complete collection or its selection digest.
+    /// it does not replace the persisted complete collection.
     ///
     /// # Errors
     ///
-    /// Refuses invalid revisions, duplicate identities, invalid ranges, or bounds.
+    /// Refuses invalid revisions, duplicate identities, invalid ranges, or counts.
     pub fn from_candidate_blocks(
-        documentation_revision: Digest,
+        documentation_revision: DerivationRevision,
         mut sources: Vec<DocumentationSource>,
         mut blocks: Vec<DocumentationBlock>,
     ) -> Result<Self, RiftError> {
-        if sources.len() > DOCUMENTATION_SOURCES_CEILING as usize
-            || blocks.len() > DOCUMENTATION_BLOCKS_CEILING as usize
-        {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("projection.records")
-                .fail();
-        }
         sources.sort_by(|left, right| left.identity.cmp(&right.identity));
         blocks.sort_by(|left, right| {
             (&left.source, left.range.start, left.kind, &left.identity).cmp(&(
@@ -168,83 +142,43 @@ impl DocumentationCollection {
                 &right.identity,
             ))
         });
-        let selected = u32::try_from(sources.len()).map_err(|_| {
-            errors::analysis::documentation_limit_exceeded()
-                .field("sources")
-                .error()
-        })?;
-        let selection_digest = source_selection_digest(sources.iter())?;
         let index = DocumentationIndex {
             documentation_revision,
-            selection_digest,
             sources,
             blocks,
             links: Vec::new(),
             references: Vec::new(),
             unresolved_references: Vec::new(),
-            coverage: rift_protocol::documentation::DocumentationCoverage {
-                selected,
-                parsed: selected,
-                omitted: 0,
-                truncated: 0,
-                fields_omitted: rift_protocol::documentation::DocumentationFieldsOmitted::default(),
-            },
             warnings: Vec::new(),
         };
-        validate_counts(&index, None)?;
-        Self::from_index(index, None)
+        validate_revision(&index)?;
+        Self::from_index(index)
     }
 
     /// Validates a complete candidate before its caller publishes it.
     ///
     /// The caller keeps its prior collection when this candidate is refused.
-    /// Validation uses ordered lookups under source, block, and reference bounds.
+    /// Validation uses ordered source, block, and reference lookups.
     ///
     /// # Errors
     ///
     /// Returns a typed refusal for invalid identities, ranges, ordering, or edges.
     pub fn new(index: DocumentationIndex) -> Result<Self, RiftError> {
-        Self::new_with_limits(index, None)
-    }
-
-    /// Validates a complete candidate under its accepted collection bounds.
-    ///
-    /// The candidate must use this build's documentation revision. `None` applies
-    /// the protocol ceilings; supplied limits come from checked configuration.
-    /// The caller keeps its prior collection when this candidate is refused.
-    ///
-    /// # Errors
-    ///
-    /// Refuses incompatible revisions, invalid identities, ranges, ordering,
-    /// edges, or collection bounds.
-    pub fn new_with_limits(
-        index: DocumentationIndex,
-        limits: Option<super::DocumentationLimits>,
-    ) -> Result<Self, RiftError> {
-        validate_counts(&index, limits.as_ref())?;
+        validate_revision(&index)?;
         if index.documentation_revision != super::documentation_revision() {
             return errors::analysis::documentation_revision_invalid()
                 .field("documentation_revision")
                 .fail();
         }
-        Self::from_index(index, limits)
+        Self::from_index(index)
     }
 
-    fn from_index(
-        index: DocumentationIndex,
-        limits: Option<super::DocumentationLimits>,
-    ) -> Result<Self, RiftError> {
+    fn from_index(index: DocumentationIndex) -> Result<Self, RiftError> {
         let sources = validate_sources(&index)?;
-        let selection_digest = source_selection_digest(index.sources.iter())?;
-        if index.selection_digest != selection_digest {
-            return errors::analysis::documentation_digest_mismatch()
-                .field("selection_digest")
-                .fail();
-        }
-        let blocks = validate_blocks(&index, &sources, limits.as_ref())?;
-        validate_links(&index, &sources, &blocks, limits.as_ref())?;
+        let blocks = validate_blocks(&index, &sources)?;
+        validate_links(&index, &sources, &blocks)?;
         validate_warnings(&index.warnings, &sources, true)?;
-        let mut references = validate_references(&index, &blocks, limits.as_ref())?;
+        let mut references = validate_references(&index, &blocks)?;
         for positions in references.values_mut() {
             positions.sort_by_key(|position| {
                 let reference = &index.references[*position];
@@ -271,8 +205,6 @@ impl DocumentationCollection {
             .map(|(position, source)| (source.identity.clone(), position))
             .collect();
         Ok(Self {
-            #[cfg(feature = "collector")]
-            limits: limits.unwrap_or_default(),
             index,
             references,
             blocks,
@@ -300,8 +232,8 @@ impl DocumentationCollection {
         self.resolution_cache.as_ref()
     }
 
-    /// Reopens validated source inputs for the same bytes, syntax, and partition bounds.
-    /// Selection, cumulative bounds, and declaration resolution still use this build's inputs.
+    /// Reopens validated source inputs for the same bytes and syntax.
+    /// Selection and declaration resolution still use this build's inputs.
     #[cfg(feature = "collector")]
     #[must_use]
     pub fn reuse_source_input<'source>(
@@ -311,27 +243,19 @@ impl DocumentationCollection {
         syntax: Option<&std::sync::Arc<rift_syntax::SyntaxFacts>>,
         format: rift_protocol::documentation::DocumentationSourceFormat,
         chunk_bytes: usize,
-        limits: super::DocumentationLimits,
     ) -> Option<super::DocumentationInput<'source>> {
         self.extraction_cache()?
             .sources
             .get(identity)?
             .prepared
             .as_ref()?
-            .reuse(
-                self.source(identity)?,
-                text,
-                syntax,
-                format,
-                chunk_bytes,
-                limits,
-            )
+            .reuse(self.source(identity)?, text, syntax, format, chunk_bytes)
     }
 
     /// Looks up every declaration answer that can affect this complete collection.
     ///
     /// The returned proof applies while the selected sources, extraction inputs, and
-    /// collection limits are unchanged. Without a complete dependency cache, the
+    /// declarations are unchanged. Without a complete dependency cache, the
     /// caller must resolve the collection again.
     #[cfg(feature = "collector")]
     #[must_use]
@@ -355,51 +279,20 @@ impl DocumentationCollection {
     ///
     /// # Errors
     ///
-    /// Refuses omission counts outside the documentation source bound or invalid metadata.
+    /// Refuses source counts outside their integer width or invalid metadata.
     pub fn with_source_omissions(
         self,
         omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
     ) -> Result<Self, RiftError> {
-        if omissions.len() > self.limits.sources_max as usize {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("sources")
-                .fail();
-        }
-        let omitted_count = u32::try_from(omissions.len()).map_err(|_| {
-            errors::analysis::documentation_limit_exceeded()
-                .field("sources")
-                .error()
-        })?;
         let DocumentationCollection {
             mut index,
-            limits,
             #[cfg(feature = "collector")]
             extraction_cache,
             #[cfg(feature = "collector")]
             resolution_cache,
             ..
         } = self;
-        index.coverage.selected = index
-            .coverage
-            .selected
-            .checked_add(omitted_count)
-            .filter(|count| *count <= limits.sources_max)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("sources")
-                    .error()
-            })?;
-        index.coverage.omitted = index
-            .coverage
-            .omitted
-            .checked_add(omitted_count)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("sources")
-                    .error()
-            })?;
-        let warning_slots = (limits.warnings_max as usize).saturating_sub(index.warnings.len());
-        for (source, kind) in omissions.into_iter().take(warning_slots) {
+        for (source, kind) in omissions {
             index.warnings.push(DocumentationWarning {
                 source,
                 stage: DocumentationStage::Source,
@@ -407,7 +300,7 @@ impl DocumentationCollection {
                 count: 1,
             });
         }
-        let mut collection = Self::new_with_limits(index, Some(limits))?;
+        let mut collection = Self::new(index)?;
         #[cfg(feature = "collector")]
         {
             collection.extraction_cache = extraction_cache;
@@ -424,7 +317,7 @@ impl DocumentationCollection {
 
     /// Looks up one block by its exact identity.
     #[must_use]
-    pub fn block(&self, identity: &DocumentationDigest) -> Option<&DocumentationBlock> {
+    pub fn block(&self, identity: &DocumentationRecordKey) -> Option<&DocumentationBlock> {
         self.blocks
             .get(identity)
             .map(|position| &self.index.blocks[*position])
@@ -447,13 +340,32 @@ impl DocumentationCollection {
     /// Returns references to one exact declaration without repeating name matching.
     pub fn references_to<'collection>(
         &'collection self,
-        symbol: &SymbolFqdn,
+        symbol: &SymbolAddress,
     ) -> impl Iterator<Item = &'collection DocumentationReference> {
         self.references
             .get(symbol)
             .into_iter()
             .flatten()
             .map(|position| &self.index.references[*position])
+    }
+
+    /// The captured file identity behind a collected source's records.
+    /// A collection restored from storage carries records without acquisition inputs.
+    #[cfg(feature = "collector")]
+    #[must_use]
+    pub fn captured_source_identity(
+        &self,
+        source: &DocumentationContentIdentity,
+    ) -> Option<rift_core::FileKey> {
+        Some(
+            self.extraction_cache
+                .as_ref()?
+                .sources
+                .get(source)?
+                .key
+                .1
+                .clone(),
+        )
     }
 
     /// Computes block and reference changes against a previous complete collection.
@@ -536,7 +448,7 @@ impl<K> KeyedChanges<K> {
 }
 
 /// Added, replaced, and removed identities for one metadata record family.
-pub type DocumentationRecordChanges = KeyedChanges<DocumentationDigest>;
+pub type DocumentationRecordChanges = KeyedChanges<DocumentationRecordKey>;
 
 /// Source identities added, replaced, or removed by one collection.
 pub type DocumentationSourceChanges = KeyedChanges<DocumentationContentIdentity>;
@@ -617,7 +529,7 @@ fn source_changes(
     keyed_changes(&current, &previous)
 }
 
-type LinkAddress = (DocumentationDigest, u64, u64);
+type LinkAddress = (DocumentationRecordKey, u64, u64);
 
 fn link_changes(
     current: &[DocumentationLink],
@@ -657,79 +569,10 @@ fn link_address(link: &DocumentationLink) -> LinkAddress {
     (link.block.clone(), link.range.start, link.range.end)
 }
 
-fn validate_counts(
-    index: &DocumentationIndex,
-    limits: Option<&super::DocumentationLimits>,
-) -> Result<(), RiftError> {
-    let counts = [
-        (
-            "sources",
-            index.sources.len(),
-            limits.map_or(DOCUMENTATION_SOURCES_CEILING, |limits| limits.sources_max),
-        ),
-        (
-            "blocks",
-            index.blocks.len(),
-            limits.map_or(DOCUMENTATION_BLOCKS_CEILING, |limits| limits.blocks_max),
-        ),
-        (
-            "links",
-            index.links.len(),
-            limits.map_or(DOCUMENTATION_REFERENCES_CEILING, |limits| {
-                limits.references_max
-            }),
-        ),
-        (
-            "references",
-            index.references.len(),
-            limits.map_or(DOCUMENTATION_REFERENCES_CEILING, |limits| {
-                limits.references_max
-            }),
-        ),
-        (
-            "unresolved_references",
-            index.unresolved_references.len(),
-            limits.map_or(DOCUMENTATION_REFERENCES_CEILING, |limits| {
-                limits.references_max
-            }),
-        ),
-        (
-            "warnings",
-            index.warnings.len(),
-            limits.map_or(DOCUMENTATION_WARNINGS_CEILING, |limits| limits.warnings_max),
-        ),
-    ];
-    if let Some((field, _, _)) = counts
-        .into_iter()
-        .find(|(_, count, bound)| *count > *bound as usize)
-    {
-        return errors::analysis::documentation_limit_exceeded()
-            .field(field)
-            .fail();
-    }
-    if !is_revision_digest(&index.documentation_revision) {
+fn validate_revision(index: &DocumentationIndex) -> Result<(), RiftError> {
+    if !is_derivation_revision(&index.documentation_revision) {
         return errors::analysis::documentation_revision_invalid()
             .field("documentation_revision")
-            .fail();
-    }
-    if !is_digest(&index.selection_digest) {
-        return errors::analysis::documentation_digest_mismatch()
-            .field("selection_digest")
-            .fail();
-    }
-    let accounted = index.coverage.parsed.checked_add(index.coverage.omitted);
-    let counts_match = accounted == Some(index.coverage.selected);
-    let truncation_bounded = index.coverage.truncated <= index.coverage.parsed;
-    // Acquisition can omit a source before a complete source record exists. Those
-    // sources still count as selected and omitted and carry a source warning.
-    let retained = u32::try_from(index.sources.len()).unwrap_or(u32::MAX);
-    let selected_matches = retained >= index.coverage.parsed
-        && retained <= index.coverage.selected
-        && index.coverage.selected
-            <= limits.map_or(DOCUMENTATION_SOURCES_CEILING, |limits| limits.sources_max);
-    if !counts_match || !truncation_bounded || !selected_matches {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("coverage")
             .fail();
     }
     Ok(())
@@ -740,7 +583,6 @@ fn validate_sources(
 ) -> Result<BTreeMap<&DocumentationContentIdentity, &DocumentationSource>, RiftError> {
     let mut sources = BTreeMap::new();
     let mut previous = None;
-    let mut total_bytes = 0_u64;
     for source in &index.sources {
         validate_source_metadata(source)?;
         if previous.is_some_and(|identity| identity >= &source.identity) {
@@ -748,14 +590,6 @@ fn validate_sources(
                 .field("sources")
                 .fail();
         }
-        total_bytes = total_bytes
-            .checked_add(source.byte_length)
-            .filter(|bytes| *bytes <= DOCUMENTATION_TOTAL_BYTES_CEILING)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("source_bytes")
-                    .error()
-            })?;
         previous = Some(&source.identity);
         sources.insert(&source.identity, source);
     }
@@ -765,8 +599,7 @@ fn validate_sources(
 fn validate_blocks<'index>(
     index: &'index DocumentationIndex,
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    limits: Option<&super::DocumentationLimits>,
-) -> Result<BTreeMap<&'index DocumentationDigest, &'index DocumentationBlock>, RiftError> {
+) -> Result<BTreeMap<&'index DocumentationRecordKey, &'index DocumentationBlock>, RiftError> {
     let mut blocks = BTreeMap::new();
     let mut previous = None;
     for block in &index.blocks {
@@ -775,7 +608,7 @@ fn validate_blocks<'index>(
                 .field("block.source")
                 .error()
         })?;
-        validate_block(block, source, limits)?;
+        validate_block(block, source)?;
         let order = (
             &block.source,
             block.range.start,
@@ -800,7 +633,6 @@ fn validate_blocks<'index>(
 fn validate_block(
     block: &DocumentationBlock,
     source: &DocumentationSource,
-    limits: Option<&super::DocumentationLimits>,
 ) -> Result<(), RiftError> {
     let range_valid = block.range.end > block.range.start && block.range.end <= source.byte_length;
     let line_valid = block.line > 0 && block.line <= source.byte_length;
@@ -809,8 +641,8 @@ fn validate_block(
             .field("block.range")
             .fail();
     }
-    if !is_digest(&block.identity) || !is_digest(&block.content_digest) {
-        return errors::analysis::documentation_digest_mismatch()
+    if !is_record_key(&block.identity) {
+        return errors::analysis::documentation_identity_invalid()
             .field("block.identity")
             .fail();
     }
@@ -820,37 +652,26 @@ fn validate_block(
     let language_valid = block
         .language
         .as_ref()
-        .is_none_or(|language| valid_text(language, limits));
+        .is_none_or(|language| valid_text(language));
     let prose_valid = block.kind != DocumentationBlockKind::Prose || block.language.is_none();
     if !attached_comment_matches || !language_valid || !prose_valid {
         return errors::analysis::documentation_format_invalid()
             .field("block.language")
             .fail();
     }
-    validate_headings(block, limits)?;
+    validate_headings(block)?;
     validate_chunks(block, source)
 }
 
-pub(super) fn valid_text(text: &str, limits: Option<&super::DocumentationLimits>) -> bool {
-    !text.is_empty() && text_fits(text, limits)
+pub(super) fn valid_text(text: &str) -> bool {
+    !text.is_empty()
 }
 
-fn validate_headings(
-    block: &DocumentationBlock,
-    limits: Option<&super::DocumentationLimits>,
-) -> Result<(), RiftError> {
-    let maximum = limits.map_or(DOCUMENTATION_HEADING_DEPTH_CEILING, |limits| {
-        limits.heading_depth_max
-    });
-    if block.heading_path.len() > maximum as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("heading_path")
-            .fail();
-    }
+fn validate_headings(block: &DocumentationBlock) -> Result<(), RiftError> {
     let mut previous_level = 0;
     for heading in &block.heading_path {
-        let ordered = heading.level > previous_level && heading.level <= maximum;
-        if !ordered || !valid_text(&heading.name, limits) {
+        let ordered = heading.level > previous_level;
+        if !ordered || !valid_text(&heading.name) {
             return errors::analysis::documentation_order_invalid()
                 .field("heading_path")
                 .fail();
@@ -864,11 +685,6 @@ fn validate_chunks(
     block: &DocumentationBlock,
     source: &DocumentationSource,
 ) -> Result<(), RiftError> {
-    if block.chunks.len() > DOCUMENTATION_BLOCKS_CEILING as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("chunks")
-            .fail();
-    }
     let mut identities = BTreeSet::new();
     let mut previous_start = 0;
     for chunk in &block.chunks {
@@ -888,14 +704,6 @@ fn validate_chunks(
     Ok(())
 }
 
-/// Whether `text` fits the accepted text bound.
-pub(super) fn text_fits(text: &str, limits: Option<&super::DocumentationLimits>) -> bool {
-    text.len() as u64
-        <= limits.map_or(u64::from(DOCUMENTATION_TEXT_BYTES_CEILING), |limits| {
-            limits.text_bytes_max
-        })
-}
-
 pub(super) fn contains(outer: &TextRange, inner: &TextRange) -> bool {
     outer.start <= inner.start && inner.start < inner.end && inner.end <= outer.end
 }
@@ -911,8 +719,7 @@ pub(super) fn contains_link_range(block: &TextRange, range: &TextRange) -> bool 
 fn validate_links(
     index: &DocumentationIndex,
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
-    limits: Option<&super::DocumentationLimits>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
 ) -> Result<(), RiftError> {
     let mut addresses = BTreeSet::new();
     for link in &index.links {
@@ -931,11 +738,6 @@ fn validate_links(
                 .field("link")
                 .fail();
         }
-        if !text_fits(&link.authored, limits) {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("link")
-                .fail();
-        }
         if let DocumentationLinkResolution::Resolved { target } = &link.resolution {
             validate_link_target(target, sources, blocks)?;
         }
@@ -946,7 +748,7 @@ fn validate_links(
 fn validate_link_target(
     target: &DocumentationTarget,
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
 ) -> Result<(), RiftError> {
     match target {
         DocumentationTarget::Block { identity } => {
@@ -1017,11 +819,10 @@ fn validate_warnings(
 
 fn validate_references(
     index: &DocumentationIndex,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
-    limits: Option<&super::DocumentationLimits>,
-) -> Result<BTreeMap<SymbolFqdn, Vec<usize>>, RiftError> {
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
+) -> Result<BTreeMap<SymbolAddress, Vec<usize>>, RiftError> {
     let mut identities = BTreeSet::new();
-    let mut reverse: BTreeMap<SymbolFqdn, Vec<usize>> = BTreeMap::new();
+    let mut reverse: BTreeMap<SymbolAddress, Vec<usize>> = BTreeMap::new();
     let mut previous = None;
     for (position, reference) in index.references.iter().enumerate() {
         let block = blocks.get(&reference.block).ok_or_else(|| {
@@ -1030,7 +831,7 @@ fn validate_references(
                 .error()
         })?;
         let unique = identities.insert(&reference.identity);
-        if !unique || !valid_text(&reference.authored, limits) || !is_digest(&reference.identity) {
+        if !unique || !valid_text(&reference.authored) || !is_record_key(&reference.identity) {
             return errors::analysis::documentation_identity_invalid()
                 .field("reference.identity")
                 .fail();
@@ -1068,7 +869,7 @@ fn validate_references(
                 .is_ok()
         });
         if !contains(&block.range, &candidate.range)
-            || !valid_text(&candidate.authored, limits)
+            || !valid_text(&candidate.authored)
             || !language_valid
         {
             return errors::analysis::documentation_range_invalid()
@@ -1083,28 +884,29 @@ fn validate_references(
 mod tests {
     use rift_protocol::documentation::{
         DocumentationBlock, DocumentationBlockKind, DocumentationContentIdentity,
-        DocumentationCoverage, DocumentationIndex, DocumentationLink, DocumentationLinkResolution,
-        DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
+        DocumentationIndex, DocumentationLink, DocumentationLinkResolution, DocumentationReference,
+        DocumentationReferenceCandidate, DocumentationReferenceEvidence,
         DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
         DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Digest, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+        DerivationRevision, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress,
+        SymbolOrigin, TextRange,
     };
 
-    use crate::documentation::{content_digest, documentation_revision};
+    use crate::documentation::{documentation_revision, fixture_key};
 
     use super::DocumentationCollection;
     use crate::documentation::DocumentationViolation;
 
-    fn reference_collection(text: &str) -> (DocumentationCollection, SymbolFqdn) {
+    fn reference_collection(text: &str) -> (DocumentationCollection, SymbolAddress) {
         let mut candidate = index(vec![source("README.md", text)]);
         candidate.blocks[0].range.end = text.len() as u64;
-        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
+        let symbol = SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Thing")
             .expect("canonical symbol FQDN");
         for start in [0, 6] {
             candidate.references.push(DocumentationReference {
-                identity: content_digest(&[u8::try_from(start).expect("fixture reference offset")]),
+                identity: fixture_key(&[u8::try_from(start).expect("fixture reference offset")]),
                 block: candidate.blocks[0].identity.clone(),
                 target: symbol.clone(),
                 range: TextRange {
@@ -1144,14 +946,14 @@ mod tests {
 
         let mut wrong_target = context.clone();
         wrong_target.references[0].reference.target =
-            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Other")
+            SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Other")
                 .expect("canonical symbol FQDN");
         let mut wrong_block = context.clone();
-        wrong_block.references[0].reference.block = content_digest(b"other block");
+        wrong_block.references[0].reference.block = fixture_key(b"other block");
         let mut wrong_revision = context.clone();
         wrong_revision.references[0]
             .documentation
-            .documentation_revision = Digest("0".repeat(rift_core::constants::DIGEST_WIRE_CHARS));
+            .documentation_revision = DerivationRevision("0000000000000000.0".to_owned());
         let mut repeated_identity = context.clone();
         repeated_identity.references[1].reference.identity =
             repeated_identity.references[0].reference.identity.clone();
@@ -1173,7 +975,7 @@ mod tests {
         inconsistent_source.references[1]
             .documentation
             .source
-            .revision = content_digest(b"another tree");
+            .byte_length += 1;
         let error = super::validate_documentation_context(&inconsistent_source, &symbol)
             .expect_err("different metadata for one source");
         assert_refusal(&error, DocumentationViolation::Identity, "source");
@@ -1186,97 +988,51 @@ mod tests {
     }
 
     #[test]
-    fn context_refuses_invalid_revision_symbol_and_reference_count() {
-        assert!(SymbolFqdn::parse("invalid").is_err());
+    fn context_refuses_invalid_revision_and_returns_whole_excerpts() {
+        assert!(SymbolAddress::parse("invalid").is_err());
         let (collection, symbol) = reference_collection("Thing Thing");
         let context = crate::documentation::documentation_context(&collection, &symbol, |_| None);
-        let mut bad_revision = context.clone();
-        bad_revision.documentation_revision = Digest("invalid".to_owned());
-        let mut too_many = context.clone();
-        too_many.references =
-            vec![
-                context.references[0].clone();
-                rift_protocol::documentation::DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize + 1
-            ];
-        for (refused, target) in [(&bad_revision, &symbol), (&too_many, &symbol)] {
-            let error = super::validate_documentation_context(refused, target)
-                .expect_err("invalid context bounds");
-            assert_refusal(
-                &error,
-                DocumentationViolation::LimitExceeded,
-                "documentation",
-            );
-        }
+        let mut bad_revision = context;
+        bad_revision.documentation_revision = DerivationRevision("invalid".to_owned());
+        let error = super::validate_documentation_context(&bad_revision, &symbol)
+            .expect_err("invalid revision");
+        assert_refusal(&error, DocumentationViolation::Identity, "documentation");
+        let text = "x".repeat(100_000);
+        let (collection, symbol) = reference_collection(&text);
+        let context =
+            crate::documentation::documentation_context(&collection, &symbol, |_| Some(&text));
+        assert!(
+            context
+                .references
+                .iter()
+                .all(|hit| hit.excerpt.as_deref() == Some(text.as_str()))
+        );
+        super::validate_documentation_context(&context, &symbol).expect("whole excerpts");
     }
 
     #[test]
-    fn context_accepts_exact_excerpt_budget_and_refuses_one_more_byte() {
-        let text =
-            "x".repeat(rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize);
+    fn context_preserves_excerpts_from_every_reference() {
+        let text = "x".repeat(16_384);
         let (collection, symbol) = reference_collection(&text);
-        let mut context =
+        let context =
             crate::documentation::documentation_context(&collection, &symbol, |_| Some(&text));
-        assert_eq!(
-            context.references[0].excerpt.as_deref(),
-            Some(text.as_str())
+        assert_eq!(context.references.len(), 2);
+        assert!(
+            context
+                .references
+                .iter()
+                .all(|hit| hit.excerpt.as_deref() == Some(text.as_str()))
         );
-        assert!(context.references[1].excerpt.is_none());
-        super::validate_documentation_context(&context, &symbol).expect("exact excerpt budget");
-        context.references[1].excerpt = Some("x".to_owned());
-        let error = super::validate_documentation_context(&context, &symbol)
-            .expect_err("total excerpt budget exceeded");
-        assert_refusal(&error, DocumentationViolation::LimitExceeded, "excerpt");
+        super::validate_documentation_context(&context, &symbol).expect("full excerpts");
     }
 
     #[cfg(feature = "collector")]
-    #[test]
-    fn source_omissions_accept_exact_count_and_refuse_additional_sources() {
-        use rift_protocol::documentation::{DOCUMENTATION_SOURCES_MAX, DocumentationWarningKind};
-
-        let omitted = source("missing.md", "").identity;
-        let mut candidate = index(Vec::new());
-        candidate.coverage.selected = DOCUMENTATION_SOURCES_MAX - 1;
-        candidate.coverage.omitted = DOCUMENTATION_SOURCES_MAX - 1;
-        let collection = DocumentationCollection::new(candidate)
-            .expect("bounded omitted sources")
-            .with_source_omissions(vec![(
-                omitted.clone(),
-                DocumentationWarningKind::SourceUnavailable,
-            )])
-            .expect("exact source bound");
-        assert_eq!(
-            collection.index().coverage.selected,
-            DOCUMENTATION_SOURCES_MAX
-        );
-        assert_eq!(
-            collection.index().coverage.omitted,
-            DOCUMENTATION_SOURCES_MAX
-        );
-        assert_eq!(collection.index().warnings[0].source, omitted);
-        let error = collection
-            .with_source_omissions(vec![(
-                omitted.clone(),
-                DocumentationWarningKind::SourceUnavailable,
-            )])
-            .expect_err("one source above the bound");
-        assert_refusal(&error, DocumentationViolation::LimitExceeded, "sources");
-
-        let error = DocumentationCollection::new(index(Vec::new()))
-            .expect("empty collection")
-            .with_source_omissions(vec![
-                (omitted, DocumentationWarningKind::SourceUnavailable);
-                DOCUMENTATION_SOURCES_MAX as usize + 1
-            ])
-            .expect_err("omission list above the bound");
-        assert_refusal(&error, DocumentationViolation::LimitExceeded, "sources");
-    }
-
     #[test]
     fn publication_refuses_missing_reference_targets_and_reversed_references() {
         let (collection, _) = reference_collection("Thing Thing");
         let base = collection.index().clone();
         let mut missing = base.clone();
-        missing.references[0].block = content_digest(b"missing block");
+        missing.references[0].block = fixture_key(b"missing block");
         let error = DocumentationCollection::new(missing).expect_err("missing reference target");
         assert_refusal(
             &error,
@@ -1288,7 +1044,7 @@ mod tests {
         unresolved
             .unresolved_references
             .push(DocumentationReferenceCandidate {
-                block: content_digest(b"missing block"),
+                block: fixture_key(b"missing block"),
                 range: TextRange { start: 0, end: 5 },
                 authored: "Thing".to_owned(),
                 language: None,
@@ -1315,8 +1071,6 @@ mod tests {
                 },
                 cell: None,
             },
-            revision: content_digest(b"tree"),
-            content_digest: content_digest(text.as_bytes()),
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -1335,9 +1089,8 @@ mod tests {
 
     fn block(source: &DocumentationSource) -> DocumentationBlock {
         DocumentationBlock {
-            identity: content_digest(b"block"),
+            identity: fixture_key(b"block"),
             source: source.identity.clone(),
-            content_digest: source.content_digest.clone(),
             heading_path: Vec::new(),
             range: TextRange { start: 0, end: 11 },
             line: 1,
@@ -1349,23 +1102,14 @@ mod tests {
     }
 
     fn index(sources: Vec<DocumentationSource>) -> DocumentationIndex {
-        let selected = u32::try_from(sources.len()).expect("fixture source count");
-        let selection_digest =
-            super::super::input::source_selection_digest(sources.iter()).expect("selection digest");
         let blocks = sources.iter().map(block).collect();
         DocumentationIndex {
             documentation_revision: documentation_revision(),
-            selection_digest,
             sources,
             blocks,
             links: Vec::new(),
             references: Vec::new(),
             unresolved_references: Vec::new(),
-            coverage: DocumentationCoverage {
-                selected,
-                parsed: selected,
-                ..DocumentationCoverage::default()
-            },
             warnings: Vec::new(),
         }
     }
@@ -1382,43 +1126,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_publication_applies_accepted_source_count() {
-        use crate::documentation::DocumentationLimits;
-        use rift_protocol::documentation::DocumentationConfiguration;
-
-        let mut candidate = index(vec![
-            source("first.md", "hello world"),
-            source("second.md", "hello there"),
-        ]);
-        candidate.blocks[1].identity = content_digest(b"second block");
-        let configuration = DocumentationConfiguration {
-            max_sources: 1,
-            ..DocumentationConfiguration::default()
-        };
-        let limits = DocumentationLimits::from_configuration(&configuration)
-            .expect("accepted documentation limits");
-        let failure = DocumentationCollection::new_with_limits(candidate.clone(), Some(limits))
-            .expect_err("candidate exceeds accepted source count");
-        assert_refusal(&failure, DocumentationViolation::LimitExceeded, "sources");
-        let configuration = DocumentationConfiguration {
-            max_sources: 2,
-            ..configuration
-        };
-        let limits = DocumentationLimits::from_configuration(&configuration)
-            .expect("accepted documentation limits");
-        let accepted = DocumentationCollection::new_with_limits(candidate.clone(), Some(limits))
-            .expect("candidate fits accepted source count");
-        assert_eq!(accepted.index(), &candidate);
-        let accepted = DocumentationCollection::new_with_limits(candidate.clone(), None)
-            .expect("candidate fits protocol ceilings");
-        assert_eq!(accepted.index(), &candidate);
-    }
-
-    #[test]
     fn stored_projection_keeps_old_and_current_revisions() {
         use crate::documentation::DocumentationProjection;
 
-        let old_revision = Digest("0123abcd".to_owned());
+        let old_revision = DerivationRevision("0000000000000001.1".to_owned());
         assert_ne!(old_revision, documentation_revision());
         let mut old_index = index(vec![source("old.md", "hello world")]);
         old_index.documentation_revision = old_revision.clone();
@@ -1429,11 +1140,8 @@ mod tests {
             DocumentationViolation::Revision,
             "documentation_revision",
         );
-        let error = DocumentationCollection::new_with_limits(
-            old_index.clone(),
-            Some(crate::documentation::DocumentationLimits::default()),
-        )
-        .expect_err("fresh limits constructor refuses stored revision");
+        let error = DocumentationCollection::new(old_index.clone())
+            .expect_err("fresh constructor refuses stored revision");
         assert_refusal(
             &error,
             DocumentationViolation::Revision,
@@ -1448,7 +1156,7 @@ mod tests {
         assert_eq!(old.index(), &old_index);
 
         let mut current_index = index(vec![source("current.md", "hello there")]);
-        current_index.blocks[0].identity = content_digest(b"current block");
+        current_index.blocks[0].identity = fixture_key(b"current block");
         let current =
             DocumentationCollection::new(current_index.clone()).expect("current publication");
         let held = [&old, &current];
@@ -1470,8 +1178,11 @@ mod tests {
     #[test]
     fn stored_projection_preserves_structural_refusals() {
         let base = index(vec![source("README.md", "hello world")]);
-        let old = Digest("0123abcd".to_owned());
-        for revision in [Digest("invalid".to_owned()), Digest("ABCDEF01".to_owned())] {
+        let old = DerivationRevision("0000000000000001.1".to_owned());
+        for revision in [
+            DerivationRevision("invalid".to_owned()),
+            DerivationRevision("ABCDEF01".to_owned()),
+        ] {
             let error = DocumentationCollection::from_candidate_blocks(
                 revision,
                 base.sources.clone(),
@@ -1498,16 +1209,12 @@ mod tests {
         duplicate_block
             .blocks
             .push(duplicate_block.blocks[0].clone());
-        let mut source_bytes = base.clone();
-        source_bytes.sources[0].byte_length =
-            u64::from(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_CEILING) + 1;
         for refused in [
             invalid_origin,
             invalid_range,
             missing_source,
             duplicate_source,
             duplicate_block,
-            source_bytes,
         ] {
             assert!(
                 DocumentationCollection::from_candidate_blocks(
@@ -1518,20 +1225,16 @@ mod tests {
                 .is_err()
             );
         }
-        let ceiling = u64::from(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_CEILING);
-        let count = usize::try_from(
-            rift_protocol::documentation::DOCUMENTATION_TOTAL_BYTES_CEILING / ceiling,
+        let mut large = base;
+        large.sources[0].byte_length = u64::MAX;
+        let collection = DocumentationCollection::from_candidate_blocks(
+            old,
+            large.sources.clone(),
+            large.blocks.clone(),
         )
-        .expect("bounded source count")
-            + 1;
-        let sources = (0..count)
-            .map(|position| {
-                let mut retained = source(&format!("docs/{position}.md"), "hello world");
-                retained.byte_length = ceiling;
-                retained
-            })
-            .collect();
-        assert!(DocumentationCollection::from_candidate_blocks(old, sources, Vec::new()).is_err());
+        .expect("stored source");
+        assert_eq!(collection.index().sources, large.sources);
+        assert_eq!(collection.index().blocks, large.blocks);
     }
 
     fn refused_field(candidate: DocumentationIndex, expected: &str) {
@@ -1551,7 +1254,7 @@ mod tests {
         assert_eq!(accepted.index(), &candidate);
 
         let mut missing_link_block = candidate.clone();
-        missing_link_block.links[0].block = content_digest(b"missing");
+        missing_link_block.links[0].block = fixture_key(b"missing");
         assert_eq!(
             crate::documentation::failure::violation(
                 &DocumentationCollection::new(missing_link_block).expect_err("missing link block")
@@ -1568,17 +1271,8 @@ mod tests {
             DocumentationViolation::Origin
         );
 
-        let mut bad_selection = candidate.clone();
-        bad_selection.selection_digest = content_digest(b"other selection");
-        assert_eq!(
-            crate::documentation::failure::violation(
-                &DocumentationCollection::new(bad_selection).expect_err("mismatched selection")
-            ),
-            DocumentationViolation::Digest
-        );
-
         let mut bad_revision = candidate.clone();
-        bad_revision.documentation_revision = Digest("invalid".to_owned());
+        bad_revision.documentation_revision = DerivationRevision("invalid".to_owned());
         assert_eq!(
             crate::documentation::failure::violation(
                 &DocumentationCollection::new(bad_revision).expect_err("stale revision")
@@ -1615,11 +1309,10 @@ mod tests {
     fn reverse_references_require_canonical_symbols_and_keep_exact_lookup() {
         let source = source("README.md", "hello world");
         let mut candidate = index(vec![source]);
-        let target =
-            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/crates/rift/src/lib.rs#Thing")
-                .expect("canonical symbol FQDN");
+        let target = SymbolAddress::parse("rift://symbol/rust/crates/rift/src/lib.rs#Thing")
+            .expect("canonical symbol FQDN");
         candidate.references.push(DocumentationReference {
-            identity: content_digest(b"reference"),
+            identity: fixture_key(b"reference"),
             block: candidate.blocks[0].identity.clone(),
             target: target.clone(),
             range: TextRange { start: 6, end: 11 },
@@ -1631,7 +1324,7 @@ mod tests {
         assert_eq!(
             accepted
                 .references_to(
-                    &SymbolFqdn::parse("rift://symbol/local/~/rust/other#Thing")
+                    &SymbolAddress::parse("rift://symbol/rust/other#Thing")
                         .expect("canonical absent symbol")
                 )
                 .count(),
@@ -1706,7 +1399,7 @@ mod tests {
         old.links.push(link(&old.blocks[0], "next.md"));
         let previous = DocumentationCollection::new(old).expect("previous");
 
-        let new_source = source("README.md", "hello there");
+        let new_source = source("README.md", "hello there!");
         let mut current = index(vec![new_source]);
         current.links.push(link(&current.blocks[0], "other.md"));
         current.links[0].resolution = DocumentationLinkResolution::Resolved {
@@ -1724,51 +1417,26 @@ mod tests {
     }
 
     #[test]
-    fn publication_total_source_bytes_are_bounded() {
-        let source_bytes =
-            u64::from(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_CEILING);
-        let source_count = usize::try_from(
-            rift_protocol::documentation::DOCUMENTATION_TOTAL_BYTES_CEILING / source_bytes,
-        )
-        .expect("fixture source count")
-            + 1;
-        let mut sources = Vec::with_capacity(source_count);
-        for index in 0..source_count {
-            let mut source = source(&format!("docs/{index:08}.md"), "hello world");
-            source.byte_length = source_bytes;
-            sources.push(source);
-        }
-        let candidate = index(sources);
-        assert_eq!(
-            crate::documentation::failure::violation(
-                &DocumentationCollection::new(candidate).expect_err("aggregate bytes over bound")
-            ),
-            DocumentationViolation::LimitExceeded
-        );
+    fn publication_keeps_every_source_and_heading() {
+        let mut first = source("first.md", "hello world");
+        let mut second = source("second.md", "hello world");
+        first.byte_length = u64::MAX;
+        second.byte_length = u64::MAX;
+        let mut candidate = index(vec![first, second]);
+        candidate.blocks[1].identity = fixture_key(b"second block");
+        candidate.blocks[0].heading_path = (1..=65_537)
+            .map(|level| rift_protocol::documentation::DocumentationHeading {
+                level,
+                name: format!("Heading {level}"),
+            })
+            .collect();
+        let collection =
+            DocumentationCollection::new(candidate.clone()).expect("complete publication");
+        assert_eq!(collection.index(), &candidate);
     }
 
     #[test]
-    fn candidate_count_coverage_and_source_order_refusals_are_explicit() {
-        let source_record = source("README.md", "hello world");
-        let base = index(vec![source_record.clone()]);
-
-        let mut over_count = base.clone();
-        over_count.warnings =
-            vec![
-                rift_protocol::documentation::DocumentationWarning {
-                    source: source_record.identity.clone(),
-                    stage: rift_protocol::documentation::DocumentationStage::Extract,
-                    kind: rift_protocol::documentation::DocumentationWarningKind::OmittedRange,
-                    count: 1,
-                };
-                rift_protocol::documentation::DOCUMENTATION_WARNINGS_CEILING as usize + 1
-            ];
-        refused_field(over_count, "warnings");
-
-        let mut bad_coverage = base;
-        bad_coverage.coverage.selected += 1;
-        refused_field(bad_coverage, "coverage");
-
+    fn candidate_source_order_refusals_are_explicit() {
         let mut out_of_order = index(vec![
             source("a.md", "hello world"),
             source("b.md", "hello world"),
@@ -1789,25 +1457,17 @@ mod tests {
         let accepted = link(&base.blocks[0], "next.md");
         let mut outside = accepted.clone();
         outside.range.end = base.blocks[0].range.end + 1;
-        let mut past_bound = accepted.clone();
-        past_bound.authored =
-            "x".repeat(rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_CEILING as usize + 1);
 
         assert_eq!(
             refusal(vec![accepted.clone(), accepted]),
             DocumentationViolation::Identity
         );
         assert_eq!(refusal(vec![outside]), DocumentationViolation::Range);
-        assert_eq!(
-            refusal(vec![past_bound]),
-            DocumentationViolation::LimitExceeded
-        );
     }
 
     #[test]
     fn block_link_and_reference_edges_refuse_invalid_ranges() {
-        let source_record = source("README.md", "hello world");
-        let base = index(vec![source_record.clone()]);
+        let base = index(vec![source("README.md", "hello world")]);
 
         let mut bad_block = base.clone();
         bad_block.blocks[0].range.end = 0;
@@ -1835,9 +1495,9 @@ mod tests {
 
         let mut bad_reference = base;
         bad_reference.references.push(DocumentationReference {
-            identity: content_digest(b"reference"),
+            identity: fixture_key(b"reference"),
             block: bad_reference.blocks[0].identity.clone(),
-            target: SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
+            target: SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Thing")
                 .expect("canonical symbol FQDN"),
             range: TextRange { start: 0, end: 12 },
             authored: "Thing".to_owned(),
@@ -1845,7 +1505,7 @@ mod tests {
         });
         refused_field(bad_reference, "reference.range");
 
-        let mut bad_candidate = index(vec![source_record]);
+        let mut bad_candidate = index(vec![source("README.md", "hello world")]);
         bad_candidate
             .unresolved_references
             .push(DocumentationReferenceCandidate {

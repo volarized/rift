@@ -83,7 +83,7 @@ use surface_corpus::SurfaceFixture;
 use tokio::sync::Notify;
 
 /// The tools the workspace server advertises, in served order.
-const SERVED_TOOL_NAMES: [&str; 6] = ["edges", "facets", "feedback", "flows", "search", "symbols"];
+const SERVED_TOOL_NAMES: [&str; 6] = ["change", "edges", "feedback", "flows", "search", "symbols"];
 
 #[test]
 fn proxied_engine_bound_covers_two_retry_sequences_and_election() {
@@ -187,7 +187,7 @@ async fn beacon_lookup(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult<serde_json::Value> {
     await_workspace_ready(client).await?;
-    await_search_population(client, &ranked_symbol("beacon")?).await
+    proxied_call(client, "search", &ranked_symbol("beacon")?).await
 }
 
 fn assert_beacon(lookup: &serde_json::Value) {
@@ -302,7 +302,7 @@ async fn repository_workspace_reads(
         .as_str()
         .ok_or("map carries its revision")?
         .to_owned();
-    let lookup = await_search_population(client, &ranked_symbol(name)?)
+    let lookup = proxied_call(client, "search", &ranked_symbol(name)?)
         .await
         .map_err(|error| format!("positive search: {error:?}"))?;
     assert_eq!(
@@ -313,7 +313,7 @@ async fn repository_workspace_reads(
         .iter()
         .find(|other| **other != name)
         .ok_or("fixture has another symbol")?;
-    let absent = await_search_population(client, &ranked_symbol(other)?)
+    let absent = proxied_call(client, "search", &ranked_symbol(other)?)
         .await
         .map_err(|error| format!("negative search: {error:?}"))?;
     assert!(
@@ -323,7 +323,7 @@ async fn repository_workspace_reads(
             .is_empty(),
         "{absent}"
     );
-    let search = await_search_population(client, &ranked_symbol(name)?)
+    let search = proxied_call(client, "search", &ranked_symbol(name)?)
         .await
         .map_err(|error| format!("search: {error:?}"))?;
     assert!(
@@ -335,23 +335,58 @@ async fn repository_workspace_reads(
         "{search}"
     );
     let symbol_fqdn = workspace_client::captured_seed(client, name, "lib.rs").await?;
-    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":symbol_fqdn}))
+    let request = workspace_client::symbol_source_request(
+        &symbol_fqdn,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
+    let candidates = proxied_call(client, "symbols", &request)
         .await
-        .map_err(|error| format!("kinds: {error:?}"))?;
+        .map_err(|error| format!("candidates: {error:?}"))?;
+    assert_eq!(
+        candidates["candidates"]
+            .as_array()
+            .ok_or("candidate array")?
+            .len(),
+        1
+    );
+    let syntax = workspace_client::syntax_rows(client, &symbol_fqdn, None).await?;
     assert!(
-        position_source(&syntax_elements).is_some_and(|source| source.contains(name)),
-        "{syntax_elements}"
+        syntax
+            .iter()
+            .any(|row| workspace_client::query::literal(row, "source")
+                .is_ok_and(|source| source.contains(name))),
+        "{syntax:?}"
     );
     Ok(revision)
 }
 
+/// Most reads of the owner's logs before its queued records are written.
+const SETTLED_LOGS_READS_MAX: usize = 20;
+
+/// Reads the owner's logs once two reads a drain flush apart agree.
+///
+/// Records the owner accepted are written on the drain's next flush, so a read taken
+/// within one flush interval of a background step can miss records already accepted.
+async fn settled_repository_logs(root: &Path) -> TestResult<std::process::Output> {
+    let flush =
+        Duration::from_millis(2 * rift_protocol::configuration::LOGS_FLUSH_INTERVAL_MS_DEFAULT);
+    let mut previous = within("repository logs", run_rift(root, &["server", "logs"])).await??;
+    require_success(&previous, "repository logs")?;
+    for _read in 0..SETTLED_LOGS_READS_MAX {
+        tokio::time::sleep(flush).await;
+        let current = within("repository logs", run_rift(root, &["server", "logs"])).await??;
+        require_success(&current, "repository logs")?;
+        if current.stdout == previous.stdout {
+            return Ok(current);
+        }
+        previous = current;
+    }
+    Err("the owner's logs kept growing before the competing start".into())
+}
+
 async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> TestResult {
-    let before = within(
-        "repository logs before competing start",
-        run_rift(root, &["server", "logs"]),
-    )
-    .await??;
-    require_success(&before, "repository logs before competing start")?;
+    let before = settled_repository_logs(root).await?;
     let refused = within(
         "competing foreground start",
         run_rift(root, &["server", "start", "--foreground"]),
@@ -536,12 +571,6 @@ fn repository_linked_workspaces(
 }
 
 /// Source at the requested position, inside a declaration or in the unit excerpt.
-fn position_source(answer: &serde_json::Value) -> Option<&str> {
-    answer["declarations"][0]["source"]["text"]
-        .as_str()
-        .or_else(|| answer["excerpt"]["text"].as_str())
-}
-
 /// All internal root routes share one elected process and retain separate workspace facts.
 #[tokio::test]
 async fn repository_foreground_routes_four_linked_workspaces_and_restarts_changed_settings()
@@ -589,7 +618,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
     let changed = fs::read_to_string(main.path().join("rift.toml"))?
         .replace("[server]\n", "[server]\nnum_workers = 2\n");
     fs::write(main.path().join("rift.toml"), &changed)?;
-    let pinned = await_search_population(&clients[3], &ranked_symbol("quartz")?)
+    let pinned = proxied_call(&clients[3], "search", &ranked_symbol("quartz")?)
         .await
         .map_err(|error| format!("workspace quartz after settings change search: {error:?}"))?;
     assert_eq!(
@@ -853,7 +882,7 @@ async fn all_and_text_proxies_share_one_server_and_keep_their_own_shape() -> Tes
     let (all, text) = (all?, text?);
     let (all_tools, text_tools) = (listed_tools(&all).await?, listed_tools(&text).await?);
     await_workspace_ready(&all).await?;
-    await_search_population(&all, &ranked_symbol("beacon")?).await?;
+    proxied_call(&all, "search", &ranked_symbol("beacon")?).await?;
     let (all_result, text_result) = tokio::join!(beacon_result(&all), beacon_result(&text));
     let (all_result, text_result) = (all_result?, text_result?);
     assert_all_shape(&all_tools, &all_result);
@@ -888,43 +917,20 @@ async fn all_and_text_proxies_share_one_server_and_keep_their_own_shape() -> Tes
 
 /// Most polls of a search before the lexical population pass has landed.
 const SEARCH_POPULATION_POLLS_MAX: usize = 60;
-const COMMIT_POPULATION_TIMEOUT_SECONDS: u64 = 30;
-const COMMIT_POPULATION_POLL_MILLISECONDS: u64 = 50;
 
-/// Reads a search after its lexical commit has landed and its captured index is current.
-async fn await_search_population(
-    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
-    request: &serde_json::Value,
-) -> TestResult<serde_json::Value> {
-    for _poll in 0..SEARCH_POPULATION_POLLS_MAX {
-        let answer = proxied_call(client, "search", request).await?;
-        if answer["reason"] != "index_preparing" {
-            return Ok(answer);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err("the lexical pass never settled for the search".into())
-}
-
-/// Waits until the fixture's background history fill indexes its second commit.
+/// Reads the fixture's selected commits after the shared history readiness gate.
 async fn await_commit_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult {
     let request = json!({"query":"SELECT ?hit { SERVICE :search { ?hit :target 'commit'; :query 'witness' } }"});
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(COMMIT_POPULATION_TIMEOUT_SECONDS);
-    loop {
-        let answer = proxied_call(client, "search", &request).await?;
-        if answer["answer"]["bindings"]
-            .as_array()
-            .is_some_and(|hits| !hits.is_empty())
-        {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("the history store did not answer commit search: {answer}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(COMMIT_POPULATION_POLL_MILLISECONDS)).await;
+    let answer = proxied_call(client, "search", &request).await?;
+    if answer["answer"]["bindings"]
+        .as_array()
+        .is_some_and(|hits| !hits.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(format!("the history store did not answer commit search: {answer}").into())
     }
 }
 
@@ -1003,9 +1009,20 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
 
     'cases: for (name, initial_request) in surface_corpus::prepared_corpus(&all).await? {
         let mut request = initial_request;
+        if name == "edges" {
+            let params = CallToolRequestParams::new(name).with_arguments(arguments(&request)?);
+            let (all_result, text_result) =
+                tokio::join!(all.call_tool(params.clone()), text.call_tool(params),);
+            let (all_failure, text_failure) =
+                (tool_failure(&all_result?)?, tool_failure(&text_result?)?);
+            assert_eq!(all_failure.code, ErrorCode::TemporarilyUnavailable);
+            assert_eq!(all_failure.text, text_failure.text);
+            assert!(all_failure.text.contains("no_results_found"));
+            continue;
+        }
         loop {
             if name == "search"
-                && let Err(error) = await_search_population(&all, &request).await
+                && let Err(error) = proxied_call(&all, "search", &request).await
             {
                 // XFAIL: https://github.com/volarized/rift/issues/583
                 // Only this traversal refusal with the recorded upstream panic is expected.
@@ -1079,8 +1096,9 @@ async fn await_surface_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult {
     await_workspace_ready(client).await?;
-    await_search_population(
+    proxied_call(
         client,
+        "search",
         &serde_json::to_value(workspace_client::query::declaration("beacon", "lib.rs"))?,
     )
     .await?;
@@ -1392,7 +1410,7 @@ impl RecordedServer {
             "pid": std::process::id(),
             "identity": {
                 "version": version,
-                "schema_digest": "b".repeat(64),
+
             },
             "server": rift_protocol::configuration::ServerConfiguration::default(),
         });
@@ -1905,28 +1923,28 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
                 .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
-    let exact = proxied_call(&client, "symbols", &json!({"fqdn":caller})).await?;
-    let syntax_elements = proxied_call(
-        &client,
-        "facets",
-        &json!({"fqdn":caller,"revision":exact["revision"]}),
-    )
-    .await?;
-    let declaration = &exact["declarations"][0];
-    assert_eq!(declaration["path"], "caller.rs");
-    let start = usize::try_from(
-        declaration["range"]["start"]
-            .as_u64()
-            .ok_or("caller start")?,
+    let request = workspace_client::symbol_source_request(
+        caller,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "caller.rs",
     )?;
-    let end = usize::try_from(declaration["range"]["end"].as_u64().ok_or("caller end")?)?;
+    let exact = proxied_call(&client, "symbols", &request).await?;
+    let (uri, start, end) = caller_source_range(&exact)?;
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
+        .await?;
+    let source_text = resource
+        .contents
+        .first()
+        .and_then(|content| match content {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .ok_or("caller source bytes")?;
     let original = harness::RUST_PROJECT_CALLER
         .get(start..end)
         .ok_or("original caller range")?;
-    assert_eq!(
-        syntax_elements["declarations"][0]["source"]["text"], original,
-        "{syntax_elements}"
-    );
+    assert_eq!(source_text, original, "{exact}");
     let workspace = within(
         "workspace map",
         client.read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map")),
@@ -1958,6 +1976,24 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
     Ok(())
 }
 
+fn caller_source_range(
+    exact: &serde_json::Value,
+) -> TestResult<(rift_protocol::identity::SourceAddress, usize, usize)> {
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        exact["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("caller source")?,
+    )?;
+    assert_eq!(
+        uri.target(),
+        &rift_protocol::identity::SourceTarget::Path("caller.rs".into())
+    );
+    let range = uri.range().ok_or("caller range")?;
+    let start = usize::try_from(range.start)?;
+    let end = usize::try_from(range.end)?;
+    Ok((uri, start, end))
+}
+
 #[tokio::test]
 async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
     use workspace_client::query;
@@ -1981,7 +2017,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
     let symbol = query::iri(syntax_element, "symbol")?;
     assert_eq!(
         query::iri(syntax_element, "unit")?,
-        "rift://source/project/lib.rs"
+        "rift://source?namespace=local&path=lib.rs"
     );
     let start = query::literal(syntax_element, "start")?.parse::<usize>()?;
     let end = query::literal(syntax_element, "end")?.parse::<usize>()?;
@@ -1989,15 +2025,28 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         .get(start..end)
         .ok_or("original syntax element range")?;
     assert_eq!(query::literal(syntax_element, "source")?, source);
-    let exact = proxied_call(&client, "symbols", &json!({"fqdn":symbol})).await?;
-    assert_eq!(exact["symbol"]["fqdn"], symbol);
-    let syntax_elements = proxied_call(
-        &client,
-        "facets",
-        &json!({"fqdn":symbol,"revision":exact["revision"]}),
-    )
-    .await?;
-    assert_eq!(syntax_elements["declarations"][0]["source"]["text"], source);
+    let candidate_request = workspace_client::symbol_source_request(
+        symbol,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
+    let exact = proxied_call(&client, "symbols", &candidate_request).await?;
+    assert_eq!(exact["fqdn"], candidate_request["fqdn"]);
+    let uri = exact["candidates"][0]["sources"][0]["uri"]
+        .as_str()
+        .ok_or("candidate source address")?;
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+        .await?;
+    let returned = resource
+        .contents
+        .first()
+        .and_then(|content| match content {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .ok_or("source bytes")?;
+    assert_eq!(returned, source);
     let pinned = serde_json::to_value(query::result_page(&request, &original, 1)?)?;
     for removed in [false, true] {
         if removed {

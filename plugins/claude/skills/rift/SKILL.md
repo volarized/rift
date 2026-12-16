@@ -1,6 +1,6 @@
 ---
 name: rift
-description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol FQDNs, and inspect facets."
+description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol FQDNs, and inspect contributions."
 ---
 
 # Rift
@@ -23,7 +23,7 @@ After creating a named profile, reconnect MCP to use its `local:name` scope. Pro
 | A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`) |
 | A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`, naming the hit's release as `revision`) |
 | The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `fqdn`; each edge names its direction, `in` or `out`) |
-| The source and syntax structure of a symbol's declarations are needed. | `facets` (with `fqdn`. Send `page` with the same FQDN and revision to continue) |
+| The source and syntax structure of a symbol's declarations are needed. | `symbols`, `search` (read declarations with `symbols`; query `:SyntaxElement` with `search`; read source addresses with `resources/read`) |
 | The call path between two known symbols, step by step, is needed. | `flows` (with `from` and `to`) |
 | The declarations that reference a symbol, its impact (what changes when it does), or whether one symbol reaches another is needed. | `search` (with SPARQL property paths) |
 | The declarations two revisions, or a revision and the working tree, hold differently are needed. | `search` (with `:change` in `SERVICE :search`) |
@@ -42,7 +42,7 @@ After creating a named profile, reconnect MCP to use its `local:name` scope. Pro
 - Regex: `SELECT ?p {SERVICE :search {?h :pattern "TODO|FIXME"; :target "file"; :path ?p}}`
 - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`
 
-Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and facets with the selected `revision`. Missing required facts return a typed unavailable outcome.
+Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and contributions with the selected `revision`. Missing required facts return a typed unavailable outcome.
 
 ## When a call refuses
 

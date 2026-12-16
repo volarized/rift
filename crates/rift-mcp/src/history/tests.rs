@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -102,7 +102,6 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
         warned_tags: HashSet::new(),
-        warned_past_bound: 0,
         gate,
     })
 }
@@ -110,15 +109,6 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
 /// How many commits the store of `task` holds.
 fn held(task: &HistoryTask) -> TestResult<usize> {
     Ok(task.store.reader().connect()?.held()?.len())
-}
-
-/// The file `suffix` names beside the store `task` opened.
-fn store_file(task: &HistoryTask, suffix: &str) -> PathBuf {
-    let location = task.store.location();
-    let revision = location.revision();
-    location
-        .folder()
-        .join(format!("history-{revision}{suffix}"))
 }
 
 /// Runs `statements` on the store `task` opened, through a connection of its own.
@@ -233,7 +223,7 @@ fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult 
 }
 
 #[tokio::test]
-async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() -> TestResult {
+async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
     fs::write(root.join("lib.rs"), "pub fn beacon() { let _third = 3; }\n")?;
@@ -257,8 +247,7 @@ async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() 
     }
     let task = history_task(root, None)?;
     let (answer, answered) = tokio::sync::oneshot::channel();
-    let pass = super::BoundedPass {
-        revisions: 1,
+    let pass = super::HistoryPass {
         full: false,
         answer,
     };
@@ -275,23 +264,21 @@ async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() 
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
         store: Arc::clone(&task.store),
-        open: opened.bounded,
+        open: opened.open,
         stop: CancellationToken::new(),
     };
 
     let filler = super::run_pass(None, &work, pass).await;
 
     assert!(filler.is_some(), "the pass hands the fill lock back");
-    assert_eq!(answered.await??, 1);
-    assert_eq!(held(&task)?, 1);
-    assert_eq!(
+    assert_eq!(answered.await??, 6);
+    assert_eq!(held(&task)?, 6);
+    assert!(
         task.store
             .reader()
             .connect()?
             .held()?
-            .into_keys()
-            .collect::<Vec<_>>(),
-        [head_of(root)?]
+            .contains_key(&head_of(root)?)
     );
     Ok(())
 }
@@ -341,7 +328,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
     tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
     let pass = tokio::spawn({
         let lane = lane.clone();
-        async move { lane.sync_bounded(1, false).await }
+        async move { lane.sync(false).await }
     });
     while !lane.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -350,7 +337,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
 
     let revisions = tokio::time::timeout(FILL_WAIT_MAX, pass).await???;
 
-    assert_eq!(revisions, 1);
+    assert_eq!(revisions, 5);
     assert!(
         analyzed.load(std::sync::atomic::Ordering::SeqCst) < 5,
         "the pass ran before the fill analyzed every commit"
@@ -445,7 +432,7 @@ async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> Test
         &cancellation,
     )
     .await?;
-    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync_bounded(3, false)).await??;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync(false)).await??;
 
     assert_eq!(revisions, 3, "the pass wrote every commit it selects");
     assert!(Arc::ptr_eq(&first.writer, &second.writer));
@@ -508,7 +495,7 @@ async fn a_lane_that_stops_with_a_pass_waiting_leaves_the_other_lanes_filling() 
     let second = start(&linked, ANALYZER_A, Arc::new(IdleTracker::new()), &stopped).await?;
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync_bounded(1, false).await }
+        async move { second.sync(false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -594,7 +581,7 @@ async fn a_pass_writes_after_another_lane_stopped_in_the_middle_of_a_batch() -> 
     stopped.cancel();
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync_bounded(3, false).await }
+        async move { second.sync(false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -753,8 +740,7 @@ async fn an_unversioned_workspace_opens_no_store() -> TestResult {
 }
 
 /// The message a lane logs when its store does not open.
-const STORE_NOT_OPENED: &str =
-    "the history store could not open; symbol history walks git per request";
+const STORE_NOT_OPENED: &str = "the history store could not open; symbol history is unavailable";
 
 /// The message a failed fill step logs.
 const FILL_STOPPED: &str =
@@ -858,41 +844,52 @@ async fn a_release_pattern_that_does_not_compile_refuses_the_configuration() -> 
 fn a_released_fill_lock_the_sweep_cannot_delete_is_logged_and_the_lane_opens() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
-    let folder = root.join(".git").join(STORE_FOLDER_NAME);
-    fs::create_dir_all(folder.join("history-released.fill.lock"))?;
-    fs::write(folder.join("history-released.live.lock"), b"")?;
+    let location = StoreLocation::repository(&root.join(".git"), "released");
+    let released = HistoryStore::open(&location)?;
+    let fill = released.fill_lock_path();
+    let live = fill.with_file_name(
+        fill.file_name()
+            .ok_or("fill lock name")?
+            .to_string_lossy()
+            .replace(".fill.lock", ".live.lock"),
+    );
+    drop(released);
+    fs::create_dir_all(&fill)?;
 
     let (opened, mut drain) = opened_under_capture(root)?;
-
-    assert!(opened.is_some());
+    let opened = opened.ok_or("history lane opens")?;
     let records = records_at(&mut drain, "history.sweep");
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(
         records[0].0,
         "a released history store revision could not be swept"
     );
-    assert!(folder.join("history-released.live.lock").exists());
+    assert!(live.exists());
+    assert!(
+        location.has_scope()?,
+        "refused cleanup keeps its scope for a retry"
+    );
+    fs::remove_dir(&fill)?;
+    assert_eq!(opened.store.sweep()?.deleted(), ["released"]);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn a_store_folder_the_sweep_cannot_list_is_logged_and_the_lane_opens() -> TestResult {
+fn a_scope_sweep_releases_history_without_listing_the_store_folder() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = committed_workspace("")?;
     let root = directory.path();
     let folder = root.join(".git").join(STORE_FOLDER_NAME);
-    fs::create_dir_all(&folder)?;
-    // Creating and opening files in the folder needs write and search access alone;
-    // listing it needs read access.
+    let released = StoreLocation::repository(&root.join(".git"), "released");
+    drop(HistoryStore::open(&released)?);
+    // Scope selection reads SQLite; locking and deletion need write and search access.
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o300))?;
-    let (opened, mut drain) = opened_under_capture(root)?;
+    let (opened, _drain) = opened_under_capture(root)?;
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
 
     assert!(opened.is_some());
-    let records = records_at(&mut drain, "history.sweep");
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0].0, "the history store folder could not be swept");
+    assert!(!released.has_scope()?, "the released scope was swept");
     Ok(())
 }
 
@@ -929,7 +926,7 @@ async fn a_fill_lock_the_filesystem_refuses_is_logged_and_the_task_observes() ->
     let directory = committed_workspace("")?;
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let mut task = history_task(directory.path(), None)?;
-    fs::create_dir(store_file(&task, ".fill.lock"))?;
+    fs::create_dir(task.store.fill_lock_path())?;
 
     let filler = task.fill(None, &CancellationToken::new()).await;
 
@@ -1076,6 +1073,7 @@ fn unselected_commit() -> CommitRecord {
         id: "0000000000000000000000000000000000000001".to_owned(),
         base: None,
         boundary: true,
+        complete: true,
         author: CommitAuthor {
             name: "Rift Fixture".to_owned(),
             email: "fixture@rift.invalid".to_owned(),
@@ -1084,9 +1082,7 @@ fn unselected_commit() -> CommitRecord {
         time: 1_767_225_600,
         message: "unselected\n".to_owned(),
         paths: Vec::new(),
-        renames: Vec::new(),
-        moves: Vec::new(),
-        declarations: Vec::new(),
+        contributions: Vec::new(),
     }
 }
 
@@ -1161,10 +1157,9 @@ async fn a_panicking_analysis_ends_the_fill_and_is_logged() -> TestResult {
 }
 
 #[test]
-fn an_unversioned_release_tag_warns_once_and_the_bound_warns_when_its_count_changes() -> TestResult
-{
+fn an_unversioned_release_tag_warns_once_while_all_releases_are_selected() -> TestResult {
     let directory = committed_workspace(
-        "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\nmax_revisions = 1\n",
+        "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\n",
     )?;
     let root = directory.path();
     git(root, &["tag", "v1.0.0", "HEAD~1"]);
@@ -1174,6 +1169,7 @@ fn an_unversioned_release_tag_warns_once_and_the_bound_warns_when_its_count_chan
 
     let mut task = history_task(root, None)?;
     let plan = task.analysis.plan(&HashMap::new())?;
+    assert_eq!(plan.keep().len(), 2);
     task.record_releases(&plan);
     task.record_releases(&plan);
     drop(recorder);
@@ -1188,8 +1184,6 @@ fn an_unversioned_release_tag_warns_once_and_the_bound_warns_when_its_count_chan
         [
             "a release tag holds no version once the pattern's literal text is stripped, so \
              the history store leaves it out",
-            "the release patterns select more releases than max_revisions, so the history \
-             store keeps the newest",
         ]
     );
     assert!(records[0].1.contains("vnext"), "{records:?}");

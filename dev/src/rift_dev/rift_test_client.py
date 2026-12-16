@@ -11,6 +11,7 @@ Harness output always lives outside the served workspace.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, NamedTuple, Self, TextIO, cast
+from urllib.parse import parse_qsl, urlsplit
 
 import psutil
 from jsonschema import Draft202012Validator
@@ -49,6 +51,7 @@ from rift_dev.commands import (
     owned_environment,
     termination_handler,
 )
+from rift_dev.global_fixture import endpoint as global_endpoint
 from rift_dev.log_records import Line, lines, newest_in_flight
 from rift_dev.machine import machine, machine_line
 from rift_dev.trace import Collector, nanoseconds
@@ -113,6 +116,68 @@ def only_symbol(answer: JsonObject) -> JsonObject:
     return object_value(entries[0], "symbols entry")
 
 
+def symbol_address(identity: str) -> str:
+    """Retain the public address returned by discovery."""
+    address = urlsplit(identity)
+    require(
+        address.scheme == "rift" and address.netloc == "symbol",
+        "symbol address required",
+    )
+    return identity
+
+
+def candidate_sources(answer: JsonObject, address: str) -> list[JsonObject]:
+    """Validate the requested address and retain every candidate source without deduplication."""
+    entry = only_symbol(answer)
+    require(entry.get("fqdn") == address, "symbol response changed public address")
+    require(
+        entry.get("outcome") is None
+        and not entry.get("warnings")
+        and not answer.get("warnings"),
+        "symbol selection is unavailable",
+    )
+    candidates = array_value(entry.get("candidates"), "symbol candidates")
+    result = []
+    for value in candidates:
+        candidate = object_value(value, "symbol candidate")
+        require(
+            object_value(candidate.get("symbol"), "candidate symbol").get("fqdn")
+            == address,
+            "candidate changed public address",
+        )
+        sources = array_value(candidate.get("sources"), "candidate sources")
+        require(bool(sources), "candidate omitted sources")
+        result.extend(object_value(source, "candidate source") for source in sources)
+    return result
+
+
+def source_range(source: JsonObject) -> tuple[str, int, int]:
+    """Validate a local physical source address and its exact byte range."""
+    uri = urlsplit(string_value(source.get("uri"), "source URI"))
+    selectors = parse_qsl(uri.query, strict_parsing=True)
+    fields = dict(selectors)
+    require(
+        uri.scheme == "rift" and uri.netloc == "source" and not uri.path,
+        "source address required",
+    )
+    require(
+        len(fields) == len(selectors) and fields.get("namespace") == "local",
+        "local source selectors required",
+    )
+    require(
+        fields.get("project") == fields.get("worktree") == "local",
+        "source changed local selection",
+    )
+    path = string_value(fields.get("path"), "source path")
+    require(
+        re.fullmatch(r"[0-9]+-[0-9]+", uri.fragment) is not None,
+        "source byte range required",
+    )
+    start, end = map(int, uri.fragment.split("-"))
+    require(0 <= start < end, "source byte range is invalid")
+    return path, start, end
+
+
 def string_value(value: Json, context: str) -> str:
     """Require a nonempty string before using an emitted address."""
     if not isinstance(value, str) or not value:
@@ -137,6 +202,7 @@ def git_directories(root: Path) -> tuple[Path, Path] | None:
         git = (root / line.removeprefix("gitdir: ")).resolve(strict=True)
     elif not git.is_dir():
         return None
+    git = git.resolve(strict=True)
     pointer = git / "commondir"
     common = (
         (git / pointer.read_text(encoding="utf-8").strip()).resolve(strict=True)
@@ -852,6 +918,21 @@ class Client:
         self.exercised.add(name)
         return answer
 
+    async def source(self, uri: str) -> bytes:
+        """Read the exact bytes at a returned source URI through resources/read."""
+        async with asyncio.timeout(self.call_seconds):
+            result = await self.session.read_resource(uri)
+        require(len(result.contents) == 1, "one source resource content required")
+        content = result.contents[0]
+        require(str(content.uri) == uri, "source resource changed URI")
+        data = (
+            content.text.encode()
+            if isinstance(content, types.TextResourceContents)
+            else base64.b64decode(content.blob, validate=True)
+        )
+        require(len(data) <= MESSAGE_BYTES_MAX, "source resource exceeds byte bound")
+        return data
+
     async def resource(self, uri: str) -> JsonObject:
         """Select JSON beside the compact text in the SDK resource envelope."""
         async with asyncio.timeout(self.call_seconds):
@@ -924,6 +1005,7 @@ class Server:
         self.startup_seconds = startup_seconds
         self.env = dict(os.environ)
         self.env["RUST_LOG"] = LOG_FILTER
+        self.env["RIFT_GLOBAL_ENDPOINT"] = global_endpoint()
         self.collector = collector
         if collector is not None:
             self.env.update(collector.environment())

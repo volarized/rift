@@ -2,10 +2,11 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, LiteralOwners, Scope, ScopedIdentityAnchors,
-    SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolFqdn, SyntaxSymbol,
+    SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolAddress, SyntaxSymbol,
     local_group_identity, ordinary_private_property, private_variable_declaration,
 };
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptNodeKind;
 
 impl<'source> FileScopes<'source> {
     /// Places a checked return pair separately from a same-name local or literal argument.
@@ -13,12 +14,13 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {

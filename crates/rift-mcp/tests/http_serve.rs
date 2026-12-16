@@ -20,7 +20,6 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -85,6 +84,7 @@ async fn served_under(
     root: &Path,
     check: TokenCheck,
 ) -> TestResult<(CancellationToken, HttpServer)> {
+    crate::global_api::configure_empty(root)?;
     let shutdown = CancellationToken::new();
     let server = serve_http(root, shutdown.clone(), check).await?;
     Ok((shutdown, server))
@@ -151,9 +151,6 @@ async fn serves_tools_and_stops_on_external_cancel() -> TestResult {
     await_workspace_ready(&client).await?;
 
     let identity = advertised_identity(&client)?;
-    let expected_schema_digest =
-        data_encoding::HEXLOWER.encode(&Sha256::digest(schema::schema_document()));
-    assert_eq!(identity.schema_digest, expected_schema_digest);
     assert_eq!(
         identity.version,
         env!("CARGO_PKG_VERSION"),
@@ -167,7 +164,7 @@ async fn serves_tools_and_stops_on_external_cancel() -> TestResult {
         .map(|tool| tool.name.as_ref())
         .collect();
     assert_eq!(names.len(), 6, "the surface contains exactly six tools");
-    for expected in ["edges", "facets", "feedback", "flows", "search", "symbols"] {
+    for expected in ["change", "edges", "feedback", "flows", "search", "symbols"] {
         assert!(
             names.contains(&expected),
             "{expected} missing from {names:?}"
@@ -509,7 +506,7 @@ async fn http_tools_list_preserves_object_output_unions() -> TestResult {
     names.sort();
     assert_eq!(
         names,
-        ["edges", "facets", "feedback", "flows", "search", "symbols"]
+        ["change", "edges", "feedback", "flows", "search", "symbols"]
     );
     for tool in &listing.tools {
         let output = tool

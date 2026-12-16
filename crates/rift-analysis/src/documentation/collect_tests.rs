@@ -1,8 +1,8 @@
 use super::*;
 use rift_protocol::documentation::*;
 use rift_protocol::read::{
-    Digest, Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin,
-    TextRange,
+    DerivationRevision, Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress,
+    SymbolOrigin, TextRange,
 };
 use rift_syntax::{
     MarkdownSyntaxProvider, PythonSyntaxProvider, RustSyntaxProvider, SyntaxLimits, SyntaxProvider,
@@ -13,10 +13,10 @@ pub(super) fn canonical_symbol(
     language: &str,
     namespace: &str,
     qualified_name: &str,
-) -> SymbolFqdn {
+) -> SymbolAddress {
     let language = Language::from_identity_segment(language).expect("fixture language");
-    let identity = rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Local,
+    let identity = crate::PackageAnalyzer::symbol_address(
+        &(rift_protocol::identity::SymbolNamespace::Local),
         &language,
         &rift_protocol::identity::SymbolPath::declaration(
             vec![namespace.to_owned()],
@@ -24,7 +24,7 @@ pub(super) fn canonical_symbol(
         ),
     )
     .expect("fixture identity");
-    SymbolFqdn::parse(identity.as_str()).expect("canonical fixture symbol")
+    SymbolAddress::parse(identity.as_str()).expect("canonical fixture symbol")
 }
 
 fn source(path: &str, text: &str) -> DocumentationSource {
@@ -43,8 +43,6 @@ fn source(path: &str, text: &str) -> DocumentationSource {
             },
             cell: None,
         },
-        revision: content_digest(b"revision"),
-        content_digest: content_digest(text.as_bytes()),
         origin: SymbolOrigin {
             location: Some(SourceLocationKind::Project),
             package: None,
@@ -66,6 +64,14 @@ fn source(path: &str, text: &str) -> DocumentationSource {
 }
 
 pub(super) fn input<'a>(path: &str, text: &'a str) -> DocumentationInput<'a> {
+    input_with_key(path, text, crate::test_capture::digest(text))
+}
+
+pub(super) fn input_with_key<'a>(
+    path: &str,
+    text: &'a str,
+    key: rift_core::FileKey,
+) -> DocumentationInput<'a> {
     let chunks = crate::text_chunks(text, 16)
         .into_iter()
         .enumerate()
@@ -77,7 +83,7 @@ pub(super) fn input<'a>(path: &str, text: &'a str) -> DocumentationInput<'a> {
             },
         })
         .collect();
-    DocumentationInput::new(source(path, text), text)
+    DocumentationInput::new(source(path, text), text, key)
         .expect("source")
         .with_chunks(chunks)
         .expect("partition")
@@ -100,14 +106,22 @@ fn collect(path: &str, text: &str) -> DocumentationCollection {
 #[test]
 fn incremental_collection_reuses_unchanged_source_facts_and_matches_full_build() {
     let previous_sources = DocumentationSourceSet::new(vec![
-        input("a.md", "# Alpha\n\nfirst body\n"),
+        input_with_key(
+            "a.md",
+            "# Alpha\n\nfirst body\n",
+            crate::test_capture::static_digest("# Alpha\n\nfirst body\n"),
+        ),
         input("b.md", "# Beta\n\nold body\n"),
     ])
     .expect("previous source set");
     let previous = collect_documentation(&previous_sources, &[]).expect("previous collection");
 
     let next_sources = DocumentationSourceSet::new(vec![
-        input("a.md", "# Alpha\n\nfirst body\n"),
+        input_with_key(
+            "a.md",
+            "# Alpha\n\nfirst body\n",
+            crate::test_capture::static_digest("# Alpha\n\nfirst body\n"),
+        ),
         input("b.md", "# Beta\n\nnew body\n"),
         input("c.md", "# Gamma\n\nnew source\n"),
     ])
@@ -135,13 +149,24 @@ fn incremental_collection_reuses_unchanged_source_facts_and_matches_full_build()
 fn reused_block_facts_rebuild_complete_output_without_changing_prior_collection() {
     let content = "# Shared heading\n\nA body with enough text to cross chunk boundaries.\n";
     let previous_input = input("guide.md", content);
-    let source_chunks = previous_input.chunks().to_vec();
     let previous_sources =
         DocumentationSourceSet::new(vec![previous_input]).expect("previous source set");
     let previous = collect_documentation(&previous_sources, &[]).expect("previous collection");
     let previous_index = previous.index().clone();
 
-    let next_input = input("guide.md", content);
+    let next_input = input_with_key(
+        "guide.md",
+        content,
+        previous_sources.sources()[0].captured_identity(),
+    )
+    .with_chunks(vec![rift_protocol::documentation::DocumentationChunk {
+        identity: "guide.md#chunk/0".to_owned(),
+        range: TextRange {
+            start: 0,
+            end: u64::try_from(content.len()).expect("fixture length"),
+        },
+    }])
+    .expect("new chunk partition");
     let next_sources = DocumentationSourceSet::new(vec![next_input]).expect("next source set");
     let incremental = collect_documentation_incremental(Some(&previous), &next_sources, &[])
         .expect("incremental collection");
@@ -151,9 +176,11 @@ fn reused_block_facts_rebuild_complete_output_without_changing_prior_collection(
     assert_eq!(previous.index(), &previous_index);
     let block = incremental.index().blocks.first().expect("document block");
     assert_eq!(block.source, next_sources.sources()[0].source().identity);
-    let expected_chunks: Vec<_> = source_chunks
-        .into_iter()
+    let expected_chunks: Vec<_> = next_sources.sources()[0]
+        .chunks()
+        .iter()
         .filter(|chunk| chunk.range.end > block.range.start && chunk.range.start < block.range.end)
+        .cloned()
         .collect();
     assert_eq!(block.chunks, expected_chunks);
     let identity = &previous.index().sources[0].identity;
@@ -237,21 +264,13 @@ fn incremental_collection_relinks_cached_candidates_after_declaration_changes() 
 }
 
 #[test]
-fn incremental_collection_invalidates_source_revision_and_selection_changes() {
+fn incremental_collection_invalidates_selection_changes() {
     let text = "# Guide\n\nOne paragraph.\n";
-    let original = package_input(
-        text,
-        DocumentationSelectionReason::PackageArchive,
-        content_digest(b"archive revision"),
-    );
+    let original = package_input(text, DocumentationSelectionReason::PackageArchive);
     let previous_sources = DocumentationSourceSet::new(vec![original]).expect("source set");
     let previous = collect_documentation(&previous_sources, &[]).expect("previous collection");
 
-    let changed = package_input(
-        text,
-        DocumentationSelectionReason::CloudResolver,
-        content_digest(b"new source revision"),
-    );
+    let changed = package_input(text, DocumentationSelectionReason::CloudResolver);
     let next_sources = DocumentationSourceSet::new(vec![changed]).expect("changed source set");
     let incremental = collect_documentation_incremental(Some(&previous), &next_sources, &[])
         .expect("incremental collection");
@@ -295,10 +314,27 @@ fn incremental_collection_adds_removes_and_renames_sources_exactly() {
 
 #[test]
 fn incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappear() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappear"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "/// Compass documentation.\npub struct Compass;\n";
     let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let syntax_symbol = syntax
         .symbols()
@@ -324,9 +360,17 @@ fn incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappea
         DocumentationSourceSet::new(vec![input("lib.rs", text)]).expect("source without syntax");
     let absent = collect_documentation(&absent_sources, std::slice::from_ref(&declaration))
         .expect("collection without syntax");
-    let present_input = input("lib.rs", text)
-        .with_syntax(&syntax)
-        .expect("matching syntax");
+    let present_input = input_with_key(
+        "lib.rs",
+        text,
+        syntax
+            .facts()
+            .source_identity()
+            .expect("captured file")
+            .clone(),
+    )
+    .with_syntax(&syntax)
+    .expect("matching syntax");
     let present_sources =
         DocumentationSourceSet::new(vec![present_input]).expect("source with syntax");
 
@@ -350,14 +394,39 @@ fn incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappea
 
 #[test]
 fn incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
     let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
-    let source = input("lib.rs", text)
-        .with_syntax(&syntax)
-        .expect("matching syntax");
+    let source = input_with_key(
+        "lib.rs",
+        text,
+        syntax
+            .facts()
+            .source_identity()
+            .expect("captured file")
+            .clone(),
+    )
+    .with_syntax(&syntax)
+    .expect("matching syntax");
     let sources = DocumentationSourceSet::new(vec![source]).expect("source with syntax");
     let owner = &sources.sources()[0].source().identity;
     let documented = canonical_symbol("rust", "lib.rs", "Compass");
@@ -409,8 +478,17 @@ fn incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes
 }
 
 #[test]
-fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
+fn reopening_source_inputs_keeps_exact_bytes_syntax_and_partition() {
     use std::sync::Arc;
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::reopening_source_inputs_keeps_exact_bytes_syntax_and_partition"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
 
     let text = Arc::new("/// Compass documentation.\npub struct Compass;\n".to_owned());
     let path = rift_core::ProjectPath::new("lib.rs").expect("path");
@@ -420,6 +498,7 @@ fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -428,49 +507,44 @@ fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
     let syntax = parse();
     let facts = syntax.shared_facts();
     let sources = DocumentationSourceSet::new(vec![
-        input("lib.rs", &text)
-            .with_syntax(&syntax)
-            .expect("matching syntax")
-            .with_shared_text(&text, 16),
+        input_with_key(
+            "lib.rs",
+            &text,
+            syntax
+                .facts()
+                .source_identity()
+                .expect("captured file")
+                .clone(),
+        )
+        .with_syntax(&syntax)
+        .expect("matching syntax")
+        .with_shared_text(&text, 16),
     ])
     .expect("exact source");
     let identity = &sources.sources()[0].source().identity;
     let previous = collect_documentation(&sources, &[]).expect("input collected");
     let format = DocumentationSourceFormat::AttachedComment;
-    let limits = DocumentationLimits::default();
     let reopened = previous
-        .reuse_source_input(identity, &text, Some(&facts), format, 16, limits)
+        .reuse_source_input(identity, &text, Some(&facts), format, 16)
         .expect("prior input metadata");
     assert_eq!(reopened.source(), sources.sources()[0].source());
     assert!(std::ptr::eq(
         reopened.chunks(),
         sources.sources()[0].chunks()
     ));
-    let changed_limits = DocumentationLimits::from_configuration(&DocumentationConfiguration {
-        max_file: rift_protocol::configuration::ByteSize::from_bytes(128),
-        ..Default::default()
-    })
-    .expect("smaller source limit");
     let different_text = Arc::new((*text).clone());
     let different_facts = parse().shared_facts();
     let refused = [
-        (&different_text, Some(&facts), format, 16, limits),
-        (&text, Some(&different_facts), format, 16, limits),
-        (&text, None, format, 16, limits),
-        (&text, Some(&facts), format, 32, limits),
-        (
-            &text,
-            Some(&facts),
-            DocumentationSourceFormat::Markdown,
-            16,
-            limits,
-        ),
-        (&text, Some(&facts), format, 16, changed_limits),
+        (&different_text, Some(&facts), format, 16),
+        (&text, Some(&different_facts), format, 16),
+        (&text, None, format, 16),
+        (&text, Some(&facts), format, 32),
+        (&text, Some(&facts), DocumentationSourceFormat::Markdown, 16),
     ];
-    for (text, syntax, format, chunk_bytes, limits) in refused {
+    for (text, syntax, format, chunk_bytes) in refused {
         assert!(
             previous
-                .reuse_source_input(identity, text, syntax, format, chunk_bytes, limits)
+                .reuse_source_input(identity, text, syntax, format, chunk_bytes)
                 .is_none()
         );
     }
@@ -505,23 +579,27 @@ fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
     assert_eq!(warm.index().blocks[0].symbol.as_ref(), Some(&id));
 }
 
-fn package_input(
-    text: &str,
-    selection: DocumentationSelectionReason,
-    revision: DocumentationDigest,
-) -> DocumentationInput<'_> {
-    package_input_at("README.md", text, selection, revision)
+fn package_input(text: &str, selection: DocumentationSelectionReason) -> DocumentationInput<'_> {
+    package_input_at("README.md", text, selection)
 }
 
 fn package_input_at<'a>(
     path: &str,
     text: &'a str,
     selection: DocumentationSelectionReason,
-    revision: DocumentationDigest,
 ) -> DocumentationInput<'a> {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::package_input_at").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let mut record = source(path, text);
     record.identity.source = DocumentationSourceIdentity::Package {
-        unit: rift_protocol::read::SourceUnitId(format!("rift://source/cargo/beacon/~/{path}")),
+        unit: rift_protocol::read::SourceAddress::parse(&format!(
+            "rift://source?namespace=cargo&package=beacon&path={path}"
+        ))
+        .expect("source address"),
     };
     record.origin = SymbolOrigin {
         location: Some(SourceLocationKind::Dependency),
@@ -535,7 +613,6 @@ fn package_input_at<'a>(
         source_kind: SourceKind::Authored,
     };
     record.selection = selection;
-    record.revision = revision;
     let chunks = crate::text_chunks(text, 16)
         .into_iter()
         .enumerate()
@@ -547,13 +624,13 @@ fn package_input_at<'a>(
             },
         })
         .collect();
-    DocumentationInput::new(record, text)
+    DocumentationInput::new(record, text, fixture_file_key_1.clone())
         .expect("package source facts")
         .with_chunks(chunks)
         .expect("package source chunks")
 }
 
-fn compass_collection(text: &str) -> (DocumentationCollection, rift_protocol::read::SymbolFqdn) {
+fn compass_collection(text: &str) -> (DocumentationCollection, rift_protocol::read::SymbolAddress) {
     let symbol = canonical_symbol("rust", "lib.rs", "Compass");
     let owner = source("lib.rs", "pub struct Compass;").identity;
     let language = rift_protocol::read::Language::from_identity_segment("rust").expect("language");
@@ -603,19 +680,16 @@ fn authored_declaration_links_resolve_without_selecting_or_fetching_code() {
 
 #[test]
 fn package_sibling_link_resolves_with_exact_source_unit() {
-    let revision = content_digest(b"package revision");
     let sources = DocumentationSourceSet::new(vec![
         package_input_at(
             "README.md",
             "[source](src/lib.md)\n",
             DocumentationSelectionReason::PackageArchive,
-            revision.clone(),
         ),
         package_input_at(
             "src/lib.md",
             "# Library\n",
             DocumentationSelectionReason::PackageArchive,
-            revision,
         ),
     ])
     .expect("package source set");
@@ -634,119 +708,81 @@ fn package_sibling_link_resolves_with_exact_source_unit() {
         } if matches!(
             &source.source,
             DocumentationSourceIdentity::Package { unit }
-                if unit.0 == "rift://source/cargo/beacon/~/src/lib.md"
+                if unit.as_str() == "rift://source?namespace=cargo&package=beacon&path=src/lib.md"
         )
     ));
 }
 
 #[test]
-fn aggregate_block_limit_omits_source_and_keeps_later_source() {
-    let configuration = DocumentationConfiguration {
-        max_blocks: 4,
-        ..DocumentationConfiguration::default()
-    };
-    let limits = DocumentationLimits::from_configuration(&configuration).expect("accepted limits");
-    let block_count = configuration.max_blocks as usize / 2 + 1;
-    let large = "entry.\n\n".repeat(block_count);
-    let sources = DocumentationSourceSet::with_limits(
-        vec![
-            input("a.txt", &large),
-            input("b.txt", &large),
-            input("z.txt", "kept.\n"),
-        ],
-        &limits,
-    )
-    .expect("bounded source set");
-
-    let collection = collect_documentation(&sources, &[]).expect("bounded collection");
+fn aggregate_collection_keeps_every_source_block() {
+    let large = "entry.\n\n".repeat(3);
+    let sources = DocumentationSourceSet::new(vec![
+        input("a.txt", &large),
+        input("b.txt", &large),
+        input("z.txt", "kept.\n"),
+    ])
+    .expect("sources");
+    let collection = collect_documentation(&sources, &[]).expect("collection");
     let index = collection.index();
+    assert_eq!(index.blocks.len(), 7);
+    let paths: std::collections::BTreeSet<_> = index
+        .blocks
+        .iter()
+        .map(|block| &block.source.source)
+        .collect();
     assert_eq!(
-        index.blocks.len(),
-        4,
-        "the aggregate fixture admits four blocks"
+        paths,
+        index
+            .sources
+            .iter()
+            .map(|source| &source.identity.source)
+            .collect()
     );
-    assert_eq!(index.coverage.selected, 3);
-    assert_eq!(index.coverage.parsed, 2);
-    assert_eq!(index.coverage.omitted, 1);
-    assert!(index.blocks.iter().any(|block| {
-        matches!(
-            &block.source.source,
-            DocumentationSourceIdentity::Project { path } if path.0 == "z.txt"
-        )
-    }));
-    assert!(!index.blocks.iter().any(|block| {
-        matches!(
-            &block.source.source,
-            DocumentationSourceIdentity::Project { path } if path.0 == "b.txt"
-        )
-    }));
-    assert!(index.warnings.iter().any(|warning| {
-        warning.kind == DocumentationWarningKind::LimitExceeded
-            && warning.stage == DocumentationStage::Extract
-            && warning.count == 1
-            && matches!(
-                &warning.source.source,
-                DocumentationSourceIdentity::Project { path } if path.0 == "b.txt"
-            )
-    }));
 }
 
 #[test]
-fn context_shares_excerpt_budget_and_reports_utf8_cut_and_missing_source() {
+fn context_returns_whole_excerpts_and_reports_missing_source() {
     let text = "αβγδ `Compass`.\n";
     let (collection, symbol) = compass_collection(text);
-    let mut bytes_left = 7;
-    let first =
-        documentation_context_with_budget(&collection, &symbol, |_| Some(text), &mut bytes_left);
-    assert_eq!(first.references[0].excerpt.as_deref(), Some("αβγ"));
-    assert_eq!(bytes_left, 1);
-    assert!(first.truncated);
-    assert_eq!(
-        first.warnings[0].kind,
-        DocumentationWarningKind::LimitExceeded
-    );
-    let second =
-        documentation_context_with_budget(&collection, &symbol, |_| Some(text), &mut bytes_left);
-    assert!(second.references[0].excerpt.is_none());
+    let whole = documentation_context(&collection, &symbol, |_| Some(text));
+    assert_eq!(whole.references[0].excerpt.as_deref(), Some(text));
+    assert!(whole.warnings.is_empty());
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .capture("warn")
+        .install()
+        .expect("warning recorder");
     let missing = documentation_context(&collection, &symbol, |_| None);
     assert_eq!(missing.references.len(), 1);
-    assert_eq!(
-        missing.warnings[0].kind,
-        DocumentationWarningKind::SourceUnavailable
+    assert!(missing.references[0].excerpt.is_none());
+    let records = drain.queued_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.operation() == "documentation.excerpt"
+                && record.fields().contains("SourceUnavailable")),
+        "{records:?}"
     );
-    validate_documentation_context(&first, &symbol).expect("valid bounded context");
-    validate_documentation_context(&second, &symbol).expect("valid context without excerpt");
+    validate_documentation_context(&whole, &symbol).expect("valid context");
     validate_documentation_context(&missing, &symbol).expect("valid missing-source context");
 }
 
 #[test]
-fn context_coalesces_source_unavailable_warnings_per_source() {
+fn context_retains_references_when_source_is_unavailable() {
     let text = "See `Compass` first.\n\nSee `Compass` second.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| None);
 
     assert_eq!(context.references.len(), 2);
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::SourceUnavailable
-    );
-    assert_eq!(context.warnings[0].count, 2);
 }
 
 #[test]
-fn context_reports_captured_source_truncated_before_block_range() {
+fn context_names_source_unavailable_before_block_range() {
     let text = "`Compass` is documented here.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| Some("short"));
 
     assert_eq!(context.references.len(), 1);
     assert!(context.references[0].excerpt.is_none());
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::SourceTruncated
-    );
 }
 
 #[test]
@@ -775,9 +811,6 @@ fn attached_comment_without_matching_syntax_is_omitted_with_warning() {
     let text = "pub fn serve() {}\n";
     let collection = collect("src/lib.rs", text);
 
-    assert_eq!(collection.index().coverage.selected, 1);
-    assert_eq!(collection.index().coverage.parsed, 0);
-    assert_eq!(collection.index().coverage.omitted, 1);
     assert!(collection.index().blocks.is_empty());
     assert!(collection.index().warnings.iter().any(|warning| {
         warning.kind == DocumentationWarningKind::UnsupportedFormat
@@ -786,23 +819,14 @@ fn attached_comment_without_matching_syntax_is_omitted_with_warning() {
 }
 
 #[test]
-fn context_reference_bound_returns_deterministic_prefix_and_warning() {
-    let text = "`Compass`\n\n".repeat(DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize + 1);
+fn context_returns_every_reference_in_order() {
+    let text = "`Compass`\n\n".repeat(100);
     let (collection, symbol) = compass_collection(&text);
     let context = documentation_context(&collection, &symbol, |_| Some(&text));
-    assert_eq!(
-        context.references.len(),
-        DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize
-    );
-    assert!(context.truncated);
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::LimitExceeded
-    );
+    assert_eq!(context.references.len(), 100);
+    assert!(context.warnings.is_empty());
     let expected: Vec<_> = collection
         .references_to(&symbol)
-        .take(DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize)
         .map(|reference| &reference.identity)
         .collect();
     let observed: Vec<_> = context
@@ -811,7 +835,7 @@ fn context_reference_bound_returns_deterministic_prefix_and_warning() {
         .map(|hit| &hit.reference.identity)
         .collect();
     assert_eq!(observed, expected);
-    validate_documentation_context(&context, &symbol).expect("valid bounded reference context");
+    validate_documentation_context(&context, &symbol).expect("valid reference context");
     let subset = DocumentationCollection::from_candidate_blocks(
         collection.index().documentation_revision.clone(),
         collection.index().sources.clone(),
@@ -822,7 +846,7 @@ fn context_reference_bound_returns_deterministic_prefix_and_warning() {
     assert!(subset.index().references.is_empty());
     assert!(
         DocumentationCollection::from_candidate_blocks(
-            Digest("oldrev".to_owned()),
+            DerivationRevision("oldrev".to_owned()),
             collection.index().sources.clone(),
             collection.index().blocks.clone()
         )
@@ -838,7 +862,6 @@ fn markdown_metadata_maps_exact_bytes_without_retaining_text() {
         );
         let collection = collect("README.md", &text);
         let index = collection.index();
-        assert_eq!(index.coverage.parsed, 1);
         assert!(
             index
                 .blocks
@@ -847,8 +870,8 @@ fn markdown_metadata_maps_exact_bytes_without_retaining_text() {
                     && block.language.as_deref() == Some("rust"))
         );
         for block in &index.blocks {
-            let exact = exact_text(&text, &block.range);
-            assert_eq!(content_digest(exact.as_bytes()), block.content_digest);
+            assert!(!exact_text(&text, &block.range).is_empty());
+            assert_eq!(block.source, index.sources[0].identity);
             assert!(!block.chunks.is_empty());
             assert_eq!(block.heading_path.last().expect("heading").name, "Guide");
         }
@@ -861,15 +884,40 @@ fn markdown_metadata_maps_exact_bytes_without_retaining_text() {
 
 #[test]
 fn supplied_markdown_syntax_produces_same_metadata_as_owned_parse() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::supplied_markdown_syntax_produces_same_metadata_as_owned_parse"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax");
     let sources = DocumentationSourceSet::new(vec![
-        input("README.md", text)
-            .with_syntax(&syntax)
-            .expect("matching syntax"),
+        input_with_key(
+            "README.md",
+            text,
+            syntax
+                .facts()
+                .source_identity()
+                .expect("captured file")
+                .clone(),
+        )
+        .with_syntax(&syntax)
+        .expect("matching syntax"),
     ])
     .expect("set");
     assert_eq!(
@@ -881,56 +929,44 @@ fn supplied_markdown_syntax_produces_same_metadata_as_owned_parse() {
 }
 
 #[test]
-fn supplied_markdown_syntax_keeps_selected_parser_bounds() {
+fn supplied_markdown_syntax_keeps_every_parser_fact() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::supplied_markdown_syntax_keeps_every_parser_fact"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax");
-    let shared = input("README.md", text)
-        .with_syntax(&syntax)
-        .expect("matching syntax");
-    let sources = DocumentationSourceSet::new(vec![shared.clone()]).expect("default sources");
-    let default = collect_documentation(&sources, &[]).expect("default collection");
-    assert_eq!(default.index().coverage.parsed, 1);
-    assert!(!default.index().blocks.is_empty());
-
-    for configuration in [
-        DocumentationConfiguration {
-            max_syntax_elements: 1,
-            ..DocumentationConfiguration::default()
-        },
-        DocumentationConfiguration {
-            max_depth: 1,
-            ..DocumentationConfiguration::default()
-        },
-    ] {
-        let limits = DocumentationLimits::from_configuration(&configuration)
-            .expect("selected parser bounds");
-        let shared_sources = DocumentationSourceSet::with_limits(vec![shared.clone()], &limits)
-            .expect("shared source");
-        let owned_sources =
-            DocumentationSourceSet::with_limits(vec![input("README.md", text)], &limits)
-                .expect("owned source");
-        let shared_collection =
-            collect_documentation(&shared_sources, &[]).expect("bounded shared collection");
-        let owned_collection =
-            collect_documentation(&owned_sources, &[]).expect("bounded owned collection");
-        let index = shared_collection.index();
-        assert_eq!(index, owned_collection.index());
-        assert_eq!(index.coverage.selected, 1);
-        assert_eq!(index.coverage.parsed, 0);
-        assert_eq!(index.coverage.omitted, 1);
-        assert!(index.blocks.is_empty());
-        assert!(matches!(
-            index.warnings.as_slice(),
-            [DocumentationWarning {
-                kind: DocumentationWarningKind::MalformedSource,
-                count: 1,
-                ..
-            }]
-        ));
-    }
+    let shared = input_with_key(
+        "README.md",
+        text,
+        syntax
+            .facts()
+            .source_identity()
+            .expect("captured file")
+            .clone(),
+    )
+    .with_syntax(&syntax)
+    .expect("matching syntax");
+    let sources = DocumentationSourceSet::new(vec![shared]).expect("sources");
+    let collection = collect_documentation(&sources, &[]).expect("collection");
+    assert_eq!(collection.index(), collect("README.md", text).index());
+    assert_eq!(collection.index().blocks.len(), 4);
 }
 
 #[test]
@@ -1104,53 +1140,53 @@ fn rst_double_underscore_reference_range_omits_markers() {
 }
 
 #[test]
-fn parser_bound_omits_one_source_and_collects_next_source() {
-    let mut nested = String::new();
-    for _ in 0..=rift_protocol::documentation::DOCUMENTATION_BLOCKS_MAX {
-        nested.push_str("item.\n\n");
-    }
-    let rst = DocumentationInput::new(source("guide.rst", &nested), &nested).expect("RST source");
+fn rst_collection_keeps_every_source() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::rst_collection_keeps_every_source").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    let text = "item.\n\n".repeat(128);
+    let rst = DocumentationInput::new(
+        source("guide.rst", &text),
+        &text,
+        fixture_file_key_1.clone(),
+    )
+    .expect("RST source");
     let markdown = input("z-guide.md", "# Guide\n\nKept.\n");
     let sources = DocumentationSourceSet::new(vec![rst, markdown]).expect("sources");
-
-    let collection = collect_documentation(&sources, &[]).expect("partial collection");
-
-    assert_eq!(collection.index().coverage.selected, 2);
-    assert_eq!(collection.index().coverage.parsed, 1);
-    assert_eq!(collection.index().coverage.omitted, 1);
-    assert_eq!(collection.index().blocks.len(), 2);
-    assert!(collection.index().blocks.iter().all(|block| {
-        block.source.source
-            == DocumentationSourceIdentity::Project {
-                path: ProjectPath("z-guide.md".to_owned()),
-            }
-    }));
-    assert!(collection.index().warnings.iter().any(|warning| {
-        warning.source.source
-            == DocumentationSourceIdentity::Project {
-                path: ProjectPath("guide.rst".to_owned()),
-            }
-            && warning.kind == DocumentationWarningKind::LimitExceeded
-            && warning.stage == DocumentationStage::Extract
-    }));
+    let collection = collect_documentation(&sources, &[]).expect("collection");
+    assert_eq!(collection.index().blocks.len(), 130);
 }
 
 #[test]
 fn markdown_syntax_bound_omits_source_and_keeps_following_source() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::markdown_syntax_bound_omits_source_and_keeps_following_source"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let mut nested = String::new();
     for _ in 0..100_001 {
         nested.push_str("item\n\n");
     }
-    let markdown = DocumentationInput::new(source("guide.md", &nested), &nested)
-        .expect("bounded source bytes");
+    let markdown = DocumentationInput::new(
+        source("guide.md", &nested),
+        &nested,
+        fixture_file_key_1.clone(),
+    )
+    .expect("bounded source bytes");
     let next = input("z-guide.md", "# Guide\n\nKept.\n");
     let sources = DocumentationSourceSet::new(vec![markdown, next]).expect("sources");
 
     let collection = collect_documentation(&sources, &[]).expect("partial collection");
 
-    assert_eq!(collection.index().coverage.selected, 2);
-    assert_eq!(collection.index().coverage.parsed, 1);
-    assert_eq!(collection.index().coverage.omitted, 1);
     assert_eq!(collection.index().blocks.len(), 2);
     assert!(collection.index().warnings.iter().any(|warning| {
         warning.source.source
@@ -1164,6 +1200,16 @@ fn markdown_syntax_bound_omits_source_and_keeps_following_source() {
 
 #[test]
 fn supplied_syntax_with_same_path_and_different_bytes_is_refused() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::supplied_syntax_with_same_path_and_different_bytes_is_refused"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "# Guide\n";
     let other_text = "# Other\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
@@ -1172,6 +1218,7 @@ fn supplied_syntax_with_same_path_and_different_bytes_is_refused() {
             SyntaxSource {
                 path: &path,
                 text: other_text,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -1187,10 +1234,27 @@ fn supplied_syntax_with_same_path_and_different_bytes_is_refused() {
 
 #[test]
 fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::attached_comment_blocks_keep_original_bytes_and_exact_symbol"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "/// Answers one request.\npub fn serve() {}\n";
     let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let symbol = &syntax.symbols()[0];
     let symbol_fqdn = canonical_symbol(
@@ -1217,9 +1281,17 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
     )
     .expect("declaration");
     let sources = DocumentationSourceSet::new(vec![
-        input("src/lib.rs", text)
-            .with_syntax(&syntax)
-            .expect("matching syntax"),
+        input_with_key(
+            "src/lib.rs",
+            text,
+            syntax
+                .facts()
+                .source_identity()
+                .expect("captured file")
+                .clone(),
+        )
+        .with_syntax(&syntax)
+        .expect("matching syntax"),
     ])
     .expect("sources");
 
@@ -1238,6 +1310,10 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
 fn attached_comment_blocks_keep_each_source_declaration() {
     let first_text = "/// First documentation.\npub fn first() {}\n";
     let second_text = "/// Second documentation.\npub fn second() {}\n";
+    let first_input = input("src/first.rs", first_text);
+    let second_input = input("src/second.rs", second_text);
+    let fixture_file_key_1 = first_input.captured_identity();
+    let fixture_file_key_2 = second_input.captured_identity();
     let first_path = rift_core::ProjectPath::new("src/first.rs").expect("first path");
     let second_path = rift_core::ProjectPath::new("src/second.rs").expect("second path");
     let first_syntax = RustSyntaxProvider::default()
@@ -1245,6 +1321,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
             SyntaxSource {
                 path: &first_path,
                 text: first_text,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -1254,6 +1331,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
             SyntaxSource {
                 path: &second_path,
                 text: second_text,
+                identity: Some(&fixture_file_key_2),
             },
             SyntaxLimits::default(),
         )
@@ -1297,10 +1375,10 @@ fn attached_comment_blocks_keep_each_source_declaration() {
     )
     .expect("second declaration");
     let sources = DocumentationSourceSet::new(vec![
-        input("src/first.rs", first_text)
+        first_input
             .with_syntax(&first_syntax)
             .expect("matching first syntax"),
-        input("src/second.rs", second_text)
+        second_input
             .with_syntax(&second_syntax)
             .expect("matching second syntax"),
     ])
@@ -1329,10 +1407,27 @@ fn attached_comment_blocks_keep_each_source_declaration() {
 
 #[test]
 fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::python_docstring_blocks_keep_exact_content_range_and_symbol"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "def serve():\n    \"\"\"Answers one request.\"\"\"\n    return True\n";
     let path = rift_core::ProjectPath::new("src/app.py").expect("path");
     let syntax = PythonSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Python syntax");
     let symbol = syntax
         .symbols()
@@ -1358,9 +1453,17 @@ fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
     )
     .expect("declaration");
     let sources = DocumentationSourceSet::new(vec![
-        input("src/app.py", text)
-            .with_syntax(&syntax)
-            .expect("matching syntax"),
+        input_with_key(
+            "src/app.py",
+            text,
+            syntax
+                .facts()
+                .source_identity()
+                .expect("captured file")
+                .clone(),
+        )
+        .with_syntax(&syntax)
+        .expect("matching syntax"),
     ])
     .expect("sources");
 
@@ -1371,17 +1474,22 @@ fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
 }
 
 #[test]
-fn block_identity_survives_offset_and_content_changes() {
+fn block_identity_tracks_structural_ranges_and_keeps_same_range_edits() {
     let before = collect("README.md", "# Guide\n\nFirst.\n");
-    let after = collect("README.md", "\n\n# Guide\n\nChanged.\n");
-    assert_eq!(before.index().blocks.len(), after.index().blocks.len());
-    for (before, after) in before.index().blocks.iter().zip(&after.index().blocks) {
-        assert_eq!(before.identity, after.identity);
-        assert_ne!(before.range, after.range);
+    let edited = collect("README.md", "# Other\n\nLater.\n");
+    assert_eq!(before.index().blocks.len(), edited.index().blocks.len());
+    for (before, edited) in before.index().blocks.iter().zip(&edited.index().blocks) {
+        assert_eq!(before.identity, edited.identity);
+        assert_eq!(before.range, edited.range);
     }
-    let changes = after.changes_from(Some(&before));
-    assert!(changes.blocks.added.is_empty());
-    assert_eq!(changes.blocks.replaced.len(), before.index().blocks.len());
+    let shifted = collect("README.md", "\n\n# Guide\n\nChanged.\n");
+    for (before, shifted) in before.index().blocks.iter().zip(&shifted.index().blocks) {
+        assert_ne!(before.identity, shifted.identity);
+        assert_ne!(before.range, shifted.range);
+    }
+    let changes = shifted.changes_from(Some(&before));
+    assert_eq!(changes.blocks.added.len(), shifted.index().blocks.len());
+    assert_eq!(changes.blocks.removed.len(), before.index().blocks.len());
 }
 
 #[test]
@@ -1501,6 +1609,16 @@ fn mdx_omitted_construct_stays_out_of_metadata() {
 
 #[test]
 fn incomplete_or_overlapping_baseline_partition_is_refused() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::incomplete_or_overlapping_baseline_partition_is_refused"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     for ranges in [
         vec![(0, 2)],
         vec![(0, 2), (1, 4)],
@@ -1516,10 +1634,14 @@ fn incomplete_or_overlapping_baseline_partition_is_refused() {
             })
             .collect();
         assert!(
-            DocumentationInput::new(source("README.md", "text"), "text")
-                .expect("input")
-                .with_chunks(chunks)
-                .is_err()
+            DocumentationInput::new(
+                source("README.md", "text"),
+                "text",
+                fixture_file_key_1.clone()
+            )
+            .expect("input")
+            .with_chunks(chunks)
+            .is_err()
         );
     }
 }
@@ -1536,6 +1658,37 @@ fn removal_publishes_without_stale_blocks() {
         empty.changes_from(Some(&before)).blocks.removed.len(),
         before.index().blocks.len()
     );
-    assert_eq!(empty.index().coverage, DocumentationCoverage::default());
     assert!(collect("empty.txt", "").index().blocks.is_empty());
+}
+
+#[test]
+fn long_fragment_names_resolve_to_their_complete_target() {
+    let collection = collect("guide.md", "Body.\n");
+    let index = collection.index();
+    let name = "a".repeat((1 << 20) + 1);
+    let range = TextRange { start: 0, end: 4 };
+    let fragments = [DocumentationFragment {
+        source: index.sources[0].identity.clone(),
+        name: name.clone(),
+        range: range.clone(),
+    }];
+    let mut links = [DocumentationLink {
+        block: index.blocks[0].identity.clone(),
+        authored: format!("#{name}"),
+        range: range.clone(),
+        resolution: DocumentationLinkResolution::Unresolved {
+            reason: DocumentationUnresolvedReason::Missing,
+        },
+    }];
+    resolve_links(&index.sources, &index.blocks, &mut links, &fragments)
+        .expect("resolved fragment");
+    assert_eq!(
+        links[0].resolution,
+        DocumentationLinkResolution::Resolved {
+            target: DocumentationTarget::Source {
+                source: index.sources[0].identity.clone(),
+                range
+            }
+        }
+    );
 }

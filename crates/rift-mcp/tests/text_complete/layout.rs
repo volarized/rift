@@ -19,20 +19,11 @@ const SEPARATOR: &str = " | ";
 const HASH_CUT: usize = 8;
 /// Relative difference under which a score token states a score.
 const SCORE_TOLERANCE: f64 = 1e-6;
-/// Label of the history section of a complete history.
-const HISTORY_LABEL: &str = "history:";
-/// Label of the history section of an incomplete history.
-const HISTORY_INCOMPLETE_LABEL: &str = "history (incomplete):";
-/// Line after the message of a cut commit.
-const MESSAGE_TRUNCATED_LINE: &str = "message truncated";
-/// Tail of the label of a cut path list.
-const PATHS_TRUNCATED_TAIL: &str = "+ paths | truncated";
 
 /// The tool whose answer the text states.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tool {
     Search,
-    SymbolLookup,
 }
 
 impl Tool {
@@ -40,14 +31,13 @@ impl Tool {
     fn items_key(self) -> &'static str {
         match self {
             Self::Search => "results",
-            Self::SymbolLookup => "hits",
         }
     }
 
     /// What the title of the items section counts.
     fn noun(self) -> &'static str {
         match self {
-            Self::Search | Self::SymbolLookup => "result",
+            Self::Search => "result",
         }
     }
 }
@@ -152,16 +142,9 @@ fn items_states(tool: Tool, entries: &[&str], items: &[Value]) -> Result<(), Str
             || "a blank line may not end an item, before the next item or section".to_owned(),
         )?;
         let item = Item::new(chunk, listed.len() > 1, &at)?;
-        if tool == Tool::Search {
-            search_hit(&item, hit, &at)?;
-        } else {
-            symbol_hit(&item, hit, &at)?;
-        }
+        search_hit(&item, hit, &at)?;
     }
     plan.states(&symbols)?;
-    if tool == Tool::SymbolLookup {
-        single_symbol_ends_with_source(entries, items)?;
-    }
     Ok(())
 }
 
@@ -173,32 +156,9 @@ fn source_may_end_blank(source: Option<&Value>) -> bool {
         .is_some_and(|source| source.is_empty() || source.ends_with('\n'))
 }
 
-/// Whether `entries` end with `expected`.
-fn ends_with_lines(entries: &[&str], expected: &[String]) -> bool {
-    entries.len() >= expected.len()
-        && entries
-            .iter()
-            .skip(entries.len() - expected.len())
-            .zip(expected)
-            .all(|(line, wanted)| *line == wanted.as_str())
-}
-
 /// `levels` indent levels as text.
 fn indent(levels: usize) -> String {
     INDENT_UNIT.repeat(levels)
-}
-
-/// The lines of `text` as an item writes them, `levels` deep; empty lines stay empty.
-fn indented_lines(text: &str, levels: usize) -> Vec<String> {
-    text.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                format!("{}{line}", indent(levels))
-            }
-        })
-        .collect()
 }
 
 /// Levels that indent the further lines of an item, among several or alone.
@@ -207,20 +167,6 @@ fn item_indent(several: bool) -> usize {
         SECTION_LEVELS + MARKER_LEVELS
     } else {
         SECTION_LEVELS
-    }
-}
-
-/// A single `symbols` hit writes its source last, so the items section ends with it.
-fn single_symbol_ends_with_source(entries: &[&str], items: &[Value]) -> Result<(), String> {
-    let source = match items {
-        [hit] => hit.get("source").and_then(Value::as_str),
-        _ => None,
-    };
-    match source {
-        Some(source) if !ends_with_lines(entries, &indented_lines(source, item_indent(false))) => {
-            Err("$.hits[0].source: the items section must end with the source".to_owned())
-        }
-        _ => Ok(()),
     }
 }
 
@@ -307,11 +253,6 @@ impl<'a> Item<'a> {
     /// Line `index`, or an empty line when there is none.
     fn plain(&self, index: usize) -> &'a str {
         self.lines.get(index).copied().unwrap_or_default()
-    }
-
-    /// Every line.
-    fn plain_lines(&self) -> Vec<&'a str> {
-        self.lines.clone()
     }
 
     /// Whether a line equals `wanted`.
@@ -584,7 +525,7 @@ fn commit_states(item: &Item<'_>, facts: &[&str], hit: &Value, at: &str) -> Resu
     commit_paths_states(item, commit, &at)
 }
 
-/// Checks the subject line, and the truncation line exactly when the message was cut.
+/// Checks the full subject line.
 fn commit_message_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), String> {
     let message = text_at(commit, "/message").unwrap_or_default();
     let subject = visible(message.split('\n').next().unwrap_or_default());
@@ -594,18 +535,10 @@ fn commit_message_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<()
             format!("no line equals the subject `{subject}`")
         })?;
     }
-    let cut = commit
-        .get("message_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    require(
-        item.has_line(MESSAGE_TRUNCATED_LINE) == cut,
-        &format!("{at}.message_truncated"),
-        || format!("`{MESSAGE_TRUNCATED_LINE}` must appear exactly when the flag is {cut}"),
-    )
+    Ok(())
 }
 
-/// Checks every path, and the cut label exactly when the paths were cut.
+/// Checks every changed path.
 fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), String> {
     let paths: Vec<&str> = commit
         .get("paths")
@@ -620,103 +553,6 @@ fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), 
             item.has_line(&wanted),
             &format!("{at}.paths[{index}]"),
             || format!("no line equals `{wanted}`"),
-        )?;
-    }
-    let cut = commit
-        .get("paths_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let label_written = item
-        .plain_lines()
-        .iter()
-        .any(|line| line.ends_with(PATHS_TRUNCATED_TAIL));
-    let label = format!("{}{PATHS_TRUNCATED_TAIL}", paths.len());
-    // The layout writes no paths block for an empty list, so a cut flag there states nothing.
-    let expected = cut && !paths.is_empty();
-    require(
-        label_written == expected && (!expected || item.has_line(&label)),
-        &format!("{at}.paths_truncated"),
-        || format!("`{label}` must appear exactly when the flag is {cut}"),
-    )
-}
-
-/// Checks one `symbols` hit against its lines.
-fn symbol_hit(item: &Item<'_>, hit: &Value, at: &str) -> Result<(), String> {
-    let place = place_of(
-        text_at(hit, "/path"),
-        text_at(hit, "/unit"),
-        hit.get("line").and_then(Value::as_u64),
-    );
-    if let Some(place) = place {
-        require(item.plain(1) == place, at, || {
-            format!("the second line must be `{place}`, got `{}`", item.plain(1))
-        })?;
-    }
-    if let Some(id) = text_at(hit, "/symbol/fqdn") {
-        require(item.has_line(id), &format!("{at}.symbol.fqdn"), || {
-            format!("no line equals `{id}`")
-        })?;
-    }
-    if let Some(history) = hit.get("history") {
-        history_states(item, history, &format!("{at}.history"))?;
-    }
-    source_states(item, hit.get("source"), at)
-}
-
-/// Checks the history label, which says whether it is complete, and every edge.
-fn history_states(item: &Item<'_>, history: &Value, at: &str) -> Result<(), String> {
-    let complete = history
-        .get("complete")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| format!("{at}.complete: must be a bool"))?;
-    let (label, other) = if complete {
-        (HISTORY_LABEL, HISTORY_INCOMPLETE_LABEL)
-    } else {
-        (HISTORY_INCOMPLETE_LABEL, HISTORY_LABEL)
-    };
-    require(
-        item.has_line(label) && !item.has_line(other),
-        &format!("{at}.complete"),
-        || format!("the section label must be `{label}` and not `{other}`"),
-    )?;
-    let lines = item.plain_lines();
-    let entries: Vec<&str> = lines
-        .iter()
-        .skip_while(|line| **line != label)
-        .skip(1)
-        .take_while(|line| line.starts_with(INDENT_UNIT))
-        .filter(|line| !line.starts_with(indent(2).as_str()))
-        .copied()
-        .collect();
-    let edges = history.get("edges").and_then(Value::as_array);
-    for (index, edge) in edges.into_iter().flatten().enumerate() {
-        edge_states(
-            entries.get(index).copied(),
-            edge,
-            &format!("{at}.edges[{index}]"),
-        )?;
-    }
-    Ok(())
-}
-
-/// Checks that an entry states the edge, and the cut commit and change of a commit edge or
-/// the other symbol of a co-change.
-fn edge_states(entry: Option<&str>, edge: &Value, at: &str) -> Result<(), String> {
-    let entry = entry.ok_or_else(|| format!("{at}: no entry line under the history label"))?;
-    let facts: Vec<&str> = entry.trim_start().split(SEPARATOR).collect();
-    let spaced = |pointer: &str| text_at(edge, pointer).map(|text| text.replace('_', " "));
-    let mut wanted = vec![("edge", spaced("/edge").unwrap_or_default())];
-    if let Some(revision) = text_at(edge, "/commit/revision") {
-        let commit = revision.rsplit('/').next().unwrap_or_default();
-        wanted.push(("commit.revision", cut_hash(commit).to_owned()));
-    }
-    wanted.extend(spaced("/change").map(|change| ("change", change)));
-    wanted.extend(text_at(edge, "/symbol").map(|symbol| ("symbol", symbol.to_owned())));
-    for (name, wanted) in wanted {
-        require(
-            facts.contains(&wanted.as_str()),
-            &format!("{at}.{name}"),
-            || format!("no `{wanted}` fact on the entry `{entry}`"),
         )?;
     }
     Ok(())
@@ -756,7 +592,7 @@ mod tests {
                 {
                     "hit": {
                         "target": "symbol",
-                        "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/a.rs#a", "name": "a" }
+                        "symbol": { "fqdn": "rift://symbol/rust/app/a#a", "name": "a" }
                     },
                     "score": 2.0,
                     "matched_by": ["name", "documentation"],
@@ -772,18 +608,16 @@ mod tests {
                         "commit": {
                             "revision": "9c1d4e7a1b2c3d4e5f60",
                             "message": "Bound comparisons\n\nA body line",
-                            "message_truncated": true,
                             "author": { "name": "Alice", "email": "alice@example.com" },
                             "timestamp": "2026-09-22T14:03:00+02:00",
                             "paths": ["a.rs", "b.rs"],
-                            "paths_truncated": true
                         }
                     }
                 },
                 {
                     "hit": {
                         "target": "symbol",
-                        "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/d.rs#d", "name": "d" }
+                        "symbol": { "fqdn": "rift://symbol/rust/app/d#d", "name": "d" }
                     },
                     "score": 1.5,
                     "matched_by": ["edge", "name"],
@@ -795,8 +629,8 @@ mod tests {
                         {
                             "direction": "out",
                             "edge": {
-                                "from": "rift://symbol/local/~/rust/@file/src/m.rs#main",
-                                "to": "rift://symbol/local/~/rust/@file/src/b.rs#b",
+                                "from": "rift://symbol/rust/app/m#main",
+                                "to": "rift://symbol/rust/app/b#b",
                                 "kinds": ["calls"],
                                 "providers": ["static"], "derivation": "resolution"
                             }
@@ -804,8 +638,8 @@ mod tests {
                         {
                             "direction": "out",
                             "edge": {
-                                "from": "rift://symbol/local/~/rust/@file/src/b.rs#b",
-                                "to": "rift://symbol/local/~/rust/@file/src/d.rs#d",
+                                "from": "rift://symbol/rust/app/b#b",
+                                "to": "rift://symbol/rust/app/d#d",
                                 "kinds": ["calls", "has_type"],
                                 "providers": ["static"], "derivation": "heuristic"
                             }
@@ -822,7 +656,7 @@ mod tests {
 3 results | page 2/3
 \t[1] pub fn a()
 \t\tsrc/a.rs:10 | name, documentation | score 2
-\t\trift://symbol/local/~/rust/@file/src/a.rs#a
+\t\trift://symbol/rust/app/a#a
 
 \t\tpub fn a() {
 \t\t    1
@@ -831,87 +665,24 @@ mod tests {
 \t\tBound comparisons
 
 \t\tA body line
-\t\tmessage truncated
 
-\t\t2+ paths | truncated
+\t\t2 paths:
 \t\t\ta.rs
 \t\t\tb.rs
-\t\t\t...
 
-\tat rift://symbol/local/~/rust/@file/src/m.rs#main
+\tat rift://symbol/rust/app/m#main
 
 \t\t↳ calls (providers: static)
-\t\t\tat rift://symbol/local/~/rust/@file/src/b.rs#b
+\t\t\tat rift://symbol/rust/app/b#b
 
 \t\t\t↳ probably calls, has type (providers: static)
 \t\t\t\tpub fn d()
 \t\t\t\tin src/d.rs:30 | name | score 1.5
-\t\t\t\tat rift://symbol/local/~/rust/@file/src/d.rs#d
+\t\t\t\tat rift://symbol/rust/app/d#d
 
 \t\t\t\tpub fn d() {
 \t\t\t\t    2
 \t\t\t\t}
-";
-
-    /// A `symbols` answer with an incomplete history and a source.
-    fn symbol_answer() -> Value {
-        json!({
-            "hits": [{
-                "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/a.rs#a", "name": "a" },
-                "path": "src/a.rs",
-                "range": { "start": 0, "end": 12 },
-                "line": 3,
-                "source": "pub fn a() {}",
-                "history": {
-                    "symbol": "rift://symbol/local/~/rust/@file/src/a.rs#a",
-                    "complete": false,
-                    "edges": [
-                        {
-                            "edge": "changed_in",
-                            "change": "signature_changed",
-                            "commit": {
-                                "revision": "rift://revision/git/1f2080e5aa00000000000000000000000000000a",
-                                "path": "src/a.rs",
-                                "timestamp": "2026-08-21T10:00:00+00:00",
-                                "summary": "Return an error",
-                                "author": { "name": "Alice", "email": "alice@example.com" }
-                            }
-                        },
-                        {
-                            "edge": "introduced_in",
-                            "commit": {
-                                "revision": "rift://revision/git/2b00000000000000000000000000000000000000",
-                                "path": "src/a.rs",
-                                "timestamp": "2026-08-17T09:41:05+00:00",
-                                "author": { "name": "Alice", "email": "alice@example.com" }
-                            }
-                        },
-                        {
-                            "edge": "co_changes",
-                            "symbol": "rift://symbol/local/~/rust/@file/src/b.rs#b",
-                            "commits": 2
-                        }
-                    ]
-                }
-            }],
-            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
-        })
-    }
-
-    /// The text the layout writes for [`symbol_answer`].
-    const SYMBOL_TEXT: &str = "\
-1 result
-\tpub fn a()
-\tsrc/a.rs:3
-\trift://symbol/local/~/rust/@file/src/a.rs#a
-
-\thistory (incomplete):
-\t\t2026-08-21 | 1f2080e5 | changed in | signature changed | Alice <alice@example.com>
-\t\t\tReturn an error
-\t\t2026-08-17 | 2b000000 | introduced in | Alice <alice@example.com>
-\t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits
-
-\tpub fn a() {}
 ";
 
     /// `base` with `from` replaced by `to`, refused when `from` is not in `base`.
@@ -953,10 +724,6 @@ mod tests {
             text_states(Tool::Search, SEARCH_TEXT, &search_answer()),
             Ok(())
         );
-        assert_eq!(
-            text_states(Tool::SymbolLookup, SYMBOL_TEXT, &symbol_answer()),
-            Ok(())
-        );
     }
 
     #[test]
@@ -985,14 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_count_in_the_title_is_refused() -> Result<(), String> {
-        search_refusal("3 results", "4 results", "$.results")?;
-        let failure = refused(Tool::SymbolLookup, "2 results\n", &symbol_answer())?;
-        assert!(failure.contains("$.hits"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
     fn a_title_without_its_page_is_refused() -> Result<(), String> {
         search_refusal(" | page 2/3", "", "$.pagination")?;
         search_refusal("page 2/3", "page 1/3", "$.pagination")
@@ -1014,23 +773,6 @@ mod tests {
     }
 
     #[test]
-    fn an_item_line_at_a_wrong_indent_is_refused() -> Result<(), String> {
-        search_refusal(
-            "\t\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "$.results[0]",
-        )?;
-        search_refusal("\t\tb.rs\n", "\tb.rs\n", "$.results[1]")?;
-        let text = edited(SYMBOL_TEXT, "\tsrc/a.rs:3", "src/a.rs:3")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("src/a.rs:3"), "{failure}");
-        let text = edited(SYMBOL_TEXT, "\trift://symbol", "\t\trift://symbol")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
     fn a_line_indented_by_spaces_is_refused() {
         let spaced = SEARCH_TEXT.replace(INDENT_UNIT, "  ");
         assert!(text_states(Tool::Search, &spaced, &search_answer()).is_err());
@@ -1044,32 +786,6 @@ mod tests {
         let extra = format!("{SEARCH_TEXT}\t[3] x\n");
         let failure = refused(Tool::Search, &extra, &search_answer())?;
         assert!(failure.contains("[3]"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_location_is_refused() -> Result<(), String> {
-        search_refusal("src/a.rs:10", "src/a.rs:11", "$.results[0]")?;
-        let text = edited(SYMBOL_TEXT, "src/a.rs:3", "src/a.rs:4")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0]"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_symbol_fqdn_is_refused() -> Result<(), String> {
-        search_refusal(
-            "\t\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "",
-            "$.results[0].hit",
-        )?;
-        let text = edited(
-            SYMBOL_TEXT,
-            "\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "",
-        )?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
         Ok(())
     }
 
@@ -1091,7 +807,7 @@ mod tests {
 
     /// The identity of the symbol `name`.
     fn id_of(name: &str) -> String {
-        format!("rift://symbol/local/~/rust/@file/src/{name}.rs#{name}")
+        format!("rift://symbol/rust/app/{name}#{name}")
     }
 
     /// A hop over the edge `from` to `to`, followed in `direction`.
@@ -1194,36 +910,36 @@ mod tests {
 
 \tpub fn load_config()
 \tin src/load_config.rs:10 | name
-\tat rift://symbol/local/~/rust/@file/src/load_config.rs#load_config
+\tat rift://symbol/rust/app/load_config#load_config
 
 \t\t↳ referenced (providers: static)
 \t\t\tby fn run()
 \t\t\tin src/run.rs:20
-\t\t\tat rift://symbol/local/~/rust/@file/src/run.rs#run
+\t\t\tat rift://symbol/rust/app/run#run
 
 \t\t\t↳ called (providers: static)
 \t\t\t\tby fn main()
 \t\t\t\tin src/main.rs:9 | name | score 0.5
-\t\t\t\tat rift://symbol/local/~/rust/@file/src/main.rs#main
+\t\t\t\tat rift://symbol/rust/app/main#main
 
 \t\t↳ called (providers: static)
 \t\t\tby fn reload_config()
 \t\t\tin src/reload_config.rs:41
-\t\t\tat rift://symbol/local/~/rust/@file/src/reload_config.rs#reload_config
+\t\t\tat rift://symbol/rust/app/reload_config#reload_config
 
-\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve
+\tat rift://symbol/rust/app/serve#serve
 
 \t\t↳ calls (providers: static)
-\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler
+\t\t\tat rift://symbol/rust/app/handler#handler
 
 \t\t\t↳ probably calls, reads (providers: static)
 \t\t\t\tfn parse()
 \t\t\t\tin src/parse.rs:4
-\t\t\t\tat rift://symbol/local/~/rust/@file/src/parse.rs#parse
+\t\t\t\tat rift://symbol/rust/app/parse#parse
 ";
 
     /// The block of the symbol `reload_config` of [`WALK_TEXT`], with the blank line before it.
-    const RELOAD_BLOCK: &str = "\n\t\t↳ called (providers: static)\n\t\t\tby fn reload_config()\n\t\t\tin src/reload_config.rs:41\n\t\t\tat rift://symbol/local/~/rust/@file/src/reload_config.rs#reload_config\n";
+    const RELOAD_BLOCK: &str = "\n\t\t↳ called (providers: static)\n\t\t\tby fn reload_config()\n\t\t\tin src/reload_config.rs:41\n\t\t\tat rift://symbol/rust/app/reload_config#reload_config\n";
 
     /// Asserts the failure of the walk text edited by `from` to `to` names `path`.
     fn walk_refusal(from: &str, to: &str, path: &str) -> Result<(), String> {
@@ -1363,13 +1079,13 @@ mod tests {
     #[test]
     fn the_identity_line_of_a_symbol_starts_with_at() -> Result<(), String> {
         walk_refusal(
-            "\t\t\tat rift://symbol/local/~/rust/@file/src/run.rs#run\n",
-            "\t\t\trift://symbol/local/~/rust/@file/src/run.rs#run\n",
+            "\t\t\tat rift://symbol/rust/app/run#run\n",
+            "\t\t\trift://symbol/rust/app/run#run\n",
             "$.results[2].traversal_path[0]",
         )?;
         walk_refusal(
-            "\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler\n",
-            "\t\t\trift://symbol/local/~/rust/@file/src/handler.rs#handler\n",
+            "\t\t\tat rift://symbol/rust/app/handler#handler\n",
+            "\t\t\trift://symbol/rust/app/handler#handler\n",
             "$.results[5].traversal_path[0]",
         )
     }
@@ -1383,13 +1099,13 @@ mod tests {
             "$.results[1]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/local/~/rust/@file/src/load_config.rs#load_config\n",
-            "\trift://symbol/local/~/rust/@file/src/load_config.rs#load_config\n",
+            "\tat rift://symbol/rust/app/load_config#load_config\n",
+            "\trift://symbol/rust/app/load_config#load_config\n",
             "$.results[2].traversal_path[0]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve\n",
-            "\trift://symbol/local/~/rust/@file/src/serve.rs#serve\n",
+            "\tat rift://symbol/rust/app/serve#serve\n",
+            "\trift://symbol/rust/app/serve#serve\n",
             "$.results[5].traversal_path[0]",
         )
     }
@@ -1404,15 +1120,15 @@ mod tests {
         let text = edited(
             WALK_TEXT,
             "6 results\n\tREADME.md:3 | content\n\tReadme line\n",
-            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/local/~/rust/@file/src/lone.rs#lone\n",
+            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/rust/app/lone#lone\n",
         )?;
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
         let worded = edited(&text, "\t\tsrc/lone.rs:7", "\t\tin src/lone.rs:7")?;
         assert!(text_states(Tool::Search, &worded, &answer).is_err());
         let at = edited(
             &text,
-            "\t\trift://symbol/local/~/rust/@file/src/lone.rs#lone",
-            "\t\tat rift://symbol/local/~/rust/@file/src/lone.rs#lone",
+            "\t\trift://symbol/rust/app/lone#lone",
+            "\t\tat rift://symbol/rust/app/lone#lone",
         )?;
         assert!(text_states(Tool::Search, &at, &answer).is_err());
         Ok(())
@@ -1436,8 +1152,8 @@ mod tests {
             "$.results[4]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
-            "\t\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
+            "\tat rift://symbol/rust/app/serve#serve",
+            "\t\tat rift://symbol/rust/app/serve#serve",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
@@ -1451,17 +1167,17 @@ mod tests {
     fn a_missing_symbol_is_refused() -> Result<(), String> {
         walk_refusal(RELOAD_BLOCK, "", "$.results[4].traversal_path[0]")?;
         walk_refusal(
-            "\n\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler\n",
+            "\n\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/rust/app/handler#handler\n",
             "",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve\n\n",
+            "\tat rift://symbol/rust/app/serve#serve\n\n",
             "",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
-            "\n\t\t\t↳ called (providers: static)\n\t\t\t\tby fn main()\n\t\t\t\tin src/main.rs:9 | name | score 0.5\n\t\t\t\tat rift://symbol/local/~/rust/@file/src/main.rs#main\n",
+            "\n\t\t\t↳ called (providers: static)\n\t\t\t\tby fn main()\n\t\t\t\tin src/main.rs:9 | name | score 0.5\n\t\t\t\tat rift://symbol/rust/app/main#main\n",
             "",
             "$.results[3].traversal_path[1]",
         )
@@ -1493,8 +1209,8 @@ mod tests {
             "$.results[4].traversal_path[0]",
         )?;
         walk_refusal(
-            "\n\n\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
-            "\n\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
+            "\n\n\tat rift://symbol/rust/app/serve#serve",
+            "\n\tat rift://symbol/rust/app/serve#serve",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
@@ -1528,7 +1244,7 @@ mod tests {
         let text = edited(
             WALK_TEXT,
             "6 results\n\tREADME.md:3 | content\n\tReadme line\n",
-            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/local/~/rust/@file/src/lone.rs#lone\n",
+            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/rust/app/lone#lone\n",
         )?;
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
         let unmarked = edited(&text, "\t[2] fn lone()", "\tfn lone()")?;
@@ -1551,22 +1267,22 @@ mod tests {
         let answer = page_of(&[reach(1), reach(2)]);
         let text = "\
 2 results
-\tat rift://symbol/local/~/rust/@file/src/root.rs#root
+\tat rift://symbol/rust/app/root#root
 
 \t\t↳ called (providers: static)
 \t\t\tby fn x()
 \t\t\tin src/x.rs:1
-\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x
+\t\t\tat rift://symbol/rust/app/x#x
 
 \t\t↳ called (providers: static)
 \t\t\tby fn x()
 \t\t\tin src/x.rs:2
-\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x
+\t\t\tat rift://symbol/rust/app/x#x
 ";
         assert_eq!(text_states(Tool::Search, text, &answer), Ok(()));
         let one = edited(
             text,
-            "\n\t\t↳ called (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:2\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n",
+            "\n\t\t↳ called (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:2\n\t\t\tat rift://symbol/rust/app/x#x\n",
             "",
         )?;
         assert!(text_states(Tool::Search, &one, &answer).is_err());
@@ -1596,7 +1312,7 @@ mod tests {
             "$.results[2]",
         )?;
         walk_refusal(
-            "\t\t\tat rift://symbol/local/~/rust/@file/src/run.rs#run\n",
+            "\t\t\tat rift://symbol/rust/app/run#run\n",
             "",
             "$.results[2].traversal_path[0]",
         )
@@ -1605,13 +1321,13 @@ mod tests {
     #[test]
     fn a_symbol_without_a_hit_writes_its_identity_alone() -> Result<(), String> {
         walk_refusal(
-            "handler.rs#handler\n",
-            "handler.rs#handler\n\t\t\tsrc/x.rs:1\n",
+            "handler#handler\n",
+            "handler#handler\n\t\t\tsrc/x.rs:1\n",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
-            "\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler",
-            "\t\t\tat rift://symbol/local/~/rust/@file/src/other.rs#other",
+            "\t\t\tat rift://symbol/rust/app/handler#handler",
+            "\t\t\tat rift://symbol/rust/app/other#other",
             "$.results[5].traversal_path[0]",
         )
     }
@@ -1623,11 +1339,11 @@ mod tests {
         answer["results"][5]["source"] = json!("fn parse() {\n    1\n}");
         let text = edited(
             WALK_TEXT,
-            "parse.rs#parse\n",
-            "parse.rs#parse\n\n\t\t\t\tfn parse() {\n\t\t\t\t    1\n\t\t\t\t}\n",
+            "parse#parse\n",
+            "parse#parse\n\n\t\t\t\tfn parse() {\n\t\t\t\t    1\n\t\t\t\t}\n",
         )?;
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
-        let joined = edited(&text, "parse.rs#parse\n\n", "parse.rs#parse\n")?;
+        let joined = edited(&text, "parse#parse\n\n", "parse#parse\n")?;
         let failure = refused(Tool::Search, &joined, &answer)?;
         assert!(failure.contains("$.results[5].source"), "{failure}");
         let shallow = edited(&text, "\t\t\t\tfn parse() {", "\t\t\tfn parse() {")?;
@@ -1644,8 +1360,8 @@ mod tests {
         let mut answer = walk_answer();
         answer["results"][5]["source"] = json!("  a\n\n\tb");
         let text = WALK_TEXT.replace(
-            "parse.rs#parse\n",
-            "parse.rs#parse\n\n\t\t\t\t  a\n\n\t\t\t\t\tb\n",
+            "parse#parse\n",
+            "parse#parse\n\n\t\t\t\t  a\n\n\t\t\t\t\tb\n",
         );
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
         let reindented = text.replace("\t\t\t\t  a", "\t\t\t\t\t\ta");
@@ -1666,7 +1382,7 @@ mod tests {
             text_states(Tool::Search, "1 result\n\ta.rs:2 | content\n", &answer),
             Ok(())
         );
-        let tree = "1 result\n\trift://symbol/local/~/rust/@file/src/a.rs#a\n";
+        let tree = "1 result\n\trift://symbol/rust/app/a#a\n";
         assert!(text_states(Tool::Search, tree, &answer).is_err());
     }
 
@@ -1681,7 +1397,7 @@ mod tests {
     fn the_tree_of_the_search_text_is_checked_through_its_hops() -> Result<(), String> {
         let path = "$.results[2].traversal_path";
         search_refusal(
-            "\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/local/~/rust/@file/src/b.rs#b\n\n",
+            "\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/rust/app/b#b\n\n",
             "",
             &format!("{path}[0]"),
         )?;
@@ -1696,18 +1412,18 @@ mod tests {
             &format!("{path}[1]"),
         )?;
         search_refusal(
-            "\tat rift://symbol/local/~/rust/@file/src/m.rs#main\n",
-            "\tat rift://symbol/local/~/rust/@file/src/n.rs#n\n",
+            "\tat rift://symbol/rust/app/m#main\n",
+            "\tat rift://symbol/rust/app/n#n\n",
             &format!("{path}[0]"),
         )?;
         search_refusal(
-            "\t\t\t...\n\n\tat rift",
-            "\t\t\t...\n\t[3] x\n\n\tat rift",
+            "\t\t\tb.rs\n\n\tat rift",
+            "\t\t\tb.rs\n\t[3] x\n\n\tat rift",
             "[3]",
         )?;
         search_refusal(
-            "\t\t\t...\n\n\tat rift",
-            "\t\t\t...\n\tat rift",
+            "\t\t\tb.rs\n\n\tat rift",
+            "\t\t\tb.rs\n\tat rift",
             &format!("{path}[0]"),
         )
     }
@@ -1735,7 +1451,7 @@ mod tests {
             )]);
             let word = if by { "by " } else { "" };
             let text = format!(
-                "1 result\n\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n\n\t\t↳ {words} (providers: static)\n\t\t\t{word}fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n"
+                "1 result\n\tat rift://symbol/rust/app/x#x\n\n\t\t↳ {words} (providers: static)\n\t\t\t{word}fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/app/x#x\n"
             );
             assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()), "{kind}");
             let wrong = text.replace(words, "touches");
@@ -1756,12 +1472,12 @@ mod tests {
                 vec![hop("in", ("x", "root"), kinds, "resolution")],
             )])
         };
-        let all = "1 result\n\tat rift://symbol/local/~/rust/@file/src/root.rs#root\n\n\t\t↳ called, referenced (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n";
+        let all = "1 result\n\tat rift://symbol/rust/app/root#root\n\n\t\t↳ called, referenced (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/app/x#x\n";
         assert_eq!(
             text_states(Tool::Search, all, &hit(&["calls", "references"])),
             Ok(())
         );
-        let one = "1 result\n\tat rift://symbol/local/~/rust/@file/src/root.rs#root\n\n\t\t↳ called by, type of (providers: static)\n\t\t\tfn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n";
+        let one = "1 result\n\tat rift://symbol/rust/app/root#root\n\n\t\t↳ called by, type of (providers: static)\n\t\t\tfn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/app/x#x\n";
         assert_eq!(
             text_states(Tool::Search, one, &hit(&["calls", "has_type"])),
             Ok(())
@@ -1787,30 +1503,6 @@ mod tests {
     }
 
     #[test]
-    fn single_source_is_unindented_and_ends_a_symbol_lookup_text() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, "\tpub fn a() {}\n", "\t\tpub fn a() {}\n")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].source"), "{failure}");
-        let trailing = format!("{SYMBOL_TEXT}\trift://symbol/local/~/rust/@file/src/a.rs#a\n");
-        let failure = refused(Tool::SymbolLookup, &trailing, &symbol_answer())?;
-        assert!(failure.contains("must end with the source"), "{failure}");
-        let after = format!("{SYMBOL_TEXT}rift://symbol/local/~/rust/@file/src/a.rs#a\n");
-        let failure = refused(Tool::SymbolLookup, &after, &symbol_answer())?;
-        assert!(failure.contains("$.layout"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn an_empty_source_has_no_line_to_check() {
-        let answer = with(symbol_answer(), "/hits/0/source", json!(""));
-        let text = SYMBOL_TEXT.replace("\tpub fn a() {}\n", "\n");
-        assert_eq!(
-            answer.and_then(|answer| text_states(Tool::SymbolLookup, &text, &answer)),
-            Ok(())
-        );
-    }
-
-    #[test]
     fn commit_facts_are_checked_one_by_one() -> Result<(), String> {
         search_refusal("9c1d4e7a", "9c1d4e7", "$.results[1].hit.commit.revision")?;
         search_refusal("Alice <", "Bob <", "$.results[1].hit.commit.author")?;
@@ -1820,68 +1512,6 @@ mod tests {
             "$.results[1].hit.commit.message",
         )?;
         search_refusal("\t\t\tb.rs\n", "", "$.results[1].hit.commit.paths[1]")
-    }
-
-    #[test]
-    fn truncation_flags_state_their_lines_exactly() -> Result<(), String> {
-        let message = "$.results[1].hit.commit.message_truncated";
-        let paths = "$.results[1].hit.commit.paths_truncated";
-        search_refusal("\t\tmessage truncated\n", "", message)?;
-        search_refusal("2+ paths | truncated", "2 paths:", paths)?;
-        let clear = |pointer: &str| with(search_answer(), pointer, json!(false));
-        let failure = refused(
-            Tool::Search,
-            SEARCH_TEXT,
-            &clear("/results/1/hit/commit/message_truncated")?,
-        )?;
-        assert!(failure.contains(message), "{failure}");
-        let failure = refused(
-            Tool::Search,
-            SEARCH_TEXT,
-            &clear("/results/1/hit/commit/paths_truncated")?,
-        )?;
-        assert!(failure.contains(paths), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_history_edge_without_its_entry_is_refused() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, " | signature changed", " | signature_changed")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(
-            failure.contains("$.hits[0].history.edges[0].change"),
-            "{failure}"
-        );
-        let text = edited(SYMBOL_TEXT, "1f2080e5", "1f2080e")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("edges[0].commit.revision"), "{failure}");
-        let text = edited(
-            SYMBOL_TEXT,
-            " | 2b000000 | introduced in",
-            " | 2b000000 | introduced",
-        )?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("edges[1].edge"), "{failure}");
-        let text = edited(
-            SYMBOL_TEXT,
-            "\t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits\n",
-            "",
-        )?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("edges[2]"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn the_history_label_follows_the_complete_flag() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, "history (incomplete):", "history:")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        let complete = with(symbol_answer(), "/hits/0/history/complete", json!(true))?;
-        let failure = refused(Tool::SymbolLookup, SYMBOL_TEXT, &complete)?;
-        assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        assert_eq!(text_states(Tool::SymbolLookup, &text, &complete), Ok(()));
-        Ok(())
     }
 
     #[test]
@@ -1895,14 +1525,14 @@ mod tests {
                             "block": {
                                 "source": { "source": { "kind": "project", "path": "docs/g.md" } },
                                 "line": 7,
-                                "symbol": "rift://symbol/local/~/rust/@file/a.rs#a"
+                                "symbol": "rift://symbol/rust/app/a#a"
                             }
                         }
                     },
                     "matched_by": ["documentation"],
                     "source": "# Guide"
                 },
-                { "hit": { "target": "file", "size": 3 }, "unit": "rift://source/p/a.rs" }
+                { "hit": { "target": "file", "size": 3 }, "unit": "rift://source?namespace=local&path=a.rs" }
             ],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });
@@ -1910,9 +1540,9 @@ mod tests {
 2 results
 \t[1] Guide
 \t\tdocs/g.md:7 | documentation
-\t\trift://symbol/local/~/rust/@file/a.rs#a
+\t\trift://symbol/rust/app/a#a
 \t\t# Guide
-\t[2] rift://source/p/a.rs
+\t[2] rift://source?namespace=local&path=a.rs
 ";
         assert_eq!(text_states(Tool::Search, text, &answer), Ok(()));
         let moved = edited(text, "docs/g.md:7", "docs/g.md:8")?;

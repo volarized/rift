@@ -6,19 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use rift_core::FileDigest;
+use rift_core::FileKey;
 use rift_error::RiftError;
 use rift_syntax::{SYNTAX_FACTS_BYTES_MAX, SyntaxFacts, SyntaxLimits, SyntaxProvider};
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
-    params,
+    Connection, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior, params,
 };
-use sha2::{Digest as _, Sha256};
 
 use crate::DatabaseName;
 
 const BATCH_FILES: usize = 8;
-const STORE_BYTES_MAX: i64 = 8 * 1024 * 1024 * 1024;
 const WAL_BYTES_TARGET: i64 = 64 * 1024 * 1024;
 pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
 // Concurrent openers of one fresh file, the history store and the workspace database among
@@ -26,17 +23,17 @@ pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
 // for them as long as the history store waits.
 const OPEN_WAIT: Duration = Duration::from_secs(1);
 
-type Key = [u8; 32];
+type Key = Vec<u8>;
 
-/// Digest of one analyzer revision. Syntax facts and generation scopes carry the revision
+/// Build identity of one analyzer. Syntax facts and generation scopes carry the revision
 /// that wrote them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AnalyzerDigest(String);
+pub(crate) struct AnalyzerRevision(String);
 
-impl AnalyzerDigest {
+impl AnalyzerRevision {
     /// The analyzer revision of this binary.
     pub(crate) fn current() -> Self {
-        Self(rift_analysis::analyzer_digest())
+        Self(rift_analysis::analyzer_revision().0)
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -47,7 +44,7 @@ impl AnalyzerDigest {
 #[derive(Debug)]
 pub(crate) struct RepositoryContent {
     pub(crate) path: PathBuf,
-    pub(crate) analyzer: AnalyzerDigest,
+    pub(crate) analyzer: AnalyzerRevision,
     pub(crate) reader: Mutex<Connection>,
     pending: Mutex<BTreeMap<Key, Weak<SyntaxFacts>>>,
     /// The database file's in-process write turn, [`rift_core::write_turn`], which the
@@ -93,7 +90,7 @@ impl RepositoryContent {
         Ok(Self {
             writer,
             path,
-            analyzer: AnalyzerDigest::current(),
+            analyzer: AnalyzerRevision::current(),
             reader: Mutex::new(reader),
             pending: Mutex::default(),
             syntax_flush: Mutex::default(),
@@ -106,7 +103,7 @@ impl RepositoryContent {
     #[cfg(test)]
     pub(crate) fn open_as(path: PathBuf, analyzer: &str) -> Result<Self, RiftError> {
         Ok(Self {
-            analyzer: AnalyzerDigest(analyzer.to_owned()),
+            analyzer: AnalyzerRevision(analyzer.to_owned()),
             ..Self::open(path)?
         })
     }
@@ -134,47 +131,46 @@ impl RepositoryContent {
 
     fn key(
         &self,
-        digest: FileDigest,
+        identity: &FileKey,
         (limits, path_mode): (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
-    ) -> Key {
-        let mut hasher = Sha256::new();
-        hasher.update(self.analyzer.as_str());
-        hasher.update(digest.as_bytes());
-        hasher.update([path_mode]);
-        for bound in [
-            limits.source_bytes_max(),
-            limits.syntax_elements_max(),
-            limits.syntax_depth_max(),
-        ] {
-            hasher.update(u64::try_from(bound).unwrap_or(u64::MAX).to_le_bytes());
-        }
-        hasher.update(provider.language().identity_segment().as_bytes());
-        hasher.finalize().into()
+    ) -> Option<Key> {
+        serde_json::to_vec(&(
+            identity,
+            self.analyzer.as_str(),
+            path_mode,
+            [
+                limits.source_bytes_max(),
+                limits.syntax_elements_max(),
+                limits.syntax_depth_max(),
+            ],
+            provider.language().identity_segment(),
+        ))
+        .ok()
     }
 
     pub(crate) fn restore(
         &self,
-        digest: FileDigest,
-        source: &str,
+        identity: &FileKey,
+        (source, digest): (&str, FileKey),
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
-        let key = self.key(digest, context, provider);
+        let key = self.key(identity, context, provider)?;
         let bytes_max = i64::try_from(SYNTAX_FACTS_BYTES_MAX).ok()?;
         let bytes: Option<Vec<u8>> = self
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .prepare_cached(
-                "SELECT facts FROM source_syntax WHERE key = ?1 AND length(facts) <= ?2",
+                "SELECT facts FROM source_syntax WHERE inputs = ?1 AND length(facts) <= ?2",
             )
             .and_then(|mut read| {
                 read.query_row(params![key, bytes_max], |row| row.get(0))
                     .optional()
             })
             .ok()?;
-        let facts = SyntaxFacts::decode(source, context.0, &bytes?).ok()?;
+        let facts = SyntaxFacts::decode(source, digest, context.0, &bytes?).ok()?;
         (facts.language() == provider.language()
             && facts.origin() == rift_syntax::SyntaxOrigin::Provider)
             .then(|| Arc::new(facts))
@@ -213,21 +209,23 @@ impl RepositoryContent {
 
     pub(crate) fn remember(
         &self,
-        digest: FileDigest,
+        identity: &FileKey,
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
         facts: &Arc<SyntaxFacts>,
         entries_max: usize,
         reused: bool,
     ) {
-        let key = self.key(digest, context, provider);
+        let Some(key) = self.key(identity, context, provider) else {
+            return;
+        };
         if reused
             && self
                 .reader
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .prepare_cached("SELECT 1 FROM source_syntax WHERE key = ?1")
-                .and_then(|mut read| read.exists([key]))
+                .prepare_cached("SELECT 1 FROM source_syntax WHERE inputs = ?1")
+                .and_then(|mut read| read.exists([&key]))
                 .unwrap_or(false)
         {
             return;
@@ -260,7 +258,7 @@ impl RepositoryContent {
                     .unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .take(BATCH_FILES)
-                    .map(|(key, facts)| (*key, Weak::clone(facts)))
+                    .map(|(key, facts)| (key.clone(), Weak::clone(facts)))
                     .collect::<Vec<_>>();
                 let encoded = batch
                     .iter()
@@ -278,8 +276,8 @@ impl RepositoryContent {
                     self.retire_other_analyzers(&transaction)?;
                     {
                         let mut insert = transaction.prepare_cached(
-                            "INSERT INTO source_syntax(key, analyzer, facts) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(key) DO UPDATE SET facts = excluded.facts
+                            "INSERT INTO source_syntax(inputs, analyzer, facts) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(inputs) DO UPDATE SET facts = excluded.facts
                              WHERE source_syntax.facts != excluded.facts",
                         )?;
                         for (key, bytes) in encoded {
@@ -301,7 +299,7 @@ impl RepositoryContent {
             }
             Ok(())
         };
-        write().map_err(|source| write_error(&self.path, "write syntax facts", source))
+        write().map_err(|source| storage_error(&self.path, "write syntax facts", source))
     }
 
     pub(crate) fn compact(
@@ -316,7 +314,7 @@ impl RepositoryContent {
         crate::repository_generation::compact(
             &mut connection,
             common_directory,
-            |tx| retire(tx, &AnalyzerDigest::current()),
+            |tx| retire(tx, &AnalyzerRevision::current()),
             progress,
         )
         .map_err(|source| storage_error(path, "compact generations", source))?;
@@ -340,16 +338,27 @@ impl RepositoryContent {
     }
 }
 
-/// Creates the store's tables and indexes where they are missing.
+const SYNTAX_LAYOUT: &[&str] = &[
+    "CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer)",
+];
+
+/// Rebuilds stale syntax rows and initializes the generation tables.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS source_syntax (
-            key BLOB PRIMARY KEY,
-            analyzer TEXT NOT NULL,
-            facts BLOB NOT NULL
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
-    )?;
+    let stored = db
+        .prepare(crate::database::LAYOUT_OBJECTS)?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?;
+    if let Some(drops) = crate::database::stale_layout_drops(&stored, SYNTAX_LAYOUT) {
+        for drop in drops {
+            db.execute(&drop, [])?;
+        }
+        for statement in SYNTAX_LAYOUT {
+            db.execute(statement, [])?;
+        }
+    }
     crate::repository_generation::initialize(db)
 }
 
@@ -372,7 +381,7 @@ fn holds_schema(db: &Connection) -> rusqlite::Result<bool> {
 
 /// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
 /// whose scope `analyzer` did not register.
-fn foreign_rows(db: &Connection, analyzer: &AnalyzerDigest) -> rusqlite::Result<bool> {
+fn foreign_rows(db: &Connection, analyzer: &AnalyzerRevision) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_syntax WHERE analyzer<?1)
             OR EXISTS(SELECT 1 FROM source_syntax WHERE analyzer>?1)
@@ -384,62 +393,12 @@ fn foreign_rows(db: &Connection, analyzer: &AnalyzerDigest) -> rusqlite::Result<
 }
 
 /// Deletes the syntax facts and generation scopes of every analyzer revision but `analyzer`.
-fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerDigest) -> rusqlite::Result<()> {
+fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerRevision) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM source_syntax WHERE analyzer<?1 OR analyzer>?1",
         [analyzer.as_str()],
     )?;
     crate::repository_generation::retire(tx, analyzer.as_str())
-}
-
-/// Maps a failed write of the store at `path`. SQLite reports both a full file system and
-/// the `max_page_count` cap as `SQLITE_FULL`; when the file system still holds room for the
-/// file to reach `STORE_BYTES_MAX`, the cap refused the write.
-pub(crate) fn write_error(
-    path: &Path,
-    operation: &'static str,
-    error: rusqlite::Error,
-) -> RiftError {
-    write_error_under(path, operation, error, STORE_BYTES_MAX.unsigned_abs())
-}
-
-fn write_error_under(
-    path: &Path,
-    operation: &'static str,
-    error: rusqlite::Error,
-    bytes_max: u64,
-) -> RiftError {
-    if error.sqlite_error_code() == Some(ErrorCode::DiskFull)
-        && let Some(bytes) = stored_bytes(path)
-        && path
-            .parent()
-            .and_then(|directory| fs4::available_space(directory).ok())
-            .is_some_and(|free| free >= bytes_max.saturating_sub(bytes))
-    {
-        return rift_error::errors::index::repository_size_limit()
-            .path(path)
-            .maximum(bytes_max)
-            .observed(bytes)
-            .source(std::io::Error::other(format!("{operation}: {error}")))
-            .error();
-    }
-    storage_error(path, operation, error)
-}
-
-/// Committed size of the store at `path`, in bytes.
-fn stored_bytes(path: &Path) -> Option<u64> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
-    let pages: i64 = db
-        .pragma_query_value(None, "page_count", |row| row.get(0))
-        .ok()?;
-    let page_size: i64 = db
-        .pragma_query_value(None, "page_size", |row| row.get(0))
-        .ok()?;
-    u64::try_from(pages.checked_mul(page_size)?).ok()
 }
 
 /// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
@@ -520,7 +479,6 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
     }
     connection.busy_timeout(wait)?;
     let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    connection.pragma_update(None, "max_page_count", STORE_BYTES_MAX / page_size)?;
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     // Keep typical edit transactions below the automatic checkpoint threshold.
@@ -553,58 +511,13 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    #[test]
-    fn a_write_past_the_page_cap_names_the_size_limit() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        // The store refuses a path through a symbolic link, such as the macOS temporary directory.
-        let path = directory.path().canonicalize()?.join("index");
-        let db = open_connection(&path, true)?;
-        assert_eq!(STORE_BYTES_MAX, 8 << 30, "the store caps at 8 GiB");
-        db.execute_batch("CREATE TABLE rows(bytes BLOB)")?;
-        let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
-        let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
-        db.pragma_update(None, "max_page_count", pages + 4)?;
-        let write = || db.execute("INSERT INTO rows VALUES(zeroblob(?1))", [page_size * 16]);
-
-        let error = write().expect_err("the cap refuses the write");
-        assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DiskFull));
-        let maximum = u64::try_from((pages + 4) * page_size)?;
-        let refusal = write_error_under(&path, "write rows", error, maximum);
-        assert_eq!(
-            refusal.slug(),
-            rift_error::errors::index::repository_size_limit::SLUG,
-            "{refusal:?}"
-        );
-        assert!(
-            refusal
-                .context()
-                .any(|(key, value)| key == "maximum" && value == maximum.to_string()),
-            "{refusal:?}"
-        );
-
-        // No file system holds a file that reaches this limit, so the space ran out first.
-        let error = write().expect_err("the cap refuses the write");
-        let refusal = write_error_under(&path, "write rows", error, u64::MAX);
-        assert_eq!(
-            refusal.slug(),
-            rift_error::errors::index::database_failed::SLUG,
-            "{refusal:?}"
-        );
-        Ok(())
-    }
-
     // The store opens with `SQLITE_OPEN_NOFOLLOW`, so each test names its database through
     // the canonical temporary directory: on macOS that directory sits behind a link.
 
-    const CREATE: &str = "CREATE TABLE source_syntax (
-        key BLOB PRIMARY KEY,
-        analyzer TEXT NOT NULL,
-        facts BLOB NOT NULL
-    ) WITHOUT ROWID;";
-
     fn analyzed(
         source: &str,
-    ) -> Result<(FileDigest, Arc<SyntaxFacts>), Box<dyn std::error::Error>> {
+        id: u8,
+    ) -> Result<(FileKey, Arc<SyntaxFacts>), Box<dyn std::error::Error>> {
         let provider =
             rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
         let path = ProjectPath::new("lib.rs")?;
@@ -613,17 +526,54 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&FileKey::released(
+                        "fixture-record".into(),
+                        "7".into(),
+                        "source".into(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )?
             .into_facts();
-        Ok((FileDigest::of(source.as_bytes()), facts))
+        Ok((
+            FileKey::captured(
+                Path::new("lib.rs"),
+                rift_protocol::file_identity::FileIdentity::Blob {
+                    id: rift_protocol::file_identity::GitBlobId::from_bytes([id; 20]),
+                    length: u64::try_from(source.len())?,
+                },
+            ),
+            facts,
+        ))
     }
 
     /// Another store of this process, as the history store does, holds the file's write
     /// turn and its write lock past `OPEN_WAIT` while the repository content opens a file
     /// that lacks its tables. The open waits for the turn instead of failing busy, and
     /// creates its tables once the other store commits.
+    #[test]
+    fn a_different_syntax_layout_rebuilds_and_stores_captured_facts() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().canonicalize()?.join("index.db");
+        let previous = Connection::open(&path)?;
+        previous.execute_batch("CREATE TABLE source_syntax(key BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE other_store(value INTEGER); INSERT INTO other_store VALUES(7)")?;
+        drop(previous);
+        let store = RepositoryContent::open(path)?;
+        let source = "pub fn beacon() {}\n";
+        let (identity, facts) = analyzed(source, 7)?;
+        remember(&store, &identity, &facts);
+        store.flush()?;
+        assert!(restored(&store, &identity, source));
+        let reader = store.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(holds_schema(&reader)?);
+        assert_eq!(
+            reader.query_row("SELECT value FROM other_store", [], |row| row
+                .get::<_, i64>(0))?,
+            7
+        );
+        Ok(())
+    }
+
     #[test]
     fn an_open_waits_for_another_writer_of_the_file_past_the_open_wait() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -654,7 +604,7 @@ mod tests {
         Ok(())
     }
 
-    fn remember(store: &RepositoryContent, digest: FileDigest, facts: &Arc<SyntaxFacts>) {
+    fn remember(store: &RepositoryContent, digest: &FileKey, facts: &Arc<SyntaxFacts>) {
         let provider = rift_syntax::registry::provider_for_extension("rs").expect("Rust provider");
         store.remember(
             digest,
@@ -666,10 +616,18 @@ mod tests {
         );
     }
 
-    fn restored(store: &RepositoryContent, digest: FileDigest, source: &str) -> bool {
+    fn restored(store: &RepositoryContent, digest: &FileKey, source: &str) -> bool {
         let provider = rift_syntax::registry::provider_for_extension("rs").expect("Rust provider");
         store
-            .restore(digest, source, (SyntaxLimits::default(), 0), provider)
+            .restore(
+                digest,
+                (
+                    source,
+                    FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+                ),
+                (SyntaxLimits::default(), 0),
+                provider,
+            )
             .is_some()
     }
 
@@ -678,8 +636,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
         let source = "pub fn beacon() {}\n";
-        let (digest, facts) = analyzed(source)?;
-        remember(&store, digest, &facts);
+        let (digest, facts) = analyzed(source, 7)?;
+        remember(&store, &digest, &facts);
         store.flush()?;
         let mut incomplete: serde_json::Value = serde_json::from_slice(&facts.encode()?)?;
         incomplete.as_array_mut().ok_or("record")?.pop();
@@ -688,12 +646,12 @@ mod tests {
             "UPDATE source_syntax SET facts = ?1",
             [serde_json::to_vec(&incomplete)?],
         )?;
-        assert!(!restored(&store, digest, source));
+        assert!(!restored(&store, &digest, source));
 
-        let (_, rebuilt) = analyzed(source)?;
-        remember(&store, digest, &rebuilt);
+        let (_, rebuilt) = analyzed(source, 7)?;
+        remember(&store, &digest, &rebuilt);
         store.flush()?;
-        assert!(restored(&store, digest, source));
+        assert!(restored(&store, &digest, source));
         let bytes: Vec<u8> =
             db.query_row("SELECT facts FROM source_syntax", [], |row| row.get(0))?;
         assert_eq!(bytes, rebuilt.encode()?);
@@ -723,18 +681,18 @@ mod tests {
             directory.path().canonicalize()?.join("index.db"),
         )?);
         let source = "pub fn beacon() {}\n";
-        let (digest, facts) = analyzed(source)?;
-        remember(&store, digest, &facts);
+        let (digest, facts) = analyzed(source, 7)?;
+        remember(&store, &digest, &facts);
         Connection::open(&store.path)?.execute_batch("DROP TABLE source_syntax")?;
 
         scheduled_flush(&store, || {});
         assert!(!store.scheduled.load(Ordering::Acquire));
         assert_eq!(store.pending.lock().expect("pending").len(), 1);
 
-        Connection::open(&store.path)?.execute_batch(CREATE)?;
+        Connection::open(&store.path)?.execute_batch(SYNTAX_LAYOUT[0])?;
         scheduled_flush(&store, || {});
         assert!(store.pending.lock().expect("pending").is_empty());
-        assert!(restored(&store, digest, source));
+        assert!(restored(&store, &digest, source));
         Ok(())
     }
 
@@ -747,9 +705,9 @@ mod tests {
             directory.path().canonicalize()?.join("index.db"),
         )?);
         let (first_source, second_source) = ("pub fn beacon() {}\n", "pub fn compass() {}\n");
-        let (first, first_facts) = analyzed(first_source)?;
-        let (second, second_facts) = analyzed(second_source)?;
-        remember(&store, first, &first_facts);
+        let (first, first_facts) = analyzed(first_source, 7)?;
+        let (second, second_facts) = analyzed(second_source, 8)?;
+        remember(&store, &first, &first_facts);
 
         let turn = store.writer.blocking_lock();
         scheduled_flush(&store, || {
@@ -764,13 +722,13 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
-            remember(&store, second, &second_facts);
+            remember(&store, &second, &second_facts);
             drop(turn);
         });
 
         assert!(store.pending.lock().expect("pending").is_empty());
-        assert!(restored(&store, first, first_source));
-        assert!(restored(&store, second, second_source));
+        assert!(restored(&store, &first, first_source));
+        assert!(restored(&store, &second, second_source));
         Ok(())
     }
 }

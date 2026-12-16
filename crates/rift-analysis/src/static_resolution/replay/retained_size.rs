@@ -43,9 +43,8 @@ impl StaticReplay {
         let (javascript, tracker) = match &self.javascript {
             Some(context) => {
                 let (modules, tracker) = context.modules.retained_size(tracker);
-                let (dependencies, tracker) =
-                    context.dependencies.get_heap_size_with_tracker(tracker);
-                (modules.saturating_add(dependencies), tracker)
+                let (owners, tracker) = context.owners.get_heap_size_with_tracker(tracker);
+                (modules.saturating_add(owners), tracker)
             }
             None => (0, tracker),
         };
@@ -86,6 +85,7 @@ impl StaticReplay {
         );
         let (graph_reads, tracker) =
             retained_arc_material(&self.graph_reads, tracker, |_, tracker| (0, tracker));
+        let (portable, tracker) = self.portable_contexts_size(tracker);
         (
             sources
                 .saturating_add(entries)
@@ -102,13 +102,28 @@ impl StaticReplay {
                 .saturating_add(rust_references)
                 .saturating_add(declarations)
                 .saturating_add(scopes)
-                .saturating_add(publication),
+                .saturating_add(publication)
+                .saturating_add(portable),
             tracker,
         )
     }
 }
 
 impl StaticReplay {
+    fn portable_contexts_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        [self.portable_javascript.get(), self.portable_rust.get()]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .fold((0usize, tracker), |(bytes, tracker), context| {
+                let (held, tracker) =
+                    retained_arc_material(context, tracker, |context, tracker| {
+                        retained_arc_material(&context.bytes, tracker, |_, tracker| (0, tracker))
+                    });
+                (bytes.saturating_add(held), tracker)
+            })
+    }
+
     fn rust_late_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         match &self.rust_late {
             Some(late) => {
@@ -145,23 +160,30 @@ impl Source {
             } else {
                 0
             };
-        let content = match &self.content {
-            super::SourceContent::Shared(source)
-                if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) =>
-            {
-                std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>()
-            }
-            _ => 0,
+        let content = if self.content.strong_count() == 0
+            && tracker.track(self.content.as_ptr().cast::<()>())
+        {
+            std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>()
+        } else {
+            0
         };
         let (placement, tracker) = retained_arc_material(
             &self.placement,
             tracker,
             rift_syntax::DocumentPlacement::retained_heap,
         );
+        let (identity, tracker) = self.identity.get_heap_size_with_tracker(tracker);
         let bytes = placement
+            .saturating_add(identity)
             .saturating_add(self.package_binding_admission.capacity())
             .saturating_add(released)
-            .saturating_add(content);
+            .saturating_add(content)
+            .saturating_add(
+                self.portable
+                    .get()
+                    .and_then(Option::as_deref)
+                    .map_or(0, |key| key.get().len()),
+            );
         (bytes, tracker)
     }
 }

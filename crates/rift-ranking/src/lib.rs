@@ -27,20 +27,19 @@ pub use bm25::{
     InverseFrequencies, MatchExpression, MatchPhrase, RowFrequencies, RowScores, ScoreRefusal,
     bm25,
 };
-pub use body::{BODY_MATCH_FILE_ROWS_MAX, BodyMatchPool, BodyTerms, FileRowFrequencies};
+pub use body::{BodyMatchPool, BodyTerms, FileRowFrequencies};
 pub use document::{
-    CORPUS_TOKENIZER, CorpusRevision, DOCUMENTATION_BYTES_MAX, DocumentFields, DocumentIdentity,
-    DocumentKind, DocumentLocation, FieldSet, IDENTIFIER_TERMS_BYTES_MAX, IDENTITY_BYTES_MAX,
-    IndexDocument, NAME_BYTES_MAX, SIGNATURE_BYTES_MAX, SearchableField,
+    CORPUS_TOKENIZER, CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind,
+    DocumentLocation, FieldSet, IndexDocument, SearchableField,
 };
 pub use fusion::{
     FileRowAnswer, FusedCandidate, Presence, RANK_CONSTANT, RankedCandidates, RankedIdentity,
     RankingInput, RankingInputKind, RankingInputSet, RankingWeights, fuse,
 };
 pub use identifier::{
-    IDENTIFIER_CANDIDATES_MAX, IdentifierCandidate, IdentifierMatch, IdentifierMatchClass,
-    IdentifierMatcher, IdentifierRanking, identifier_candidates, identifier_match,
-    identifier_terms, match_class, split_identifier_words,
+    IdentifierCandidate, IdentifierMatch, IdentifierMatchClass, IdentifierMatcher,
+    IdentifierRanking, identifier_candidates, identifier_match, identifier_terms, match_class,
+    split_identifier_words,
 };
 pub use pattern::{
     CLASS_EXPANSION_MAX, EXACT_STRINGS_MAX, Pattern, Prefilter, ROW_EXPRESSION_DEPTH_MAX, prefilter,

@@ -1,5 +1,6 @@
 //! Builds lookup tables for captured static references in source order.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -60,7 +61,7 @@ impl<'source> PreparedFiles<'source> {
         Self::prepare(
             documents,
             &|document, work| {
-                work.charge().then_some(())?;
+                work.charge();
                 let Some(facts) = admitted_facts(document) else {
                     return Some(PreparedFile {
                         file: None,
@@ -69,21 +70,21 @@ impl<'source> PreparedFiles<'source> {
                     });
                 };
                 let slot = receipt(document);
-                let before = work.budget.remaining();
-                if let Some(&used) = slot.and_then(OnceLock::get).filter(|&&used| used <= before) {
-                    work.budget = rift_core::LoopBudget::new(before - used);
+                let before = work.used;
+                if let Some(&used) = slot.and_then(OnceLock::get) {
+                    work.used = work.used.saturating_add(used);
                     return Some(PreparedFile {
                         file: None,
                         unavailable: false,
-                        deferred: Some(DeferredFile::new(document, facts, used)),
+                        deferred: Some(DeferredFile::new(document, facts)),
                     });
                 }
                 let held = previous.and_then(|previous| previous.declarations_for(document));
                 let file = File::with_declarations(document, facts, None, &|_| false, work, held)?;
-                if let Some(slot) = slot.filter(|_| {
-                    !work.exhausted && super::javascript_reexports::local_bindings(&file)
-                }) {
-                    let _ = slot.set(before - work.budget.remaining());
+                if let Some(slot) =
+                    slot.filter(|_| super::javascript_reexports::local_bindings(&file))
+                {
+                    let _ = slot.set(work.used - before);
                 }
                 Some(PreparedFile {
                     file: Some(file),
@@ -104,12 +105,13 @@ impl<'source> PreparedFiles<'source> {
     ) -> Option<Self> {
         let mut files = Self::default();
         #[cfg(feature = "parallel")]
-        files.parallel(documents, prepare, work, share)?;
+        files.parallel(documents, prepare, work)?;
         #[cfg(not(feature = "parallel"))]
         files.in_order(documents, prepare, work)?;
         Some(files)
     }
 
+    #[cfg(any(not(feature = "parallel"), test))]
     fn in_order(
         &mut self,
         documents: &'source [StaticSource<'source>],
@@ -142,64 +144,27 @@ impl<'source> PreparedFiles<'source> {
         Some(())
     }
 
-    /// Runs consecutive files only when the full run's reservations fit. Real charges
-    /// join in source order. A local cut sends the file and all remaining files through
-    /// the sequential pass with exactly the remaining budget. Only one run can be
-    /// abandoned, so wasted charges are bounded by its reserved work.
+    /// Prepares every selected file on the worker pool and joins in source order.
     #[cfg(feature = "parallel")]
     fn parallel(
         &mut self,
-        mut pending: &'source [StaticSource<'source>],
+        pending: &'source [StaticSource<'source>],
         prepare: &(
              impl Fn(&'source StaticSource<'source>, &mut Work) -> Option<PreparedFile<'source>> + Sync
          ),
         work: &mut Work,
-        share: impl Fn(&StaticSource<'_>) -> usize + Sync,
     ) -> Option<()> {
         use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-        use rift_core::LoopBudget;
-
-        // Reserve a bounded batch of consecutive files. The tables that join are
-        // retained by the caller anyway. The batch only bounds the speculative
-        // output discarded when a local cut needs to run again in source order.
-        const FILES_PER_WORKER: usize = 32;
-        let files_max = rayon::current_num_threads().saturating_mul(FILES_PER_WORKER);
-        while !pending.is_empty() {
-            let left = work.budget.remaining();
-            let mut reserved = 0_usize;
-            let count = pending
-                .iter()
-                .take(files_max)
-                .take_while(|document| {
-                    reserved = reserved.saturating_add(share(document));
-                    reserved <= left
-                })
-                .count();
-            if count < 2 {
-                return self.in_order(pending, prepare, work);
-            }
-            let (run, rest) = pending.split_at(count);
-            let prepared = run
-                .par_iter()
-                .map(|document| {
-                    let maximum = share(document);
-                    let mut work = Work::new(maximum);
-                    let file = prepare(document, &mut work);
-                    (
-                        file,
-                        maximum.saturating_sub(work.budget.remaining()),
-                        work.exhausted,
-                    )
-                })
-                .collect::<Vec<_>>();
-            for (position, (file, used, exhausted)) in prepared.into_iter().enumerate() {
-                if exhausted {
-                    return self.in_order(&pending[position..], prepare, work);
-                }
-                work.budget = LoopBudget::new(work.budget.remaining().saturating_sub(used));
-                self.join(file?)?;
-            }
-            pending = rest;
+        let prepared = pending
+            .par_iter()
+            .map(|document| {
+                let mut work = Work::new();
+                (prepare(document, &mut work), work.used)
+            })
+            .collect::<Vec<_>>();
+        for (file, used) in prepared {
+            work.used = work.used.saturating_add(used);
+            self.join(file?)?;
         }
         Some(())
     }
@@ -213,7 +178,7 @@ impl<'source> PreparedFile<'source> {
         work: &mut Work,
         previous: Option<&Arc<Declarations>>,
     ) -> Option<Self> {
-        work.charge().then_some(())?;
+        work.charge();
         if !supported_language(document.facts) {
             return Some(Self {
                 file: None,
@@ -226,7 +191,8 @@ impl<'source> PreparedFile<'source> {
         let facts = if let Some(facts) = captured {
             facts
         } else {
-            if document.facts.language().name != "rust" || document.facts.source_digest().is_none()
+            if document.language() != Some(ShippedLanguage::Rust)
+                || document.facts.source_identity().is_none()
             {
                 return Some(Self {
                     file: None,
@@ -252,32 +218,8 @@ impl<'source> PreparedFile<'source> {
     }
 }
 
-/// Reserves a fixed floor plus work relative to the size of the captured lookup inputs.
-/// [`File::new`] still checks each charge, including long scoped-binding and condition walks.
-#[cfg(feature = "parallel")]
-fn share(document: &StaticSource<'_>) -> usize {
-    const FLOOR: usize = 4_096;
-    const PER_FACT: usize = 32;
-    let mut facts = document.facts.symbols().len();
-    if let Some(static_facts) = document.facts.static_facts() {
-        facts = [
-            facts,
-            static_facts.bindings().len(),
-            static_facts.calls().len(),
-            static_facts.references().len(),
-            static_facts.members().len(),
-            static_facts.conditional_items().len(),
-        ]
-        .into_iter()
-        .fold(0, usize::saturating_add);
-    }
-    FLOOR.saturating_add(facts.saturating_mul(PER_FACT))
-}
-
 #[cfg(all(test, feature = "parallel"))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use rift_core::ProjectPath;
     use rift_protocol::identity::SymbolNamespace;
     use rift_protocol::read::Language;
@@ -289,8 +231,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     struct Prepared {
         outcome: Option<(Vec<String>, usize, usize)>,
-        remaining: usize,
-        exhausted: bool,
+        used: usize,
     }
 
     fn report(files: Option<PreparedFiles<'_>>, work: &Work) -> Prepared {
@@ -303,19 +244,35 @@ mod tests {
         });
         Prepared {
             outcome,
-            remaining: work.budget.remaining(),
-            exhausted: work.exhausted,
+            used: work.used,
         }
     }
 
     #[test]
-    fn parallel_preparation_keeps_order_when_a_reservation_ends() {
+    fn parallel_preparation_keeps_every_file_in_source_order() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::parallel_preparation_keeps_every_file_in_source_order"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "export function call() { const local = 1; return local; }";
         let paths = ["z.ts", "a.ts", "m.ts"].map(|path| ProjectPath::new(path).expect("path"));
         let provider = registry::provider_for_extension("ts").expect("TypeScript provider");
         let parsed = paths.each_ref().map(|path| {
             provider
-                .analyze(SyntaxSource { path, text: source }, SyntaxLimits::default())
+                .analyze(
+                    SyntaxSource {
+                        path,
+                        text: source,
+                        identity: Some(&fixture_file_key_1),
+                    },
+                    SyntaxLimits::default(),
+                )
                 .expect("fixture source")
                 .into_facts()
         });
@@ -331,6 +288,8 @@ mod tests {
             replay_facts: Some(&parsed[index]),
             replay_content: None,
             replay_placement: None,
+            capture_identity: None,
+            identity: fixture_file_key_1.clone(),
         });
         let sources = paths
             .each_ref()
@@ -350,34 +309,18 @@ mod tests {
             PreparedFile::new(source, &configuration, &|_| false, work, None)
         };
 
-        for maximum in 0..=64 {
-            let mut sequential = PreparedFiles::default();
-            let mut work = Work::new(maximum);
-            let serial = sequential.in_order(&documents, &prepare, &mut work);
-            let serial = report(serial.map(|()| sequential), &work);
-
-            for reserved in [2, 32] {
-                let mut parallel = PreparedFiles::default();
-                let mut work = Work::new(maximum);
-                let actual = parallel.parallel(&documents, &prepare, &mut work, |_| reserved);
-                assert_eq!(report(actual.map(|()| parallel), &work), serial);
-            }
-        }
-
-        let exhausted = AtomicUsize::new(0);
-        let prepared = PreparedFiles::default().parallel(
-            &documents,
-            &|source, work| {
-                let result = prepare(source, work);
-                if work.exhausted {
-                    exhausted.fetch_add(1, Ordering::Relaxed);
-                }
-                result
-            },
-            &mut Work::new(64),
-            |_| 2,
+        let mut sequential = PreparedFiles::default();
+        let mut work = Work::new();
+        let serial = sequential.in_order(&documents, &prepare, &mut work);
+        let serial = report(serial.map(|()| sequential), &work);
+        let mut parallel = PreparedFiles::default();
+        let mut work = Work::new();
+        let actual = parallel.parallel(&documents, &prepare, &mut work);
+        let actual = report(actual.map(|()| parallel), &work);
+        assert_eq!(actual, serial);
+        assert_eq!(
+            actual.outcome.expect("prepared files").0,
+            ["a.ts", "m.ts", "z.ts"]
         );
-        assert!(prepared.is_some());
-        assert!(exhausted.load(Ordering::Relaxed) > 0);
     }
 }

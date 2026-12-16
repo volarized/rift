@@ -5,18 +5,18 @@ use std::sync::Arc;
 
 use rift_core::line::{line_of, line_starts, lines_inclusive};
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationBlockKind, DocumentationCoverage, DocumentationDigest,
-    DocumentationFieldsOmitted, DocumentationHeading, DocumentationIndex, DocumentationLink,
-    DocumentationLinkResolution, DocumentationReference, DocumentationReferenceCandidate,
-    DocumentationSourceFormat, DocumentationStage, DocumentationUnresolvedReason,
-    DocumentationWarning, DocumentationWarningKind, NotebookCellKind,
+    DocumentationBlock, DocumentationBlockKind, DocumentationFieldsOmitted, DocumentationHeading,
+    DocumentationIndex, DocumentationLink, DocumentationLinkResolution, DocumentationRecordKey,
+    DocumentationReference, DocumentationReferenceCandidate, DocumentationSourceFormat,
+    DocumentationStage, DocumentationUnresolvedReason, DocumentationWarning,
+    DocumentationWarningKind, NotebookCellKind,
 };
 use rift_protocol::read::TextRange;
 use rift_syntax::{
     ByteRange, MarkdownBlockKind, MarkdownSyntaxProvider, SyntaxFacts, SyntaxProvider, SyntaxSource,
 };
 
-use super::identity::{canonical_digest, content_digest};
+use super::identity::record_key;
 use super::input::{slice, source_file_path};
 use super::{
     DocumentationCollection, DocumentationDeclaration, DocumentationInput, DocumentationSourceSet,
@@ -26,12 +26,12 @@ use rift_error::{RiftError, errors};
 /// Collects metadata without acquiring bytes or retaining another text copy.
 ///
 /// Existing Markdown syntax is reused when supplied. A caller without syntax facts lets
-/// this pass own the one Markdown parse. Sources, blocks, links, and references have
-/// protocol bounds; ordered range lookups avoid comparing every block with every chunk.
+/// this pass own the one Markdown parse. Ordered range lookups avoid comparing every
+/// block with every chunk.
 ///
 /// # Errors
 ///
-/// Refuses malformed source facts, invalid parser ranges, or output exceeding a bound.
+/// Refuses malformed source facts or invalid parser ranges.
 pub fn collect_documentation(
     sources: &DocumentationSourceSet<'_>,
     declarations: &[DocumentationDeclaration<'_>],
@@ -42,17 +42,15 @@ pub fn collect_documentation(
 /// Collects metadata while reusing parser facts from one prior process-local build.
 ///
 /// Resolution updates blocks whose input or recorded dependency changed.
-/// Cached parser facts remain bounded by the source and collection limits.
 ///
 /// # Errors
 ///
-/// Refuses malformed source facts, invalid parser ranges, or output exceeding a bound.
+/// Refuses malformed source facts or invalid parser ranges.
 pub fn collect_documentation_incremental(
     previous: Option<&DocumentationCollection>,
     sources: &DocumentationSourceSet<'_>,
     declarations: &[DocumentationDeclaration<'_>],
 ) -> Result<DocumentationCollection, RiftError> {
-    super::references::validate_reference_counts(declarations.len(), 0)?;
     let attached = attached_declaration_facts(sources, declarations);
     let (mut output, cache) = collect_source_facts(previous, sources, &attached)?;
     let records = sources
@@ -61,30 +59,8 @@ pub fn collect_documentation_incremental(
         .map(|input| input.source().clone())
         .collect::<Vec<_>>();
     let resolution_cache = resolve_collected(previous, declarations, &records, &mut output)?;
-    let collection = build_collection(sources, records, output, cache, resolution_cache)?;
-    record_fields_omitted(previous, &collection);
+    let collection = build_collection(records, output, cache, resolution_cache)?;
     Ok(collection)
-}
-
-/// Records how many fields the collection left out, when that differs from the prior build.
-fn record_fields_omitted(
-    previous: Option<&DocumentationCollection>,
-    collection: &DocumentationCollection,
-) {
-    let omitted = collection.index().coverage.fields_omitted;
-    let before = previous
-        .map(|previous| previous.index().coverage.fields_omitted)
-        .unwrap_or_default();
-    if omitted == before {
-        return;
-    }
-    rift_tracing::warn!(
-        component = "documentation",
-        operation = "documentation.fields_omitted",
-        limit_exceeded = omitted.limit_exceeded,
-        omitted_range = omitted.omitted_range,
-        "documentation fields left out of their sources"
-    );
 }
 
 // Limit the heap used by validated partitions independently of collected facts.
@@ -92,16 +68,15 @@ const PREPARED_PARTITIONS_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 /// One source's extraction key and facts: reused from `previous` when the key matches,
 /// extracted otherwise.
-type ExtractedSource = Result<(DocumentationDigest, Arc<Collected>), RiftError>;
+type ExtractedSource = Result<(ExtractionKey, Arc<Collected>), RiftError>;
 type AttachedDeclarations<'source> =
     BTreeMap<&'source rift_protocol::documentation::DocumentationContentIdentity, AttachedSymbols>;
-type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::SymbolFqdn>>;
+type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::SymbolAddress>>;
 
 /// Extracts every source's facts, in source order.
 ///
 /// Each source's facts depend on its own bytes and the declarations alone, so with the
-/// `parallel` feature they are extracted across the rayon pool; the merge that applies
-/// the collection's bounds stays in source order.
+/// `parallel` feature they are extracted across the rayon pool and merged in source order.
 fn extract_sources(
     previous: Option<&DocumentationCollection>,
     sources: &[DocumentationInput<'_>],
@@ -110,7 +85,7 @@ fn extract_sources(
     let extract = |input: &DocumentationInput<'_>| -> ExtractedSource {
         let empty = AttachedSymbols::new();
         let symbols = attached.get(&input.source().identity).unwrap_or(&empty);
-        let key = extraction_key(input, symbols)?;
+        let key = extraction_key(input, symbols);
         let facts = previous
             .and_then(DocumentationCollection::extraction_cache)
             .and_then(|previous| previous.sources.get(&input.source().identity))
@@ -135,36 +110,26 @@ fn collect_source_facts(
     sources: &DocumentationSourceSet<'_>,
     attached: &AttachedDeclarations<'_>,
 ) -> Result<(Collected<DocumentationBlock>, ExtractionCache), RiftError> {
-    let mut output = Collected::<DocumentationBlock> {
-        limits: sources.limits(),
-        ..Collected::default()
-    };
+    let mut output = Collected::<DocumentationBlock>::default();
     let mut cache = ExtractionCache::default();
     let extracted = extract_sources(previous, sources.sources(), attached);
     for (input, extracted) in sources.sources().iter().zip(extracted) {
         let (key, facts) = extracted?;
-        if merge_source(input, &mut output, &facts)
-            && cache
-                .warning_count
-                .checked_add(facts.warnings.len())
-                .is_some_and(|count| count <= sources.limits().warnings_max as usize)
-        {
-            cache.warning_count += facts.warnings.len();
-            let prepared = input
-                .prepared(PREPARED_PARTITIONS_BYTES_MAX.saturating_sub(cache.prepared_bytes))
-                .map(|(prepared, bytes)| {
-                    cache.prepared_bytes += bytes;
-                    prepared
-                });
-            cache.sources.insert(
-                input.source().identity.clone(),
-                CachedSource {
-                    key,
-                    facts,
-                    prepared,
-                },
-            );
-        }
+        merge_source(input, &mut output, &facts);
+        let prepared = input
+            .prepared(PREPARED_PARTITIONS_BYTES_MAX.saturating_sub(cache.prepared_bytes))
+            .map(|(prepared, bytes)| {
+                cache.prepared_bytes += bytes;
+                prepared
+            });
+        cache.sources.insert(
+            input.source().identity.clone(),
+            CachedSource {
+                key,
+                facts,
+                prepared,
+            },
+        );
     }
     Ok((output, cache))
 }
@@ -211,37 +176,29 @@ fn resolve_collected(
 }
 
 fn build_collection(
-    sources: &DocumentationSourceSet<'_>,
     records: Vec<rift_protocol::documentation::DocumentationSource>,
     output: Collected<DocumentationBlock>,
     cache: ExtractionCache,
     resolution_cache: Option<super::resolution::ResolutionCache>,
 ) -> Result<DocumentationCollection, RiftError> {
-    let selected = u32::try_from(sources.sources().len()).map_err(|_| {
-        errors::analysis::documentation_limit_exceeded()
-            .field("sources")
-            .error()
-    })?;
-    DocumentationCollection::new_with_limits(
-        DocumentationIndex {
-            documentation_revision: super::documentation_revision(),
-            selection_digest: sources.selection_digest().clone(),
-            sources: records,
-            blocks: output.blocks,
-            links: output.links,
-            references: output.references,
-            unresolved_references: output.unresolved_references,
-            coverage: DocumentationCoverage {
-                selected,
-                parsed: selected - output.omitted,
-                omitted: output.omitted,
-                truncated: 0,
-                fields_omitted: output.fields_omitted,
-            },
-            warnings: output.warnings,
-        },
-        Some(sources.limits()),
-    )
+    if output.omitted > 0 || output.fields_omitted.omitted_range > 0 {
+        rift_tracing::warn!(
+            component = "documentation",
+            operation = "documentation.fields_omitted",
+            omitted = output.omitted,
+            omitted_range = output.fields_omitted.omitted_range,
+            "documentation fields left out of their sources"
+        );
+    }
+    DocumentationCollection::new(DocumentationIndex {
+        documentation_revision: super::documentation_revision(),
+        sources: records,
+        blocks: output.blocks,
+        links: output.links,
+        references: output.references,
+        unresolved_references: output.unresolved_references,
+        warnings: output.warnings,
+    })
     .map(|collection| {
         collection
             .with_extraction_cache(cache)
@@ -251,7 +208,6 @@ fn build_collection(
 
 #[derive(Clone, Debug)]
 pub(super) struct Collected<B = CollectedBlock> {
-    limits: super::DocumentationLimits,
     blocks: Vec<B>,
     links: Vec<DocumentationLink>,
     unresolved_links: Vec<DocumentationLink>,
@@ -267,7 +223,6 @@ pub(super) struct Collected<B = CollectedBlock> {
 impl<B> Default for Collected<B> {
     fn default() -> Self {
         Self {
-            limits: super::DocumentationLimits::default(),
             blocks: Vec::new(),
             links: Vec::new(),
             unresolved_links: Vec::new(),
@@ -284,14 +239,13 @@ impl<B> Default for Collected<B> {
 
 #[derive(Clone, Debug)]
 pub(super) struct CollectedBlock {
-    identity: DocumentationDigest,
-    content_digest: DocumentationDigest,
+    identity: DocumentationRecordKey,
     heading_path: Vec<DocumentationHeading>,
     range: TextRange,
     line: u64,
     kind: DocumentationBlockKind,
     language: Option<String>,
-    symbol: Option<rift_protocol::read::SymbolFqdn>,
+    symbol: Option<rift_protocol::read::SymbolAddress>,
 }
 
 impl CollectedBlock {
@@ -304,7 +258,6 @@ impl CollectedBlock {
         DocumentationBlock {
             identity: self.identity.clone(),
             source: input.source().identity.clone(),
-            content_digest: self.content_digest.clone(),
             heading_path: self.heading_path.clone(),
             range: self.range.clone(),
             line: self.line,
@@ -320,7 +273,6 @@ impl CollectedBlock {
 pub(super) struct ExtractionCache {
     pub(super) sources:
         BTreeMap<rift_protocol::documentation::DocumentationContentIdentity, CachedSource>,
-    warning_count: usize,
     prepared_bytes: usize,
 }
 
@@ -329,28 +281,30 @@ mod retained_size;
 
 #[derive(Debug)]
 pub(super) struct CachedSource {
-    pub(super) key: DocumentationDigest,
+    pub(super) key: ExtractionKey,
     pub(super) facts: Arc<Collected>,
     pub(super) prepared: Option<super::input::PreparedInput>,
 }
 
 type AttachedSyntaxFacts = Option<(
     String,
-    Vec<(rift_protocol::read::SymbolFqdn, Vec<(u64, u64)>)>,
+    Vec<(rift_protocol::read::SymbolAddress, Vec<(u64, u64)>)>,
 )>;
 
-fn extraction_key(
-    input: &DocumentationInput<'_>,
-    symbols: &AttachedSymbols,
-) -> Result<DocumentationDigest, RiftError> {
-    let syntax_facts = attached_syntax_facts(input, symbols);
-    canonical_digest(&(
-        input.source(),
-        input.chunks(),
-        input.limits(),
+type ExtractionKey = (
+    rift_protocol::documentation::DocumentationSource,
+    rift_core::FileKey,
+    rift_protocol::read::DerivationRevision,
+    AttachedSyntaxFacts,
+);
+
+fn extraction_key(input: &DocumentationInput<'_>, symbols: &AttachedSymbols) -> ExtractionKey {
+    (
+        input.source().clone(),
+        input.captured_identity(),
         super::documentation_revision(),
-        syntax_facts,
-    ))
+        attached_syntax_facts(input, symbols),
+    )
 }
 
 fn attached_syntax_facts(
@@ -384,7 +338,7 @@ fn attached_syntax_facts(
 fn attached_identity(
     symbols: &AttachedSymbols,
     symbol: &rift_syntax::SyntaxSymbol,
-) -> Option<rift_protocol::read::SymbolFqdn> {
+) -> Option<rift_protocol::read::SymbolAddress> {
     let mut identities = symbols
         .get(&(symbol.range.start, symbol.range.end))
         .into_iter()
@@ -402,20 +356,44 @@ mod attachment_tests {
 
     #[test]
     fn attachment_directory_matches_both_ranges_and_keeps_distinct_identities() {
-        use crate::documentation::collect_tests::{canonical_symbol, input};
+        use crate::documentation::collect_tests::{canonical_symbol, input, input_with_key};
         use crate::documentation::{DocumentationDeclaration, DocumentationSourceSet};
         use rift_protocol::read::TextRange;
         use rift_syntax::{RustSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource};
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::attachment_directory_matches_both_ranges_and_keeps_distinct_identities"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
         let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
         let syntax = RustSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("Rust syntax");
         let sources = DocumentationSourceSet::new(vec![
-            input("lib.rs", text)
-                .with_syntax(&syntax)
-                .expect("source with syntax"),
+            input_with_key(
+                "lib.rs",
+                text,
+                syntax
+                    .facts()
+                    .source_identity()
+                    .expect("captured file")
+                    .clone(),
+            )
+            .with_syntax(&syntax)
+            .expect("source with syntax"),
             input("guide.md", "Guide"),
         ])
         .expect("selected sources");
@@ -483,21 +461,35 @@ mod attachment_tests {
 
     #[test]
     fn attached_identity_accepts_original_item_range_and_refuses_distinct_ids() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::attached_identity_accepts_original_item_range_and_refuses_distinct_ids"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let language = rift_syntax::ShippedLanguage::Rust.language();
         let path = rift_core::ProjectPath::new("src/lib.rs").expect("source path");
         let text = "/// Original comment.\npub fn start() {}\n";
         let document = rift_syntax::registry::provider_for_language(&language)
             .expect("Rust provider")
             .analyze(
-                rift_syntax::SyntaxSource { path: &path, text },
+                rift_syntax::SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
                 rift_syntax::SyntaxLimits::default(),
             )
             .expect("original syntax facts");
         let symbol = &document.facts().symbols()[0];
         assert_ne!(symbol.range, symbol.item_range);
         let identity = |name: &str| {
-            let identity = rift_protocol::identity::SymbolFqdn::new(
-                rift_protocol::identity::SymbolNamespace::Local,
+            let identity = crate::PackageAnalyzer::symbol_address(
+                &(rift_protocol::identity::SymbolNamespace::Local),
                 &language,
                 &rift_protocol::identity::SymbolPath::declaration(
                     vec!["fixture".to_owned()],
@@ -505,7 +497,7 @@ mod attachment_tests {
                 ),
             )
             .expect("canonical current identity");
-            rift_protocol::read::SymbolFqdn::parse(identity.as_str()).expect("symbol FQDN")
+            rift_protocol::read::SymbolAddress::parse(identity.as_str()).expect("symbol FQDN")
         };
         let start = identity("start");
         let mut attached = AttachedSymbols::new();
@@ -524,10 +516,7 @@ mod attachment_tests {
             std::collections::BTreeSet::from([identity("other")]),
         );
         assert!(attached_identity(&attached, symbol).is_none());
-        assert_eq!(
-            document.source_digest(),
-            Some(&rift_core::FileDigest::of(text.as_bytes()))
-        );
+        assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
     }
 }
 
@@ -576,18 +565,12 @@ fn extract_source_facts(
     input: &DocumentationInput<'_>,
     symbols: &AttachedSymbols,
 ) -> Result<Arc<Collected>, RiftError> {
-    let mut facts = Collected {
-        limits: input.limits(),
-        ..Collected::default()
-    };
+    let mut facts = Collected::default();
     if let Err(error) = extract_source(input, symbols, &mut facts) {
         let Some(kind) = recoverable_source_error(input, &error) else {
             return error.fail();
         };
-        facts = Collected {
-            limits: input.limits(),
-            ..Collected::default()
-        };
+        facts = Collected::default();
         facts.omitted = 1;
         warn(input, &mut facts, kind, 1);
     }
@@ -599,28 +582,7 @@ fn merge_source(
     input: &DocumentationInput<'_>,
     output: &mut Collected<DocumentationBlock>,
     facts: &Collected,
-) -> bool {
-    let fits = output.blocks.len().saturating_add(facts.blocks.len())
-        <= output.limits.blocks_max as usize
-        && output
-            .links
-            .len()
-            .saturating_add(output.unresolved_links.len())
-            .saturating_add(facts.links.len())
-            .saturating_add(facts.unresolved_links.len())
-            <= output.limits.references_max as usize
-        && output.fragments.len().saturating_add(facts.fragments.len())
-            <= output.limits.references_max as usize
-        && output
-            .candidates
-            .len()
-            .saturating_add(facts.candidates.len())
-            <= output.limits.references_max as usize;
-    if !fits {
-        output.omitted = output.omitted.saturating_add(1);
-        warn(input, output, DocumentationWarningKind::LimitExceeded, 1);
-        return false;
-    }
+) {
     output.blocks.extend(
         facts
             .blocks
@@ -637,15 +599,10 @@ fn merge_source(
         warn(input, output, warning.kind, warning.count);
     }
     output.omitted = output.omitted.saturating_add(facts.omitted);
-    output.fields_omitted.limit_exceeded = output
-        .fields_omitted
-        .limit_exceeded
-        .saturating_add(facts.fields_omitted.limit_exceeded);
     output.fields_omitted.omitted_range = output
         .fields_omitted
         .omitted_range
         .saturating_add(facts.fields_omitted.omitted_range);
-    true
 }
 
 fn recoverable_source_error(
@@ -653,9 +610,6 @@ fn recoverable_source_error(
     error: &RiftError,
 ) -> Option<DocumentationWarningKind> {
     match error.slug().as_str() {
-        "rift.analysis.documentation_limit_exceeded" => {
-            Some(DocumentationWarningKind::LimitExceeded)
-        }
         "rift.analysis.documentation_format_invalid"
             if error
                 .context()
@@ -702,7 +656,6 @@ fn extract_attached_comments(
         return Ok(());
     };
     let starts = line_starts(input.text());
-    let mut ordinals = BTreeMap::new();
     for symbol in syntax
         .symbols()
         .iter()
@@ -724,7 +677,7 @@ fn extract_attached_comments(
                 language: None,
                 symbol: Some(symbol_identity.clone()),
             };
-            append_block(input, output, draft, &mut ordinals)?;
+            append_block(input, output, draft)?;
         }
     }
     Ok(())
@@ -732,8 +685,7 @@ fn extract_attached_comments(
 
 fn extract_rst(input: &DocumentationInput<'_>, output: &mut Collected) -> Result<(), RiftError> {
     let path = source_file_path(input.source())?;
-    let facts = super::rst::extract_rst_facts_with_limits(input.text(), &path, input.limits())?;
-    let mut ordinals = BTreeMap::new();
+    let facts = super::rst::extract_rst_facts(input.text(), &path)?;
     let mut blocks = BTreeMap::new();
     for fact in facts.blocks {
         let kind = match fact.kind {
@@ -758,9 +710,9 @@ fn extract_rst(input: &DocumentationInput<'_>, output: &mut Collected) -> Result
             language: fact.language,
             symbol: None,
         };
-        blocks.insert(key, append_block(input, output, draft, &mut ordinals)?);
+        blocks.insert(key, append_block(input, output, draft)?);
     }
-    append_rst_targets_and_links(input, output, &blocks, &facts.targets, facts.links)?;
+    append_rst_targets_and_links(input, output, &blocks, &facts.targets, facts.links);
     warn(
         input,
         output,
@@ -779,10 +731,10 @@ fn extract_rst(input: &DocumentationInput<'_>, output: &mut Collected) -> Result
 fn append_rst_targets_and_links(
     input: &DocumentationInput<'_>,
     output: &mut Collected,
-    blocks: &BTreeMap<(u64, u64), DocumentationDigest>,
+    blocks: &BTreeMap<(u64, u64), DocumentationRecordKey>,
     target_facts: &[super::rst::RstTargetFact],
     links: Vec<super::rst::RstLinkFact>,
-) -> Result<(), RiftError> {
+) {
     let mut targets = BTreeMap::<String, RstReferenceTarget>::new();
     for target in target_facts {
         if target.name.is_empty() {
@@ -798,11 +750,6 @@ fn append_rst_targets_and_links(
             .and_modify(|value| *value = RstReferenceTarget::Ambiguous)
             .or_insert(value);
         if target.destination.is_none() {
-            if output.fragments.len() >= output.limits.references_max as usize {
-                return errors::analysis::documentation_limit_exceeded()
-                    .field("fragments")
-                    .fail();
-            }
             output.fragments.push(super::DocumentationFragment {
                 source: input.source().identity.clone(),
                 name: target.name.clone(),
@@ -814,13 +761,6 @@ fn append_rst_targets_and_links(
         let Some(block) = blocks.get(&(link.block_range.start, link.block_range.end)) else {
             continue;
         };
-        if output.links.len() + output.unresolved_links.len()
-            >= output.limits.references_max as usize
-        {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("links")
-                .fail();
-        }
         let (authored, resolution) = match link.kind {
             super::rst::RstLinkKind::Destination => (link.authored, None),
             super::rst::RstLinkKind::Reference => match targets
@@ -857,7 +797,6 @@ fn append_rst_targets_and_links(
             output.links.push(record);
         }
     }
-    Ok(())
 }
 
 enum RstReferenceTarget {
@@ -897,7 +836,7 @@ fn extract_cell(input: &DocumentationInput<'_>, output: &mut Collected) -> Resul
                 language,
                 symbol: None,
             };
-            append_block(input, output, draft, &mut BTreeMap::new()).map(|_| ())
+            append_block(input, output, draft).map(|_| ())
         }
         None => errors::analysis::documentation_notebook_invalid()
             .field("cell")
@@ -912,14 +851,7 @@ fn markdown_facts(input: &DocumentationInput<'_>) -> Result<Arc<SyntaxFacts>, Ri
                 .field("syntax")
                 .fail();
         }
-        let accepted = input.limits();
-        let bounds_accepted = syntax.syntax_limits().is_some_and(|bounds| {
-            bounds.syntax_elements_max() <= accepted.syntax_elements_max as usize
-                && bounds.syntax_depth_max() <= accepted.depth_max as usize
-        });
-        if bounds_accepted {
-            return Ok(Arc::clone(syntax));
-        }
+        return Ok(Arc::clone(syntax));
     }
     let path = source_file_path(input.source())?;
     let document = MarkdownSyntaxProvider::default()
@@ -927,8 +859,9 @@ fn markdown_facts(input: &DocumentationInput<'_>) -> Result<Arc<SyntaxFacts>, Ri
             SyntaxSource {
                 path: &path,
                 text: input.text(),
+                identity: Some(&input.captured_identity()),
             },
-            input.limits().syntax()?,
+            rift_syntax::SyntaxLimits::default(),
         )
         .map_err(|error| {
             errors::analysis::documentation_format_invalid()
@@ -956,7 +889,6 @@ fn extract_markdown(
     } else {
         facts
     };
-    let mut ordinals = BTreeMap::new();
     let mut block_ranges = BTreeMap::new();
     for fact in facts.blocks() {
         let range = wire_range(fact.range);
@@ -994,7 +926,7 @@ fn extract_markdown(
             language: fact.code_language.clone(),
             symbol: None,
         };
-        let identity = append_block(input, output, draft, &mut ordinals)?;
+        let identity = append_block(input, output, draft)?;
         block_ranges.insert((fact.range.start, fact.range.end), identity);
     }
     append_markdown_references(input, output, facts, &block_ranges)?;
@@ -1030,18 +962,13 @@ fn append_markdown_references(
     input: &DocumentationInput<'_>,
     output: &mut Collected,
     facts: &rift_syntax::MarkdownFacts,
-    blocks: &BTreeMap<(u64, u64), DocumentationDigest>,
+    blocks: &BTreeMap<(u64, u64), DocumentationRecordKey>,
 ) -> Result<(), RiftError> {
     for candidate in facts.reference_candidates() {
         let Some(block) = blocks.get(&(candidate.block_range.start, candidate.block_range.end))
         else {
             continue;
         };
-        if output.candidates.len() >= output.limits.references_max as usize {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("references")
-                .fail();
-        }
         output.candidates.push(DocumentationReferenceCandidate {
             block: block.clone(),
             range: wire_range(candidate.range),
@@ -1061,7 +988,7 @@ fn append_markdown_link(
     input: &DocumentationInput<'_>,
     output: &mut Collected,
     link: &rift_syntax::MarkdownLinkFact,
-    blocks: &BTreeMap<(u64, u64), DocumentationDigest>,
+    blocks: &BTreeMap<(u64, u64), DocumentationRecordKey>,
     definitions: &BTreeMap<String, String>,
 ) -> Result<(), RiftError> {
     let Some(block) = blocks.get(&(link.block_range.start, link.block_range.end)) else {
@@ -1071,11 +998,6 @@ fn append_markdown_link(
     let Some(authored) = authored else {
         return Ok(());
     };
-    if output.links.len() + output.unresolved_links.len() >= output.limits.references_max as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("links")
-            .fail();
-    }
     let links = if resolvable {
         &mut output.links
     } else {
@@ -1150,35 +1072,25 @@ struct BlockDraft {
     structure: &'static str,
     headings: Vec<DocumentationHeading>,
     language: Option<String>,
-    symbol: Option<rift_protocol::read::SymbolFqdn>,
+    symbol: Option<rift_protocol::read::SymbolAddress>,
 }
 
 fn append_block(
     input: &DocumentationInput<'_>,
     output: &mut Collected,
     draft: BlockDraft,
-    ordinals: &mut BTreeMap<String, u32>,
-) -> Result<DocumentationDigest, RiftError> {
-    let exact = slice(input.text(), &draft.range)?;
-    if output.blocks.len() >= output.limits.blocks_max as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("blocks")
-            .fail();
-    }
-    let key = canonical_digest(&(&draft.headings, draft.structure, draft.kind))?.0;
-    let ordinal = ordinals.entry(key).or_default();
-    *ordinal += 1;
-    let identity = canonical_digest(&(
+) -> Result<DocumentationRecordKey, RiftError> {
+    slice(input.text(), &draft.range)?;
+    let identity = record_key(&(
+        "block",
         &input.source().identity,
-        &draft.headings,
-        draft.structure,
+        &draft.range,
         draft.kind,
-        *ordinal,
+        draft.structure,
+        &draft.symbol,
     ))?;
-    let digest = content_digest(exact.as_bytes());
     output.blocks.push(CollectedBlock {
         identity: identity.clone(),
-        content_digest: digest,
         heading_path: draft.headings,
         range: draft.range,
         line: draft.line,
@@ -1193,23 +1105,15 @@ fn extract_text(input: &DocumentationInput<'_>, output: &mut Collected) -> Resul
     let starts = line_starts(input.text());
     let mut range_start = None;
     let mut offset = 0_u64;
-    let mut ordinals = BTreeMap::new();
     for line in lines_inclusive(input.text()) {
         if line.trim().is_empty() {
-            append_paragraph(
-                input,
-                output,
-                range_start.take(),
-                offset,
-                &starts,
-                &mut ordinals,
-            )?;
+            append_paragraph(input, output, range_start.take(), offset, &starts)?;
         } else {
             range_start.get_or_insert(offset);
         }
         offset += line.len() as u64;
     }
-    append_paragraph(input, output, range_start, offset, &starts, &mut ordinals)
+    append_paragraph(input, output, range_start, offset, &starts)
 }
 
 fn append_paragraph(
@@ -1218,7 +1122,6 @@ fn append_paragraph(
     start: Option<u64>,
     end: u64,
     starts: &[usize],
-    ordinals: &mut BTreeMap<String, u32>,
 ) -> Result<(), RiftError> {
     let Some(start) = start else {
         return Ok(());
@@ -1232,7 +1135,7 @@ fn append_paragraph(
         language: None,
         symbol: None,
     };
-    append_block(input, output, draft, ordinals).map(|_| ())
+    append_block(input, output, draft).map(|_| ())
 }
 
 fn warn<B>(
@@ -1250,9 +1153,6 @@ fn warn<B>(
             && warning.kind == kind
     }) {
         existing.count = existing.count.saturating_add(count);
-        return;
-    }
-    if output.warnings.len() >= output.limits.warnings_max as usize {
         return;
     }
     output.warnings.push(DocumentationWarning {
@@ -1282,9 +1182,15 @@ mod tests {
     };
 
     use super::{BlockDraft, Collected, CollectedBlock, append_block};
-    use crate::documentation::{DocumentationInput, DocumentationViolation, content_digest};
+    use crate::documentation::{DocumentationInput, DocumentationViolation};
 
     fn input(text: &str) -> DocumentationInput<'_> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::input").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = DocumentationSource {
             identity: DocumentationContentIdentity {
                 source: DocumentationSourceIdentity::Project {
@@ -1292,8 +1198,6 @@ mod tests {
                 },
                 cell: None,
             },
-            revision: content_digest(b"revision"),
-            content_digest: content_digest(text.as_bytes()),
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -1319,7 +1223,7 @@ mod tests {
                 },
             })
             .collect();
-        DocumentationInput::new(source, text)
+        DocumentationInput::new(source, text, fixture_file_key_1.clone())
             .expect("source")
             .with_chunks(chunks)
             .expect("partition")
@@ -1339,7 +1243,6 @@ mod tests {
                 language: None,
                 symbol: None,
             },
-            &mut std::collections::BTreeMap::new(),
         )
         .expect("valid block");
         output.blocks.pop().expect("collected block")
@@ -1379,6 +1282,12 @@ mod tests {
 
     #[test]
     fn invalid_block_range_remains_a_refusal() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::invalid_block_range_remains_a_refusal").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "abc\n";
         let source = DocumentationSource {
             identity: DocumentationContentIdentity {
@@ -1387,8 +1296,6 @@ mod tests {
                 },
                 cell: None,
             },
-            revision: content_digest(b"revision"),
-            content_digest: content_digest(text.as_bytes()),
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -1403,7 +1310,8 @@ mod tests {
             physical_ranges: Vec::new(),
             license: None,
         };
-        let input = DocumentationInput::new(source, text).expect("source");
+        let input =
+            DocumentationInput::new(source, text, fixture_file_key_1.clone()).expect("source");
         let error = append_block(
             &input,
             &mut Collected::default(),
@@ -1416,7 +1324,6 @@ mod tests {
                 language: None,
                 symbol: None,
             },
-            &mut std::collections::BTreeMap::new(),
         )
         .expect_err("invalid range");
         assert_eq!(

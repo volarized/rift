@@ -76,24 +76,16 @@ pub struct RankRequest<'a> {
     query: &'a ParsedQuery,
     input: RankingInputKind,
     phase: QueryPhase,
-    bound: usize,
 }
 
 impl<'a> RankRequest<'a> {
-    /// Names the query, the input to run, the phase to run it in, and the
-    /// candidates the caller will keep.
+    /// Names the query, the input to run, and the phase.
     #[must_use]
-    pub const fn new(
-        query: &'a ParsedQuery,
-        input: RankingInputKind,
-        phase: QueryPhase,
-        bound: usize,
-    ) -> Self {
+    pub const fn new(query: &'a ParsedQuery, input: RankingInputKind, phase: QueryPhase) -> Self {
         Self {
             query,
             input,
             phase,
-            bound,
         }
     }
 
@@ -113,12 +105,6 @@ impl<'a> RankRequest<'a> {
     #[must_use]
     pub const fn phase(&self) -> QueryPhase {
         self.phase
-    }
-
-    /// Candidates the caller will keep from this input.
-    #[must_use]
-    pub const fn bound(&self) -> usize {
-        self.bound
     }
 }
 

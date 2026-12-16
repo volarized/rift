@@ -111,7 +111,7 @@ fn assert_constructor_export(caller: &str, owner: &str, calls: bool, reads: bool
             found(EdgeKind::Reads, "library.Bus")
                 && publication.declarations.iter().any(|row| {
                     row.symbol.as_str().ends_with(target)
-                        && row.unit.as_str().ends_with("/literal.js")
+                        && row.unit.as_str().ends_with("literal.js")
                         && row.source_complete
                         && row.source == "class Bus {}"
                 }),
@@ -144,7 +144,7 @@ fn direct_literal_of_a_file_no_entry_names_keeps_its_path_module() {
 
 fn occurrence(edge: &StoredEdge, source: &str, written: &str) -> bool {
     edge.occurrence.as_ref().is_some_and(|occurrence| {
-        occurrence.unit.as_str().ends_with("/index.js")
+        occurrence.unit.as_str().ends_with("index.js")
             && source.get(offset_in(occurrence.range.start)..offset_in(occurrence.range.end))
                 == Some(written)
     })
@@ -202,10 +202,7 @@ fn final_commonjs_literal_pair_keeps_its_property_and_calls_its_local_function()
         assert_eq!(edge.provider, EdgeProvider::Static);
         assert_eq!(edge.derivation, EdgeDerivation::Resolution);
         assert!(
-            semantics
-                .edges()
-                .edges()
-                .any(|stored| &stored.to_protocol() == edge)
+            super::static_edges(&semantics, &publication.revision).any(|stored| &stored == edge)
         );
     }
     let value = publication
@@ -214,12 +211,7 @@ fn final_commonjs_literal_pair_keeps_its_property_and_calls_its_local_function()
         .find(|edge| edge.kinds == [EdgeKind::Imports] && occurrence(edge, USER, "kDirect"))
         .expect("destructuring imports the donor property");
     assert!(value.to.as_str().ends_with("#default/kDirect"));
-    assert!(
-        semantics
-            .edges()
-            .edges()
-            .any(|stored| &stored.to_protocol() == value)
-    );
+    assert!(super::static_edges(&semantics, &publication.revision).any(|stored| &stored == value));
     let local = publication
         .edges
         .iter()
@@ -549,8 +541,7 @@ fn nested_main_archive(
     entries: impl IntoIterator<Item = (&'static str, &'static str)>,
     omitted: Option<&str>,
 ) -> crate::archive::ArchiveFiles {
-    use crate::archive::{ArchiveDigest, ArchiveFormat, ArchiveLimits, read_archive_from};
-    use sha2::{Digest, Sha512};
+    use crate::archive::{ArchiveFormat, ArchiveLimits, read_archive_from};
 
     let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut builder = tar::Builder::new(gzip);
@@ -570,12 +561,11 @@ fn nested_main_archive(
     read_archive_from(
         std::io::Cursor::new(&bytes),
         ArchiveFormat::TarGzip,
-        &ArchiveDigest::Sha512(Sha512::digest(&bytes).into()),
         Some("package"),
         ArchiveLimits::default(),
         &|path, _| omitted != Some(path.as_str()),
     )
-    .expect("verified package archive")
+    .expect("package archive")
 }
 
 #[cfg(feature = "archive")]

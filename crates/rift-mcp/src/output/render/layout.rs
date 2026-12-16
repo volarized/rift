@@ -129,18 +129,6 @@ fn item_indent(count: usize) -> usize {
     }
 }
 
-/// Writes the results section of a `search` or `symbols` answer.
-///
-/// `item` writes one item through the [`Lines`] it is given and starts with [`Lines::head`].
-pub(super) fn answer<T>(
-    out: &mut TextWriter,
-    page: &Page<'_>,
-    results: &[T],
-    item: impl Fn(&mut Lines<'_>, &T) -> Result<(), TextError>,
-) -> Result<(), TextError> {
-    answer_of(out, page, results.len(), |out| items(out, results, item))
-}
-
 /// Writes a section of `count` results through `entries`.
 pub(super) fn answer_of(
     out: &mut TextWriter,

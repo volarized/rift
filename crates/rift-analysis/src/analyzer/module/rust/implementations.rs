@@ -1,8 +1,9 @@
 //! Places implementations written outside their type's module on the type's identity.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::{SymbolFqdn, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, RustSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
@@ -14,13 +15,6 @@ use super::{
     module_scope::{ModuleScope, import_segments, module_items},
     requested_path,
 };
-use crate::ModulePlacementInput;
-
-/// Import bindings followed for one written type path; a longer chain stays unresolved.
-const IMPORTS_MAX: usize = 64;
-
-/// Segments a followed path keeps; import bindings that lengthen it further are a cycle.
-const PATH_SEGMENTS_MAX: usize = 64;
 
 /// Declarations of the captured library modules that a written type path can name.
 struct Types {
@@ -45,18 +39,6 @@ struct Declared {
     path: SymbolPath,
 }
 
-/// Counts the declarations, bindings, and path steps one placement pass reads.
-struct Budget {
-    left: usize,
-}
-
-impl Budget {
-    fn charge(&mut self, count: usize) -> Option<()> {
-        self.left = self.left.checked_sub(count)?;
-        Some(())
-    }
-}
-
 /// Rewrites the anchors of each implementation, and of its members, whose written type
 /// names one package-local struct, enum, or union declared in another module.
 ///
@@ -67,33 +49,14 @@ impl Budget {
 /// condition does not move it: an inactive one belongs to the type its imports name.
 /// A written type with a leading `::` starts at the crate root only in a package of edition
 /// 2015; later editions name an extern crate there, which owns no local type.
-/// Exhausting the work bound leaves every implementation in place.
 pub(super) fn place(
-    input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
     file_modules: &BTreeMap<String, Vec<String>>,
     modules: &Modules<'_, '_>,
     configurations: &Configurations<'_>,
     anchors: &mut Anchors,
 ) {
-    let Some(left) = input
-        .syntax()
-        .syntax_elements_max()
-        .checked_mul(input.syntax().syntax_depth_max())
-    else {
-        return;
-    };
-    let mut budget = Budget { left };
-    let Some(placed) = placements(
-        selected,
-        file_modules,
-        modules,
-        configurations,
-        anchors,
-        &mut budget,
-    ) else {
-        return;
-    };
+    let placed = placements(selected, file_modules, modules, configurations, anchors);
     for (file, name, owner) in placed {
         let Some(anchors) = anchors.get_mut(file) else {
             continue;
@@ -106,11 +69,11 @@ pub(super) fn place(
 
 /// The identities of `name` and its members under `owner`, or none when one is invalid.
 fn moved_anchors(
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     name: &str,
     owner: &SymbolPath,
-) -> Option<Vec<(String, SymbolFqdn)>> {
-    let implementation = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
+) -> Option<Vec<(String, SymbolAddress)>> {
+    let implementation = SymbolAddress::parse(anchors.get(name)?.as_str()).ok()?;
     let depth = implementation.path().declarations().len();
     let member = format!("{name}::");
     std::iter::once(name)
@@ -121,34 +84,36 @@ fn moved_anchors(
                 .take_while(|key| key.starts_with(&member)),
         )
         .map(|key| {
-            let previous = SymbolFqdn::parse(anchors.get(key)?.as_str()).ok()?;
+            let previous = SymbolAddress::parse(anchors.get(key)?.as_str()).ok()?;
             let mut declarations = owner.declarations().to_vec();
             declarations.extend_from_slice(previous.path().declarations().get(depth..)?);
             let identity = previous
                 .with_path(&owner.with_declarations(declarations))
                 .ok()?;
-            Some((key.to_owned(), SymbolFqdn::parse(identity.as_str()).ok()?))
+            Some((
+                key.to_owned(),
+                SymbolAddress::parse(identity.as_str()).ok()?,
+            ))
         })
         .collect()
 }
 
 /// Each implementation name of a file whose owner is another module's type, with the type's
-/// path. `None` when the work bound is exhausted.
+/// path.
 fn placements<'source>(
     selected: &'source [SelectedFile<'source>],
     file_modules: &BTreeMap<String, Vec<String>>,
     modules: &Modules<'_, '_>,
     configurations: &Configurations<'_>,
     anchors: &Anchors,
-    budget: &mut Budget,
-) -> Option<Vec<(&'source str, &'source str, SymbolPath)>> {
+) -> Vec<(&'source str, &'source str, SymbolPath)> {
     let mut files = Vec::new();
     for file in selected {
         let path = file.path.as_str();
         if let Some(facts) = file.syntax.static_facts()
             && let Some(module) = file_modules.get(path)
             && let Some(anchors) = anchors.get(path)
-            && file.syntax.language().name == "rust"
+            && ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Rust)
         {
             files.push((file, facts, module.as_slice(), anchors));
         }
@@ -160,20 +125,19 @@ fn placements<'source>(
         bindings: BTreeMap::new(),
     };
     for (file, facts, module, anchors) in &files {
-        types.index(file, facts, module, anchors, modules, budget)?;
+        types.index(file, facts, module, anchors, modules);
     }
     let mut placed = Vec::new();
     for (file, facts, module, anchors) in &files {
         let crate_rooted_globals = configurations
             .file(file.path.as_str())
             .global_paths_are_crate_rooted();
-        let written = WrittenOwners::new(file, facts, module, crate_rooted_globals, budget)?;
+        let written = WrittenOwners::new(file, facts, module, crate_rooted_globals);
         let mut owners = BTreeMap::<&str, Option<SymbolPath>>::new();
         let items = module_items(file)
             .map(|symbol| symbol.item_range)
             .collect::<BTreeSet<_>>();
         for symbol in file.syntax.symbols() {
-            budget.charge(1)?;
             let name = symbol.qualified_name.as_str();
             if !RustSymbolKind::Impl.matches(symbol.kind) || !items.contains(&symbol.item_range) {
                 // A declaration of the name in this file owns it already, and an
@@ -183,8 +147,7 @@ fn placements<'source>(
             }
             let owner = written
                 .path(file, anchors, symbol)
-                .and_then(|path| types.named(path, budget));
-            budget.charge(1)?;
+                .and_then(|path| types.named(path));
             owners
                 .entry(name)
                 .and_modify(|previous| {
@@ -196,11 +159,11 @@ fn placements<'source>(
         }
         placed.extend(owners.into_iter().filter_map(|(name, owner)| {
             let owner = owner?;
-            let previous = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
+            let previous = SymbolAddress::parse(anchors.get(name)?.as_str()).ok()?;
             (previous.path() != owner).then(|| (file.path.as_str(), name, owner))
         }));
     }
-    Some(placed)
+    placed
 }
 
 /// The types one file's implementations write, by implementation range.
@@ -219,8 +182,7 @@ impl<'source> WrittenOwners<'source> {
         facts: &'source StaticFacts,
         module: &'source [String],
         crate_rooted_globals: bool,
-        budget: &mut Budget,
-    ) -> Option<Self> {
+    ) -> Self {
         let mut owners = Self {
             module,
             crate_rooted_globals,
@@ -229,13 +191,11 @@ impl<'source> WrittenOwners<'source> {
             inline_modules: BTreeSet::new(),
         };
         for implementation in facts.inherent_impls() {
-            budget.charge(1)?;
             owners
                 .implementations
                 .insert(implementation.range, implementation.type_path);
         }
         for binding in facts.bindings() {
-            budget.charge(1)?;
             if binding.kind == StaticBindingKind::RustTypeParameter
                 && let Some(name) = macros::text_range(file.source, binding.name)
             {
@@ -243,19 +203,18 @@ impl<'source> WrittenOwners<'source> {
             }
         }
         for symbol in file.syntax.symbols() {
-            budget.charge(1)?;
             if RustSymbolKind::Module.matches(symbol.kind) {
                 owners.inline_modules.insert(&symbol.qualified_name);
             }
         }
-        Some(owners)
+        owners
     }
 
     /// The crate path an implementation's written type spells from its module.
     fn path(
         &self,
         file: &SelectedFile<'_>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         symbol: &SyntaxSymbol,
     ) -> Option<Vec<String>> {
         let range = symbol.item_range;
@@ -297,19 +256,15 @@ impl Types {
         file: &SelectedFile<'_>,
         facts: &StaticFacts,
         module: &[String],
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         modules: &Modules<'_, '_>,
-        budget: &mut Budget,
-    ) -> Option<()> {
-        budget.charge(file.syntax.symbols().len())?;
-        budget.charge(facts.bindings().len())?;
+    ) {
         let scopes = ModuleScope::new(file, module, anchors);
         self.declare_module(module.to_vec(), modules.file(file));
         for symbol in module_items(file) {
-            budget.charge(1)?;
             let Some(identity) = anchors
                 .get(&symbol.qualified_name)
-                .and_then(|id| SymbolFqdn::parse(id.as_str()).ok())
+                .and_then(|id| SymbolAddress::parse(id.as_str()).ok())
             else {
                 continue;
             };
@@ -337,7 +292,6 @@ impl Types {
             declared.admitted |= admitted == Some(true);
         }
         for imported in facts.rust_uses() {
-            budget.charge(1)?;
             let admitted = modules.admitted(file, imported.range);
             if admitted == Some(false) {
                 continue;
@@ -374,7 +328,6 @@ impl Types {
                 })
                 .or_insert(target);
         }
-        Some(())
     }
 
     fn declare_module(&mut self, path: Vec<String>, admitted: Option<bool>) {
@@ -391,9 +344,10 @@ impl Types {
     }
 
     /// The path of the one type `path` names, followed through the modules' import bindings.
-    fn named(&self, mut path: Vec<String>, budget: &mut Budget) -> Option<SymbolPath> {
-        for _ in 0..IMPORTS_MAX {
-            budget.charge(path.len())?;
+    /// A chain that resolves follows each binding once at most, so a repeated one is a cycle.
+    fn named(&self, mut path: Vec<String>) -> Option<SymbolPath> {
+        let mut followed = BTreeSet::new();
+        loop {
             // The longest bound prefix is the innermost module that imports the next name.
             // An import that shares the name of an admitted module binds another namespace.
             let bound = (1..=path.len()).rev().find(|length| {
@@ -409,21 +363,19 @@ impl Types {
                 return (declared.nominal && !competes).then(|| declared.path.clone());
             }
             let length = bound?;
-            if self.modules.get(&path[..length]) == Some(&None) {
+            if self.modules.get(&path[..length]) == Some(&None)
+                || !followed.insert(path[..length].to_vec())
+            {
                 return None;
             }
             let mut next = self.bindings.get(&path[..length])?.clone()?;
             next.extend_from_slice(&path[length..]);
-            if next.len() > PATH_SEGMENTS_MAX || next == path {
-                return None;
-            }
             path = next;
         }
-        None
     }
 }
 
-fn anchored_path(anchors: &BTreeMap<String, SymbolFqdn>, name: &str) -> Option<Vec<String>> {
-    let identity = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
+fn anchored_path(anchors: &BTreeMap<String, SymbolAddress>, name: &str) -> Option<Vec<String>> {
+    let identity = SymbolAddress::parse(anchors.get(name)?.as_str()).ok()?;
     Some(identity.qualified_path().clone())
 }

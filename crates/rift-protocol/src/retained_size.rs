@@ -59,7 +59,7 @@ impl GetSize for crate::read::SourceLocation {
     }
 }
 
-impl GetSize for crate::read::SourceUnitId {
+impl GetSize for crate::read::SourceAddress {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
     }
@@ -70,7 +70,20 @@ impl GetSize for crate::read::SourceUnitId {
     }
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        self.0.get_heap_size_with_tracker(tracker)
+        let (selectors, tracker) =
+            self.selectors()
+                .fold((0_usize, tracker), |(total, tracker), (key, value)| {
+                    let (key, tracker) = key.get_heap_size_with_tracker(tracker);
+                    let (value, tracker) = value.get_heap_size_with_tracker(tracker);
+                    (total.saturating_add(key).saturating_add(value), tracker)
+                });
+        let (target, tracker) = self.target().value().get_heap_size_with_tracker(tracker);
+        let (text, tracker) =
+            crate::retained_arc_material(self.spelling(), tracker, |_, tracker| (0, tracker));
+        (
+            selectors.saturating_add(target).saturating_add(text),
+            tracker,
+        )
     }
 }
 
@@ -119,9 +132,9 @@ macro_rules! heap_fields {
     };
 }
 
-heap_fields!(crate::read::Digest, 0);
+heap_fields!(crate::read::DerivationRevision, 0);
 heap_fields!(crate::read::ProjectPath, 0);
-heap_fields!(crate::documentation::DocumentationDigest, 0);
+heap_fields!(crate::documentation::DocumentationRecordKey, 0);
 heap_fields!(crate::documentation::NotebookCell, identity);
 heap_fields!(
     crate::documentation::DocumentationContentIdentity,
@@ -133,12 +146,10 @@ heap_fields!(
     expression,
     files
 );
-heap_fields!(crate::documentation::DocumentationLicenseFile, path, digest);
+heap_fields!(crate::documentation::DocumentationLicenseFile, path);
 heap_fields!(
     crate::documentation::DocumentationSource,
     identity,
-    revision,
-    content_digest,
     origin,
     media_type,
     language,
@@ -151,7 +162,6 @@ heap_fields!(
     crate::documentation::DocumentationBlock,
     identity,
     source,
-    content_digest,
     heading_path,
     language,
     chunks,
@@ -180,7 +190,6 @@ heap_fields!(crate::documentation::DocumentationWarning, source);
 heap_fields!(
     crate::documentation::DocumentationIndex,
     documentation_revision,
-    selection_digest,
     sources,
     blocks,
     links,
@@ -200,7 +209,7 @@ impl GetSize for crate::read::TextRange {
     }
 }
 heap_fields!(
-    crate::symbol_read::SymbolFacet,
+    crate::symbol_read::SymbolContribution,
     origin,
     path,
     unit,
@@ -508,7 +517,7 @@ heap_fields!(crate::read::SourceUnitSpan, unit);
 heap_fields!(crate::producer::ProducerName, 0);
 heap_fields!(crate::producer::ProducerRevision, 0);
 heap_fields!(crate::producer::FactProducer, name, revision);
-heap_fields!(crate::read::Edge, from, kind, kinds => vector, to, occurrence, target_facet, target_revision, providers => edge_providers, producer, extensions);
+heap_fields!(crate::read::Edge, from, kind, kinds => vector, to, occurrence, target_source, target_revision, providers => edge_providers, producer, extensions);
 heap_fields!(crate::search::GraphHop, edge);
 
 impl GetSize for crate::read::EdgeKind {
@@ -520,7 +529,7 @@ impl GetSize for crate::read::EdgeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::SymbolFqdn;
+    use crate::identity::SymbolAddress;
 
     #[test]
     fn local_owner_material_counts_name_capacity() {
@@ -584,16 +593,19 @@ mod tests {
         let mut kinds = Vec::with_capacity(32);
         kinds.push(crate::read::EdgeKind::Calls);
         let edge = crate::read::Edge {
-            target_facet: None,
+            target_source: None,
             target_revision: None,
-            from: SymbolFqdn::parse("rift://symbol/local/~/rust/app/caller")
+            from: SymbolAddress::parse("rift://symbol/rust/app/caller")
                 .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),
             kinds,
-            to: SymbolFqdn::parse("rift://symbol/local/~/rust/app/callee")
+            to: SymbolAddress::parse("rift://symbol/rust/app/callee")
                 .expect("canonical symbol FQDN"),
             occurrence: Some(crate::read::SourceUnitSpan {
-                unit: crate::read::SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
+                unit: crate::read::SourceAddress::parse(
+                    "rift://source?namespace=local&path=src/lib.rs",
+                )
+                .expect("source address"),
                 range: crate::read::TextRange { start: 0, end: 12 },
             }),
             providers: std::collections::BTreeSet::from([crate::read::EdgeProvider::Static]),

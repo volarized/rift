@@ -1,9 +1,10 @@
 //! Generic syntax facts one provider emits for one source file.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath, is_portable_name};
+use rift_core::{FileKey, ProjectPath, is_portable_name};
 use rift_protocol::read::{
     Documentation, Language, Signature, SymbolKind, symbol_name_is_retained,
 };
@@ -185,7 +186,7 @@ impl SyntaxSymbol {
         self.kind == crate::python::OVERLOAD_PARAMETER_KIND_WORD
     }
 
-    /// Whether this parameter belongs to one facet of a Python property.
+    /// Whether this parameter belongs to one contribution of a Python property.
     #[must_use]
     pub fn is_python_property_receiver(&self) -> bool {
         self.kind == crate::python::PROPERTY_RECEIVER_KIND_WORD
@@ -355,7 +356,7 @@ impl SyntaxSymbol {
         self.kind == crate::EcmaScriptSyntheticKind::MappedTypeParameter.as_str()
     }
 
-    /// Whether this ECMAScript binding uses a package declaration reservation.
+    /// Whether this ECMAScript binding is published only by package analysis.
     #[must_use]
     pub fn is_ecmascript_package_binding(&self) -> bool {
         self.is_ecmascript_parameter()
@@ -407,7 +408,7 @@ impl SyntaxSymbol {
             && self.name_range == Some(self.item_range)
     }
 
-    /// Whether this binding uses a package-only declaration reservation.
+    /// Whether this binding is published only by package analysis.
     #[must_use]
     pub fn is_package_binding(&self) -> bool {
         self.is_rust_local_binding()
@@ -553,13 +554,15 @@ pub type Scope = (ScopeRange, Option<Vec<ByteRange>>);
 /// owner that keeps facts for long released it ([`SyntaxDocument::into_facts`]) or restored
 /// facts from storage.
 ///
-/// Equality leaves the syntax element table out: the source digest and syntax bounds the facts carry
+/// Equality leaves the syntax element table out: the source identity and syntax bounds the facts carry
 /// decide it, so released or restored facts equal the parse they came from. `Eq` is not
 /// derived: [`SyntaxSymbol`] is not `Eq`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SyntaxFacts {
     origin: SyntaxOrigin,
     language: Language,
+    #[serde(skip)]
+    shipped_language: Option<crate::ShippedLanguage>,
     #[serde(skip)]
     syntax_elements: Option<Arc<[SyntaxElement]>>,
     symbols: Vec<SyntaxSymbol>,
@@ -573,7 +576,7 @@ pub struct SyntaxFacts {
     left_out_declarations: usize,
     markdown_facts: Option<MarkdownFacts>,
     #[serde(skip)]
-    source_digest: Option<FileDigest>,
+    source_identity: Option<FileKey>,
     #[serde(skip)]
     syntax_limits: Option<crate::SyntaxLimits>,
     #[serde(skip)]
@@ -643,6 +646,7 @@ impl PartialEq for SyntaxFacts {
         let Self {
             origin,
             language,
+            shipped_language: _,
             syntax_elements: _,
             symbols,
             left_out_symbols,
@@ -654,7 +658,7 @@ impl PartialEq for SyntaxFacts {
             variance_errors_only,
             left_out_declarations,
             markdown_facts,
-            source_digest,
+            source_identity,
             syntax_limits,
             invalid_declarations: _,
             macro_invocation_ranges: _,
@@ -671,7 +675,7 @@ impl PartialEq for SyntaxFacts {
             && *variance_errors_only == other.variance_errors_only
             && *left_out_declarations == other.left_out_declarations
             && *markdown_facts == other.markdown_facts
-            && *source_digest == other.source_digest
+            && *source_identity == other.source_identity
             && *syntax_limits == other.syntax_limits
     }
 }
@@ -750,9 +754,8 @@ impl SyntaxDocument {
     }
 
     /// Assembles one document from a provider's extracted facts, numbering the
-    /// declarations of every qualified name in source order. Declarations outside the
-    /// Contribution name bounds retain their complete syntax facts in the omitted
-    /// collection.
+    /// declarations of every qualified name in source order. Declarations with
+    /// nonportable names retain their complete syntax facts in the omitted collection.
     pub(crate) fn new(
         language: Language,
         path: ProjectPath,
@@ -804,7 +807,7 @@ impl SyntaxDocument {
             invocations,
         );
         let facts = Arc::make_mut(&mut document.facts);
-        facts.source_digest = Some(FileDigest::of(source.text.as_bytes()));
+        facts.source_identity = source.identity.cloned();
         facts.scope = rust_macros::capture_scope(
             source.text,
             facts.syntax_elements.as_deref().unwrap_or_default(),
@@ -818,7 +821,7 @@ impl SyntaxDocument {
         language: &Language,
         syntax_elements: &[SyntaxElement],
     ) -> Option<Vec<MacroInvocation>> {
-        (language.name == "rust" && language.dialect.is_none()).then(|| {
+        (ShippedLanguage::of(language) == Some(ShippedLanguage::Rust)).then(|| {
             syntax_elements
                 .iter()
                 .filter(|syntax_element| {
@@ -868,6 +871,7 @@ impl SyntaxDocument {
             path,
             facts: Arc::new(SyntaxFacts {
                 origin: SyntaxOrigin::Provider,
+                shipped_language: crate::ShippedLanguage::of(&language),
                 language,
                 syntax_elements: Some(Arc::from(syntax_elements)),
                 symbols,
@@ -880,7 +884,7 @@ impl SyntaxDocument {
                 variance_errors_only: false,
                 left_out_declarations,
                 markdown_facts: None,
-                source_digest: None,
+                source_identity: None,
                 syntax_limits: None,
                 invalid_declarations: InvalidDeclarations::default(),
                 macro_invocation_ranges: MacroInvocationRanges::default(),
@@ -974,17 +978,18 @@ impl SyntaxDocument {
         &self.facts
     }
 
-    /// Returns digest for exact bytes parsed by this provider.
+    /// Returns the identity key of the source these facts were parsed from.
     #[must_use]
-    pub fn source_digest(&self) -> Option<&FileDigest> {
-        self.facts.source_digest()
+    pub fn source_identity(&self) -> Option<&FileKey> {
+        self.facts.source_identity()
     }
 
-    pub(crate) fn with_source_witness(mut self, source: &str) -> Self {
+    pub(crate) fn with_source_witness(mut self, source: crate::SyntaxSource<'_>) -> Self {
         let facts = Arc::make_mut(&mut self.facts);
-        facts.source_digest = Some(FileDigest::of(source.as_bytes()));
+        facts.source_identity = source.identity.cloned();
+        let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
-        if facts.language.name == "rust" && facts.language.dialect.is_none() {
+        if ShippedLanguage::of(&facts.language) == Some(ShippedLanguage::Rust) {
             facts.scope = rust_macros::capture_scope(source, &syntax_elements, facts.has_errors);
         }
         if let Some(invocations) = &mut facts.macro_invocations {
@@ -1007,8 +1012,7 @@ impl SyntaxDocument {
 
     /// How many extracted declarations this document leaves out: each with
     /// a `name` or `qualified_name` the Contribution contract refuses -
-    /// empty, past `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes, or holding a
-    /// control character.
+    /// empty or holding a control character.
     #[must_use]
     pub fn left_out_declaration_count(&self) -> usize {
         self.facts.left_out_declaration_count()
@@ -1076,10 +1080,14 @@ impl SyntaxDocument {
 impl SyntaxFacts {
     /// Adds the source-file declaration of a library established by its Cargo manifest.
     ///
-    /// The caller supplies the selected crate name. The retained Rust facts must match
-    /// the complete source bytes and hold no parse error or omitted declaration.
+    /// The caller supplies the selected crate name. The retained Rust facts must carry the
+    /// source's identity and hold no parse error or omitted declaration.
     #[must_use]
-    pub fn with_rust_library_root(mut self, name: &str, source: &str) -> Option<Self> {
+    pub fn with_rust_library_root(
+        mut self,
+        name: &str,
+        source: crate::SyntaxSource<'_>,
+    ) -> Option<Self> {
         let root = self.rust_source_module(name, source, crate::RustSourceModule::LibraryRoot)?;
         self.symbols.insert(0, root);
         Some(self)
@@ -1102,12 +1110,12 @@ impl SyntaxFacts {
     pub fn rust_module_source(
         &self,
         name: &str,
-        path: &ProjectPath,
-        source: &str,
+        source: crate::SyntaxSource<'_>,
     ) -> Option<Arc<Self>> {
         let symbol =
             self.rust_source_module(name, source, crate::RustSourceModule::ModuleSource)?;
-        let mut facts = SyntaxDocument::empty(self.language.clone(), path.clone()).into_facts();
+        let mut facts =
+            SyntaxDocument::empty(self.language.clone(), source.path.clone()).into_facts();
         Arc::get_mut(&mut facts)?.symbols.push(symbol);
         Some(facts)
     }
@@ -1115,17 +1123,18 @@ impl SyntaxFacts {
     fn rust_source_module(
         &self,
         name: &str,
-        source: &str,
+        source: crate::SyntaxSource<'_>,
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
-        if self.language.name != "rust"
+        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
             || self.has_errors
             || self.left_out_declaration_count() != 0
-            || self.source_digest != Some(FileDigest::of(source.as_bytes()))
+            || !self.parsed_from(source)
             || !is_portable_name(name)
         {
             return None;
         }
+        let source = source.text;
         let range = ByteRange {
             start: 0,
             end: u64::try_from(source.len()).ok()?,
@@ -1157,45 +1166,6 @@ impl SyntaxFacts {
     #[must_use]
     pub const fn static_facts(&self) -> Option<&crate::StaticFacts> {
         self.static_facts.as_ref()
-    }
-
-    /// Returns the names with a captured Python method receiver binding.
-    #[must_use]
-    pub fn python_receiver_names(&self) -> BTreeSet<ByteRange> {
-        if self.language().name != "python" {
-            return BTreeSet::new();
-        }
-        self.static_facts()
-            .into_iter()
-            .flat_map(crate::StaticFacts::bindings)
-            .filter_map(|binding| {
-                matches!(
-                    binding.kind,
-                    crate::StaticBindingKind::PythonReceiver { .. }
-                )
-                .then_some(binding.name)
-            })
-            .collect()
-    }
-
-    /// Whether the Rust binding was recovered in a function disjoint from macro effects.
-    ///
-    /// Those bindings use their ordinary identities and have a later package admission
-    /// reservation, so they cannot consume slots for previously retained declarations.
-    #[must_use]
-    pub fn is_disjoint_rust_binding(&self, symbol: &SyntaxSymbol) -> bool {
-        symbol.is_rust_local_binding()
-            && !symbol.is_rust_receiver_binding()
-            && !symbol.is_rust_generic_parameter()
-            && !symbol.is_rust_explicit_local_binding()
-            && self.static_facts().is_some_and(|facts| {
-                !facts.rust_textual_macro_calls().is_empty()
-                    || facts.rust_uses().iter().any(|import| import.glob)
-                    || facts
-                        .rust_macro_barriers()
-                        .iter()
-                        .any(|barrier| barrier.expands)
-            })
     }
 
     /// Returns the complete named tree in pre-order, or `None` when these facts hold none.
@@ -1233,10 +1203,22 @@ impl SyntaxFacts {
         &self.language
     }
 
-    /// Returns digest for exact bytes parsed by this provider.
+    /// Returns the closed language and dialect this build serves for these facts.
     #[must_use]
-    pub const fn source_digest(&self) -> Option<&FileDigest> {
-        self.source_digest.as_ref()
+    pub const fn shipped_language(&self) -> Option<crate::ShippedLanguage> {
+        self.shipped_language
+    }
+
+    /// Returns the identity key of the source these facts were parsed from.
+    #[must_use]
+    pub const fn source_identity(&self) -> Option<&FileKey> {
+        self.source_identity.as_ref()
+    }
+
+    /// Whether these facts were parsed from `source`: both carry the same identity key.
+    #[must_use]
+    pub fn parsed_from(&self, source: crate::SyntaxSource<'_>) -> bool {
+        self.source_identity.is_some() && self.source_identity.as_ref() == source.identity
     }
 
     /// Returns extracted declarations in source order.
@@ -1248,7 +1230,7 @@ impl SyntaxFacts {
     /// Qualified names of TypeScript methods that can own a value parameter.
     #[must_use]
     pub fn typescript_method_names(&self) -> BTreeSet<&str> {
-        if self.language.name != "typescript"
+        if !ShippedLanguage::of(&self.language).is_some_and(ShippedLanguage::is_typescript)
             || !self
                 .symbols
                 .iter()
@@ -1267,8 +1249,14 @@ impl SyntaxFacts {
     #[must_use]
     pub fn primary_symbols_len(&self) -> usize {
         if matches!(
-            self.language.name.as_str(),
-            "rust" | "python" | "javascript" | "typescript"
+            ShippedLanguage::of(&self.language),
+            Some(
+                ShippedLanguage::Rust
+                    | ShippedLanguage::Python
+                    | ShippedLanguage::JavaScript
+                    | ShippedLanguage::TypeScript
+                    | ShippedLanguage::TypeScriptTsx
+            )
         ) {
             self.symbols
                 .iter()
@@ -1432,6 +1420,7 @@ impl SyntaxFacts {
     pub(crate) fn restored(parts: crate::SyntaxFactsParts, limits: crate::SyntaxLimits) -> Self {
         Self {
             origin: parts.origin,
+            shipped_language: crate::ShippedLanguage::of(&parts.language),
             language: parts.language,
             syntax_elements: None,
             symbols: parts.symbols,
@@ -1444,7 +1433,7 @@ impl SyntaxFacts {
             variance_errors_only: parts.variance_errors_only,
             left_out_declarations: parts.left_out_declarations,
             markdown_facts: parts.markdown_facts,
-            source_digest: Some(parts.source_digest),
+            source_identity: Some(parts.source_identity),
             syntax_limits: Some(limits),
             invalid_declarations: InvalidDeclarations::default(),
             macro_invocation_ranges: MacroInvocationRanges::default(),
@@ -1454,7 +1443,7 @@ impl SyntaxFacts {
 
 #[cfg(test)]
 mod tests {
-    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, declaration_address};
+    use rift_core::declaration_address;
 
     use super::*;
     use crate::contribution::DocumentPlacement;
@@ -1472,9 +1461,22 @@ mod tests {
     }
 
     fn rust_document(path: &ProjectPath, source: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::rust_document").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         crate::registry::provider_for_extension("rs")
             .expect("the Rust provider claims rs")
-            .analyze(SyntaxSource { path, text: source }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path,
+                    text: source,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("the Rust fixture parses")
     }
 
@@ -1548,7 +1550,7 @@ mod tests {
         assert_eq!(second.path(), &second_path);
         assert!(Arc::ptr_eq(&first.facts, &second.facts));
         assert_eq!(second.language(), first.language());
-        assert_eq!(second.source_digest(), first.source_digest());
+        assert_eq!(second.source_identity(), first.source_identity());
         assert_eq!(second.syntax_elements(), first.syntax_elements());
         assert_eq!(second.symbols(), first.symbols());
         assert_eq!(second.has_errors(), first.has_errors());
@@ -1577,6 +1579,15 @@ mod tests {
     #[test]
     fn placing_facts_keeps_the_language_and_dialect_that_produced_them() {
         use crate::typescript::TypeScriptDialect;
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::placing_facts_keeps_the_language_and_dialect_that_produced_them"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let path = ProjectPath::new("src/view.tsx").expect("valid TypeScript path");
         let source = "const App = () => <section />;\n";
@@ -1586,6 +1597,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1596,6 +1608,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1950,13 +1963,11 @@ mod tests {
         assert_eq!(addresses, [first.clone(), format!("{first}#1")]);
     }
 
-    /// A declaration whose name is empty, holds a control character, or
-    /// passes `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes is left out; a name at
-    /// the bound stays. The count names how many left.
+    /// Long declaration names remain portable; malformed names are counted separately.
     #[test]
     fn test_names_the_contract_refuses_are_left_out_and_counted() {
-        let at_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX);
-        let past_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+        let at_bound = "n".repeat(8_192);
+        let past_bound = "n".repeat(8_192 + 1);
         let document = document(&[
             "",
             "first\nline",
@@ -1964,8 +1975,11 @@ mod tests {
             past_bound.as_str(),
             "kept",
         ]);
-        assert_eq!(qualified_names(&document), [at_bound.as_str(), "kept"]);
-        assert_eq!(document.left_out_declaration_count(), 2 + 1);
+        assert_eq!(
+            qualified_names(&document),
+            [at_bound.as_str(), past_bound.as_str(), "kept"]
+        );
+        assert_eq!(document.left_out_declaration_count(), 2);
     }
 
     #[test]
@@ -1983,16 +1997,20 @@ mod tests {
         assert_eq!(document.left_out_declaration_count(), 2);
     }
 
-    /// Declarations of one name at the bound stay, numbered apart, beside a name past it.
+    /// Repeated long names stay numbered alongside a distinct longer declaration.
     #[test]
-    fn test_repeated_names_at_the_bound_stay_numbered() {
-        let at_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX);
-        let past_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    fn test_repeated_long_names_stay_numbered() {
+        let at_bound = "n".repeat(8_192);
+        let past_bound = "n".repeat(8_192 + 1);
         let document = document(&[at_bound.as_str(), at_bound.as_str(), past_bound.as_str()]);
         assert_eq!(
             keys(&document),
-            [(at_bound.as_str(), 0), (at_bound.as_str(), 1)]
+            [
+                (at_bound.as_str(), 0),
+                (at_bound.as_str(), 1),
+                (past_bound.as_str(), 0)
+            ]
         );
-        assert_eq!(document.left_out_declaration_count(), 1);
+        assert_eq!(document.left_out_declaration_count(), 0);
     }
 }

@@ -1,13 +1,13 @@
 //! Routes graph queries and combines the existing project retrieval producers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+use rift_protocol::context::PublicationAgreement;
+use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
 use rift_protocol::read::{
     ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
 };
@@ -21,9 +21,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse};
 
 use super::{RiftProxy, identity};
 use crate::output::{QueryDisplay, QueryOutput};
-use crate::server::candidates::{
-    QueryPageOptions, bound_combined_rows, collect_retrieval, query_page,
-};
+use crate::server::candidates::{QueryPageOptions, collect_retrieval, query_page};
 use crate::validation::ConfigurationState;
 
 const QUERY_WORKERS: usize = 2;
@@ -36,12 +34,21 @@ pub(super) struct QueryRoutes {
     blocking: Arc<tokio::sync::Semaphore>,
     /// Evaluated combined answers in least-recent-use order, oldest first.
     retained: Mutex<Vec<RetainedAnswer>>,
+    revision: Mutex<Option<CombinedRevision>>,
+}
+
+/// The most recently read producer identities and their aggregate counter.
+#[derive(Debug)]
+struct CombinedRevision {
+    origin: String,
+    serial: u64,
+    producers: BTreeSet<Revision>,
 }
 
 /// One evaluated combined answer, keyed by its statement, selections, and revision.
 #[derive(Debug)]
 struct RetainedAnswer {
-    key: [u8; 32],
+    key: Vec<u8>,
     view: CapturedView,
     expires: SystemTime,
     bytes: Arc<[u8]>,
@@ -52,19 +59,20 @@ impl Default for QueryRoutes {
         Self {
             blocking: Arc::new(tokio::sync::Semaphore::new(QUERY_WORKERS)),
             retained: Mutex::new(Vec::new()),
+            revision: Mutex::new(None),
         }
     }
 }
 
 impl QueryRoutes {
     /// The unexpired answer `key` names, made the most recently used.
-    fn retained(&self, key: &[u8; 32], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
+    fn retained(&self, key: &[u8], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
         let mut rows = self
             .retained
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rows.retain(|row| row.expires > now);
-        let position = rows.iter().position(|row| &row.key == key)?;
+        let position = rows.iter().position(|row| row.key == key)?;
         let row = rows.remove(position);
         let found = (row.view.clone(), Arc::clone(&row.bytes));
         rows.push(row);
@@ -75,7 +83,8 @@ impl QueryRoutes {
     /// bound. An answer larger than the byte bound alone is not retained.
     fn retain(&self, answer: RetainedAnswer, limits: RetainedViewLimits, now: SystemTime) {
         let bytes_max = limits.bytes_max();
-        if answer.bytes.len() > bytes_max {
+        let incoming = answer.bytes.len().saturating_add(answer.key.capacity());
+        if incoming > bytes_max {
             return;
         }
         let mut rows = self
@@ -84,14 +93,18 @@ impl QueryRoutes {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rows.retain(|row| row.expires > now && row.key != answer.key);
         // Each retained row holds at most `bytes_max` bytes, so the sum stays bounded.
-        let mut retained: usize = rows.iter().map(|row| row.bytes.len()).sum();
+        let mut retained: usize = rows
+            .iter()
+            .map(|row| row.bytes.len().saturating_add(row.key.capacity()))
+            .sum();
         while !rows.is_empty()
             && (rows.len() >= limits.views_max()
                 || retained
-                    .checked_add(answer.bytes.len())
+                    .checked_add(incoming)
                     .is_none_or(|size| size > bytes_max))
         {
-            retained -= rows.remove(0).bytes.len();
+            let released = rows.remove(0);
+            retained -= released.bytes.len().saturating_add(released.key.capacity());
         }
         rows.push(answer);
     }
@@ -156,6 +169,7 @@ impl RiftProxy {
             parameters.max_results,
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
+        let context = parameters.context.clone();
         let limits = GraphLimits::default();
         let deadline = tokio::time::Instant::now() + self.forward_budget;
         let root = Arc::clone(&self.root);
@@ -169,7 +183,9 @@ impl RiftProxy {
         let Ok(query) = parsed else {
             return self.forward_read(request.clone()).await;
         };
-        let mut response = self.query_plan(request, query, limits, deadline).await?;
+        let mut response = self
+            .query_plan(request, query, limits, deadline, &context)
+            .await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
             QueryOutput::take_display(&mut result.meta);
         }
@@ -182,21 +198,16 @@ impl RiftProxy {
         query: GraphQuery,
         limits: GraphLimits,
         deadline: tokio::time::Instant,
+        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Response, RiftError> {
-        if let Some(adjacency) = query.adjacency_selection() {
-            let owner = SymbolFqdn::parse(adjacency.seed.as_str())?
-                .namespace()
-                .clone();
-            if let Some(backend) = identity::backend_key(&owner) {
-                let local = identity::dispatch_id(&adjacency.seed, &backend)?;
-                let mut dispatched = request.clone();
-                let arguments = dispatched.arguments.get_or_insert_default();
-                arguments.insert(
-                    "query".to_owned(),
-                    query.dispatched_adjacency(&local)?.into(),
-                );
-                return self.forward_query_to(&backend, dispatched).await;
-            }
+        if let Some(backend) = identity::backend_key(context) {
+            let mut dispatched = request.clone();
+            dispatched.arguments.get_or_insert_default().insert(
+                "context".into(),
+                serde_json::to_value(rift_protocol::identity::SymbolNamespace::<String>::Local)
+                    .map_err(|_| query_failure("invalid source context"))?,
+            );
+            return self.forward_query_to(&backend, dispatched).await;
         }
         let mut combined = false;
         for service in query.retrieval_requests() {
@@ -212,9 +223,7 @@ impl RiftProxy {
                 .iter()
                 .any(|service| service.flow_limit.is_some())
         {
-            return Ok(render(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(render(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         tokio::time::timeout_at(deadline, self.evaluate_retrieval(request, query, limits))
             .await
@@ -237,16 +246,7 @@ impl RiftProxy {
         if result.is_error == Some(true) {
             return Ok(response);
         }
-        let mut answer: QueryReadResult = decode(result)?;
-        match &mut answer {
-            QueryReadResult::Results(result) => {
-                qualify_answer(&mut result.answer, backend)?;
-                identity::qualify_warnings(&mut result.warnings, backend)?;
-            }
-            QueryReadResult::Unavailable(SearchUnavailable::Unavailable { warnings, .. }) => {
-                identity::qualify_warnings(warnings, backend)?;
-            }
-        }
+        let answer: QueryReadResult = decode(result)?;
         let mut meta = result.meta.clone();
         let display = QueryOutput::take_display(&mut meta);
         let mut qualified = render(QueryOutput::new(answer, display));
@@ -279,11 +279,13 @@ impl RiftProxy {
                     .await;
             }
         }
-        let selected = match self.collect_producers(&query, limits).await? {
+        let selected = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
-        let revision = combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
+        let revision = self
+            .query_routes
+            .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
         let key = revision
             .as_ref()
@@ -298,6 +300,7 @@ impl RiftProxy {
                 let configuration = ConfigurationState::accept(&root)
                     .search_configuration()
                     .query;
+                let limits = limits.with_resolutions_max(configuration.resolutions);
                 let mut dataset = GraphDataset::builder(limits);
                 let mut warnings = Vec::new();
                 for (service, result) in query.retrieval_requests().iter().zip(&selected) {
@@ -309,7 +312,13 @@ impl RiftProxy {
                     }
                 }
                 let dataset = dataset.build();
-                let mut answer: QueryAnswer = dataset.evaluate(&query, &cancellation)?.into();
+                let mut answer: QueryAnswer = match dataset.evaluate(&query, &cancellation)? {
+                    Ok(answer) => answer.into(),
+                    Err(reason) => {
+                        let limits = RetainedViewLimits::from(&configuration);
+                        return Ok((unavailable(reason).into(), None, limits));
+                    }
+                };
                 dataset.annotate_providers(&mut answer)?;
                 let view = proxy_view(selected.iter().filter_map(|result| result.view.as_ref()))?;
                 if cancellation.is_cancelled() {
@@ -358,21 +367,20 @@ impl RiftProxy {
     async fn collect_producers(
         &self,
         query: &GraphQuery,
-        limits: GraphLimits,
     ) -> Result<Result<Vec<Box<SearchResult>>, Box<Response>>, RiftError> {
         let mut selected = Vec::new();
-        let mut bytes_left = limits.literal_bytes_max();
+        let mut publication = PublicationAgreement::default();
         for service in query.retrieval_requests() {
             let request = &service.request;
             let producer = if request.pattern.is_some() && request.scope == SearchScope::All {
-                self.combined_pattern(request, limits).await
+                self.combined_pattern(request).await
             } else {
-                collect_retrieval(request.clone(), limits, ProducerFailure::from, |request| {
+                collect_retrieval(request.clone(), ProducerFailure::from, |request| {
                     self.query_producer(request)
                 })
                 .await
             };
-            let mut result = match producer {
+            let (result, observed) = match producer {
                 Ok(Ok(result)) => result,
                 Ok(Err(reason)) => {
                     return Ok(Err(Box::new(render(QueryReadResult::Unavailable(reason)))));
@@ -380,12 +388,9 @@ impl RiftProxy {
                 Err(ProducerFailure::Forwarded(response)) => return Ok(Err(response)),
                 Err(ProducerFailure::Internal(error)) => return Err(error),
             };
-            // Each service's rows are already within the solution bound; the services
-            // together share the byte bound, and a cut keeps the rows that fit.
-            bound_combined_rows(&mut result, 0, bytes_left, limits, request)?;
-            let bytes = super::encode_bounded(&result, bytes_left)
-                .map_err(|_| query_failure("combined retrieval exceeds its byte bound"))?;
-            bytes_left -= bytes.len();
+            if let Err(reason) = publication.join(&observed) {
+                return Ok(Err(Box::new(render(unavailable(reason.reason())))));
+            }
             selected.push(result);
         }
         Ok(Ok(selected))
@@ -431,16 +436,16 @@ impl RiftProxy {
     async fn combined_pattern(
         &self,
         request: &SearchParams,
-        limits: GraphLimits,
-    ) -> Result<Result<Box<SearchResult>, SearchUnavailable>, ProducerFailure> {
+    ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ProducerFailure>
+    {
         if request.view.is_some() {
             return Ok(Err(unavailable_read(SymbolUnavailableReason::ViewContext)));
         }
         let mut results = Vec::new();
+        let mut publication = PublicationAgreement::default();
         let mut warnings = Vec::new();
         let mut views = Vec::new();
         let mut revisions = Vec::new();
-        let mut bytes_left = limits.literal_bytes_max();
         for (name, backend) in self.candidate_backends(request)? {
             let mut dispatched = request.clone();
             dispatched.max_results = None;
@@ -449,19 +454,17 @@ impl RiftProxy {
                 dispatched.scope = SearchScope::Local;
                 dispatched.packages.clear();
             }
-            let collected = collect_retrieval(dispatched, limits, ProducerFailure::from, |page| {
-                backend.direct_producer(page, name)
+            let collected = collect_retrieval(dispatched, ProducerFailure::from, |page| {
+                backend.direct_producer(page)
             })
             .await?;
-            let mut result = match collected {
+            let (mut result, observed) = match collected {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let stopped =
-                bound_combined_rows(&mut result, results.len(), bytes_left, limits, request)?;
-            let bytes = super::encode_bounded(&result, bytes_left)
-                .map_err(|_| query_failure("combined patterns exceed their byte bound"))?;
-            bytes_left -= bytes.len();
+            if let Err(reason) = publication.join(&observed) {
+                return Ok(Err(unavailable_read(reason.reason())));
+            }
             results.append(&mut result.results);
             for warning in result.warnings {
                 if !warnings.contains(&warning) {
@@ -470,63 +473,61 @@ impl RiftProxy {
             }
             views.extend(result.view);
             revisions.push(result.revision);
-            if stopped {
-                break;
-            }
         }
         crate::global::order_search_hits(&mut results, request.order);
-        let limit = if request.max_results.is_some() || request.page != 1 {
-            rift_server::search_page_limit(request)?
-        } else {
-            results.len().max(1)
-        };
-        let (results, pagination) = crate::global::page_window(results, request.page, limit);
-        Ok(Ok(Box::new(SearchResult {
-            view: Some(proxy_view(views.iter())?),
-            revision: combined_revision(revisions.iter().map(Option::as_ref))?,
-            results,
-            pagination,
-            warnings,
-        })))
+        let pagination = rift_protocol::read::Pagination::new(
+            1,
+            results.len().max(1) as u64,
+            results.len() as u64,
+        );
+        Ok(Ok((
+            Box::new(SearchResult {
+                view: Some(proxy_view(views.iter())?),
+                revision: self
+                    .query_routes
+                    .combined_revision(revisions.iter().map(Option::as_ref))?,
+                results,
+                pagination,
+                warnings,
+            }),
+            publication,
+        )))
     }
 
     async fn query_producer(
         &self,
         request: SearchParams,
-    ) -> Result<SearchReadResult, ProducerFailure> {
+    ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
         let ranking = request.pattern.is_none()
             && request.change.is_none()
             && request.revision.is_none()
             && request.target != SearchParamsTarget::Commit;
         let response = if ranking {
             let request = producer_request("search", &request)?;
-            self.captured_search(&request, true)
+            self.captured_search(&request)
                 .await?
                 .ok_or_else(|| query_failure("the ranked producer has no response"))?
         } else {
             let selected = self.candidate_backends(&request)?;
             let [(name, backend)] = selected.as_slice() else {
-                return self.direct_producer(request, "local").await;
+                return self.direct_producer(request).await;
             };
             let mut dispatched = request;
             if *name != "local" {
                 dispatched.scope = SearchScope::Local;
             }
-            return backend.direct_producer(dispatched, name).await;
+            return backend.direct_producer(dispatched).await;
         };
-        Ok(decode(&completed_producer(response)?)?)
+        producer_result(response)
     }
     async fn direct_producer(
         &self,
         request: SearchParams,
-        name: &str,
-    ) -> Result<SearchReadResult, ProducerFailure> {
+    ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
         let response = self
             .forward_read(producer_request("search_retrieval", &request)?)
             .await?;
-        let mut result = producer_result(response)?;
-        identity::qualify_search(&mut result, name)?;
-        Ok(result)
+        producer_result(response)
     }
 }
 
@@ -560,20 +561,13 @@ fn producer_request(
     Ok(CallToolRequestParams::new(name).with_arguments(arguments))
 }
 
-fn producer_result(response: Response) -> Result<SearchReadResult, ProducerFailure> {
+fn producer_result(
+    response: Response,
+) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
     let result = completed_producer(response)?;
     let result_value = decode(&result)?;
-    let coverage = super::candidates::decode_retrieval_coverage(&result)?;
-    Ok(match (result_value, coverage) {
-        (SearchReadResult::Results(page), Some(reason)) => {
-            SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
-                reason,
-                view: page.view,
-                warnings: page.warnings,
-            })
-        }
-        (result, _) => result,
-    })
+    let publication = crate::server::candidates::retrieval_publication(&result)?;
+    Ok((result_value, publication))
 }
 
 fn completed_producer(response: Response) -> Result<rmcp::model::CallToolResult, ProducerFailure> {
@@ -595,40 +589,45 @@ fn decode<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value.clone()).map_err(encoding_failure)
 }
 
-/// The revision one combined answer read: the revision every accepted project named when
-/// they share one, else a `tree` revision over the distinct revisions they named, which
-/// changes whenever one project's revision changes. Absent when a project named none.
-pub(super) fn combined_revision<'a>(
-    revisions: impl IntoIterator<Item = Option<&'a Revision>>,
-) -> Result<Option<Revision>, RiftError> {
-    use sha2::Digest as _;
-    let mut distinct = BTreeSet::new();
-    for revision in revisions {
-        let Some(revision) = revision else {
-            return Ok(None);
-        };
-        distinct.insert(revision.to_string());
+impl QueryRoutes {
+    /// Preserves a shared producer revision, or advances the aggregate counter when
+    /// producer revisions change. Retained pages keep their captured revision.
+    pub(super) fn combined_revision<'a>(
+        &self,
+        revisions: impl IntoIterator<Item = Option<&'a Revision>>,
+    ) -> Result<Option<Revision>, RiftError> {
+        let mut distinct = BTreeSet::new();
+        for revision in revisions {
+            let Some(revision) = revision else {
+                return Ok(None);
+            };
+            distinct.insert(revision.clone());
+        }
+        if distinct.len() <= 1 {
+            return Ok(distinct.pop_first());
+        }
+        let mut current = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.is_none() {
+            let entropy = crate::http::token_entropy("combined revision origin")?;
+            *current = Some(CombinedRevision {
+                origin: data_encoding::HEXLOWER.encode(&entropy[..8]),
+                serial: 0,
+                producers: BTreeSet::new(),
+            });
+        }
+        let current = current.as_mut().expect("revision origin initialized");
+        if current.producers != distinct {
+            current.serial = current
+                .serial
+                .checked_add(1)
+                .ok_or_else(|| query_failure("combined revision exhausted"))?;
+            current.producers = distinct;
+        }
+        Revision::tree(&format!("{}.{}", current.origin, current.serial)).map(Some)
     }
-    if distinct.len() <= 1 {
-        return distinct
-            .first()
-            .map(|revision| Revision::parse(revision))
-            .transpose();
-    }
-    let mut digest = sha2::Sha256::new();
-    for revision in &distinct {
-        digest.update(revision.as_bytes());
-        digest.update(b"\n");
-    }
-    let digest = digest.finalize();
-    let mut serial = [0_u8; 8];
-    serial.copy_from_slice(&digest[8..16]);
-    Revision::tree(&format!(
-        "{}.{}",
-        data_encoding::HEXLOWER.encode(&digest[..8]),
-        u64::from_be_bytes(serial)
-    ))
-    .map(Some)
 }
 
 /// Names one combined answer by its normalized statement, language, retrieval selections,
@@ -637,16 +636,14 @@ fn answer_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
     revision: &Revision,
-) -> Result<[u8; 32], RiftError> {
-    use sha2::Digest as _;
+) -> Result<Vec<u8>, RiftError> {
     let selected = query
         .retrieval_requests()
         .iter()
         .map(|selection| &selection.request)
         .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec(&(query.normalized_text(), language, revision, selected))
-        .map_err(encoding_failure)?;
-    Ok(sha2::Sha256::digest(bytes).into())
+    serde_json::to_vec(&(query.normalized_text(), language, revision, selected))
+        .map_err(encoding_failure)
 }
 
 fn proxy_view<'a>(
@@ -666,48 +663,6 @@ fn proxy_view<'a>(
         id,
         expires_at: expires.to_string(),
     })
-}
-
-fn qualify_answer(answer: &mut QueryAnswer, backend: &str) -> Result<(), RiftError> {
-    match answer {
-        QueryAnswer::Bindings { bindings, .. } => {
-            for term in bindings.iter_mut().flat_map(BTreeMap::values_mut) {
-                qualify_term(term, backend)?;
-            }
-        }
-        QueryAnswer::Graph { triples } => {
-            for triple in triples {
-                for term in [
-                    &mut triple.subject,
-                    &mut triple.predicate,
-                    &mut triple.object,
-                ] {
-                    qualify_term(term, backend)?;
-                }
-            }
-        }
-        QueryAnswer::Boolean { .. } => {}
-    }
-    Ok(())
-}
-
-fn qualify_term(term: &mut RdfTerm, backend: &str) -> Result<(), RiftError> {
-    match term {
-        RdfTerm::Iri { value } if value.starts_with("rift://symbol/local/~/") => {
-            if let Ok(mut id) = SymbolFqdn::parse(value) {
-                identity::qualify_id(&mut id, backend)?;
-                value.clear();
-                value.push_str(id.as_str());
-            }
-        }
-        RdfTerm::Triple { value } => {
-            for term in [&mut value.subject, &mut value.predicate, &mut value.object] {
-                qualify_term(term, backend)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
@@ -766,3 +721,47 @@ fn served_revision(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod revision_tests {
+    use super::QueryRoutes;
+    use rift_protocol::revision::Revision;
+
+    #[test]
+    fn producer_changes_advance_revisions_and_keep_single_producer_identity() {
+        let routes = QueryRoutes::default();
+        let first = Revision::tree("aaaaaaaaaaaaaaaa.1").expect("first producer");
+        let second = Revision::tree("bbbbbbbbbbbbbbbb.1").expect("second producer");
+        assert_eq!(
+            routes
+                .combined_revision([Some(&first), Some(&first)])
+                .expect("shared"),
+            Some(first.clone())
+        );
+        assert_eq!(
+            routes
+                .combined_revision([Some(&first), None])
+                .expect("unversioned"),
+            None
+        );
+        assert_eq!(routes.combined_revision([]).expect("empty"), None);
+        let admitted = routes
+            .combined_revision([Some(&first), Some(&second)])
+            .expect("first capture")
+            .expect("revision");
+        let next = routes
+            .combined_revision([Some(&first), Some(&second)])
+            .expect("next capture")
+            .expect("revision");
+        assert_ne!(admitted, first);
+        assert_ne!(admitted, second);
+        assert_eq!(admitted, next);
+        let changed = Revision::tree("bbbbbbbbbbbbbbbb.2").expect("changed producer");
+        assert_ne!(
+            routes
+                .combined_revision([Some(&first), Some(&changed)])
+                .expect("changed revision"),
+            Some(admitted)
+        );
+    }
+}

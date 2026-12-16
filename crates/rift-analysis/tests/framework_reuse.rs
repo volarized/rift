@@ -6,84 +6,24 @@ use rift_analysis::{
     PackageSyntax,
 };
 use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
-use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion};
+use rift_protocol::configuration::SyntaxFrameworkConfiguration;
 use rift_protocol::read::{PackageIdentity, PathPattern};
 use rift_syntax::{
     ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxOrigin, SyntaxSource,
 };
 
 #[test]
-fn supplied_enriched_facts_are_refused_after_framework_context_is_removed() {
-    let package = PackageIdentity {
-        manager: "npm".to_owned(),
-        registry: "npmjs.org".to_owned(),
-        name: "beacon".to_owned(),
-        version: "1.0.0".to_owned(),
-    };
-    let owner = package.namespace().expect("fixture owner");
-    let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency {
-            package: package.clone(),
-        }),
-        SourceKind::Authored,
-    )
-    .expect("package origin");
-    let path = ProjectPath::new("view.html").expect("fixture path");
-    let text = "<p class=\"md:beacon\">灯</p>";
-    let sources = [PackageSource::new(&path, text)];
-    let selections = [SyntaxFrameworkConfiguration {
-        include: vec![PathPattern("view.html".to_owned())],
-        angular: false,
-        tailwind: Some(TailwindVersion::V4),
-    }];
-    let context =
-        FrameworkContext::resolve(&sources, &selections, SyntaxLimits::default(), &|| false)
-            .expect("selected framework context");
-    let source = SyntaxSource { path: &path, text };
-    let raw = ShippedLanguage::Html
-        .definition()
-        .syntax_provider()
-        .analyze(source, SyntaxLimits::default())
-        .expect("raw HTML");
-    let (enriched, _, _) = context
-        .apply(source, SyntaxLimits::default(), raw)
-        .expect("Tailwind declarations");
-    assert!(
-        enriched
-            .symbols()
-            .iter()
-            .any(|symbol| symbol.kind == "utility")
-    );
-    let language = ShippedLanguage::TypeScript.language();
-    let input = ExactPackageInput::new(
-        &owner,
-        &language,
-        &origin,
-        &sources,
-        ExactPackageLimits::new(1, u64::try_from(text.len()).expect("fixture bytes")),
-    )
-    .expect("raw package input");
-    let analysis = PackageAnalyzer::analyze_with_syntax(input, 1, |source| {
-        Some(PackageSyntax::new(
-            source.identity().clone(),
-            enriched.shared_facts(),
-        ))
-    })
-    .expect("package analysis without framework context");
-    assert!(
-        analysis.files()[0]
-            .file()
-            .syntax()
-            .symbols()
-            .iter()
-            .all(|symbol| !["utility", "variant", "theme", "configuration"].contains(&symbol.kind))
-    );
-    assert_eq!(analysis.syntax_work().reused_files, 0);
-    assert_eq!(analysis.syntax_work().provider_calls, 1);
-}
-
-#[test]
 fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolved() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::supplied_angular_template_facts_are_refused_when_current_context_is_unresolved"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let package = PackageIdentity {
         manager: "npm".to_owned(),
         name: "beacon".to_owned(),
@@ -100,13 +40,16 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
     .expect("package origin");
     let path = ProjectPath::new("view.ts").expect("fixture path");
     let text = "import {Component} from '@angular/core'; @Component({template:'<script>const lamp = 1;</script>'}) class Beacon {}";
-    let sources = [PackageSource::new(&path, text)];
+    let sources = [PackageSource::new(&path, text).with_identity(&fixture_file_key_1)];
     let limits = SyntaxLimits::default();
     let context = FrameworkContext::resolve(&sources, &[], limits, &|| false)
         .expect("owned component context");
-    let source = SyntaxSource { path: &path, text };
-    let raw = ShippedLanguage::TypeScript
-        .definition()
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
+    let raw = rift_syntax::language::definition(ShippedLanguage::TypeScript)
         .syntax_provider()
         .analyze(source, limits)
         .expect("raw TypeScript");
@@ -121,12 +64,11 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
     );
     let restored = checked_facts(text, limits, enriched.facts());
     assert_eq!(restored.origin(), SyntaxOrigin::Framework);
-    let selections =
-        [TailwindVersion::V3, TailwindVersion::V4].map(|version| SyntaxFrameworkConfiguration {
-            include: vec![PathPattern("view.ts".to_owned())],
-            angular: false,
-            tailwind: Some(version),
-        });
+    let selection = SyntaxFrameworkConfiguration {
+        include: vec![PathPattern("view.ts".to_owned())],
+        angular: true,
+    };
+    let selections = [selection.clone(), selection];
     let language = ShippedLanguage::TypeScript.language();
     let input = ExactPackageInput::new(
         &owner,
@@ -175,7 +117,7 @@ fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> Synta
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: *facts.source_digest().expect("source witness"),
+            source_identity: facts.source_identity().expect("source witness").clone(),
         },
     )
     .expect("checked facts retain origin")
@@ -205,10 +147,17 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
     ] {
         let path = ProjectPath::new(name).expect("source path");
         let limits = SyntaxLimits::default();
-        let raw = shipped
-            .definition()
+        let digest = super::test_capture::static_digest(text);
+        let raw = rift_syntax::language::definition(shipped)
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, limits)
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&digest),
+                },
+                limits,
+            )
             .expect("raw embedded source");
         let restored = checked_facts(text, limits, raw.facts());
         assert_eq!(restored.origin(), SyntaxOrigin::Provider);
@@ -218,7 +167,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 .iter()
                 .any(|symbol| symbol.name == "lamp")
         );
-        let sources = [PackageSource::new(&path, text)];
+        let sources = [PackageSource::new(&path, text).with_identity(&digest)];
         let language = ShippedLanguage::TypeScript.language();
         let input = ExactPackageInput::new(
             &owner,

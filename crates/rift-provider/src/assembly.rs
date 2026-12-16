@@ -1,10 +1,13 @@
+mod candidates;
+pub use candidates::{CandidateContribution, SymbolCandidateCatalog, SymbolCandidateIdentity};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{
     Contribution, ContributionKey, ContributionOrigin, Extensions, IndexRevision,
     PortableSymbolFacts, ProviderId, SymbolRecord, SymbolResolution,
 };
-use rift_protocol::read::{SourceLocationKind, Symbol, SymbolFqdn, SymbolOrigin};
+use rift_protocol::read::{SourceLocationKind, Symbol, SymbolAddress, SymbolOrigin};
 
 use crate::NormalizedGraph;
 
@@ -54,12 +57,12 @@ impl PresentationDisagreement {
 #[derive(Debug, Clone)]
 pub struct AssembledSymbol {
     index_revision: IndexRevision,
-    identity: Option<SymbolFqdn>,
+    identity: Option<SymbolAddress>,
     resolution: SymbolResolution,
     contributions: Vec<ContributionKey>,
     facts: Option<PortableSymbolFacts>,
     origin: ContributionOrigin,
-    container: Option<SymbolFqdn>,
+    container: Option<SymbolAddress>,
     references: Vec<crate::NormalizedReference>,
     edges: Vec<crate::NormalizedEdge>,
     namespaced: Vec<(ProviderId, Extensions)>,
@@ -92,7 +95,7 @@ impl AssembledSymbol {
 
     /// Returns established identity when available.
     #[must_use]
-    pub const fn identity(&self) -> Option<&SymbolFqdn> {
+    pub const fn identity(&self) -> Option<&SymbolAddress> {
         self.identity.as_ref()
     }
 
@@ -122,7 +125,7 @@ impl AssembledSymbol {
 
     /// Returns normalized containing symbol FQDN.
     #[must_use]
-    pub const fn container(&self) -> Option<&SymbolFqdn> {
+    pub const fn container(&self) -> Option<&SymbolAddress> {
         self.container.as_ref()
     }
 
@@ -754,10 +757,10 @@ mod tests {
         ContributionEdge, DeclarationBinding, Documentation, DocumentationFormat, EdgeKind,
         Extensions, Language, ReferenceRole, SemanticReference,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
 
     use super::{AssemblySources, PresentationField, SymbolAssembler};
-    use crate::{Normalizer, ProviderPublication, PublicationLimits, PublicationSet};
+    use crate::{Normalizer, ProviderPublication, PublicationSet};
 
     fn provider(value: &str) -> ProviderId {
         ProviderId::new(value).expect("provider")
@@ -817,11 +820,11 @@ mod tests {
         if let Some(identity) = identity {
             builder = builder
                 .source(rift_core::DeclarationBinding::new(
-                    SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                    SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                         .expect("source unit"),
                     SourceRange::new(0, 8).expect("range"),
                 ))
-                .identity_anchor(SymbolFqdn::parse(identity).expect("identity"));
+                .identity_anchor(SymbolAddress::parse(identity).expect("identity"));
         }
         builder.build().expect("contribution")
     }
@@ -832,7 +835,7 @@ mod tests {
             1,
             "syntax-beacon",
             "Beacon",
-            Some("rift://symbol/local/~/rust/app#Beacon"),
+            Some("rift://symbol/rust/app#Beacon"),
             None,
         );
         let lsp = contribution(
@@ -856,25 +859,19 @@ mod tests {
         .namespaced(lsp.namespaced().clone())
         .build()
         .expect("lsp contribution");
-        let limits = PublicationLimits::default();
         let syntax = ProviderPublication::new(
             provider("syntax"),
             ProviderRevision::new(1).expect("revision"),
             vec![syntax],
-            limits,
         )
         .expect("syntax publication");
         let lsp = ProviderPublication::new(
             provider("lsp"),
             ProviderRevision::new(1).expect("revision"),
             vec![lsp],
-            limits,
         )
         .expect("lsp publication");
-        let set = PublicationSet::empty(limits)
-            .replaced(lsp)
-            .and_then(|set| set.replaced(syntax))
-            .expect("publications");
+        let set = PublicationSet::empty().replaced(lsp).replaced(syntax);
         Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -908,8 +905,8 @@ mod tests {
                 format: DocumentationFormat::Markdown,
                 text: "Original source-less documentation.".to_owned(),
             }]);
-            assert!(!rift_core::is_portable_name(&name));
-            let refused = Contribution::builder(
+            assert!(rift_core::is_portable_name(&name));
+            let contribution = Contribution::builder(
                 ContributionKey::new(
                     provider("syntax"),
                     ProviderRevision::new(1).expect("revision"),
@@ -920,10 +917,8 @@ mod tests {
                 origin.clone(),
             )
             .build();
-            assert!(
-                refused.is_err(),
-                "raw facts cannot bypass portable admission"
-            );
+            let contribution = contribution.expect("full portable facts");
+            assert_eq!(contribution.facts(), Some(&facts));
             let symbol = super::AssembledSymbol::wire_facts(&facts, &origin);
             assert_eq!(symbol.fqdn, None);
             assert_eq!(symbol.container, None);
@@ -948,14 +943,13 @@ mod tests {
 
     /// A graph whose Contributions supply references and edges, several per record.
     fn linked_graph() -> crate::NormalizedGraph {
-        let limits = PublicationLimits::default();
         let linked = |symbol: &str, name: &str, targets: &[&str]| {
             let plain = contribution(
                 "syntax",
                 1,
                 symbol,
                 name,
-                Some(&format!("rift://symbol/local/~/rust/app#{name}")),
+                Some(&format!("rift://symbol/rust/app#{name}")),
                 None,
             );
             let references = targets
@@ -965,7 +959,7 @@ mod tests {
                     let start = u64::try_from(position).expect("position") * 10 + 20;
                     SemanticReference::new(
                         DeclarationBinding::new(
-                            SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                            SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                                 .expect("source unit"),
                             SourceRange::new(start, start + 4).expect("range"),
                         ),
@@ -1004,12 +998,9 @@ mod tests {
                 linked("syntax-gamma", "Gamma", &[]),
                 linked("syntax-delta", "Delta", &["syntax-alpha", "syntax-beta"]),
             ],
-            limits,
         )
         .expect("syntax publication");
-        let set = PublicationSet::empty(limits)
-            .replaced(syntax)
-            .expect("publications");
+        let set = PublicationSet::empty().replaced(syntax);
         Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -1098,8 +1089,8 @@ mod tests {
     }
 
     #[test]
-    fn distinct_facets_allow_different_declaration_fields_but_one_facet_does_not() {
-        let identity = "rift://symbol/local/~/rust/app#Beacon";
+    fn distinct_contributions_allow_different_declaration_fields_but_one_contribution_does_not() {
+        let identity = "rift://symbol/rust/app#Beacon";
         let primary = contribution("syntax", 1, "declaration", "Beacon", Some(identity), None);
         let selected = primary.facts().expect("primary facts");
         let unit = primary.source().expect("source binding").unit().clone();
@@ -1125,7 +1116,7 @@ mod tests {
                 unit.clone(),
                 SourceRange::new(start, start + 8).expect("declaration range"),
             ))
-            .identity_anchor(SymbolFqdn::parse(identity).expect("identity"))
+            .identity_anchor(SymbolAddress::parse(identity).expect("identity"))
             .build()
             .expect("alternate contribution");
             let contributions = [(alternate.key().clone(), &alternate)];
@@ -1135,7 +1126,7 @@ mod tests {
         }
     }
 
-    fn facet(
+    fn declaration(
         symbol: &str,
         (kind, file): (&str, &str),
         identity: &str,
@@ -1179,11 +1170,11 @@ mod tests {
             .expect("origin"),
         )
         .source(DeclarationBinding::new(
-            SourceUnitId::parse(&format!("rift://source/rift.sources.project/src/{file}.rs"))
+            SourceUnitId::parse(&format!("rift://source?namespace=local&path=src/{file}.rs"))
                 .expect("unit"),
             SourceRange::new(start, start + 1).expect("range"),
         ))
-        .identity_anchor(SymbolFqdn::parse(identity).expect("identity"))
+        .identity_anchor(SymbolAddress::parse(identity).expect("identity"))
         .build()
         .expect("contribution")
     }
@@ -1193,68 +1184,65 @@ mod tests {
     /// leaves out. A type without a definition keeps the order of the keys.
     #[test]
     fn a_definition_gives_the_fields_whatever_its_key_sorts_after() {
-        let task = "rift://symbol/local/~/rust/app#Task";
-        let size = "rift://symbol/local/~/rust/app#Task/size";
-        let go = "rift://symbol/local/~/rust/app#Task/go";
-        let module = "rift://symbol/local/~/rust/app/inner";
-        let other = "rift://symbol/local/~/rust/app#Other";
+        let task = "rift://symbol/rust/app#Task";
+        let size = "rift://symbol/rust/app#Task/size";
+        let go = "rift://symbol/rust/app#Task/go";
+        let module = "rift://symbol/rust/app/inner";
+        let other = "rift://symbol/rust/app#Other";
         let publication = ProviderPublication::new(
             provider("syntax"),
             ProviderRevision::new(1).expect("revision"),
             vec![
-                facet("module", ("module", "facade"), module, None, None),
-                facet(
+                declaration("module", ("module", "facade"), module, None, None),
+                declaration(
                     "a-block",
                     ("impl_item", "facade"),
                     task,
                     Some("module"),
                     Some("private"),
                 ),
-                facet(
+                declaration(
                     "b-block",
                     ("impl_item", "task"),
                     task,
                     None,
                     Some("private"),
                 ),
-                facet("task", ("struct", "task"), task, None, None),
-                facet(
+                declaration("task", ("struct", "task"), task, None, None),
+                declaration(
                     "a-size",
                     ("function", "facade"),
                     size,
                     Some("a-block"),
                     Some("private"),
                 ),
-                facet(
+                declaration(
                     "size",
                     ("field_declaration", "task"),
                     size,
                     Some("task"),
                     None,
                 ),
-                facet(
+                declaration(
                     "a-go",
                     ("function", "facade"),
                     go,
                     Some("a-block"),
                     Some("pub"),
                 ),
-                facet("b-go", ("function", "task"), go, Some("b-block"), None),
-                facet(
+                declaration("b-go", ("function", "task"), go, Some("b-block"), None),
+                declaration(
                     "a-other",
                     ("impl_item", "facade"),
                     other,
                     Some("module"),
                     Some("private"),
                 ),
-                facet("other", ("function", "task"), other, None, Some("pub")),
+                declaration("other", ("function", "task"), other, None, Some("pub")),
             ],
-            PublicationLimits::default(),
         )
         .expect("publication");
-        let set = PublicationSet::empty(PublicationLimits::default())
-            .replaced(publication)
-            .expect("set");
+        let set = PublicationSet::empty().replaced(publication);
         let graph = Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -1284,7 +1272,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 order
             );
-            assert_eq!(assembled.container().map(SymbolFqdn::as_str), container);
+            assert_eq!(assembled.container().map(SymbolAddress::as_str), container);
             assert_eq!(facts.visibility_spelling(), visibility);
         }
     }
@@ -1300,8 +1288,8 @@ mod tests {
         let lsp_first = SymbolAssembler::assemble(&graph, record, &[provider("lsp")])
             .expect("assembled symbol");
         assert_eq!(
-            lsp_first.identity().map(SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/rust/app#Beacon")
+            lsp_first.identity().map(SymbolAddress::as_str),
+            Some("rift://symbol/rust/app#Beacon")
         );
         assert_eq!(lsp_first.facts().expect("portable facts").name(), "beacon");
         assert_eq!(
@@ -1394,19 +1382,13 @@ mod tests {
         .namespaced(namespaced.clone())
         .build()
         .expect("namespaced fact");
-        let limits = PublicationLimits::default();
         let publication = ProviderPublication::new(
             provider("git"),
             ProviderRevision::new(1).expect("revision"),
             vec![fact],
-            limits,
         )
         .expect("publication");
-        let set = Arc::new(
-            PublicationSet::empty(limits)
-                .replaced(publication)
-                .expect("publication set"),
-        );
+        let set = Arc::new(PublicationSet::empty().replaced(publication));
         let graph = Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -1458,7 +1440,7 @@ mod tests {
         let graph = graph();
         let record = rift_core::SymbolRecord::new(
             IndexRevision::new(2).expect("index"),
-            Some(SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#other").expect("identity")),
+            Some(SymbolAddress::parse("rift://symbol/rust/fixture#other").expect("identity")),
             rift_core::SymbolResolution::Established,
             vec![graph.records()[0].contributions()[0].clone()],
         )

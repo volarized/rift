@@ -6,29 +6,24 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use rift_cloud_client::{
-    Config, ContextRequest, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
-    PackageAvailability as WireAvailability, PackageContextEntry as WireContextEntry,
+    Config, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
     PackageDeclarationRequestPositionEncoding, PackageIdentity as WirePackageIdentity,
-    PackagePatternMatch, PackagePatternRequest, PackagePatternRequestInclude,
-    PackageSearchCandidate, PackageSearchRequest, PackageSearchRequestInclude,
-    PackageSearchRequestPhase, PackageSearchRequestTarget, PreparedContextRequest, QueryTerm,
+    PackagePatternMatch, PackagePatternRequest, PackagePatternRequestInclude, PackageSearchRequest,
+    PackageSearchRequestInclude, PackageSearchRequestPhase, PackageSearchRequestTarget, QueryTerm,
     Warning, WarningCode,
 };
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::GlobalConfiguration;
-use rift_protocol::dependencies::{
-    PackageAvailability, PackageContextEntry, REQUESTED_PACKAGES_MAX, RequestedPackage,
-};
+use rift_protocol::dependencies::{PackageAvailability, REQUESTED_PACKAGES_MAX, RequestedPackage};
 use rift_protocol::identity::{Registry, ReleaseOrigin};
 use rift_protocol::read::{
-    DEPENDENCY_WARNINGS_MAX, ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity,
-    Pagination, ReadWarning, ResultOrder, SearchHit, SearchHitTarget, SearchParams,
-    SearchParamsTarget, SearchResult, SearchScope, SourceUnitSpan, SymbolFqdn,
+    ExactKind, GlobalFailureClass, GlobalPageWarningCode, Pagination, ReadWarning, ResultOrder,
+    SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
+    SourceUnitSpan, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FieldSet, ParsedQuery, QueryPhase, RankedIdentity, RankingInput,
@@ -44,29 +39,14 @@ use tokio::sync::Mutex;
 pub(crate) struct GlobalState {
     telemetry: rift_cloud_client::telemetry::Policy,
     client: Mutex<Option<ClientSlot>>,
-    prepared_resolution: Mutex<Option<CachedResolutionRequest>>,
-    prepared_resolution_entries: Arc<AtomicU64>,
-    _prepared_resolution_reading: Option<Arc<rift_tracing::ObservationGuard>>,
     observation: Arc<StdMutex<Option<ServiceState>>>,
 }
 
 impl Default for GlobalState {
     fn default() -> Self {
-        let prepared_resolution_entries = Arc::new(AtomicU64::new(0));
-        let observed_entries = Arc::downgrade(&prepared_resolution_entries);
-        let prepared_resolution_reading = crate::metrics::PREPARED_RESOLUTION_CACHE_ENTRIES
-            .observe(move |observation| {
-                if let Some(entries) = observed_entries.upgrade() {
-                    observation.observe(["prepared_resolution"], entries.load(Ordering::Relaxed));
-                }
-            })
-            .map(Arc::new);
         Self {
             telemetry: rift_cloud_client::telemetry::Policy::of_process(std::path::Path::new(".")),
             client: Mutex::default(),
-            prepared_resolution: Mutex::default(),
-            prepared_resolution_entries,
-            _prepared_resolution_reading: prepared_resolution_reading,
             observation: Arc::default(),
         }
     }
@@ -86,28 +66,14 @@ struct ClientSlot {
     client: GlobalClient,
 }
 
-struct CachedResolutionRequest {
-    snapshot: Weak<DependencyContext>,
-    requested: Vec<RequestedPackage>,
-    entries_max: usize,
-    context: Arc<DependencyContext>,
-    prepared: Arc<PreparedContextRequest>,
-}
-
-/// The dependency context one current-tree read sends, beside the snapshot context and the
-/// request's `packages` it was derived from, so the route can derive it again under a
-/// smaller entry bound the global API advertises.
+/// Importer-selected dependencies carried by one current-tree read.
 #[derive(Debug)]
-pub(crate) struct ReadContext<'a> {
+pub(crate) struct ReadContext {
     /// The context under the compiled entry bound, as `ReadService::read_context` answered it.
     context: Arc<DependencyContext>,
-    /// The snapshot's own context.
-    snapshot: &'a Arc<DependencyContext>,
-    /// The request's `packages`.
-    requested: Cow<'a, [RequestedPackage]>,
 }
 
-impl<'a> ReadContext<'a> {
+impl ReadContext {
     /// The context a read of `reads` sends for `requested` under `scope` and `revision`.
     ///
     /// # Errors
@@ -115,10 +81,10 @@ impl<'a> ReadContext<'a> {
     /// Returns [`RiftError`] naming `packages` where `ReadService::read_context` refuses
     /// the argument.
     pub(crate) fn accepted(
-        reads: &'a ReadService,
+        reads: &ReadService,
         scope: &SearchScope,
         revision: Option<&rift_protocol::revision::Revision>,
-        requested: &'a [RequestedPackage],
+        requested: &[RequestedPackage],
         registries: &rift_protocol::configuration::RegistryConfiguration,
     ) -> Result<Self, RiftError> {
         let mut requested = Cow::Borrowed(requested);
@@ -143,35 +109,18 @@ impl<'a> ReadContext<'a> {
         }
         Ok(Self {
             context: reads.read_context(scope, revision, &requested)?,
-            snapshot: reads.dependency_context(),
-            requested,
         })
     }
 
     /// The context a read of `reads` requesting no package sends: the snapshot's own.
-    pub(crate) fn snapshot(reads: &'a ReadService) -> Self {
+    pub(crate) fn snapshot(reads: &ReadService) -> Self {
         Self {
             context: Arc::clone(reads.dependency_context()),
-            snapshot: reads.dependency_context(),
-            requested: Cow::Borrowed(&[]),
-        }
-    }
-
-    /// The context this read sends under `entries_max`: its own when it fits, otherwise the
-    /// snapshot's with the requested packages applied under that bound.
-    fn within(&self, entries_max: usize) -> Arc<DependencyContext> {
-        if self.context.entries().len() <= entries_max {
-            Arc::clone(&self.context)
-        } else {
-            Arc::new(self.snapshot.with_requested(&self.requested, entries_max))
         }
     }
 }
 
-/// What the global API resolved for one read: the packages it serves, the context
-/// entries it holds no release for, the entries a release other than the requested one
-/// answers, the service state the read met, and the feature its capabilities did not
-/// advertise for the read.
+/// Importer-selected owners, service state and advertised features for one read.
 ///
 /// A read whose route answers no client carries project hits alone, with the typed
 /// global warning naming why.
@@ -179,21 +128,10 @@ pub(crate) struct GlobalRoute {
     pub(crate) client: Option<GlobalClient>,
     pub(crate) remote_packages: Vec<WirePackageIdentity>,
     context: Arc<DependencyContext>,
-    pub(crate) missing_exact: Vec<PackageIdentity>,
-    pub(crate) missing_requirements: Vec<PackageContextEntry>,
-    substituted: Vec<SubstitutedEntry>,
+    pub(crate) has_remote_owners: bool,
     pub(crate) state: RouteState,
     unadvertised_feature: Option<String>,
     observation: Arc<StdMutex<Option<ServiceState>>>,
-}
-
-/// One context entry the global index answers from a collected release other than the one
-/// the entry names: an exact version it holds no release of, or a requirement no collected
-/// release satisfies.
-#[derive(Clone, Debug, PartialEq)]
-struct SubstitutedEntry {
-    entry: PackageContextEntry,
-    package: PackageIdentity,
 }
 
 /// The global service state one read met.
@@ -235,7 +173,7 @@ impl GlobalState {
     pub(crate) async fn route(
         &self,
         configuration: &GlobalConfiguration,
-        read: &ReadContext<'_>,
+        read: &ReadContext,
     ) -> GlobalRoute {
         let route = self.route_inner(configuration, read).await;
         route.record_observation();
@@ -246,7 +184,7 @@ impl GlobalState {
     /// global API answered.
     pub(crate) fn deadline_exceeded(
         &self,
-        read: &ReadContext<'_>,
+        read: &ReadContext,
         source: tokio::time::error::Elapsed,
     ) -> GlobalRoute {
         let route = GlobalRoute::unanswered(
@@ -265,12 +203,11 @@ impl GlobalState {
     }
 
     /// Routes exact callee source owners through the configured global client.
-    /// Runtime owners need no package resolution. Installed package owners retain
-    /// exact resolution; unversioned standard libraries establish no source owner.
+    /// Callees select their importer-established package and runtime versions.
     pub(crate) async fn callee_route(
         &self,
         configuration: &GlobalConfiguration,
-        read: &ReadContext<'_>,
+        read: &ReadContext,
         callees: &[PackageCallee],
     ) -> GlobalRoute {
         let route = self.callee_route_inner(configuration, read, callees).await;
@@ -281,7 +218,7 @@ impl GlobalState {
     async fn callee_route_inner(
         &self,
         configuration: &GlobalConfiguration,
-        read: &ReadContext<'_>,
+        read: &ReadContext,
         callees: &[PackageCallee],
     ) -> GlobalRoute {
         let context = &read.context;
@@ -297,162 +234,139 @@ impl GlobalState {
             Ok(client) => client,
             Err(error) => return unanswered(failure_state(&error)),
         };
-        let mut entries = Vec::new();
+        let selection = importer_context(context);
+        let mut selection = match selection {
+            Ok(selection) => selection,
+            Err(error) => return unanswered(failure_state(&error)),
+        };
         for callee in callees {
-            let CalleePackage::Installed(package) = callee.package() else {
-                continue;
-            };
-            let entry = rift_cloud_client::PackageContextEntry {
-                availability: rift_cloud_client::PackageAvailability::Canonical,
-                manager: package.manager.clone(),
-                registry: Some(package.registry.clone()),
-                name: package.name.clone(),
-                version: Some(package.version.clone()),
-                requirement: None,
-            };
-            if !entries.contains(&entry) {
-                entries.push(entry);
+            match callee.package() {
+                CalleePackage::Installed(package) => {
+                    let Ok(registry) = Registry::parse(&package.registry) else {
+                        return unanswered(RouteState::Unavailable {
+                            kind: FailureKind::Response,
+                            class: GlobalFailureClass::InvalidResponse,
+                        });
+                    };
+                    let package = rift_cloud_client::PackageSelection {
+                        manager: package.manager.clone(),
+                        registry,
+                        name: package.name.clone(),
+                        version: Some(package.version.clone()),
+                    };
+                    if !selection.packages.contains(&package) {
+                        selection.packages.push(package);
+                    }
+                }
+                CalleePackage::Runtime(runtime) => {
+                    let version = runtime.version.clone();
+                    let runtime = rift_cloud_client::RuntimeSelection {
+                        runtime: runtime.runtime.clone(),
+                        version: Some(version),
+                    };
+                    if !selection.runtimes.contains(&runtime) {
+                        selection.runtimes.push(runtime);
+                    }
+                }
+                CalleePackage::StandardLibrary(_) => {}
             }
         }
-        if entries.is_empty() {
-            if let Err(error) = client.capabilities().await {
-                return unanswered(failure_state(&error));
-            }
-            let mut route = unanswered(RouteState::Available);
-            route.client = Some(client);
-            return route;
-        }
-        match client
-            .resolve_package_context(&rift_cloud_client::ContextRequest { entries })
-            .await
-        {
-            Ok(resolution) => {
-                resolved_route(context, client, resolution, Arc::clone(&self.observation))
+        match client.with_read_context(selection) {
+            Ok(client) => {
+                if let Err(error) = client.capabilities().await {
+                    return unanswered(failure_state(&error));
+                }
+                let mut route = unanswered(RouteState::Available);
+                route.client = Some(client);
+                route.has_remote_owners = true;
+                route
             }
             Err(error) => unanswered(failure_state(&error)),
         }
     }
 
-    /// The route of one read: one `/v1/context` request resolves the dependency context, cut
-    /// at the entry bound the service advertises. A client that has not learned that bound
-    /// yet learns it first from a context naming no entry.
+    /// Selects importer owners locally and learns read bounds from catalog statistics.
     async fn route_inner(
         &self,
         configuration: &GlobalConfiguration,
-        read: &ReadContext<'_>,
+        read: &ReadContext,
     ) -> GlobalRoute {
-        let context = &read.context;
+        let unanswered = |context: &Arc<DependencyContext>, state| {
+            GlobalRoute::unanswered(context, state, Arc::clone(&self.observation))
+        };
         if !configuration.enabled {
-            return GlobalRoute::unanswered(
-                context,
-                RouteState::Disabled,
-                Arc::clone(&self.observation),
+            return unanswered(&read.context, RouteState::Disabled);
+        }
+        if read.context.degradations().iter().any(|degradation| {
+            matches!(degradation.resolver, rift_dependency::Degraded::Manager(_))
+        }) {
+            rift_tracing::warn!(
+                component = "global",
+                operation = "read_context",
+                "importer selection exceeds the context bound"
+            );
+            return unanswered(
+                &read.context,
+                RouteState::Unavailable {
+                    kind: FailureKind::Response,
+                    class: GlobalFailureClass::InvalidResponse,
+                },
             );
         }
-        if context.entries().is_empty() {
-            return GlobalRoute::unanswered(
-                context,
-                RouteState::Available,
-                Arc::clone(&self.observation),
-            );
+        if read.context.entries().is_empty() {
+            return unanswered(&read.context, RouteState::Available);
         }
         let client = match self.client(configuration).await {
             Ok(client) => client,
-            Err(error) => {
-                return GlobalRoute::unanswered(
-                    context,
-                    failure_state(&error),
-                    Arc::clone(&self.observation),
-                );
-            }
+            Err(error) => return unanswered(&read.context, failure_state(&error)),
         };
-        if !context.entries().iter().any(registry_resolution_entry) {
-            return GlobalRoute::unanswered(
-                context,
-                RouteState::Available,
-                Arc::clone(&self.observation),
+        let entries_max = match client.dependency_entries_max().await {
+            Ok(maximum) => maximum,
+            Err(error) => return unanswered(&read.context, failure_state(&error)),
+        };
+        if read.context.entries().len() > entries_max {
+            rift_tracing::warn!(
+                component = "global",
+                operation = "read_context",
+                "importer selection exceeds the advertised context bound"
+            );
+            return unanswered(
+                &read.context,
+                RouteState::Unavailable {
+                    kind: FailureKind::Response,
+                    class: GlobalFailureClass::InvalidResponse,
+                },
             );
         }
-        let entries_max = match client.dependency_entries_max().await {
-            Ok(entries_max) => entries_max,
-            Err(error) => {
-                return GlobalRoute::unanswered(
-                    context,
-                    failure_state(&error),
-                    Arc::clone(&self.observation),
-                );
-            }
+        let selection = match importer_context(&read.context) {
+            Ok(selection) => selection,
+            Err(error) => return unanswered(&read.context, failure_state(&error)),
         };
-        let (bounded, prepared) = match self.prepared_resolution_request(read, entries_max).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let bounded = read.within(entries_max);
-                return GlobalRoute::unanswered(
-                    &bounded,
-                    failure_state(&error),
-                    Arc::clone(&self.observation),
-                );
+        let has_remote_owners = !selection.packages.is_empty()
+            || !selection.runtimes.is_empty()
+            || !selection.repositories.is_empty();
+        let remote_packages = selection
+            .packages
+            .iter()
+            .filter_map(|package| {
+                Some(WirePackageIdentity {
+                    manager: package.manager.clone(),
+                    registry: package.registry.to_string(),
+                    name: package.name.clone(),
+                    version: package.version.as_ref()?.clone(),
+                })
+            })
+            .collect();
+        match client.with_read_context(selection) {
+            Ok(client) => {
+                let mut route = unanswered(&read.context, RouteState::Available);
+                route.client = Some(client);
+                route.remote_packages = remote_packages;
+                route.has_remote_owners = has_remote_owners;
+                route
             }
-        };
-        match client.resolve_prepared_package_context(&prepared).await {
-            Ok(resolution) => {
-                resolved_route(&bounded, client, resolution, Arc::clone(&self.observation))
-            }
-            Err(error) => GlobalRoute::unanswered(
-                &bounded,
-                failure_state(&error),
-                Arc::clone(&self.observation),
-            ),
+            Err(error) => unanswered(&read.context, failure_state(&error)),
         }
-    }
-
-    async fn prepared_resolution_request(
-        &self,
-        read: &ReadContext<'_>,
-        entries_max: usize,
-    ) -> Result<(Arc<DependencyContext>, Arc<PreparedContextRequest>), RiftError> {
-        let mut held = self.prepared_resolution.lock().await;
-        if let Some(cached) = held.as_ref()
-            && cached
-                .snapshot
-                .upgrade()
-                .is_some_and(|snapshot| Arc::ptr_eq(&snapshot, read.snapshot))
-            && cached.entries_max == entries_max
-            && cached.requested == read.requested.as_ref()
-        {
-            return Ok((Arc::clone(&cached.context), Arc::clone(&cached.prepared)));
-        }
-        let context = read.within(entries_max);
-        let prepared = Arc::new(PreparedContextRequest::new(resolution_request(&context))?);
-        *held = Some(CachedResolutionRequest {
-            snapshot: Arc::downgrade(read.snapshot),
-            requested: read.requested.to_vec(),
-            entries_max,
-            context: Arc::clone(&context),
-            prepared: Arc::clone(&prepared),
-        });
-        self.prepared_resolution_entries.store(1, Ordering::Relaxed);
-        Ok((context, prepared))
-    }
-
-    pub(crate) async fn exact_symbol(
-        &self,
-        configuration: &GlobalConfiguration,
-        params: &rift_protocol::symbol_read::ExactSymbolParams,
-    ) -> Result<rift_protocol::symbol_read::ExactSymbolResult, RiftError> {
-        self.client(configuration).await?.symbol(params).await
-    }
-
-    /// The facets of one package or runtime symbol, read from the global API.
-    pub(crate) async fn symbol_kinds(
-        &self,
-        configuration: &GlobalConfiguration,
-        params: &rift_protocol::read::FacetsParams,
-    ) -> Result<rift_protocol::read::SymbolFacets, RiftError> {
-        self.client(configuration)
-            .await?
-            .symbol_facets(params)
-            .await
     }
 
     pub(crate) async fn client(
@@ -479,41 +393,6 @@ impl GlobalState {
     }
 }
 
-/// The release a package read selects when its request names no `revision`: the one exact
-/// version the workspace's dependency context pins for that package, from a lockfile or the
-/// `[dependencies]` package list, the release its own build reads.
-///
-/// Absent for a runtime owner, a package the context pins no version of, and one pinned at
-/// several versions; the global API then answers the newest release it collected.
-pub(crate) fn workspace_release(
-    context: &DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressNamespace,
-    registry: Option<&rift_protocol::identity::Registry>,
-) -> Option<rift_protocol::revision::Revision> {
-    let rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } = owner else {
-        return None;
-    };
-    let mut releases = context.entries().iter().filter_map(|entry| {
-        if &entry.manager != manager || &entry.name != name {
-            return None;
-        }
-        let candidate =
-            rift_protocol::identity::Registry::parse(entry.registry.as_deref()?).ok()?;
-        if registry.is_some_and(|registry| registry != &candidate) {
-            return None;
-        }
-        let defining = owner.with_registry(Some(&candidate)).ok()?;
-        let release =
-            rift_protocol::revision::Revision::release(&defining, entry.version.as_deref()?)
-                .ok()?;
-        Some((release, candidate))
-    });
-    let selected = releases.next()?;
-    releases
-        .all(|other| other == selected)
-        .then_some(selected.0)
-}
-
 /// Asks the global API which declaration holds each callee's position, one request per
 /// position encoding the walk's engines counted in.
 ///
@@ -521,8 +400,6 @@ pub(crate) fn workspace_release(
 /// names, since a position belongs to one version of a file. A runtime callee is asked
 /// only when its source root establishes an exact runtime version. Unversioned standard
 /// library positions remain unasked. Each position is answered at the release it names.
-/// Past [`DECLARATION_POSITIONS_MAX`] distinct positions in one encoding the rest are left
-/// unasked too.
 ///
 /// # Errors
 ///
@@ -531,31 +408,16 @@ pub(crate) fn workspace_release(
 pub(crate) async fn callee_declarations(
     client: &GlobalClient,
     callees: &[PackageCallee],
-    _served: &[WirePackageIdentity],
-) -> Result<CalleeDeclarations, RiftError> {
-    let mut requests = u64::try_from(
-        declaration_requests(callees)
-            .len()
-            .saturating_add(callees.len()),
-    )
-    .unwrap_or(u64::MAX);
-    callee_declarations_bounded(client, callees, &mut requests).await
-}
-
-/// Names every position the accepted HTTP request budget can verify; other positions stay unnamed.
-pub(crate) async fn callee_declarations_bounded(
-    client: &GlobalClient,
-    callees: &[PackageCallee],
-    requests: &mut u64,
 ) -> Result<CalleeDeclarations, RiftError> {
     use rift_protocol::source_read::DeclarationPositionResult;
     let mut named = HashMap::new();
     let mut verified = HashMap::new();
+    let mut publication = rift_protocol::context::PublicationAgreement::default();
     for request in declaration_requests(callees) {
-        if !claim_declaration_request(requests) {
-            break;
-        }
-        let answer = client.find_declarations(&request).await?;
+        let answer = client.find_declarations_with_evidence(&request).await?;
+        publication
+            .observe(&answer.evidence)
+            .map_err(publication_failure)?;
         let encoding = match request.position_encoding {
             rift_protocol::source_read::PositionEncoding::Utf8 => {
                 PackageDeclarationRequestPositionEncoding::Utf8
@@ -564,31 +426,52 @@ pub(crate) async fn callee_declarations_bounded(
                 PackageDeclarationRequestPositionEncoding::Utf16
             }
         };
-        for result in answer.results {
+        for result in answer.value.results {
             let DeclarationPositionResult::Found {
                 position,
                 fqdn: id,
                 kind,
-                revision,
-                origin,
-                target_facet,
+                target_source,
+                target_binding,
             } = result
             else {
                 continue;
             };
-            if !captured_callee_source(client, callees, &position, &id, &mut verified, requests)
+            if target_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.is_empty())
+            {
+                rift_tracing::warn!(
+                    component = "global",
+                    operation = "declaration_position",
+                    "declaration target requires a candidate binding"
+                );
+                return errors::server::read_unavailable()
+                    .operation("declaration position")
+                    .detail("no_results_found: target binding cannot be selected")
+                    .fail();
+            }
+            let (Some(selected), Some(target)) = (
+                released_source_lookup(&position.unit),
+                released_source_lookup(&target_source),
+            ) else {
+                continue;
+            };
+            if !runtime_callee_selected(callees, &selected, &target)
+                || !captured_callee_source(
+                    client,
+                    callees,
+                    &selected,
+                    &target_source,
+                    &mut verified,
+                    &mut publication,
+                )
                 .await?
             {
                 continue;
             }
             let key = CalleePosition {
-                unit: position.unit.as_str().to_owned(),
-                revision: position
-                    .revision
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-                origin: position.origin.clone(),
+                unit: position.unit.clone(),
                 line: position.line,
                 character: position.character,
             };
@@ -597,113 +480,172 @@ pub(crate) async fn callee_declarations_bounded(
                 NamedCallee {
                     id,
                     kind,
-                    revision,
-                    origin,
-                    target_facet: target_facet.map(|facet| *facet),
+                    revision: target.revision,
+                    origin: target.origin,
+                    target_source: Some(target.span),
                 },
             );
         }
     }
-    Ok(CalleeDeclarations { named })
+    Ok(CalleeDeclarations { named, publication })
 }
 
-/// Whether the declaration the global API named for a runtime callee carries the same bytes
-/// as the embedded stub the callee was found in. Callees without embedded stub bytes pass.
-async fn captured_callee_source(
-    client: &GlobalClient,
+/// Internal owner and state selected by a collected package or runtime source.
+struct ReleasedSourceLookup {
+    owner: rift_protocol::identity::SymbolNamespace,
+    revision: rift_protocol::revision::Revision,
+    origin: Option<ReleaseOrigin>,
+    span: rift_protocol::read::SourceUnitSpan,
+}
+
+fn released_source_lookup(
+    uri: &rift_protocol::identity::SourceAddress,
+) -> Option<ReleasedSourceLookup> {
+    use rift_protocol::identity::{SourceNamespace, SourceTarget, SymbolNamespace};
+    let SourceTarget::Path(_) = uri.target() else {
+        return None;
+    };
+    let owner = match uri.namespace() {
+        SourceNamespace::Cargo
+        | SourceNamespace::Pypi
+        | SourceNamespace::Npm
+        | SourceNamespace::Maven => SymbolNamespace::registry_package(
+            uri.namespace().as_str(),
+            uri.selector("registry")?,
+            uri.selector("package")?,
+        )
+        .ok()?,
+        SourceNamespace::Stdlib => SymbolNamespace::Runtime {
+            runtime: uri.selector("runtime")?.to_owned(),
+        },
+        _ => return None,
+    };
+    let revision =
+        rift_protocol::revision::Revision::release(&owner, uri.selector("revision")?).ok()?;
+    let origin = uri
+        .selector("registry")
+        .and_then(|registry| Registry::parse(registry).ok())
+        .map(ReleaseOrigin::from);
+    let unit = uri.without_range();
+    Some(ReleasedSourceLookup {
+        owner,
+        revision,
+        origin,
+        span: rift_protocol::read::SourceUnitSpan {
+            unit,
+            range: uri
+                .range()
+                .cloned()
+                .unwrap_or(rift_protocol::read::TextRange { start: 0, end: 0 }),
+        },
+    })
+}
+
+/// Whether the declaration the global API named for a runtime callee lies in the runtime
+/// release and file the callee was found in. A runtime release and path identify immutable
+/// stub bytes, so the selected address decides membership; callees outside a runtime pass.
+fn runtime_callee_selected(
     callees: &[PackageCallee],
-    position: &rift_protocol::source_read::SourcePosition,
-    id: &SymbolFqdn,
-    verified: &mut HashMap<String, bool>,
-    requests: &mut u64,
-) -> Result<bool, RiftError> {
+    selected: &ReleasedSourceLookup,
+    target: &ReleasedSourceLookup,
+) -> bool {
     for callee in callees {
-        let Some(held) = callee.captured_source() else {
-            continue;
-        };
         let Some((origin, release)) = callee_release(callee) else {
             continue;
         };
         let Ok(unit) = rift_core::SourceUnitId::for_origin(&origin, callee.path()) else {
             continue;
         };
-        let unit = rift_protocol::read::SourceUnitId(unit.to_string());
-        if unit.0 != position.unit.as_str() {
+        let address = unit.address();
+        if address.target() != selected.span.unit.target()
+            || address.namespace() != selected.span.unit.namespace()
+            || address.selector("package") != selected.span.unit.selector("package")
+            || address.selector("runtime") != selected.span.unit.selector("runtime")
+        {
             continue;
         }
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str());
         let CalleePackage::Runtime(runtime) = callee.package() else {
-            return Ok(false);
+            return true;
         };
-        if position.revision.as_ref() != Some(&release)
-            || parsed.ok().is_none_or(|identity| {
-                runtime
-                    .namespace()
-                    .map_or(true, |owner| !identity.matches_namespace(&owner))
-            })
-        {
-            return Ok(false);
-        }
-        let verified_key = format!("{} {release}", id.as_str());
-        if let Some(matched) = verified.get(&verified_key) {
-            return Ok(*matched);
-        }
-        let request = rift_protocol::read::FacetsParams {
-            revision: Some(release.clone()),
-            ..rift_protocol::read::FacetsParams::of(id.clone())
-        };
-        if !claim_declaration_request(requests) {
-            return Ok(false);
-        }
-        let answer = client.symbol_facets(&request).await?;
-        let matched =
-            answer.revision == release && declared_kinds_match(&answer, id, &position.unit, held);
-        verified.insert(verified_key, matched);
-        return Ok(matched);
+        return selected.revision == release
+            && runtime.namespace().is_ok_and(|owner| owner == target.owner);
     }
-    Ok(true)
-}
-
-fn claim_declaration_request(requests: &mut u64) -> bool {
-    let Some(remaining) = requests.checked_sub(1) else {
-        return false;
-    };
-    *requests = remaining;
     true
 }
 
-/// Whether the first page of `answer` lists the facets of `fqdn` with an item syntax element in `unit`, and
-/// every such item syntax element's source equals `held` at the syntax element's byte range.
-fn declared_kinds_match(
-    answer: &rift_protocol::read::SymbolFacets,
-    id: &SymbolFqdn,
-    unit: &rift_protocol::read::SourceUnitId,
+async fn captured_callee_source(
+    client: &GlobalClient,
+    callees: &[PackageCallee],
+    selected: &ReleasedSourceLookup,
+    target: &rift_protocol::identity::SourceAddress,
+    verified: &mut HashMap<rift_protocol::identity::SourceAddress, bool>,
+    publication: &mut rift_protocol::context::PublicationAgreement,
+) -> Result<bool, RiftError> {
+    use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
+    let Some(held) = callees.iter().find_map(|callee| {
+        let position = callee_position(callee, &callee_origin(callee)?)?;
+        (position.unit == selected.span.unit)
+            .then(|| callee.captured_source())
+            .flatten()
+    }) else {
+        return Ok(true);
+    };
+    if let Some(matched) = verified.get(target) {
+        return Ok(*matched);
+    }
+    let mut request = ReadSourceParams::bytes(target.clone());
+    request.include.insert(SourceInclude::Syntax);
+    let answer = client.read_source_with_evidence(&request).await?;
+    publication
+        .observe(&answer.evidence)
+        .map_err(publication_failure)?;
+    let matched = match answer.value {
+        ReadSourceResult::Read(read) => captured_source_matches(&read, target, held),
+        ReadSourceResult::Unavailable(_) => false,
+    };
+    verified.insert(target.clone(), matched);
+    Ok(matched)
+}
+
+/// Verifies exact runtime bytes and declaration metadata at the selected source address.
+fn captured_source_matches(
+    read: &rift_protocol::source_bytes::SourceRead,
+    uri: &rift_protocol::identity::SourceAddress,
     held: &str,
 ) -> bool {
-    let mut declared = answer
-        .declarations
-        .iter()
-        .flat_map(|declaration| &declaration.syntax)
-        .filter(|syntax_element| syntax_element.index == 0 && &syntax_element.unit == unit)
-        .peekable();
-    &answer.fqdn == id
-        && declared.peek().is_some()
-        && declared.all(|syntax_element| syntax_element_matches(syntax_element, held))
-}
-
-/// Whether `held` holds the same bytes as `syntax element` at its range.
-fn syntax_element_matches(syntax_element: &rift_protocol::read::SyntaxElement, held: &str) -> bool {
-    let (Ok(start), Ok(end)) = (
-        usize::try_from(syntax_element.range.start),
-        usize::try_from(syntax_element.range.end),
-    ) else {
+    let [
+        rift_protocol::source_bytes::SourceContent::Text {
+            uri: returned,
+            text,
+            ..
+        },
+    ] = read.contents.as_slice()
+    else {
         return false;
     };
-    held.get(start..end) == Some(syntax_element.source.as_str())
+    let captured = uri.range().and_then(|range| {
+        held.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+    });
+    if returned != uri || captured != Some(text.as_str()) {
+        return false;
+    }
+    let Some(syntax) = &read.syntax else {
+        return false;
+    };
+    let file = uri.without_range();
+    syntax.iter().any(|element| {
+        element
+            .kinds
+            .contains(&rift_protocol::read::SyntaxKind::Declaration)
+    }) && syntax.iter().all(|element| {
+        element.unit == file
+            && element.range.start <= element.range.end
+            && element.range.end <= held.len() as u64
+    })
 }
 
-/// The requests asking for `callees`' positions: one per position encoding, each within
-/// the positions bound, every position once.
+/// The requests asking for `callees`' positions: consecutive requests per position
+/// encoding, each within the positions one request carries, every position once.
 fn declaration_requests(
     callees: &[PackageCallee],
 ) -> Vec<rift_protocol::source_read::FindDeclarationsParams> {
@@ -725,9 +667,9 @@ const fn wire_encoding(callee: &PackageCallee) -> PackageDeclarationRequestPosit
 // it never names more packages than the client's own packages bound.
 const _: () = assert!(DECLARATION_POSITIONS_MAX <= PACKAGES_MAX);
 
-/// `positions` batched into one request per encoding, each position once, in the order
-/// met. A request stops taking positions at [`DECLARATION_POSITIONS_MAX`]; the positions
-/// past it stay unasked.
+/// `positions` batched by encoding, each position once, in the order met. A request holds
+/// at most [`DECLARATION_POSITIONS_MAX`] positions; the next position of a full request's
+/// encoding opens another request.
 fn batched_positions(
     positions: impl IntoIterator<Item = (PackageDeclarationRequestPositionEncoding, CalleePosition)>,
 ) -> Vec<rift_protocol::source_read::FindDeclarationsParams> {
@@ -737,20 +679,18 @@ fn batched_positions(
     let mut requests: Vec<FindDeclarationsParams> = Vec::new();
     let mut asked = HashSet::new();
     for (position_encoding, key) in positions {
-        let (Ok(unit), Ok(revision)) = (
-            rift_protocol::read::SourceUnitId::parse(&key.unit),
-            rift_protocol::revision::Revision::parse(&key.revision),
-        ) else {
-            continue;
-        };
         let encoding = match position_encoding {
             PackageDeclarationRequestPositionEncoding::Utf8 => Encoding::Utf8,
             PackageDeclarationRequestPositionEncoding::Utf16 => Encoding::Utf16,
         };
-        let held = requests
-            .iter()
-            .position(|request| request.position_encoding == encoding);
-        let index = held.unwrap_or_else(|| {
+        if !asked.insert((position_encoding, key.clone())) {
+            continue;
+        }
+        let open = requests.iter().position(|request| {
+            request.position_encoding == encoding
+                && request.positions.len() < DECLARATION_POSITIONS_MAX
+        });
+        let index = open.unwrap_or_else(|| {
             requests.push(FindDeclarationsParams {
                 position_encoding: encoding,
                 positions: Vec::new(),
@@ -758,15 +698,8 @@ fn batched_positions(
             requests.len() - 1
         });
         let request = &mut requests[index];
-        if request.positions.len() >= DECLARATION_POSITIONS_MAX
-            || !asked.insert((position_encoding, key.clone()))
-        {
-            continue;
-        }
         request.positions.push(SourcePosition {
-            unit,
-            revision: Some(revision),
-            origin: key.origin,
+            unit: key.unit,
             line: key.line,
             character: key.character,
         });
@@ -828,30 +761,26 @@ fn callee_position(
         _ => None,
     };
     Some(CalleePosition {
-        unit: unit.to_string(),
-        revision: revision.to_string(),
-        origin: release_origin,
+        unit: rift_protocol::source_bytes::selected_source_address(
+            &SourceUnitSpan {
+                unit: unit.address(),
+                range: rift_protocol::read::TextRange { start: 0, end: 0 },
+            },
+            &revision,
+            release_origin.as_ref(),
+        )
+        .ok()?
+        .without_range(),
         line,
         character,
     })
-}
-
-/// Reads precise and broad package search phases in order.
-pub(crate) async fn package_search(
-    client: &GlobalClient,
-    params: &SearchParams,
-    query: &ParsedQuery,
-    packages: &[WirePackageIdentity],
-) -> Result<GlobalSearchCandidates, RiftError> {
-    captured_package_search(client, params, query, packages)
-        .await
-        .map(|captured| captured.candidates)
 }
 
 /// Package candidate phases retained under their original captured view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CapturedGlobalSearchCandidates {
     pub(crate) view: Option<rift_protocol::symbol_read::CapturedView>,
+    pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
     pub(crate) candidates: GlobalSearchCandidates,
 }
 
@@ -873,28 +802,38 @@ pub(crate) async fn captured_package_search(
         )
         .await?;
     let view = precise_page.view.clone();
+    let publication = rift_protocol::context::PublicationEvidence::new(
+        &precise_page.analyzer_revision,
+        &precise_page.corpus_revision,
+    )
+    .map_err(publication_failure)?;
     let mut warnings = page_warnings(precise_page.warnings);
-    let precise = precise_page
-        .items
-        .into_iter()
-        .map(PackageSearchCandidate::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
-    let broad = if query.has_broad_phase() && precise.len() < rift_cloud_client::CANDIDATE_POOL_MAX
-    {
+    let precise = precise_page.items;
+    let broad = if query.has_broad_phase() {
         let mut request = search_request(params, query, packages, QueryPhase::Broad);
         request.view = Some(view.id.as_str().to_owned());
         let broad_page = client.search_packages_pages(&request, page_limit).await?;
+        let broad_publication = rift_protocol::context::PublicationEvidence::new(
+            &broad_page.analyzer_revision,
+            &broad_page.corpus_revision,
+        )
+        .map_err(publication_failure)?;
+        publication
+            .accept(&broad_publication)
+            .map_err(publication_failure)?;
+        if broad_page.view != view {
+            return Err(publication_failure(
+                rift_protocol::context::SelectionUnavailable::Stale,
+            ));
+        }
         extend_page_warnings(&mut warnings, broad_page.warnings);
-        broad_page
-            .items
-            .into_iter()
-            .map(PackageSearchCandidate::try_from)
-            .collect::<Result<Vec<_>, _>>()?
+        broad_page.items
     } else {
         Vec::new()
     };
     Ok(CapturedGlobalSearchCandidates {
         view: Some(view),
+        publication: Some(publication),
         candidates: GlobalSearchCandidates {
             precise,
             broad,
@@ -903,15 +842,27 @@ pub(crate) async fn captured_package_search(
     })
 }
 
+pub(crate) fn publication_failure(
+    reason: rift_protocol::context::SelectionUnavailable,
+) -> RiftError {
+    errors::server::read_unavailable()
+        .operation("publication agreement")
+        .detail(format!(
+            "selected publication unavailable: {:?}",
+            reason.reason()
+        ))
+        .error()
+}
+
 /// Package search candidates grouped by ranking phase.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GlobalSearchCandidates {
-    pub(crate) precise: Vec<PackageSearchCandidate>,
-    pub(crate) broad: Vec<PackageSearchCandidate>,
+    pub(crate) precise: Vec<SearchHit>,
+    pub(crate) broad: Vec<SearchHit>,
     pub(crate) warnings: Vec<ReadWarning>,
 }
 
-/// Reads one bounded page of package matches for an accepted `pattern` search.
+/// Reads every page of package matches for an accepted `pattern` search.
 /// The request uses the advertised maximum result count.
 pub(crate) async fn package_patterns(
     client: &GlobalClient,
@@ -921,7 +872,8 @@ pub(crate) async fn package_patterns(
     let Some(pattern) = params.pattern.clone() else {
         return Ok(GlobalPatternMatches::default());
     };
-    let request = PackagePatternRequest {
+    let mut request = PackagePatternRequest {
+        context: None,
         registry: params.registry.clone(),
         revision: None,
         pattern,
@@ -929,26 +881,45 @@ pub(crate) async fn package_patterns(
         include: includes_source(params)
             .then_some(PackagePatternRequestInclude { source: Some(true) }),
     };
-    let page = client
-        .search_package_patterns(
-            &request,
-            rift_cloud_client::PAGE_LIMIT_MAX
-                .min(client.capabilities().await?.bounds.page_limit_max),
-            1,
+    let limit =
+        rift_cloud_client::PAGE_LIMIT_MAX.min(client.capabilities().await?.bounds.page_limit_max);
+    let mut result = GlobalPatternMatches::default();
+    let mut view = None;
+    let mut number = 1;
+    loop {
+        let page = client
+            .search_package_patterns(&request, limit, number)
+            .await?;
+        view = Some(page.captured_view(view.as_ref())?);
+        let publication = rift_protocol::context::PublicationEvidence::new(
+            &page.analyzer_revision,
+            &page.corpus_revision,
         )
-        .await?;
-    let warnings = page_warnings(page.warnings);
-    let matches = page
-        .items
-        .iter()
-        .map(PackagePatternMatch::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(GlobalPatternMatches { matches, warnings })
+        .map_err(publication_failure)?;
+        if let Some(previous) = &result.publication {
+            previous.accept(&publication).map_err(publication_failure)?;
+        } else {
+            result.publication = Some(publication);
+            request.revision = Some(page.revision.clone());
+        }
+        extend_page_warnings(&mut result.warnings, page.warnings);
+        result.matches.extend(
+            page.items
+                .iter()
+                .map(PackagePatternMatch::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        if number >= page.pagination.pages {
+            return Ok(result);
+        }
+        number += 1;
+    }
 }
 
 /// Package pattern matches and page warnings returned by one remote read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GlobalPatternMatches {
+    pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
     pub(crate) matches: Vec<PackagePatternMatch>,
     pub(crate) warnings: Vec<ReadWarning>,
 }
@@ -965,16 +936,10 @@ fn page_warnings(warnings: Vec<Warning>) -> Vec<ReadWarning> {
 
 fn extend_page_warnings(target: &mut Vec<ReadWarning>, warnings: Vec<Warning>) {
     for warning in warnings {
-        if target.len() == rift_cloud_client::WARNINGS_MAX {
-            break;
-        }
         let warning = ReadWarning::GlobalPageWarning {
             warning_code: match warning.code {
-                WarningCode::QueryNarrowed => GlobalPageWarningCode::QueryNarrowed,
-                WarningCode::SourceTruncated => GlobalPageWarningCode::SourceTruncated,
                 WarningCode::PublicationChanged => GlobalPageWarningCode::PublicationChanged,
                 WarningCode::FeatureUnavailable => GlobalPageWarningCode::FeatureUnavailable,
-                WarningCode::ResultTruncated => GlobalPageWarningCode::ResultTruncated,
                 WarningCode::RequirementUnsatisfied | WarningCode::Unknown => {
                     GlobalPageWarningCode::Unknown
                 }
@@ -994,6 +959,7 @@ fn search_request(
     phase: QueryPhase,
 ) -> PackageSearchRequest {
     PackageSearchRequest {
+        context: None,
         registry: params.registry.clone(),
         revision: None,
         query: Some(query.source().to_owned()),
@@ -1052,23 +1018,22 @@ pub(crate) struct CalleeDeclarations {
     /// The declaration answered at each position asked, with its kind, by the position's
     /// encoding and key.
     named: HashMap<(PackageDeclarationRequestPositionEncoding, CalleePosition), NamedCallee>,
+    pub(crate) publication: rift_protocol::context::PublicationAgreement,
 }
 
 #[derive(Debug)]
 struct NamedCallee {
-    id: SymbolFqdn,
+    id: SymbolAddress,
     kind: ExactKind,
     revision: rift_protocol::revision::Revision,
     origin: Option<ReleaseOrigin>,
-    target_facet: Option<SourceUnitSpan>,
+    target_source: Option<SourceUnitSpan>,
 }
 
 /// One package position as a request carries it and its answer names it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CalleePosition {
-    unit: String,
-    revision: String,
-    origin: Option<ReleaseOrigin>,
+    unit: rift_protocol::identity::SourceAddress,
     line: u64,
     character: u64,
 }
@@ -1085,7 +1050,7 @@ impl CalleeDeclarations {
             kind,
             revision,
             origin: target_origin,
-            target_facet,
+            target_source,
         } = self.named.get(&key)?;
         Some(CalleeDeclaration {
             id: id.clone(),
@@ -1093,13 +1058,13 @@ impl CalleeDeclarations {
             origin,
             revision: revision.clone(),
             target_origin: target_origin.clone(),
-            target_facet: target_facet.clone(),
+            target_source: target_source.clone(),
         })
     }
 }
 
 /// Returns the decoded declaration path used for identifier ranking.
-fn symbol_qualified_name(identity: &SymbolFqdn) -> String {
+fn symbol_qualified_name(identity: &SymbolAddress) -> String {
     identity.qualified_path().join("/")
 }
 
@@ -1141,52 +1106,43 @@ pub(crate) fn merge_search(
         payloads.insert(identity, hit);
     }
     let mut precise = Vec::new();
-    for candidate in remote.precise {
-        payloads
-            .entry(candidate.identity.clone())
-            .or_insert_with(|| candidate.hit.clone());
+    for hit in remote.precise {
+        let identity = rift_cloud_client::search_hit_identity(&hit)?;
         precise.push(ranked_search_hit(
-            candidate.identity.clone(),
-            candidate_fields(&candidate.hit),
+            identity.clone(),
+            candidate_fields(&hit),
             parsed.as_ref(),
-            &candidate.hit,
+            &hit,
         ));
+        payloads.entry(identity).or_insert(hit);
     }
     let mut broad = Vec::new();
-    for candidate in remote.broad {
-        payloads
-            .entry(candidate.identity.clone())
-            .or_insert_with(|| candidate.hit.clone());
+    for hit in remote.broad {
+        let identity = rift_cloud_client::search_hit_identity(&hit)?;
         broad.push(ranked_search_hit(
-            candidate.identity.clone(),
-            candidate_fields(&candidate.hit),
+            identity.clone(),
+            candidate_fields(&hit),
             parsed.as_ref(),
-            &candidate.hit,
+            &hit,
         ));
+        payloads.entry(identity).or_insert(hit);
     }
     let local_input = RankingInput::new(RankingInputKind::Identifier, local_order);
     let remote_input = RankingInput::new(RankingInputKind::Lexical, precise);
-    let keep_max = payloads.len().max(1);
     let mut ranked = fuse(
         &[local_input, remote_input],
         MERGE_WEIGHTS,
         QueryPhase::Precise,
-        keep_max,
     );
-    if ranked.len() < keep_max {
+    {
         let broad_input = RankingInput::new(RankingInputKind::Lexical, broad);
-        let broad_ranked = fuse(&[broad_input], MERGE_WEIGHTS, QueryPhase::Broad, keep_max);
-        ranked.append_phase(broad_ranked, keep_max);
+        let broad_ranked = fuse(&[broad_input], MERGE_WEIGHTS, QueryPhase::Broad);
+        ranked.append_phase(broad_ranked);
     }
-    if ranked.len() < keep_max && !history_order.is_empty() {
+    if !history_order.is_empty() {
         let history_input = RankingInput::new(RankingInputKind::Identifier, history_order);
-        let history_ranked = fuse(
-            &[history_input],
-            MERGE_WEIGHTS,
-            QueryPhase::Precise,
-            keep_max,
-        );
-        ranked.append_phase(history_ranked, keep_max);
+        let history_ranked = fuse(&[history_input], MERGE_WEIGHTS, QueryPhase::Precise);
+        ranked.append_phase(history_ranked);
     }
     let include_score = params.include.score;
     let mut ordered = ranked
@@ -1382,10 +1338,10 @@ fn ranking_identity(hit: &SearchHit) -> Result<DocumentIdentity, RiftError> {
 /// A unit-addressed symbol hit's identity: its source unit and the qualified name its
 /// symbol address encodes.
 fn unit_identity(
-    unit: &rift_protocol::read::SourceUnitId,
-    symbol_fqdn: &SymbolFqdn,
+    unit: &rift_protocol::read::SourceAddress,
+    symbol_fqdn: &SymbolAddress,
 ) -> Result<DocumentIdentity, RiftError> {
-    let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|_| {
+    let unit = rift_core::SourceUnitId::from_address(unit).map_err(|_| {
         errors::mcp::project_hit_unit_invalid()
             .hit(symbol_fqdn.as_str().to_owned())
             .error()
@@ -1441,45 +1397,44 @@ pub(crate) fn page_window<T>(items: Vec<T>, page: u64, limit: usize) -> (Vec<T>,
 }
 
 impl GlobalRoute {
-    /// Discards a remote lane that failed after the resolution: the read answers project
+    /// Discards a remote lane that failed after capability discovery: the read answers project
     /// hits alone, with the typed global warning naming the failure.
     ///
     /// A lane the global API does not advertise is no failure of the
-    /// service: the resolution's own warnings stand, and the read warns
+    /// service: the importer-context warnings stand, and the read warns
     /// `feature_unavailable` naming the feature.
     pub(crate) fn discard_remote(&mut self, error: &RiftError) {
         self.client = None;
         self.remote_packages.clear();
-        if error.slug().as_str() == "rift.client.configuration_invalid"
-            && client_field(error, "field") == Some("feature")
-            && let Some(feature) = client_field(error, "violation")
-                .and_then(|value| value.strip_prefix("global API does not advertise feature: "))
-        {
+        if let Some(feature) = unadvertised_feature(error) {
             self.unadvertised_feature = Some(feature.to_owned());
             return;
         }
-        self.missing_exact.clear();
-        self.missing_requirements.clear();
-        self.substituted.clear();
+        self.has_remote_owners = false;
         self.state = failure_state(error);
         self.record_observation();
     }
 
     /// The warnings a read whose `scope` reaches packages carries: the typed global
     /// warning when the global API did not answer, or `feature_unavailable` when it
-    /// does not advertise the feature the read needs, then at most
-    /// `DEPENDENCY_WARNINGS_MAX` package and dependency-context warnings together. Those
-    /// name each degraded resolver in resolver order, each context entry no public registry
-    /// serves with the missing capability its kind names, each entry the global publication
-    /// holds no release for, and each entry a release other than the requested one answers,
-    /// in that order.
+    /// does not advertise the feature the read needs, then every package and
+    /// dependency-context warning. Those name each degraded resolver in resolver order, then each context entry no public
+    /// registry serves with the missing capability its kind names. Entry-bound omissions
+    /// are logged by the route and do not become dependency-context warnings.
     pub(crate) fn warnings(&self) -> Vec<ReadWarning> {
-        let degraded = self.context.degradations().iter().map(|degradation| {
-            ReadWarning::PackageContextDegraded {
-                resolver: degradation.resolver.as_str().to_owned(),
-                reason: degradation.reason.clone(),
-            }
-        });
+        let degraded = self
+            .context
+            .degradations()
+            .iter()
+            .filter_map(|degradation| {
+                if matches!(degradation.resolver, rift_dependency::Degraded::Manager(_)) {
+                    return None;
+                }
+                Some(ReadWarning::PackageContextDegraded {
+                    resolver: degradation.resolver.as_str().to_owned(),
+                    reason: degradation.reason.clone(),
+                })
+            });
         let unavailable = self.context.unavailable_entries().filter_map(|entry| {
             let reason = entry.availability.unavailable_reason()?;
             Some(ReadWarning::PackageUnavailable {
@@ -1487,25 +1442,6 @@ impl GlobalRoute {
                 reason: reason.to_owned(),
             })
         });
-        let absent = self
-            .missing_exact
-            .iter()
-            .cloned()
-            .map(|package| ReadWarning::PackageAbsent { package })
-            .chain(
-                self.missing_requirements
-                    .iter()
-                    .cloned()
-                    .map(|entry| ReadWarning::PackageRequirementAbsent { entry }),
-            );
-        let substituted =
-            self.substituted
-                .iter()
-                .cloned()
-                .map(|substituted| ReadWarning::PackageSubstituted {
-                    entry: substituted.entry,
-                    package: substituted.package,
-                });
         self.state_warning()
             .into_iter()
             .chain(
@@ -1513,13 +1449,7 @@ impl GlobalRoute {
                     .as_deref()
                     .map(unadvertised_feature_warning),
             )
-            .chain(
-                degraded
-                    .chain(unavailable)
-                    .chain(absent)
-                    .chain(substituted)
-                    .take(DEPENDENCY_WARNINGS_MAX),
-            )
+            .chain(degraded.chain(unavailable))
             .collect()
     }
 
@@ -1556,7 +1486,7 @@ impl GlobalRoute {
         }
     }
 
-    /// A route no resolution answered: no client, and no package facts.
+    /// A route without a remote client retains its importer context and service state.
     fn unanswered(
         context: &Arc<DependencyContext>,
         state: RouteState,
@@ -1566,9 +1496,7 @@ impl GlobalRoute {
             client: None,
             remote_packages: Vec::new(),
             context: Arc::clone(context),
-            missing_exact: Vec::new(),
-            missing_requirements: Vec::new(),
-            substituted: Vec::new(),
+            has_remote_owners: false,
             state,
             unadvertised_feature: None,
             observation,
@@ -1656,113 +1584,47 @@ fn failure_class_label(class: GlobalFailureClass) -> &'static str {
     }
 }
 
-// A read's context, its requested packages applied, holds at most the dependency
-// context's own bound, so every resolution request fits the compiled entry bound the
-// client holds it to; the route cuts it again at a smaller bound the capabilities advertise.
-const _: () = assert!(rift_dependency::PACKAGES_MAX <= rift_cloud_client::DEPENDENCY_ENTRIES_MAX);
-
-fn resolution_request(context: &DependencyContext) -> ContextRequest {
-    ContextRequest {
-        entries: context
-            .entries()
-            .iter()
-            .filter(|entry| registry_resolution_entry(entry))
-            .map(wire_context_entry)
-            .collect(),
+pub(crate) fn importer_context(
+    context: &DependencyContext,
+) -> Result<rift_cloud_client::ReadContext, RiftError> {
+    let mut selected = rift_cloud_client::ReadContext::default();
+    let invalid = || {
+        errors::server::read_invalid()
+            .field("context")
+            .violation("invalid importer owner or version")
+            .error()
+    };
+    for entry in context.entries() {
+        if entry.availability != PackageAvailability::Canonical {
+            continue;
+        }
+        let version = entry.version.clone();
+        if entry.manager == "stdlib" {
+            selected.runtimes.push(rift_cloud_client::RuntimeSelection {
+                runtime: entry.name.clone(),
+                version,
+            });
+        } else if let Some(registry) = &entry.registry {
+            selected.packages.push(rift_cloud_client::PackageSelection {
+                manager: entry.manager.clone(),
+                registry: Registry::parse(registry).map_err(|_| invalid())?,
+                name: entry.name.clone(),
+                version,
+            });
+        }
     }
+    Ok(selected)
 }
 
-fn registry_resolution_entry(entry: &PackageContextEntry) -> bool {
-    entry.availability == PackageAvailability::Canonical && entry.registry.is_some()
-}
-
-fn wire_context_entry(entry: &PackageContextEntry) -> WireContextEntry {
-    WireContextEntry {
-        availability: WireAvailability::Canonical,
-        manager: entry.manager.clone(),
-        registry: entry.registry.clone(),
-        name: entry.name.clone(),
-        requirement: entry.requirement.clone(),
-        version: entry.version.clone(),
+/// The feature a global read was refused for because the global API does not advertise it.
+pub(crate) fn unadvertised_feature(error: &RiftError) -> Option<&str> {
+    if error.slug().as_str() != "rift.client.configuration_invalid"
+        || client_field(error, "field") != Some("feature")
+    {
+        return None;
     }
-}
-
-/// One entry the resolution named, as a context entry. The client sends canonical entries
-/// alone and refuses an answered entry it did not send, so the entry is canonical.
-fn protocol_context_entry(entry: WireContextEntry) -> PackageContextEntry {
-    PackageContextEntry {
-        manager: entry.manager,
-        registry: entry.registry,
-        name: entry.name,
-        version: entry.version,
-        requirement: entry.requirement,
-        availability: PackageAvailability::Canonical,
-    }
-}
-
-fn resolved_route(
-    context: &Arc<DependencyContext>,
-    client: GlobalClient,
-    resolution: rift_cloud_client::ContextResponse,
-    observation: Arc<StdMutex<Option<ServiceState>>>,
-) -> GlobalRoute {
-    let substituted = resolution
-        .substitutions()
-        .into_iter()
-        .map(|substitution| SubstitutedEntry {
-            entry: protocol_context_entry(substitution.requested),
-            package: protocol_package_identity(substitution.served),
-        })
-        .collect();
-    let mut remote_packages = Vec::new();
-    for package in resolution.available_exact {
-        push_distinct_package(&mut remote_packages, package);
-    }
-    for resolved in resolution.resolved_requirements {
-        push_distinct_package(&mut remote_packages, resolved.package);
-    }
-    let missing_exact = resolution
-        .missing_exact
-        .into_iter()
-        .map(protocol_package_identity)
-        .collect();
-    let missing_requirements = resolution
-        .missing_requirements
-        .into_iter()
-        .map(protocol_context_entry)
-        .collect();
-    GlobalRoute {
-        client: Some(client),
-        remote_packages,
-        context: Arc::clone(context),
-        missing_exact,
-        missing_requirements,
-        substituted,
-        state: RouteState::Available,
-        unadvertised_feature: None,
-        observation,
-    }
-}
-
-fn push_distinct_package(packages: &mut Vec<WirePackageIdentity>, candidate: WirePackageIdentity) {
-    if packages.iter().any(|held| {
-        held.manager == candidate.manager
-            && held.registry == candidate.registry
-            && held.name == candidate.name
-            && held.version == candidate.version
-    }) {
-        return;
-    }
-    packages.push(candidate);
-}
-
-fn protocol_package_identity(package: WirePackageIdentity) -> PackageIdentity {
-    PackageIdentity {
-        manager: package.manager,
-        registry: package.registry,
-        name: package.name,
-        version: package.version,
-    }
+    client_field(error, "violation")
+        .and_then(|value| value.strip_prefix("global API does not advertise feature: "))
 }
 
 fn client_field<'a>(error: &'a RiftError, key: &str) -> Option<&'a str> {
@@ -1827,7 +1689,6 @@ fn failure_state(error: &RiftError) -> RouteState {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::error::Error as _;
     use std::sync::{Arc, Mutex};
 
@@ -1836,31 +1697,64 @@ mod tests {
         ServiceState, failure_state, page_window, search_hit_key, search_request,
     };
     use rift_dependency::DependencyContext;
-    use rift_error::RiftError;
     use rift_error::errors;
     use rift_protocol::read::GlobalFailureClass;
     use rift_ranking::{ParsedQuery, QueryPhase};
-    use rift_tracing::{ScopedRecorder, SeriesValue};
 
-    /// A `/v1/context` answer: `resolution` with the capabilities every read respects.
-    fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
-        resolution["bounds"] = serde_json::json!({
-            "supported_package_managers": ["cargo", "npm"],
-            "edge_features": [],
-            "supported_features": ["context", "search", "symbols"],
-            "analyzer_revision": "analyzer-v1",
-            "corpus_revision": "corpus-v1",
-            "required_search_fields": ["name", "qualified_name", "documentation", "signature"],
-            "bounds": {
-                "request_body_bytes_max": 1_048_576, "response_body_bytes_max": 1_048_576,
-                "dependency_entries_max": 100, "query_bytes_max": 4096, "query_terms_max": 32,
-                "query_term_bytes_max": 256, "identifiers_max": 16, "identifier_bytes_max": 4096,
-                "packages_max": 100, "page_limit_min": 1, "page_limit_max": 100,
-                "page_limit_default": 10, "candidate_pool_max": 100,
-                "warnings_max": 32, "source_bytes_max": 1_048_576
-            }
-        });
-        resolution
+    #[test]
+    fn selected_maven_position_source_round_trips_artifact_and_range() {
+        use rift_protocol::identity::{SourceAddress, SymbolNamespace};
+        use rift_protocol::source_bytes::selected_source_address;
+        let owner = SymbolNamespace::registry_package(
+            "maven",
+            "repo.maven.apache.org/maven2",
+            "com.acme:demo",
+        )
+        .expect("Maven owner");
+        let unit =
+            SourceAddress::released_file(&owner, "com/acme/Main.java").expect("Maven producer");
+        assert_eq!(
+            unit.released_path().expect("released path").0,
+            owner.address_namespace()
+        );
+        for artifact in ["demo-1.0-sources.jar", "demo-1.0-tests.jar"] {
+            let uri = SourceAddress::parse(&format!(
+                "rift://source?namespace=maven&registry=repo.maven.apache.org/maven2&package=com.acme:demo&revision=1.0&artifact={artifact}&path=com/acme/Main.java#2-9"
+            )).expect("selected position source");
+            let position = rift_protocol::source_read::SourcePosition {
+                unit: uri.without_range(),
+                line: 0,
+                character: 2,
+            };
+            let request = rift_protocol::source_read::FindDeclarationsParams {
+                position_encoding: rift_protocol::source_read::PositionEncoding::Utf8,
+                positions: vec![position.clone()],
+            };
+            let answer: rift_protocol::source_read::FindDeclarationsResult =
+                serde_json::from_value(serde_json::json!({"results": [{
+                    "outcome": "found", "position": position,
+                    "fqdn": "rift://symbol/java#Main/main", "kind": "method_declaration",
+                    "target_source": uri,
+                }]}))
+                .expect("Maven position answer");
+            assert!(answer.is_valid_for(&request));
+            let rift_protocol::source_read::DeclarationPositionResult::Found {
+                target_source, ..
+            } = &answer.results[0]
+            else {
+                panic!("a Maven declaration must be found");
+            };
+            let selected =
+                super::released_source_lookup(target_source).expect("selected Maven source");
+            assert_eq!(selected.owner, owner);
+            let replayed = selected_source_address(
+                &selected.span,
+                &selected.revision,
+                selected.origin.as_ref(),
+            )
+            .expect("replay selected position source");
+            assert_eq!(replayed, uri);
+        }
     }
 
     #[test]
@@ -1980,17 +1874,22 @@ mod tests {
                 expected
             );
         }
-        let mut params: rift_protocol::symbol_read::ExactSymbolParams = authored_example();
-        params.include = rift_protocol::read::SymbolInclude {
-            documentation: true,
-            history: true,
-        };
+        let mut params: rift_protocol::symbol_read::SymbolCandidatesParams =
+            serde_json::from_value(
+                serde_json::json!({"fqdn": "rift://symbol/rust/app/parser#parse"}),
+            )
+            .expect("candidate request");
+        params.include = [
+            rift_protocol::symbol_read::SymbolSourceInclude::Documentation,
+            rift_protocol::symbol_read::SymbolSourceInclude::Signatures,
+        ]
+        .into();
         let encoded = serde_json::to_value(&params).expect("canonical symbol request");
         assert_eq!(encoded["fqdn"], params.fqdn.as_str());
         assert!(encoded.get("name").is_none());
         assert_eq!(
             encoded["include"],
-            serde_json::json!({"documentation": true, "history": true})
+            serde_json::json!(["signatures", "documentation"])
         );
     }
 
@@ -2007,10 +1906,14 @@ mod tests {
         }))
         .expect("file search request");
         let query = ParsedQuery::parse("compass").expect("query");
-        let candidates = super::package_search(&client, &params, &query, &[])
+        let candidates = super::captured_package_search(&client, &params, &query, &[])
             .await
             .expect("file search does not call remote client");
-        assert_eq!(candidates, super::GlobalSearchCandidates::default());
+        assert_eq!(
+            candidates.candidates,
+            super::GlobalSearchCandidates::default()
+        );
+        assert!(candidates.publication.is_none());
     }
 
     /// A search carrying no `pattern` has no package matches to ask for, so it answers none
@@ -2096,7 +1999,7 @@ mod tests {
         let mut hit = hit.clone();
         if let SearchHitTarget::Symbol { symbol } = &mut hit.hit {
             symbol.fqdn = identity.map(|identity| {
-                rift_protocol::read::SymbolFqdn::parse(identity).expect("canonical symbol FQDN")
+                rift_protocol::read::SymbolAddress::parse(identity).expect("canonical symbol FQDN")
             });
         }
         hit
@@ -2106,24 +2009,22 @@ mod tests {
     /// beside no package candidate answers every one of them.
     #[test]
     fn merge_search_ranks_every_kind_of_project_hit() {
-        use rift_protocol::read::{SearchParams, SearchResult, SourceUnitId};
+        use rift_protocol::read::{SearchParams, SearchResult, SourceAddress};
 
         let example: SearchResult = authored_example();
-        let unit = "rift://source/rift.sources.project/src/lib.rs";
+        let unit = "rift://source?namespace=local&path=src/lib.rs";
         let mut unit_hit = example.results[0].clone();
         unit_hit.path = None;
-        unit_hit.unit = Some(SourceUnitId(unit.to_owned()));
+        unit_hit.unit = Some(SourceAddress::parse(unit).expect("source address"));
         let documentation_hit = documentation_hits().remove(0);
         let revision = "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4";
         let commit_hit: SearchHit = serde_json::from_value(serde_json::json!({
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons at 512 changed paths\n",
-                "message_truncated": false,
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": ["crates/rift-server/src/change.rs"],
-                "paths_truncated": false
             }}
         }))
         .expect("a commit hit");
@@ -2141,7 +2042,7 @@ mod tests {
             commit_hit,
         ];
         let expected = [
-            "rift://symbol/local/~/rust/app/config#load_config",
+            "rift://symbol/rust/app/config#load_config",
             unit_identity.as_str(),
             "src/lib.rs",
             block_identity.as_str(),
@@ -2206,26 +2107,20 @@ mod tests {
     /// internal error, naming the hit, or its kind when it carries no identity.
     #[test]
     fn merge_search_refuses_a_project_hit_it_cannot_place() {
-        use rift_protocol::read::{SearchParams, SearchResult, SourceUnitId};
+        use rift_protocol::read::{SearchParams, SearchResult, SourceAddress};
 
         let example: SearchResult = authored_example();
         let symbol = &example.results[0];
-        let undecodable = "rift://symbol/local/~/rust/app#%FF";
-        let oversized = format!(
-            "rift://symbol/local/~/rust/app#{}",
-            "a".repeat(rift_ranking::IDENTITY_BYTES_MAX)
+        let invalid = "rift://symbol/rust/app#%FF";
+        let mut wire = serde_json::to_value(symbol).expect("symbol hit");
+        wire["hit"]["symbol"]["fqdn"] = serde_json::json!(invalid);
+        assert!(
+            serde_json::from_value::<SearchHit>(wire).is_err(),
+            "invalid symbol address is refused before merging: {invalid}"
         );
-        for invalid in [undecodable, oversized.as_str()] {
-            let mut wire = serde_json::to_value(symbol).expect("symbol hit");
-            wire["hit"]["symbol"]["fqdn"] = serde_json::json!(invalid);
-            assert!(
-                serde_json::from_value::<SearchHit>(wire).is_err(),
-                "invalid symbol FQDN is refused before merging: {invalid}"
-            );
-        }
-        let placed = "rift://symbol/local/~/rust/app/config#load_config";
+        let placed = "rift://symbol/rust/app/config#load_config";
         let with_unit = |hit: SearchHit, unit: &str| SearchHit {
-            unit: Some(SourceUnitId(unit.to_owned())),
+            unit: Some(SourceAddress::parse(unit).expect("source address")),
             ..hit
         };
         let mut pathless = example.results[1].clone();
@@ -2242,7 +2137,10 @@ mod tests {
                 errors::mcp::project_hit_identity_missing::SLUG,
             ),
             (
-                with_unit(symbol.clone(), "not-a-rift-source-uri"),
+                with_unit(
+                    symbol.clone(),
+                    "rift://source?namespace=local&revision=main&path=src/lib.rs",
+                ),
                 placed,
                 errors::mcp::project_hit_unit_invalid::SLUG,
             ),
@@ -2283,171 +2181,38 @@ mod tests {
     }
 
     /// A read that sends `context` as it stands, requesting no packages.
-    fn read_context(context: &Arc<DependencyContext>) -> super::ReadContext<'_> {
+    fn read_context(context: &Arc<DependencyContext>) -> super::ReadContext {
         super::ReadContext {
             context: Arc::clone(context),
-            snapshot: context,
-            requested: Cow::Borrowed(&[]),
         }
-    }
-
-    #[tokio::test]
-    async fn repeated_bounded_resolution_shares_context_and_prepared_request()
-    -> Result<(), RiftError> {
-        let context = context_with_path_dependencies(7);
-        let state = super::GlobalState::default();
-        let read = read_context(&context);
-        let (first_context, first_request) = state.prepared_resolution_request(&read, 2).await?;
-        let (second_context, second_request) = state.prepared_resolution_request(&read, 2).await?;
-        assert_eq!(first_context.entries().len(), 2);
-        assert!(
-            Arc::ptr_eq(&first_context, &second_context),
-            "a repeated bounded read does not derive the context again"
-        );
-        assert!(
-            Arc::ptr_eq(&first_request, &second_request),
-            "a repeated read retains the request and encoded bytes"
-        );
-        Ok(())
     }
 
     #[test]
     fn distinct_packages_keep_registry_owners() {
-        let package = |registry: &str| rift_cloud_client::PackageIdentity {
-            manager: "cargo".to_owned(),
-            registry: registry.to_owned(),
-            name: "demo".to_owned(),
-            version: "1.0.0".to_owned(),
-        };
-        let public = package("crates.io");
-        let other = package("registry.example/releases");
-        let mut packages = Vec::new();
-        super::push_distinct_package(&mut packages, public.clone());
-        super::push_distinct_package(&mut packages, other.clone());
-        super::push_distinct_package(&mut packages, public.clone());
-        assert_eq!(packages, [public, other]);
-    }
-
-    #[tokio::test]
-    async fn resolution_request_cache_invalidates_on_limit_snapshot_and_requested_packages()
-    -> Result<(), RiftError> {
-        let (recorder, _drain) = ScopedRecorder::builder()
-            .install()
-            .expect("the default filter parses");
-        let labels = [("cache.name", "prepared_resolution")];
-        let context = context_with_path_dependencies(7);
-        let state = super::GlobalState::default();
-        assert_eq!(
-            recorder
-                .metrics()
-                .find("cache.entry.count", &labels)
-                .map(rift_tracing::MetricSeries::value),
-            Some(&SeriesValue::Sum(0.0)),
-            "an empty prepared resolution cache reports zero entries"
+        let configured: Vec<_> = ["crates.io", "registry.example/releases"]
+            .into_iter()
+            .map(|registry| rift_protocol::dependencies::ConfiguredPackage {
+                manager: "cargo".to_owned(),
+                registry: Some(registry.to_owned()),
+                name: "demo".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                requirement: None,
+            })
+            .collect();
+        let context = rift_dependency::resolve_context(
+            std::path::Path::new("/workspace"),
+            &[],
+            &[],
+            &mut NothingInputs,
+            &configured,
         );
-        let (_, first) = state
-            .prepared_resolution_request(&read_context(&context), 2)
-            .await?;
-        assert_eq!(
-            recorder
-                .metrics()
-                .find("cache.entry.count", &labels)
-                .map(rift_tracing::MetricSeries::value),
-            Some(&SeriesValue::Sum(1.0)),
-            "a prepared request fills the one-entry cache"
-        );
-        let (_, raised) = state
-            .prepared_resolution_request(&read_context(&context), 3)
-            .await?;
-        assert!(
-            !Arc::ptr_eq(&first, &raised),
-            "a changed advertised limit refills the cache"
-        );
-        let replacement = Arc::new((*context).clone());
-        let (_, replaced) = state
-            .prepared_resolution_request(&read_context(&replacement), 3)
-            .await?;
-        assert!(
-            !Arc::ptr_eq(&raised, &replaced),
-            "a replacement publication context refills the cache"
-        );
-        let requested = [rift_protocol::dependencies::RequestedPackage {
-            manager: "cargo".to_owned(),
-            registry: Some("crates.io".to_owned()),
-            name: "tokio".to_owned(),
-            version: Some("1.0.0".to_owned()),
-        }];
-        let requested_read = super::ReadContext {
-            context: Arc::new(
-                replacement.with_requested(&requested, rift_dependency::PACKAGES_MAX),
-            ),
-            snapshot: &replacement,
-            requested: Cow::Borrowed(&requested),
-        };
-        let (bounded, named) = state
-            .prepared_resolution_request(&requested_read, 3)
-            .await?;
-        assert!(
-            !Arc::ptr_eq(&replaced, &named),
-            "a changed package selection refills the cache"
-        );
-        assert!(bounded.entries().iter().any(|entry| entry.name == "tokio"));
-        let next_read = super::ReadContext {
-            context: Arc::new(
-                replacement.with_requested(&requested, rift_dependency::PACKAGES_MAX),
-            ),
-            snapshot: &replacement,
-            requested: Cow::Borrowed(&requested),
-        };
-        let (again, retained) = state.prepared_resolution_request(&next_read, 3).await?;
-        assert!(
-            Arc::ptr_eq(&bounded, &again),
-            "the key follows the snapshot and selection, even when the read built another context"
-        );
-        assert!(Arc::ptr_eq(&named, &retained));
-        assert_eq!(
-            recorder
-                .metrics()
-                .find("cache.entry.count", &labels)
-                .map(rift_tracing::MetricSeries::value),
-            Some(&SeriesValue::Sum(1.0)),
-            "cache hits and replacements keep one entry"
-        );
-        drop(state);
-        assert!(
-            recorder
-                .metrics()
-                .find("cache.entry.count", &labels)
-                .is_none(),
-            "dropping the cache owner unregisters its reading"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn replacing_resolution_request_releases_the_previous_bounded_context_and_bytes()
-    -> Result<(), RiftError> {
-        let context = context_with_path_dependencies(7);
-        let state = super::GlobalState::default();
-        let (bounded, prepared) = state
-            .prepared_resolution_request(&read_context(&context), 2)
-            .await?;
-        let old_context = Arc::downgrade(&bounded);
-        let old_request = Arc::downgrade(&prepared);
-        drop(bounded);
-        drop(prepared);
-        let _replacement = state
-            .prepared_resolution_request(&read_context(&context), 3)
-            .await?;
-        assert!(
-            old_context.upgrade().is_none(),
-            "only the latest bounded context remains retained"
-        );
-        assert!(
-            old_request.upgrade().is_none(),
-            "a replaced request releases its encoded bytes"
-        );
-        Ok(())
+        let selected = super::importer_context(&context).expect("importer context");
+        let owners: Vec<_> = selected
+            .packages
+            .iter()
+            .map(|package| package.registry.as_str())
+            .collect();
+        assert_eq!(owners, ["crates.io", "registry.example/releases"]);
     }
 
     /// A context with nothing to resolve sends nothing: the route answers the service as
@@ -2504,24 +2269,12 @@ mod tests {
 
         let codes = [
             (
-                WarningCode::QueryNarrowed,
-                GlobalPageWarningCode::QueryNarrowed,
-            ),
-            (
-                WarningCode::SourceTruncated,
-                GlobalPageWarningCode::SourceTruncated,
-            ),
-            (
                 WarningCode::PublicationChanged,
                 GlobalPageWarningCode::PublicationChanged,
             ),
             (
                 WarningCode::FeatureUnavailable,
                 GlobalPageWarningCode::FeatureUnavailable,
-            ),
-            (
-                WarningCode::ResultTruncated,
-                GlobalPageWarningCode::ResultTruncated,
             ),
             (
                 WarningCode::RequirementUnsatisfied,
@@ -2613,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn package_resolution_keeps_runtime_entries_in_the_workspace_context() {
+    fn importer_context_keeps_packages_and_runtime_owners() {
         use rift_dependency::{StandardLibrary, StandardLibraryRequest, standard_library_answer};
         use rift_protocol::dependencies::ConfiguredPackage;
 
@@ -2642,17 +2395,16 @@ mod tests {
         );
         context.add_standard_libraries(answer);
 
-        let request = super::resolution_request(&context);
+        let request = super::importer_context(&context).expect("importer context");
 
-        let sent: Vec<(String, String, Option<String>, Option<String>)> = request
-            .entries
+        let sent: Vec<(String, String, Option<String>)> = request
+            .packages
             .iter()
             .map(|entry| {
                 (
                     entry.manager.clone(),
                     entry.name.clone(),
-                    entry.version.clone(),
-                    entry.requirement.clone(),
+                    entry.version.as_ref().map(ToString::to_string),
                 )
             })
             .collect();
@@ -2661,15 +2413,13 @@ mod tests {
             [(
                 "npm".to_owned(),
                 "typescript".to_owned(),
-                Some("5.9.3".to_owned()),
-                None
+                Some("5.9.3".to_owned())
             )]
         );
-        let runtimes: Vec<_> = context
-            .entries()
+        let runtimes: Vec<_> = request
+            .runtimes
             .iter()
-            .filter(|entry| entry.manager == rift_dependency::STANDARD_LIBRARY_MANAGER)
-            .map(|entry| entry.name.as_str())
+            .map(|entry| entry.runtime.as_str())
             .collect();
         assert_eq!(runtimes, ["node", "rust"]);
         let degraded: Vec<&str> = context
@@ -2691,8 +2441,12 @@ mod tests {
         ) -> rift_dependency::FileObservation {
             self.0.iter().find(|(held, _)| held == path).map_or(
                 rift_dependency::FileObservation::Absent,
-                |(_, content)| {
-                    rift_dependency::FileObservation::Bytes(content.clone().into_bytes())
+                |(_, content)| rift_dependency::FileObservation::Bytes {
+                    bytes: content.clone().into_bytes(),
+                    identity: rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([1; 20]),
+                        length: content.len() as u64,
+                    },
                 },
             )
         }
@@ -2725,7 +2479,10 @@ mod tests {
             name: "demo".to_owned(),
         };
         let release = |context: &DependencyContext, owner: &SymbolNamespace| {
-            super::workspace_release(context, &owner.address_namespace(), None)
+            context
+                .select_release(&owner.address_namespace(), None)
+                .ok()
+                .flatten()
                 .map(|revision| revision.to_string())
         };
         assert_eq!(
@@ -2754,7 +2511,9 @@ mod tests {
         assert_eq!(release(&two_origins, &owner), None);
         let selected = super::Registry::parse("mirror.example").expect("registry");
         assert_eq!(
-            super::workspace_release(&two_origins, &owner.address_namespace(), Some(&selected))
+            two_origins
+                .select_release(&owner.address_namespace(), Some(&selected))
+                .expect("explicit registry")
                 .map(|release| release.to_string())
                 .as_deref(),
             Some("rift://revision/cargo/demo@1.0.0")
@@ -2829,19 +2588,10 @@ mod tests {
     /// The global warning opens the list, then the degraded probe, each entry no public
     /// registry serves, and each package the publication lacks, in that order.
     #[test]
-    fn route_warnings_order_the_global_state_then_degraded_unavailable_and_absent() {
+    fn route_warnings_order_the_global_state_then_degraded_and_unavailable() {
         let context = context_with_path_dependencies(2);
-        let mut route =
+        let route =
             GlobalRoute::unanswered(&context, RouteState::Disabled, Arc::new(Mutex::new(None)));
-        route
-            .missing_exact
-            .push(rift_protocol::read::PackageIdentity {
-                manager: "cargo".to_owned(),
-                registry: "crates.io".to_owned(),
-                name: "absent".to_owned(),
-                version: "1.0.0".to_owned(),
-            });
-
         assert_eq!(
             warning_codes(&route),
             [
@@ -2849,7 +2599,6 @@ mod tests {
                 "package_context_degraded",
                 "package_unavailable",
                 "package_unavailable",
-                "package_absent",
             ]
         );
         let warnings = route.warnings();
@@ -2915,9 +2664,7 @@ mod tests {
 
     fn position(name: &str, line: u64) -> super::CalleePosition {
         super::CalleePosition {
-            unit: format!("rift://source/pypi/{name}/~/{name}/core.py"),
-            revision: format!("rift://revision/pypi/{name}@1.0.0"),
-            origin: Some(super::Registry::parse("pypi.org").expect("origin").into()),
+            unit: rift_protocol::identity::SourceAddress::parse(&format!("rift://source?namespace=pypi&registry=pypi.org&package={name}&revision=1.0.0&path={name}/core.py")).expect("selected source"),
             line,
             character: 4,
         }
@@ -2943,7 +2690,7 @@ mod tests {
                 let positions = request
                     .positions
                     .into_iter()
-                    .map(|position| (position.unit.as_str().to_owned(), position.line))
+                    .map(|position| (position.unit.to_string(), position.line))
                     .collect();
                 (request.position_encoding, positions)
             })
@@ -2954,214 +2701,38 @@ mod tests {
                 (
                     rift_protocol::source_read::PositionEncoding::Utf16,
                     vec![
-                        (position("greeting", 0).unit, 0),
-                        (position("other", 3).unit, 3)
+                        ("rift://source?namespace=pypi&registry=pypi.org&package=greeting&revision=1.0.0&path=greeting/core.py".to_owned(), 0),
+                        ("rift://source?namespace=pypi&registry=pypi.org&package=other&revision=1.0.0&path=other/core.py".to_owned(), 3)
                     ]
                 ),
                 (
                     rift_protocol::source_read::PositionEncoding::Utf8,
-                    vec![(position("greeting", 0).unit, 0)]
+                    vec![("rift://source?namespace=pypi&registry=pypi.org&package=greeting&revision=1.0.0&path=greeting/core.py".to_owned(), 0)]
                 ),
             ]
         );
         assert!(super::batched_positions([]).is_empty());
     }
 
-    /// A request stops taking positions at the positions bound.
+    /// Positions past one request's size open the next request; every position is asked.
     #[test]
-    fn positions_past_the_bound_stay_unasked() {
+    fn positions_past_one_request_open_the_next() {
         use rift_cloud_client::PackageDeclarationRequestPositionEncoding as Encoding;
 
-        let lines = 0..=u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX)
-            .expect("the bound fits a line");
+        let per_request = rift_cloud_client::DECLARATION_POSITIONS_MAX;
+        let lines = 0..=u64::try_from(per_request).expect("the size fits a line");
         let requests = super::batched_positions(
             lines.map(|line| (Encoding::Utf8, position("greeting", line))),
         );
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].positions.len(), per_request);
         assert_eq!(
-            requests[0].positions.len(),
-            rift_cloud_client::DECLARATION_POSITIONS_MAX
-        );
-        assert_eq!(
-            requests[0].positions.last().map(|position| position.line),
-            u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX - 1).ok()
-        );
-    }
-
-    fn package(
-        manager: &str,
-        registry: &str,
-        name: &str,
-        version: &str,
-    ) -> rift_protocol::read::PackageIdentity {
-        rift_protocol::read::PackageIdentity {
-            manager: manager.to_owned(),
-            registry: registry.to_owned(),
-            name: name.to_owned(),
-            version: version.to_owned(),
-        }
-    }
-
-    /// Each substitution the resolution names warns `package_substituted` after the absent
-    /// packages: an exact version answered at another release, and a requirement answered
-    /// outside its range. A requirement answered inside its range warns nothing, and a
-    /// remote lane discarded after the resolution drops the substitutions with it.
-    #[test]
-    fn resolved_substitutions_warn_until_the_remote_lane_is_discarded() {
-        use rift_protocol::dependencies::{
-            PackageAvailability, PackageContextEntry, PackageSelector,
-        };
-        use rift_protocol::read::ReadWarning;
-
-        let client = rift_cloud_client::GlobalClient::new(rift_cloud_client::Config {
-            enabled: false,
-            token_env: String::new(),
-            ..rift_cloud_client::Config::default()
-        })
-        .expect("disabled client");
-        let resolution: rift_cloud_client::ContextResponse =
-            serde_json::from_value(context_answer(serde_json::json!({
-                "available_exact": [],
-                "resolved_requirements": [
-                    {
-                        "entry": {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.3",
-                                  "availability": "canonical"},
-                        "package": {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.2"}
-                    },
-                    {
-                        "entry": {"manager": "npm", "registry": "npmjs.org", "name": "typescript", "requirement": "~5.7.2",
-                                  "availability": "canonical"},
-                        "package": {"manager": "npm", "registry": "npmjs.org", "name": "typescript", "version": "5.9.3"}
-                    },
-                    {
-                        "entry": {"manager": "npm", "registry": "npmjs.org", "name": "react", "requirement": "^19",
-                                  "availability": "canonical"},
-                        "package": {"manager": "npm", "registry": "npmjs.org", "name": "react", "version": "19.1.0"}
-                    }
-                ],
-                "missing_exact": [{"manager": "cargo", "registry": "crates.io", "name": "absent", "version": "1.0.0"}],
-                "missing_requirements": [],
-                "warnings": [{
-                    "code": "requirement_unsatisfied",
-                    "detail": "npm/typescript ~5.7.2 answered by 5.9.3"
-                }]
-            })))
-            .expect("resolution fixture");
-        let mut route = super::resolved_route(
-            &Arc::new(DependencyContext::default()),
-            client,
-            resolution,
-            Arc::new(Mutex::new(None)),
-        );
-
-        assert_eq!(
-            route.remote_packages.len(),
-            3,
-            "every answering release is read"
-        );
-        assert_eq!(
-            warning_codes(&route),
-            [
-                "package_absent",
-                "package_substituted",
-                "package_substituted"
-            ]
-        );
-        let substituted = |entry, served| ReadWarning::PackageSubstituted {
-            entry,
-            package: served,
-        };
-        assert_eq!(
-            route.warnings()[1..],
-            [
-                substituted(
-                    PackageContextEntry {
-                        registry: Some("crates.io".to_owned()),
-                        ..PackageContextEntry::new(
-                            "cargo",
-                            "demo",
-                            PackageSelector::Version("1.0.3".to_owned()),
-                            PackageAvailability::Canonical,
-                        )
-                    },
-                    package("cargo", "crates.io", "demo", "1.0.2"),
-                ),
-                substituted(
-                    PackageContextEntry {
-                        registry: Some("npmjs.org".to_owned()),
-                        ..PackageContextEntry::new(
-                            "npm",
-                            "typescript",
-                            PackageSelector::Requirement("~5.7.2".to_owned()),
-                            PackageAvailability::Canonical,
-                        )
-                    },
-                    package("npm", "npmjs.org", "typescript", "5.9.3"),
-                ),
-            ]
-        );
-
-        route.discard_remote(
-            &errors::client::request_failed()
-                .operation("global read")
-                .reason("global connection failed")
-                .error(),
-        );
-        assert_eq!(warning_codes(&route), ["global_api_unavailable"]);
-    }
-
-    /// A remote lane the global API does not advertise drops the lane alone: the read warns
-    /// `feature_unavailable` naming the feature, the resolution's own warnings stand, and
-    /// the route reads no package.
-    #[test]
-    fn an_unadvertised_feature_keeps_the_resolution_warnings() {
-        use rift_protocol::read::ReadWarning;
-
-        let client = rift_cloud_client::GlobalClient::new(rift_cloud_client::Config {
-            enabled: false,
-            token_env: String::new(),
-            ..rift_cloud_client::Config::default()
-        })
-        .expect("disabled client");
-        let resolution: rift_cloud_client::ContextResponse =
-            serde_json::from_value(context_answer(serde_json::json!({
-                "available_exact": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}],
-                "resolved_requirements": [],
-                "missing_exact": [{"manager": "cargo", "registry": "crates.io", "name": "absent", "version": "1.0.0"}],
-                "missing_requirements": []
-            })))
-            .expect("resolution fixture");
-        let mut route = super::resolved_route(
-            &Arc::new(DependencyContext::default()),
-            client,
-            resolution,
-            Arc::new(Mutex::new(None)),
-        );
-
-        route.discard_remote(
-            &errors::client::configuration_invalid()
-                .field("feature")
-                .violation("global API does not advertise feature: patterns")
-                .error(),
-        );
-
-        assert!(route.client.is_none());
-        assert!(route.remote_packages.is_empty());
-        assert_eq!(route.state, RouteState::Available);
-        assert_eq!(
-            warning_codes(&route),
-            ["global_page_warning", "package_absent"]
-        );
-        assert_eq!(
-            route.warnings()[0],
-            ReadWarning::GlobalPageWarning {
-                warning_code: rift_protocol::read::GlobalPageWarningCode::FeatureUnavailable,
-                detail: Some(
-                    "the global API does not advertise the `patterns` feature, so no package \
-                     answers this read"
-                        .to_owned()
-                ),
-            }
+            requests[1]
+                .positions
+                .iter()
+                .map(|position| position.line)
+                .collect::<Vec<_>>(),
+            vec![u64::try_from(per_request).expect("the size fits a line")]
         );
     }
 
@@ -3174,7 +2745,7 @@ mod tests {
         use rift_protocol::read::{Pagination, ReadWarning, SearchHit, SearchParams, SearchResult};
         use serde_json::json;
 
-        let unit = "rift://source/cargo/demo/~/src/lib.rs";
+        let unit = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let package = json!({"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"});
         let hit = |value: serde_json::Value| -> SearchHit {
             serde_json::from_value(value).expect("search hit fixture")
@@ -3187,7 +2758,7 @@ mod tests {
         };
         let declaration = hit(json!({
             "hit": {"target": "symbol", "symbol": {
-                "fqdn": "rift://symbol/cargo/demo/~/rust/demo#helper_beacon",
+                "fqdn": "rift://symbol/rust/demo#helper_beacon",
                 "language": "rust", "name": "helper_beacon", "kind": "function",
                 "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
             }},
@@ -3217,9 +2788,10 @@ mod tests {
                 warnings: vec![ReadWarning::GlobalAccessDisabled],
             };
             let remote = super::GlobalPatternMatches {
+                publication: None,
                 matches: vec![matched(4), matched(14)],
                 warnings: vec![ReadWarning::GlobalPageWarning {
-                    warning_code: rift_protocol::read::GlobalPageWarningCode::ResultTruncated,
+                    warning_code: rift_protocol::read::GlobalPageWarningCode::PublicationChanged,
                     detail: None,
                 }],
             };
@@ -3254,8 +2826,8 @@ mod tests {
         use rift_protocol::read::{Pagination, SearchHit, SearchParams, SearchResult};
         use serde_json::json;
 
-        let facade = "rift://source/cargo/demo/~/src/facade.rs";
-        let task = "rift://source/cargo/demo/~/src/task.rs";
+        let facade = "rift://source?namespace=cargo&package=demo&path=src/facade.rs";
+        let task = "rift://source?namespace=cargo&package=demo&path=src/task.rs";
         let package = json!({"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"});
         let hit = |value: serde_json::Value| -> SearchHit {
             serde_json::from_value(value).expect("search hit fixture")
@@ -3263,7 +2835,7 @@ mod tests {
         let declaration = |name: &str, unit: &str, start: u64, end: u64| {
             hit(json!({
                 "hit": {"target": "symbol", "symbol": {
-                    "fqdn": format!("rift://symbol/cargo/demo/~/rust/demo#{name}"),
+                    "fqdn": format!("rift://symbol/rust/demo#{name}"),
                     "language": "rust", "name": name, "kind": "struct",
                     "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
                 }},
@@ -3304,6 +2876,7 @@ mod tests {
             warnings: Vec::new(),
         };
         let remote = super::GlobalPatternMatches {
+            publication: None,
             matches: vec![
                 matched(facade, 28, &impl_block),
                 matched(facade, 40, &impl_block),
@@ -3329,7 +2902,7 @@ mod tests {
         };
         use serde_json::json;
 
-        let unit = "rift://source/cargo/demo/~/src/lib.rs";
+        let unit = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let package = |registry: &str, version: &str| PackageIdentity {
             manager: "cargo".to_owned(),
             registry: registry.to_owned(),
@@ -3342,7 +2915,7 @@ mod tests {
         let declaration = |package: &PackageIdentity| {
             hit(json!({
                 "hit": {"target": "symbol", "symbol": {
-                    "fqdn": "rift://symbol/cargo/demo/~/rust/demo#Task",
+                    "fqdn": "rift://symbol/rust/demo#Task",
                     "language": "rust", "name": "Task", "kind": "struct",
                     "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
                 }},
@@ -3376,6 +2949,7 @@ mod tests {
             warnings: Vec::new(),
         };
         let remote = super::GlobalPatternMatches {
+            publication: None,
             matches: packages.iter().cloned().map(matched).collect(),
             warnings: Vec::new(),
         };
@@ -3391,12 +2965,11 @@ mod tests {
         );
     }
 
-    /// The package warnings stop at `DEPENDENCY_WARNINGS_MAX`; the global warning rides
-    /// beside them and is never the one cut.
+    /// Every package warning rides the answer, behind the global warning.
     #[test]
-    fn route_warnings_stop_at_the_dependency_warnings_bound() {
-        let bound = rift_protocol::read::DEPENDENCY_WARNINGS_MAX;
-        let context = context_with_path_dependencies(bound + 2);
+    fn route_warnings_carry_every_dependency_warning() {
+        let count = 12;
+        let context = context_with_path_dependencies(count);
         let answered =
             GlobalRoute::unanswered(&context, RouteState::Available, Arc::new(Mutex::new(None)));
         let refused = GlobalRoute::unanswered(
@@ -3409,10 +2982,17 @@ mod tests {
         );
 
         let answered_codes = warning_codes(&answered);
-        assert_eq!(answered_codes.len(), bound, "{answered_codes:?}");
+        assert_eq!(
+            answered_codes
+                .iter()
+                .filter(|code| *code == "package_unavailable")
+                .count(),
+            count,
+            "{answered_codes:?}"
+        );
         assert_eq!(answered_codes[0], "package_context_degraded");
         let refused_codes = warning_codes(&refused);
-        assert_eq!(refused_codes.len(), bound + 1, "{refused_codes:?}");
+        assert_eq!(refused_codes.len(), answered_codes.len() + 1);
         assert_eq!(refused_codes[0], "global_api_unavailable");
         assert_eq!(refused_codes[1..], answered_codes[..]);
     }
@@ -3420,78 +3000,272 @@ mod tests {
 
 #[cfg(test)]
 mod captured_runtime_tests {
-    use super::declared_kinds_match;
-    use rift_protocol::read::{SymbolFacets, SymbolFqdn};
+    use super::captured_source_matches;
+    use rift_protocol::identity::SourceAddress;
+    use rift_protocol::source_bytes::SourceRead;
+    use serde_json::json;
 
-    const ID: &str = "rift://symbol/stdlib/cpython/~/python/builtins#len";
-    const UNIT: &str = "rift://source/stdlib/cpython/~/builtins.pyi";
+    const UNIT: &str =
+        "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=builtins.pyi";
     const STUB: &str = "x = 1\ndef len(obj): ...\n";
-    const DECLARED: &str = "def len(obj): ...";
 
-    fn syntax_element(index: u64, unit: &str, start: u64, source: &str) -> serde_json::Value {
-        let end = start + u64::try_from(source.len()).expect("fixture length fits u64");
-        let mut syntax_element = serde_json::json!({
-            "index": index, "unit": unit, "language": "python",
-            "kind": "function_definition", "range": {"start": start, "end": end},
-            "source": source
-        });
-        if index > 0 {
-            syntax_element["parent"] = serde_json::json!(0);
-        }
-        syntax_element
-    }
-
-    fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> SymbolFacets {
-        let revision = "rift://revision/stdlib/cpython@3.12.3";
-        let root = &facets[0];
-        let span = serde_json::json!({"unit":root["unit"],"range":root["range"]});
-        let syntax = facets
-            .iter()
-            .cloned()
-            .map(|mut element| {
-                element["facet"] = span.clone();
-                element
-            })
-            .collect::<Vec<_>>();
-        let answer = serde_json::json!({"fqdn":symbol.unwrap_or("rift://symbol/stdlib/cpython/~/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{
-            "span":span,"kind":root["kind"],
-            "source":{"span":span,"text":root["source"]},"syntax":syntax
-        }]});
-        serde_json::from_value(answer).expect("facets answer")
+    fn answer(unit: &str) -> SourceRead {
+        serde_json::from_value(json!({
+            "contents":[{"uri":format!("{UNIT}#0-24"),"mimeType":"text/plain","text":STUB}],
+            "syntax":[
+                {"index":0,"unit":unit,"language":"python","kind":"function_definition","kinds":["declaration"],"range":{"start":6,"end":23}},
+                {"index":1,"parent":0,"unit":unit,"language":"python","kind":"identifier","range":{"start":10,"end":13}}
+            ]
+        })).expect("source answer")
     }
 
     #[test]
-    fn runtime_stub_facets_require_exact_bytes_and_unit() {
-        let id = SymbolFqdn::parse(ID).expect("runtime symbol");
-        let unit = serde_json::from_value(serde_json::json!(UNIT)).expect("runtime source unit");
-        let matching = answer(
-            Some(ID),
-            &[
-                syntax_element(0, UNIT, 6, DECLARED),
-                syntax_element(1, UNIT, 10, "obj"),
-            ],
-        );
-        assert!(declared_kinds_match(&matching, &id, &unit, STUB));
-        assert!(!declared_kinds_match(
+    fn runtime_stub_sources_require_exact_bytes_and_unit() {
+        let uri = SourceAddress::parse(&format!("{UNIT}#0-24")).expect("runtime source");
+        let matching = answer(UNIT);
+        assert!(captured_source_matches(&matching, &uri, STUB));
+        assert!(!captured_source_matches(
             &matching,
-            &id,
-            &unit,
+            &uri,
             "x = 1\ndef len(arg): ...\n"
         ));
-        assert!(!declared_kinds_match(&matching, &id, &unit, "short"));
-        let other_unit = answer(
-            Some(ID),
-            &[syntax_element(
-                0,
-                "rift://source/stdlib/cpython/~/other.pyi",
-                6,
-                DECLARED,
-            )],
-        );
-        assert!(!declared_kinds_match(&other_unit, &id, &unit, STUB));
-        let shifted = answer(Some(ID), &[syntax_element(0, UNIT, 5, DECLARED)]);
-        assert!(!declared_kinds_match(&shifted, &id, &unit, STUB));
-        let unnamed = answer(None, &[syntax_element(0, UNIT, 6, DECLARED)]);
-        assert!(!declared_kinds_match(&unnamed, &id, &unit, STUB));
+        assert!(!captured_source_matches(&matching, &uri, "short"));
+        let other_unit =
+            answer("rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=other.pyi");
+        assert!(!captured_source_matches(&other_unit, &uri, STUB));
+        let shifted = SourceAddress::parse(&format!("{UNIT}#5-24")).expect("shifted range");
+        assert!(!captured_source_matches(&matching, &shifted, STUB));
+        let unnamed = SourceAddress::parse(
+            "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&key=other",
+        )
+        .expect("fileless source");
+        assert!(!captured_source_matches(&matching, &unnamed, STUB));
+    }
+}
+
+/// One source read covering the selected contributions of one file and state.
+#[derive(Debug)]
+pub(crate) struct SelectedSource {
+    /// Contributions the read covers, at the answer's revision.
+    pub(crate) spans: Vec<rift_protocol::read::SourceUnitSpan>,
+    /// Bytes and syntax of the covering range.
+    pub(crate) read: rift_protocol::source_bytes::SourceRead,
+}
+
+fn source_syntax_unavailable() -> RiftError {
+    errors::server::read_unavailable()
+        .operation("source syntax")
+        .detail("the selected source has no readable syntax")
+        .error()
+}
+
+/// Reads selected candidate contributions through their exact source addresses.
+pub(crate) async fn candidate_syntax(
+    client: &GlobalClient,
+    candidate: &rift_protocol::symbol_read::SymbolCandidate,
+    publication: &mut rift_protocol::context::PublicationAgreement,
+) -> Result<Vec<SelectedSource>, RiftError> {
+    use rift_protocol::identity::SourceTarget;
+    use rift_protocol::source_bytes::{
+        ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude,
+    };
+    candidate
+        .sources
+        .first()
+        .ok_or_else(source_syntax_unavailable)?;
+    let mut files: std::collections::BTreeMap<
+        String,
+        (
+            rift_protocol::identity::SourceAddress,
+            Vec<rift_protocol::read::SourceUnitSpan>,
+        ),
+    > = std::collections::BTreeMap::new();
+    for source in &candidate.sources {
+        let SourceTarget::Path(_) = source.uri.target() else {
+            return Err(source_syntax_unavailable());
+        };
+        let range = source
+            .uri
+            .range()
+            .cloned()
+            .ok_or_else(source_syntax_unavailable)?;
+        let span = rift_protocol::read::SourceUnitSpan {
+            unit: source.uri.without_range(),
+            range,
+        };
+        files
+            .entry(source.uri.without_range().to_string())
+            .or_insert_with(|| (source.uri.without_range(), Vec::new()))
+            .1
+            .push(span);
+    }
+    let mut result = Vec::new();
+    for (file, spans) in files.values() {
+        let Some(first) = spans.first() else { continue };
+        let range = spans.iter().fold(first.range.clone(), |mut range, span| {
+            range.start = range.start.min(span.range.start);
+            range.end = range.end.max(span.range.end);
+            range
+        });
+        let mut request = ReadSourceParams::bytes(file.with_range(range.clone())?);
+        request.include.insert(SourceInclude::Syntax);
+        let answer = client.read_source_with_evidence(&request).await?;
+        publication
+            .observe(&answer.evidence)
+            .map_err(publication_failure)?;
+        let ReadSourceResult::Read(read) = answer.value else {
+            return errors::server::search_coverage_unavailable()
+                .operation("source syntax")
+                .fail();
+        };
+        if read.syntax.is_none()
+            || !matches!(read.contents.as_slice(), [SourceContent::Text { .. }])
+        {
+            return Err(source_syntax_unavailable());
+        }
+        result.push(SelectedSource {
+            spans: spans.clone(),
+            read,
+        });
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod source_syntax_tests {
+    use rift_protocol::identity::SourceAddress;
+
+    /// A service over `root` that reads its dependency context statically.
+    fn static_reads(
+        root: &std::path::Path,
+    ) -> Result<rift_server::ReadService, Box<dyn std::error::Error>> {
+        use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
+        use rift_protocol::configuration::HistoryConfiguration;
+        use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
+        Ok(rift_server::ReadService::build_with_languages(
+            root,
+            rift_index::WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+            HistoryConfiguration::default(),
+            DependenciesConfiguration {
+                resolution: DependencyResolution::Static,
+                ..DependenciesConfiguration::default()
+            },
+        )?)
+    }
+
+    fn projection(
+        id: &rift_protocol::identity::SymbolAddress,
+        uri: &SourceAddress,
+        read: &rift_protocol::source_bytes::SourceRead,
+    ) -> Result<rift_search::sparql::GraphAnswer, Box<dyn std::error::Error>> {
+        use rift_search::sparql::{
+            GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri, SyntaxLocation,
+        };
+        let limits = GraphLimits::default();
+        let mut builder = GraphDataset::builder(limits);
+        builder.insert_contribution_syntax(
+            id,
+            &RevisionIri::parse("rift://revision/tree/0000000000000000.1")?,
+            SyntaxLocation {
+                unit: &uri.without_range(),
+                range: uri.range().ok_or("contribution range")?,
+            },
+            read,
+            true,
+        )?;
+        let dataset = builder.build();
+        let query = GraphQuery::parse(
+            "SELECT ?index ?kind ?parent ?source { ?n a :SyntaxElement ; :index ?index ; :kind ?kind ; :source ?source OPTIONAL { ?n :parent/:index ?parent } } ORDER BY ?index",
+            &limits,
+        )?;
+        dataset
+            .evaluate(&query, &QueryCancellation::default())?
+            .map_err(|reason| format!("{reason:?}").into())
+    }
+
+    #[test]
+    fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
+        for (text, names) in [
+            (
+                "pub mod lamp { pub fn light() -> u8 { 1 + 2 } }\n",
+                vec!["lamp", "light"],
+            ),
+            ("pub fn beacon() {}", vec!["beacon"]),
+            (
+                "pub mod lamp {\r\n    pub fn light() -> u8 { 1 + 2 }\r\n}\r\n",
+                vec!["lamp", "light"],
+            ),
+        ] {
+            let root = tempfile::tempdir()?;
+            std::fs::write(
+                root.path().join("Cargo.toml"),
+                "[package]\nname='probe'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            )?;
+            std::fs::write(root.path().join("lib.rs"), text)?;
+            std::fs::File::options()
+                .write(true)
+                .open(root.path().join("lib.rs"))?
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
+            let reads = static_reads(root.path())?;
+            let mut request = ReadSourceParams::bytes(SourceAddress::parse(
+                "rift://source?namespace=local&path=lib.rs",
+            )?);
+            request.include.insert(SourceInclude::Syntax);
+            let policy = reads.source_policy().ok_or("source policy")?;
+            let cache = rift_index::WorkspaceContentCache::default();
+            let ReadSourceResult::Read(read) = reads.read_source(&request, policy, &cache)? else {
+                panic!("source bytes")
+            };
+            let elements = read.syntax.as_ref().expect("established syntax");
+            for name in names {
+                let id = crate::server::declared_fqdn(&reads, name)?;
+                let params = serde_json::from_value(serde_json::json!({
+                    "fqdn": id,
+                }))?;
+                let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } =
+                    reads.symbol_candidates(&params, &reads.local_context()?)?;
+                for source in candidates
+                    .into_iter()
+                    .flat_map(|candidate| candidate.sources)
+                {
+                    let mut selected = ReadSourceParams::bytes(source.uri.clone());
+                    selected.include.insert(SourceInclude::Syntax);
+                    let ReadSourceResult::Read(local) =
+                        reads.read_source(&selected, policy, &cache)?
+                    else {
+                        panic!("selected syntax")
+                    };
+                    let local = projection(&id, &source.uri, &local)?;
+                    let remote = projection(&id, &source.uri, &read)?;
+                    assert_eq!(
+                        remote, local,
+                        "same placement, indexes, parents and bytes for {name}"
+                    );
+                    if name == "lamp" {
+                        let rift_search::sparql::GraphAnswer::Solutions(table) = remote else {
+                            panic!("syntax rows")
+                        };
+                        assert!(!table.rows.iter().flatten().flatten().any(|term| matches!(term, rift_search::sparql::GraphTerm::Literal { value, .. } if value == "function_item")));
+                    }
+                }
+                if name == "beacon" {
+                    assert!(
+                        elements
+                            .iter()
+                            .enumerate()
+                            .any(|(index, left)| elements[index + 1..]
+                                .iter()
+                                .any(|right| left.range == right.range && left.kind != right.kind)),
+                        "fixture exercises equal-range grammar nodes"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

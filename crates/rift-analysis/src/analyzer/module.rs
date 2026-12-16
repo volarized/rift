@@ -1,14 +1,18 @@
 //! Logical Python placement from accepted import roots, preserving original source paths.
 
+mod address;
+pub(super) use address::symbol_address;
+
+use rift_syntax::ShippedLanguage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
     sync::Arc,
 };
 
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
-use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
+use rift_syntax::{PythonExtension, ScopedIdentityAnchors, SyntaxFacts};
 
 use crate::{ExactPackageInput, ModulePlacementInput, PackageImportRoot, PackageImportRootOrigin};
 
@@ -27,10 +31,23 @@ pub(crate) struct SelectedFile<'source> {
     pub(crate) path: &'source rift_core::ProjectPath,
     pub(crate) source: &'source str,
     pub(crate) syntax: &'source SyntaxFacts,
+    /// Identity key of the file `source` is.
+    pub(crate) identity: rift_core::FileKey,
+}
+
+impl SelectedFile<'_> {
+    /// The file's source under its identity key.
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'_> {
+        rift_syntax::SyntaxSource {
+            path: self.path,
+            text: self.source,
+            identity: Some(&self.identity),
+        }
+    }
 }
 
 /// Original file paths and exact provider declaration names mapped to established IDs.
-pub(super) type Anchors = BTreeMap<String, Arc<BTreeMap<String, SymbolFqdn>>>;
+pub(super) type Anchors = BTreeMap<String, Arc<BTreeMap<String, SymbolAddress>>>;
 
 #[cfg(test)]
 mod digest_tests;
@@ -42,8 +59,9 @@ mod symbol_fqdns;
 pub(crate) struct ExportBinding {
     pub(crate) path: String,
     pub(crate) binding: rift_syntax::SyntaxExportBinding,
-    pub(crate) identity: SymbolFqdn,
-    pub(crate) target: SymbolFqdn,
+    pub(crate) identity: SymbolAddress,
+    pub(crate) target: SymbolAddress,
+    pub(crate) target_owner: rift_protocol::identity::SymbolAddressNamespace,
     pub(crate) target_path: String,
     pub(crate) target_qualified_name: String,
     pub(crate) target_range: Option<rift_syntax::ByteRange>,
@@ -105,15 +123,15 @@ pub(crate) struct PreparedModule {
     pub(crate) anchors: Anchors,
     pub(crate) scoped_anchors: BTreeMap<String, Arc<ScopedIdentityAnchors>>,
     /// The source path and accepted crate module of a Cargo library root.
-    pub(crate) rust_package_root: Option<(String, SymbolFqdn)>,
+    pub(crate) rust_package_root: Option<(String, SymbolAddress)>,
     /// The module of each Rust file a captured library's module tree reaches.
-    pub(crate) rust_modules: BTreeMap<String, SymbolFqdn>,
+    pub(crate) rust_modules: BTreeMap<String, SymbolAddress>,
     /// Rust units with an authored module declaration and a unique checked source.
     pub(crate) rust_module_sources: BTreeSet<String>,
     /// Written declarations selected by a verified Rust macro.
     pub(crate) rust_macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
     /// Invocation and selected definition of each declaration a local Rust macro generated.
-    pub(crate) rust_macro_expansions: BTreeMap<SymbolFqdn, RustMacroExpansion>,
+    pub(crate) rust_macro_expansions: BTreeMap<SymbolAddress, RustMacroExpansion>,
     /// Scopes of each Rust file where its crate replaces a prelude attribute macro.
     pub(crate) rust_replaced_scopes: BTreeMap<String, rift_syntax::RustReplacedScopes>,
     /// Separate logical Rust owners of the same checked physical source.
@@ -123,7 +141,7 @@ pub(crate) struct PreparedModule {
     pub(crate) commonjs_modules: BTreeSet<String>,
     pub(crate) mappings: BTreeMap<String, BTreeMap<String, rift_syntax::LogicalDeclaration>>,
     pub(crate) exports: Vec<ExportBinding>,
-    pub(crate) alias_visibilities: BTreeMap<SymbolFqdn, String>,
+    pub(crate) alias_visibilities: BTreeMap<SymbolAddress, String>,
     pub(crate) unresolved_exports: bool,
     /// Files with restricted declarations, with the names that stay public through a
     /// loaded ambient module.
@@ -137,6 +155,7 @@ pub(crate) struct PreparedModule {
     /// The crate of each Rust file one library namespace reaches. A file several crates
     /// share, or one no library walk reaches, has no entry.
     pub(crate) rust_crates: BTreeMap<String, String>,
+    pub(crate) binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl PreparedModule {
@@ -183,17 +202,11 @@ pub(crate) fn placed_aliases(
     prepared: &mut PreparedModule,
     selected: &[SelectedFile<'_>],
     placements: &[&rift_syntax::DocumentPlacement],
-    aliases_max: usize,
     captured: Option<crate::static_resolution::ReexportCapture<'_>>,
     invalid: impl Fn() -> rift_error::RiftError,
 ) -> Result<BTreeMap<String, Vec<rift_syntax::PlacedAlias>>, rift_error::RiftError> {
     crate::static_resolution::prepare_javascript_reexports(
-        input,
-        prepared,
-        selected,
-        placements,
-        aliases_max,
-        captured,
+        input, prepared, selected, placements, captured,
     );
     let positions = selected
         .iter()
@@ -212,8 +225,8 @@ pub(crate) fn placed_aliases(
         if bytes.is_none() {
             return Err(invalid());
         }
-        let (target_identity, module_target, target_facet) =
-            if export.identity.namespace() == export.target.namespace() {
+        let (target_identity, module_target, target_source) =
+            if export.target_owner == input.namespace().address_namespace() {
                 let target = *positions
                     .get(export.target_path.as_str())
                     .ok_or_else(&invalid)?;
@@ -246,7 +259,7 @@ pub(crate) fn placed_aliases(
                 qualified_name: export.qualified_name.clone(),
                 identity: export.identity.clone(),
                 target_identity,
-                target_facet,
+                target_source,
                 module_target,
                 range,
                 visibility: prepared.alias_visibilities.get(&export.identity).cloned(),
@@ -310,7 +323,7 @@ fn prepare_partitions<T: Send, R: Send>(
 }
 
 type HeldDocumentAnchors<'a> =
-    dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolFqdn>>> + 'a;
+    dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolAddress>>> + 'a;
 
 fn finish_context(
     input: &ModulePlacementInput<'_>,
@@ -333,6 +346,16 @@ fn finish_context(
     prepared.unresolved_exports |= rust.unresolved_exports;
     prepared.outside_modules.extend(rust.outside_modules);
     prepared.rust_crates = rust.rust_crates;
+    if prepared.binding_dependents.is_empty() {
+        prepared.binding_dependents = rust.binding_dependents;
+    } else {
+        for (path, dependents) in rust.binding_dependents.iter() {
+            Arc::make_mut(&mut prepared.binding_dependents)
+                .entry(path.clone())
+                .or_default()
+                .extend(dependents.iter().cloned());
+        }
+    }
     let mut roots = input.import_roots().to_vec();
     for root in python::import_roots(input) {
         if !roots.iter().any(|accepted| {
@@ -371,17 +394,18 @@ fn finish_context(
             if python_script_origin(input, *source).is_some() {
                 return None;
             }
-            let (base, extension) = path.rsplit_once('.')?;
-            matches!(extension, "py" | "pyi").then_some(base)
+            PythonExtension::split(path).map(|(base, _)| base)
         }));
     }
     for file in selected {
-        if file.syntax.language().name == "python" {
+        if ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Python) {
             prepared.anchors.insert(
                 file.path.as_str().to_owned(),
                 captured
                     .get(file.path.as_str())
-                    .filter(|source| roots_accepted && source.text() == file.source)
+                    .filter(|source| {
+                        roots_accepted && input.source_identity(**source) == file.identity
+                    })
                     .map_or_else(BTreeMap::new, |source| {
                         identity_anchors_with_roots(
                             input,
@@ -414,17 +438,22 @@ fn prepare_documents(
     for file in selected {
         let language = file.syntax.language();
         let document = matches!(
-            language.name.as_str(),
-            "markdown" | "json" | "yaml" | "toml"
+            ShippedLanguage::of(language),
+            Some(
+                ShippedLanguage::Markdown
+                    | ShippedLanguage::Json
+                    | ShippedLanguage::Yaml
+                    | ShippedLanguage::Toml
+            )
         );
-        if !document || language.dialect.is_some() {
+        if !document {
             continue;
         }
         // Selection pairs each file's syntax facts with the bytes they were parsed from, and
-        // the provider recorded the digest of those bytes. Membership by path, the byte
-        // length, and that recorded digest identify the captured source; comparing or
-        // hashing the content again ran over every document on every index pass.
-        if file.syntax.source_digest().is_none()
+        // the provider recorded the identity key of those bytes. Membership by path, the byte
+        // length, and that recorded key identify the captured source; comparing or hashing
+        // the content again ran over every document on every index pass.
+        if file.syntax.source_identity().is_none()
             || captured
                 .get(file.path.as_str())
                 .is_none_or(|source| source.text().len() != file.source.len())
@@ -442,8 +471,12 @@ fn prepare_documents(
                 .filter_map(|symbol| {
                     let path =
                         SymbolPath::file(file.path.as_str(), vec![symbol.qualified_name.clone()]);
-                    let identity =
-                        SymbolFqdn::new(input.namespace().clone(), language, &path).ok()?;
+                    let identity = crate::PackageAnalyzer::symbol_address(
+                        &(input.namespace().clone()),
+                        language,
+                        &path,
+                    )
+                    .ok()?;
                     Some((symbol.qualified_name.clone(), identity))
                 })
                 .collect();
@@ -468,12 +501,11 @@ fn identity_anchors_with_roots(
     source: crate::PackageSource<'_>,
     roots: &[PackageImportRoot],
     ordinary_python_paths: &BTreeSet<&str>,
-) -> BTreeMap<String, SymbolFqdn> {
-    if syntax.language().name != "python" || syntax.language().dialect.is_some() {
+) -> BTreeMap<String, SymbolAddress> {
+    if ShippedLanguage::of(syntax.language()) != Some(ShippedLanguage::Python) {
         return BTreeMap::new();
     }
-    let digest = source.source_digest();
-    if syntax.source_digest() != Some(&digest) {
+    if syntax.source_identity() != Some(&input.source_identity(source)) {
         return BTreeMap::new();
     }
     let local_fallback = input.namespace().is_local() && input.import_roots().is_empty();
@@ -540,8 +572,11 @@ fn identity_anchors_with_roots(
         } else {
             SymbolPath::declaration(module.clone(), declarations)
         };
-        let Ok(identity) = SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)
-        else {
+        let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+            &(input.namespace().clone()),
+            syntax.language(),
+            &path,
+        ) else {
             continue;
         };
         anchors.insert(symbol.qualified_name.clone(), identity);
@@ -550,6 +585,7 @@ fn identity_anchors_with_roots(
         path: source.path(),
         source: source.text(),
         syntax,
+        identity: input.source_identity(source),
     };
     retain_valid_declarations(input, &file, anchors)
 }
@@ -564,13 +600,16 @@ fn python_script_origin<'source>(
     };
     let physical = source.source_unit()?;
     let original = physical.key().as_str();
-    let extension = original.rsplit_once('.');
     (manager == "pypi"
         && physical.source_owner()? == &input.namespace().address_namespace()
         && crate::input::observed_origin(source.origin()?)?.0 == *input.namespace()
         && source.origin()?.source_kind() == rift_protocol::read::SourceKind::Authored
-        && !matches!(extension, Some((_, "py" | "pyi")))
-        && source.path().as_str().strip_suffix(".py")? == original)
+        && PythonExtension::split(original).is_none()
+        && source
+            .path()
+            .as_str()
+            .strip_suffix(PythonExtension::Py.as_str())?
+            == original)
         .then_some(original)
 }
 
@@ -585,7 +624,7 @@ fn selected_python_script(
     };
     let path = source.path().as_str();
     let Some((directory, stem)) = path
-        .strip_suffix(".py")
+        .strip_suffix(PythonExtension::Py.as_str())
         .and_then(|path| path.rsplit_once('/'))
     else {
         return false;
@@ -660,17 +699,14 @@ fn python_module_with_inventory(
         let Some(relative) = python_path_under_root(root, path) else {
             continue;
         };
-        let Some((base, extension)) = relative.rsplit_once('.') else {
+        let Some((base, extension)) = PythonExtension::split(relative) else {
             continue;
         };
-        if !matches!(extension, "py" | "pyi") {
-            continue;
-        }
         let mut parts = base.split('/').collect::<Vec<_>>();
         // A stub-only wheel uses a physical -stubs directory for the admitted module.
         // Its declarations keep their original stub source paths.
         if root.origin() == PackageImportRootOrigin::Wheel
-            && extension == "pyi"
+            && extension.is_stub()
             && let Some((first, nested)) = parts.split_first_mut()
             && !nested.is_empty()
             && let Some(module) = (*first).strip_suffix("-stubs")
@@ -914,6 +950,22 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests;
 
+/// Ancestor metadata read by module placement for one source path.
+#[must_use]
+pub fn module_context_paths(path: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+    loop {
+        paths.push(rust::manifest_path(directory));
+        paths.push(typescript::manifest_path(directory));
+        if directory.is_empty() {
+            break;
+        }
+        directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    paths
+}
+
 pub(crate) fn module_source_paths(
     input: &ModulePlacementInput<'_>,
     documents: &[&crate::IndexedFile],
@@ -921,7 +973,32 @@ pub(crate) fn module_source_paths(
     selected: &BTreeSet<rift_core::ProjectPath>,
     files_max: usize,
 ) -> Result<BTreeSet<rift_core::ProjectPath>, rift_error::RiftError> {
-    rust::module_source_paths(input, documents, contains, selected, files_max)
+    let mut requested = rust::module_source_paths(input, documents, contains, selected, files_max)?;
+    requested.extend(
+        typescript::changed_metadata_paths(input, selected)
+            .into_iter()
+            .filter(|path| contains(path.as_str())),
+    );
+    for metadata in input.files().iter().chain(input.context_sources()) {
+        if !selected.contains(metadata.path()) {
+            continue;
+        }
+        if let Some(paths) = build_paths(*metadata, input.files(), input.syntax()) {
+            for path in paths {
+                if contains(&path.0) {
+                    requested.insert(rift_core::ProjectPath::new(path.0)?);
+                }
+            }
+        }
+    }
+    if requested.len() > files_max {
+        return rift_error::errors::analysis::package_input_too_many_files()
+            .field("package_files_max")
+            .bound(files_max)
+            .observed(requested.len())
+            .fail();
+    }
+    Ok(requested)
 }
 
 pub(crate) use rust::configuration::{

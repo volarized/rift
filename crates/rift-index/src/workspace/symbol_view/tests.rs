@@ -26,7 +26,7 @@ fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let matched = index.symbols("kept", 1).expect("physical declaration")[0];
+    let matched = index.symbols("kept").expect("physical declaration")[0];
     let object = index.assembled_symbol(matched).expect("canonical facts");
     let identity = object.identity().expect("established identity").clone();
     let view = index.symbol_view().expect("captured material");
@@ -34,7 +34,6 @@ fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
         view.normalized_graph(),
         index.normalized_graph()
     ));
-    assert!(std::ptr::eq(view.edges(), index.edges()));
     assert_eq!(view.index_documents().len(), index.index_documents().len());
     assert_eq!(
         view.object_by_identity(&identity)
@@ -198,7 +197,17 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
 fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
-    let sources = [rift_analysis::PackageSource::new(&path, text)];
+    let blob = |byte| {
+        rift_core::FileKey::captured(
+            std::path::Path::new("fixture"),
+            rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes([byte; 20]),
+                length: text.len() as u64,
+            },
+        )
+    };
+    let identity = blob(0);
+    let sources = [rift_analysis::PackageSource::new(&path, text).with_identity(&identity)];
     let context = rift_analysis::FrameworkContext::resolve(
         &sources,
         &[],
@@ -206,19 +215,16 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
         &|| false,
     )
     .expect("framework context");
-    let digest = rift_core::FileDigest::of(text.as_bytes());
-    let retained = context.for_source(&path, &digest).expect("checked source");
+    let retained = context
+        .for_source(&path, Some(&identity))
+        .expect("checked source");
     assert_eq!(retained.templates.len(), 1);
     let (heap, _) = retained.get_heap_size_with_tracker(StandardTracker::default());
     assert_eq!(
         heap,
         retained.templates.capacity() * std::mem::size_of::<rift_syntax::ByteRange>()
     );
-    assert!(
-        context
-            .for_source(&path, &rift_core::FileDigest::of(b"changed"))
-            .is_none()
-    );
+    assert!(context.for_source(&path, Some(&blob(1))).is_none());
     let empty = rift_analysis::ResolvedFramework::default();
     assert_eq!(
         empty
@@ -244,7 +250,7 @@ fn captured_symbol_material_refuses_unmeasured_portable_facts_without_overflow()
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let matched = index.symbols("kept", 1).expect("physical declaration")[0];
+    let matched = index.symbols("kept").expect("physical declaration")[0];
     let mut object = index.assembled_symbol(matched).expect("canonical facts");
     let identity = object.identity().expect("established identity").clone();
     let mut signatures = object.facts.signatures_slice().to_vec();
@@ -281,14 +287,11 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
         "export function construct_core(): number {\n  return 1;\n}\n",
     )
     .expect("plain source");
+    fs::write(root.path().join("docs/package.json"), "{\"name\":\"docs\"}")
+        .expect("framework manifest");
     fs::write(
-        root.path().join("docs/package.json"),
-        "{\"name\":\"docs\",\"devDependencies\":{\"tailwindcss\":\"^4.0.0\"}}",
-    )
-    .expect("framework manifest");
-    fs::write(
-        root.path().join("docs/layout.tsx"),
-        "export function DocsLayout() {\n  return <div className=\"flex\" />;\n}\n",
+        root.path().join("docs/layout.ts"),
+        "import {Component} from '@angular/core'; @Component({template: selected}) export class DocsLayout {}",
     )
     .expect("framework source");
     let build = || {
@@ -310,7 +313,7 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
         index.warnings()
     );
     let language = index
-        .file(&rift_core::ProjectPath::new("docs/layout.tsx").expect("path"))
+        .file(&rift_core::ProjectPath::new("docs/layout.ts").expect("path"))
         .expect("framework source stays indexed")
         .syntax()
         .language()
@@ -331,11 +334,9 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
     );
 }
 
-/// A declaration whose name the identity bounds refuse is left out of the file's symbols,
-/// so its language's identity coverage is incomplete while another language's stays
-/// complete.
+/// Long declarations retain physical facts alongside other languages.
 #[test]
-fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
+fn a_long_declaration_keeps_its_physical_facts_beside_other_languages() {
     let root = tempfile::tempdir().expect("workspace");
     fs::write(
         root.path().join("Cargo.toml"),
@@ -370,7 +371,7 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
             .expect("coverage")
     );
 
-    let name = "n".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let name = "n".repeat(8_192 + 1);
     fs::write(
         root.path().join("lib.rs"),
         format!("pub fn {name}() {{}}\npub fn finish() {{}}\n"),
@@ -380,7 +381,8 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
     let file = left_out
         .file(&rift_core::ProjectPath::new("lib.rs").expect("path"))
         .expect("indexed source");
-    assert_eq!(file.syntax().left_out_symbols().len(), 1);
+    assert_eq!(file.syntax().symbols().len(), 2);
+    assert_eq!(file.syntax().left_out_symbols().len(), 0);
     assert!(
         left_out
             .warnings()
@@ -390,7 +392,7 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
         left_out.warnings()
     );
     assert!(
-        !left_out
+        left_out
             .identity_coverage_complete(&rust)
             .expect("coverage")
     );
@@ -477,7 +479,7 @@ fn a_file_past_the_syntax_bound_leaves_the_object_inventory_complete() {
         ("above_bound", false),
     ] {
         assert_eq!(
-            !index.symbols(name, 1).expect("lookup").is_empty(),
+            !index.symbols(name).expect("lookup").is_empty(),
             held,
             "{name}"
         );
@@ -510,15 +512,7 @@ fn a_file_past_the_source_byte_bound_leaves_the_object_inventory_complete() {
         index.warnings()
     );
     assert!(index.symbol_view().expect("view").objects_complete());
-    assert!(!index.symbols("at_bound", 1).expect("lookup").is_empty());
-}
-
-/// A numeric log field, which the record stores as its rendered text.
-fn number(field: &serde_json::Value) -> u64 {
-    field
-        .as_u64()
-        .or_else(|| field.as_str().and_then(|text| text.parse().ok()))
-        .unwrap_or_else(|| panic!("a numeric field: {field}"))
+    assert!(!index.symbols("at_bound").expect("lookup").is_empty());
 }
 
 /// The warning records one build writes for the files a bound left out, by message.
@@ -530,7 +524,6 @@ fn omission_records(drain: &mut rift_tracing::LogDrain) -> Vec<serde_json::Value
             [
                 "file left out of the index",
                 "file held unparsed in the index",
-                "more files left out of the index or held unparsed than one build names",
             ]
             .contains(&record.message())
         })
@@ -544,72 +537,48 @@ fn omission_records(drain: &mut rift_tracing::LogDrain) -> Vec<serde_json::Value
         .collect()
 }
 
-/// D37: the log names each file a bound left out once per build, with its bound and measured
-/// value, up to a fixed number of records; past them one record counts the rest, so the log
-/// volume stays bounded whatever the number of oversized files.
+/// The log names each file a bound left out once per build, with its bound and measured
+/// value, however many files the bound left out.
 #[test]
-fn a_build_names_the_files_a_bound_left_out_up_to_a_bound_and_counts_the_rest() {
+fn a_build_names_every_file_a_bound_left_out() {
     const BOUND: usize = 96;
-    let named_max = usize::try_from(super::super::OMITTED_FILE_RECORDS_MAX).expect("fits");
-    for (oversized, expected_named, expected_counted) in [
-        (1_usize, 1_usize, None),
-        (named_max, named_max, None),
-        (named_max + 1, named_max, Some(1_u64)),
-        (named_max + 40, named_max, Some(40)),
-    ] {
-        let root = tempfile::tempdir().expect("workspace");
-        fs::write(root.path().join("kept.rs"), "pub fn kept() {}\n").expect("kept");
-        for index in 0..oversized {
-            fs::write(
-                root.path().join(format!("wide_{index:03}.rs")),
-                rust_source_of(&format!("wide_{index}"), BOUND + 1),
-            )
-            .expect("oversized");
-        }
-        let limits = WorkspaceIndexLimits {
-            file_bytes_max: BOUND,
-            ..WorkspaceIndexLimits::default()
-        };
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("info")
-            .install()
-            .expect("recorder");
-        let index = build_with(root.path(), limits);
-        assert_eq!(index.warnings().len(), oversized);
-        assert!(index.symbol_view().expect("view").objects_complete());
-        let records = omission_records(&mut drain);
-        let named: Vec<&serde_json::Value> = records
-            .iter()
-            .filter(|record| record["message"] == "file left out of the index")
-            .collect();
-        assert_eq!(named.len(), expected_named, "oversized={oversized}");
-        let paths: BTreeMap<&str, usize> =
-            named.iter().fold(BTreeMap::new(), |mut seen, record| {
-                *seen
-                    .entry(record["path"].as_str().expect("path"))
-                    .or_default() += 1;
-                seen
-            });
-        assert!(
-            paths.values().all(|count| *count == 1),
-            "each file is named once per build: {paths:?}"
-        );
-        let reason = named[0]["reason"].as_str().expect("reason");
-        assert!(
-            reason.contains(&BOUND.to_string()) && reason.contains(&(BOUND + 1).to_string()),
-            "the record carries the bound and the measured value: {reason}"
-        );
-        let counted: Vec<u64> = records
-            .iter()
-            .filter(|record| {
-                record["message"]
-                    == "more files left out of the index or held unparsed than one build names"
-            })
-            .map(|record| number(&record["counted"]))
-            .collect();
-        assert_eq!(counted, expected_counted.into_iter().collect::<Vec<_>>());
-        assert!(records.len() <= named_max + 1, "oversized={oversized}");
+    const OVERSIZED: usize = 100;
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(root.path().join("kept.rs"), "pub fn kept() {}\n").expect("kept");
+    for index in 0..OVERSIZED {
+        fs::write(
+            root.path().join(format!("wide_{index:03}.rs")),
+            rust_source_of(&format!("wide_{index}"), BOUND + 1),
+        )
+        .expect("oversized");
     }
+    let limits = WorkspaceIndexLimits {
+        file_bytes_max: BOUND,
+        ..WorkspaceIndexLimits::default()
+    };
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .capture("info")
+        .install()
+        .expect("recorder");
+    let index = build_with(root.path(), limits);
+    assert_eq!(index.warnings().len(), OVERSIZED);
+    let records = omission_records(&mut drain);
+    let paths: BTreeMap<&str, usize> = records.iter().fold(BTreeMap::new(), |mut seen, record| {
+        *seen
+            .entry(record["path"].as_str().expect("path"))
+            .or_default() += 1;
+        seen
+    });
+    assert_eq!(paths.len(), OVERSIZED);
+    assert!(
+        paths.values().all(|count| *count == 1),
+        "each file is named once per build: {paths:?}"
+    );
+    let reason = records[0]["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains(&BOUND.to_string()) && reason.contains(&(BOUND + 1).to_string()),
+        "the record carries the bound and the measured value: {reason}"
+    );
 }
 
 /// A binary file no syntax provider claims holds no declarations, so leaving it out keeps

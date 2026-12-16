@@ -16,8 +16,6 @@ workspace = true
 fixtures = []
 
 [dependencies]
-data-encoding.workspace = true
-fs4.workspace = true
 get-size2.workspace = true
 async-trait.workspace = true
 ignore.workspace = true
@@ -29,7 +27,6 @@ rift-error.workspace = true
 rift-history.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 rift-protocol.workspace = true
 rift-provider.workspace = true
 rift-ranking.workspace = true

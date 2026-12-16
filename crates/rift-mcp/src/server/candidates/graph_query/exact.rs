@@ -1,64 +1,68 @@
-//! Revision-pinned facts for an explicitly selected package or runtime symbol.
-
-use std::collections::BTreeSet;
-
-use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SyntaxElement};
-use rift_protocol::revision::Revision;
-use rift_protocol::search_read::SearchUnavailable;
-use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
-use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
-    SymbolSelection,
-};
-
+//! Candidate facts and selected source syntax for remote graph reads.
 use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
-
-const SYNTAX_ELEMENT_PAGES_MAX: usize = 64;
+use rift_error::RiftError;
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
+use rift_protocol::mcp_symbol::SymbolsParams;
+use rift_protocol::read::Symbol;
+use rift_protocol::revision::Revision;
+use rift_protocol::search_read::SearchUnavailable;
+use rift_protocol::symbol_read::SymbolFqdns;
+use rift_protocol::symbol_read::{
+    SYMBOL_MAX_RESULTS, SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
+};
+use rift_search::sparql::{
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SymbolSelection,
+    SyntaxLocation,
+};
 
 pub(super) struct ExactFacts {
     revision: RevisionIri,
-    symbol: Option<Box<Symbol>>,
-    history: Option<rift_protocol::read::SymbolHistory>,
-    kinds: Vec<SyntaxElement>,
+    symbol: Option<Symbol>,
+    sources: Vec<crate::global::SelectedSource>,
     source: bool,
-    warnings: Vec<ReadWarning>,
+    pub(super) publication: rift_protocol::context::PublicationAgreement,
 }
-
 impl ExactFacts {
-    pub(super) fn take_warnings(&mut self) -> Vec<ReadWarning> {
-        std::mem::take(&mut self.warnings)
-    }
-
     pub(super) fn project(&self, dataset: &mut GraphDatasetBuilder) -> Result<(), RiftError> {
         let Some(symbol) = &self.symbol else {
             return Ok(());
         };
         let id = symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &symbol.name,
             kind: &symbol.kind.0,
             language: &symbol.language,
             revision: &self.revision,
         })?;
-        if let Some(history) = &self.history {
-            if !history.complete {
-                return Err(coverage_failure());
+        for selected in &self.sources {
+            for span in &selected.spans {
+                dataset.insert_contribution_syntax(
+                    id,
+                    &self.revision,
+                    SyntaxLocation {
+                        unit: &span.unit,
+                        range: &span.range,
+                    },
+                    &selected.read,
+                    self.source,
+                )?;
             }
-            dataset.insert_history(history)?;
-        }
-        for syntax_element in &self.kinds {
-            dataset.insert_declared_syntax_element(
-                id,
-                &self.revision,
-                syntax_element,
-                self.source,
-            )?;
         }
         Ok(())
+    }
+}
+
+pub(super) fn selected_symbol(query: &GraphQuery) -> Option<&str> {
+    let selection = query
+        .syntax_element_selection()
+        .map(|selected| selected.symbols)
+        .or_else(|| query.history_selection())
+        .or_else(|| query.symbol_selection());
+    match selection {
+        Some(SymbolSelection::Identified(id)) => Some(id),
+        _ => None,
     }
 }
 
@@ -67,214 +71,184 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         query: &GraphQuery,
-        limits: GraphLimits,
+        requested_revision: Option<&Revision>,
+        selected_owner: &SymbolNamespace,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
-        let facets = query.syntax_element_selection();
-        let selection = facets
-            .map(|selected| selected.symbols)
-            .or_else(|| query.history_selection())
-            .or_else(|| query.symbol_selection());
-        let Some(SymbolSelection::Identified(id)) = selection else {
+        let Some(id) = selected_symbol(query) else {
             return Ok(Ok(None));
         };
-        let identity = SymbolFqdn::parse(id)?;
-        if identity.namespace().is_local() {
+        if selected_owner.is_local() {
             return Ok(Ok(None));
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let (release, registry) = match identity.namespace() {
-            ref owner @ SymbolNamespace::Package { ref manager, .. } => {
-                let registry = configuration.registries.for_manager(manager);
-                (
-                    crate::global::workspace_release(context, owner, registry.as_ref()),
-                    registry,
-                )
+        let identity = SymbolAddress::parse(id)?;
+        let owner = selected_owner;
+        let registry = match owner {
+            SymbolNamespace::Package { manager, .. } => {
+                configuration.registries.for_manager(manager)
             }
-            owner => (selected_release(context, &owner), None),
+            _ => None,
         };
-        let Some(revision) =
+        let release = match context.select_release_origin(
+            &selected_owner.address_namespace(),
+            registry.as_ref(),
+            requested_revision,
+        ) {
+            Ok(release) => release,
+            Err(reason) => return Ok(Err(unavailable(reason.reason()))),
+        };
+        let Some((revision, registry)) =
             release.filter(|_| configuration.enabled && !query.names_local_graph())
         else {
-            return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
-        let id = SymbolFqdn::parse(id)?;
-        let mut request = exact_request(&id, &revision, registry.clone());
-        request.include.history = query.history_selection().is_some();
-        let answer = self.global.exact_symbol(&configuration, &request).await?;
-        if answer.revision().is_some_and(|answer| answer != &revision) {
-            return Ok(Err(unavailable(SymbolUnavailableReason::ViewContext)));
-        }
-        let mut result = ExactFacts {
+        let request = candidate_request(&identity, &revision, registry.as_ref());
+        let client = self
+            .global
+            .client(&configuration)
+            .await?
+            .with_read_context(crate::global::importer_context(context)?)?;
+        let mut publication = rift_protocol::context::PublicationAgreement::default();
+        let answer = candidate_pages(&client, &request, &mut publication).await?;
+        let mut facts = ExactFacts {
             revision: RevisionIri::parse(&revision.to_string())?,
             symbol: None,
-            history: None,
-            kinds: Vec::new(),
-            source: facets.is_some_and(|selected| selected.source),
-            warnings: Vec::new(),
+            sources: Vec::new(),
+            source: query
+                .syntax_element_selection()
+                .is_some_and(|selected| selected.source),
+            publication,
         };
-        match answer {
-            ExactSymbolResult::Found {
-                symbol,
-                history,
-                warnings,
-                ..
-            } => {
-                if request.include.history && history.is_none() {
-                    return Err(coverage_failure());
-                }
-                result.history = history;
-                result.symbol = Some(symbol);
-                result.warnings = warnings;
-            }
-            ExactSymbolResult::Missing { warnings, .. } => {
-                result.warnings = warnings;
-                return Ok(Ok(Some(result)));
-            }
-            ExactSymbolResult::Unavailable {
-                reason, warnings, ..
-            } => {
-                return Ok(Err(SearchUnavailable::Unavailable {
-                    reason,
-                    view: None,
-                    warnings,
-                }));
-            }
-        }
-        if facets.is_some()
-            && let Some(reason) = self
-                .acquire_remote_facets(
-                    &configuration,
-                    &id,
-                    &revision,
-                    registry,
-                    limits,
-                    &mut result,
-                )
-                .await?
+        let Some(entry) = answer.symbols.into_iter().next() else {
+            return Err(coverage_failure());
+        };
         {
-            return Ok(Err(reason));
+            let SymbolCandidatesResult {
+                candidates,
+                pagination,
+                ..
+            } = entry;
+            if candidates.is_empty() && pagination.total == 0 {
+                return Ok(Ok(Some(facts)));
+            }
+            if candidates.len() != 1 {
+                return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
+            }
+            let candidate = &candidates[0];
+            facts.symbol = Some(candidate_symbol(candidate, registry)?);
+            if query.syntax_element_selection().is_some() {
+                facts.sources =
+                    crate::global::candidate_syntax(&client, candidate, &mut facts.publication)
+                        .await?;
+            }
         }
-        Ok(Ok(Some(result)))
-    }
-    async fn acquire_remote_facets(
-        &self,
-        configuration: &rift_protocol::configuration::GlobalConfiguration,
-        id: &SymbolFqdn,
-        revision: &Revision,
-        registry: Option<rift_protocol::identity::Registry>,
-        limits: GraphLimits,
-        result: &mut ExactFacts,
-    ) -> Result<Option<SearchUnavailable>, RiftError> {
-        let mut request = FacetsParams::of(id.clone());
-        request.revision = Some(revision.clone());
-        request.registry = registry;
-        let mut remaining_bytes = limits.literal_bytes_max();
-        for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
-            let mut page = self.global.symbol_kinds(configuration, &request).await?;
-            if &page.revision != revision || &page.fqdn != id {
-                return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
-            }
-            if page.warnings.iter().any(|warning| {
-                matches!(
-                    warning,
-                    ReadWarning::SourceUnavailable { .. } | ReadWarning::ObjectUnavailable(_)
-                )
-            }) {
-                return Ok(Some(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
-                    view: None,
-                    warnings: page.warnings,
-                }));
-            }
-            // A producer bound on the facet page leaves the kinds it returned standing.
-            if page
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. }))
-            {
-                page.warnings
-                    .retain(|warning| !matches!(warning, ReadWarning::ResultsTruncated { .. }));
-                record_facet_cut("results_max");
-            }
-            let Ok(encoded) = crate::proxy::encode_bounded(&page, remaining_bytes) else {
-                record_facet_cut("literal_bytes_max");
-                return Ok(None);
-            };
-            remaining_bytes -= encoded.len();
-            result.kinds.extend(
-                page.declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax),
-            );
-            for warning in page.warnings {
-                if !result.warnings.contains(&warning) {
-                    result.warnings.push(warning);
-                }
-            }
-            if request.page >= page.pagination.pages {
-                return Ok(None);
-            }
-            request.revision = Some(page.revision);
-            request.page += 1;
-        }
-        record_facet_cut("syntax_element_pages_max");
-        Ok(None)
+        Ok(Ok(Some(facts)))
     }
 }
 
-/// Writes the one record naming the bound that ended a package facet acquisition: the
-/// syntax kinds read before it stand, and the answer carries nothing for the cut.
-fn record_facet_cut(bound: &'static str) {
-    rift_tracing::warn!(
-        component = "search",
-        operation = "search.graph.acquire",
-        bound = bound,
-        "a package facet acquisition reached a bound; the answer holds the kinds it read"
-    );
-}
-
-pub(super) fn exact_request(
-    id: &SymbolFqdn,
+pub(super) fn candidate_request(
+    id: &SymbolAddress,
     revision: &Revision,
-    registry: Option<rift_protocol::identity::Registry>,
-) -> ExactSymbolParams {
-    ExactSymbolParams {
-        registry,
-        fqdn: id.clone(),
-        include: rift_protocol::read::SymbolInclude::default(),
+    _registry: Option<&rift_protocol::identity::Registry>,
+) -> SymbolsParams {
+    let address = id.clone();
+    SymbolsParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        fqdn: SymbolFqdns::one(address),
         revision: Some(revision.clone()),
-        max_results: 1,
+        source: None,
+        binding: None,
+        include: std::collections::BTreeSet::new(),
         page: 1,
+        max_results: SYMBOL_MAX_RESULTS,
     }
 }
 
-pub(super) fn selected_release(
-    context: &rift_dependency::DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressNamespace,
-) -> Option<Revision> {
-    let SymbolNamespace::Runtime { runtime } = owner else {
-        return crate::global::workspace_release(context, owner, None);
+/// Every source page of one candidate read at one publication. A candidate whose sources
+/// span pages appears on each page with that page's sources; its pages merge into one.
+pub(super) async fn candidate_pages(
+    client: &rift_cloud_client::GlobalClient,
+    request: &SymbolsParams,
+    publication: &mut rift_protocol::context::PublicationAgreement,
+) -> Result<rift_protocol::mcp_symbol::SymbolsResult, RiftError> {
+    let mut answer = client.symbols_with_evidence(request).await?;
+    publication
+        .observe(&answer.evidence)
+        .map_err(crate::global::publication_failure)?;
+    let pages = match answer.value.symbols.first() {
+        Some(SymbolCandidatesResult { pagination, .. }) => pagination.pages,
+        _ => 1,
     };
-    let versions: BTreeSet<_> = context
-        .entries()
-        .iter()
-        .filter(|entry| {
-            entry.manager == rift_dependency::STANDARD_LIBRARY_MANAGER
-                && entry.availability == rift_protocol::dependencies::PackageAvailability::Canonical
-                && rift_dependency::StandardLibrary::from_name(&entry.name).is_some_and(|library| {
-                    library.runtime() == runtime
-                        || (library == rift_dependency::StandardLibrary::Rust && runtime == "rust")
-                })
-        })
-        .filter_map(|entry| entry.version.as_deref())
-        .collect();
-    if versions.len() != 1 {
-        return None;
+    for page in 2..=pages {
+        let more = client
+            .symbols_with_evidence(&SymbolsParams {
+                page,
+                ..request.clone()
+            })
+            .await?;
+        publication
+            .observe(&more.evidence)
+            .map_err(crate::global::publication_failure)?;
+        let (
+            Some(SymbolCandidatesResult { candidates, .. }),
+            Some(SymbolCandidatesResult {
+                candidates: next, ..
+            }),
+        ) = (
+            answer.value.symbols.first_mut(),
+            more.value.symbols.into_iter().next(),
+        )
+        else {
+            return Err(coverage_failure());
+        };
+        for candidate in next {
+            match candidates
+                .iter_mut()
+                .find(|held| held.symbol == candidate.symbol && held.binding == candidate.binding)
+            {
+                Some(held) => held.sources.extend(candidate.sources),
+                None => candidates.push(candidate),
+            }
+        }
     }
-    Revision::release(&owner.with_registry(None).ok()?, versions.first()?).ok()
+    Ok(answer.value)
+}
+
+pub(super) fn candidate_owner(candidate: &SymbolCandidate) -> Result<SymbolNamespace, RiftError> {
+    let source = candidate.sources.first().ok_or_else(coverage_failure)?;
+    if let Some(package) = &source.origin.package {
+        return package.namespace();
+    }
+    if let Some(runtime) = &source.origin.runtime {
+        return runtime.namespace();
+    }
+    Err(coverage_failure())
+}
+
+pub(super) fn candidate_symbol(
+    candidate: &SymbolCandidate,
+    registry: Option<rift_protocol::identity::Registry>,
+) -> Result<Symbol, RiftError> {
+    candidate_owner(candidate)?;
+    let source = candidate.sources.first().ok_or_else(coverage_failure)?;
+    Ok(Symbol {
+        fqdn: Some(candidate.symbol.fqdn.clone()),
+        registry,
+        language: source.language.clone(),
+        name: candidate.symbol.name.clone(),
+        kind: candidate.symbol.kind.clone(),
+        kinds: candidate.symbol.kinds.clone(),
+        origin: source.origin.clone(),
+        container: None,
+        modifiers: Vec::new(),
+        visibility: None,
+        types: Vec::new(),
+        signatures: Vec::new(),
+        documentation: Vec::new(),
+        extensions: rift_protocol::read::Extensions::default(),
+        document_local: false,
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +257,30 @@ mod tests {
     use rift_protocol::dependencies::{PackageAvailability, PackageContextEntry, PackageSelector};
 
     use super::*;
+
+    #[test]
+    fn candidate_requests_use_producer_module_names_and_selected_release() {
+        let owner = SymbolNamespace::registry_package("npm", "registry.npmjs.org", "@acme/ui")
+            .expect("owner");
+        let language = rift_protocol::read::Language::from_identity_segment("typescript:tsx")
+            .expect("language");
+        let id = rift_analysis::PackageAnalyzer::symbol_address(
+            &owner,
+            &language,
+            &rift_protocol::identity::SymbolPath::file("src/Panel.tsx", vec!["Panel".into()]),
+        )
+        .expect("identity");
+        let revision = Revision::parse("rift://revision/npm/@acme/ui@1.2.0").expect("release");
+        let registry =
+            rift_protocol::identity::Registry::parse("registry.npmjs.org").expect("registry");
+        let request = candidate_request(&id, &revision, Some(&registry));
+        assert_eq!(
+            request.fqdn.as_slice()[0].as_str(),
+            "rift://symbol/typescript/@acme/ui/src/Panel#Panel"
+        );
+        assert_eq!(request.revision, Some(revision));
+        assert_eq!(request.max_results, SYMBOL_MAX_RESULTS);
+    }
 
     #[test]
     fn runtime_owner_reads_only_an_exact_standard_library_version() {
@@ -306,34 +304,43 @@ mod tests {
             ],
             ..StandardLibraryAnswer::default()
         });
-        let release = selected_release(&context, &runtime).expect("exact CPython pin");
+        let release = context
+            .select_release(&runtime, None)
+            .expect("runtime selection")
+            .expect("exact CPython pin");
         assert_eq!(release.to_string(), "rift://revision/stdlib/cpython@3.12.9");
         let rust = SymbolNamespace::Runtime {
             runtime: "rust".to_owned(),
         };
         assert_eq!(
-            selected_release(&context, &rust)
+            context
+                .select_release(&rust, None)
+                .expect("runtime selection")
                 .expect("Rust source owner")
                 .to_string(),
             "rift://revision/stdlib/rust@1.98.1"
         );
         assert!(
-            selected_release(
-                &context,
-                &SymbolNamespace::Runtime {
-                    runtime: "node".to_owned()
-                }
-            )
-            .is_none()
+            context
+                .select_release(
+                    &SymbolNamespace::Runtime {
+                        runtime: "node".to_owned()
+                    },
+                    None
+                )
+                .expect("unversioned runtime")
+                .is_none()
         );
         assert!(
-            selected_release(
-                &context,
-                &SymbolNamespace::Runtime {
-                    runtime: "python".to_owned()
-                }
-            )
-            .is_none()
+            context
+                .select_release(
+                    &SymbolNamespace::Runtime {
+                        runtime: "python".to_owned()
+                    },
+                    None
+                )
+                .expect("unobserved runtime")
+                .is_none()
         );
     }
 }

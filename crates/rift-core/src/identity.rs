@@ -8,9 +8,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rift_error::{RiftError, errors};
 
 use crate::constants::{
-    DECLARATION_ADDRESS_PREFIX, PERCENT_ESCAPE_BYTES, SOURCE_RESOLVER_ID_BYTES_MAX,
-    SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_SEPARATOR, SOURCE_UNIT_SEPARATOR_BYTES,
-    SOURCE_UNIT_URI_PREFIX, SYMBOL_URI_PREFIX,
+    DECLARATION_ADDRESS_PREFIX, SOURCE_RESOLVER_ID_BYTES_MAX, SYMBOL_URI_PREFIX,
 };
 use crate::{PackageIdentity, ProjectPath, SourcePath};
 
@@ -144,11 +142,8 @@ define_id!(ProviderId, "Provider component identity.");
 define_id!(ProviderSymbolId, "Provider-local symbol identity.");
 
 impl ProviderSymbolId {
-    /// Uses a declaration key or FQDN as a bounded provider-local identity.
-    ///
-    /// Addresses within the provider bound keep their spelling. A longer address uses
-    /// its complete SHA-256 digest. This key identifies the provider Contribution,
-    /// independently of its logical symbol FQDN and physical source binding.
+    /// Uses the complete declaration address or FQDN as the provider-local identity.
+    /// The key identifies the provider Contribution and its physical source binding.
     ///
     /// # Errors
     ///
@@ -159,16 +154,7 @@ impl ProviderSymbolId {
         if !has_prefix || address.chars().any(char::is_control) {
             return errors::core::identity_invalid().fail();
         }
-        if address.len() <= crate::PROVIDER_SYMBOL_ID_BYTES_MAX {
-            return Self::new(address);
-        }
-        let digest = crate::FileDigest::of(address.as_bytes());
-        let mut bounded = String::with_capacity(71);
-        bounded.push_str("sha256:");
-        for byte in digest.as_bytes() {
-            write!(&mut bounded, "{byte:02x}").expect("String accepts formatted bytes");
-        }
-        Self::new(bounded)
+        Self::new(address)
     }
 }
 define_id!(CompositionId, "Provider composition identity.");
@@ -210,7 +196,14 @@ impl SourceResolverId {
                 .identity("source_resolver")
                 .fail();
         }
-        if !rift_protocol::identity::source_resolver_is_valid(&value) {
+        let mut bytes = value.bytes();
+        if !bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
+            || !bytes.all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || crate::constants::SOURCE_RESOLVER_PUNCTUATION.contains(&byte)
+            })
+        {
             return errors::core::resolver_id_invalid_character()
                 .identity("source_resolver")
                 .fail();
@@ -231,7 +224,10 @@ impl fmt::Display for SourceResolverId {
     }
 }
 
-/// Stable resolver identity plus canonical source-unit key.
+/// Internal identity of one physical source file: a project file, a file of the package or
+/// runtime that defines it across its releases, or a pinned typeshed standard-library stub.
+/// Its text form is the canonical [`rift_protocol::identity::SourceAddress`] with no state
+/// selector.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceUnitId {
     resolver: SourceResolverId,
@@ -241,19 +237,33 @@ pub struct SourceUnitId {
     owner: Option<Arc<rift_protocol::identity::SymbolAddressNamespace>>,
 }
 
+static PROJECT: LazyLock<SourceResolverId> =
+    LazyLock::new(|| SourceResolverId(Arc::from("project")));
+static EXTERNAL: LazyLock<SourceResolverId> =
+    LazyLock::new(|| SourceResolverId(Arc::from("external")));
+static TYPESHED_RUNTIME: LazyLock<rift_protocol::identity::SymbolAddressNamespace> =
+    LazyLock::new(|| rift_protocol::identity::SymbolNamespace::Runtime {
+        runtime: "cpython".to_owned(),
+    });
+
 impl SourceUnitId {
-    /// Constructs identity from validated resolver and unit key.
+    /// Constructs a project file, or with the `external` resolver a pinned typeshed
+    /// standard-library stub.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when canonical URI exceeds protocol limit.
+    /// Returns [`RiftError`] for another resolver, an invalid key or an oversized address.
     pub fn new(resolver: SourceResolverId, key: SourcePath) -> Result<Self, RiftError> {
-        if matches!(resolver.as_str(), "cargo" | "npm" | "pypi" | "stdlib") {
-            return errors::core::source_unit_id_invalid_address()
-                .identity("source_unit")
-                .fail();
-        }
-        if !rift_protocol::identity::source_unit_path_is_valid(key.as_str()) {
+        let accepted = match resolver.as_str() {
+            "project" => rift_protocol::identity::source_unit_path_is_valid(key.as_str()),
+            "external" => rift_protocol::source_bytes::is_typeshed_stub_path(key.as_str()),
+            _ => {
+                return errors::core::source_unit_id_invalid_address()
+                    .identity("source_unit")
+                    .fail();
+            }
+        };
+        if !accepted {
             return errors::core::source_unit_id_invalid_key()
                 .identity("source_unit")
                 .cause(
@@ -268,11 +278,6 @@ impl SourceUnitId {
             key,
             owner: None,
         };
-        if identity.encoded_len() > SOURCE_UNIT_ID_BYTES_MAX {
-            return errors::core::source_unit_id_too_long()
-                .identity("source_unit")
-                .fail();
-        }
         Ok(identity)
     }
 
@@ -280,10 +285,8 @@ impl SourceUnitId {
     ///
     /// # Errors
     ///
-    /// Returns an identity error for the root path or an oversized source key.
+    /// Returns an identity error for an invalid source path.
     pub fn for_project(path: &ProjectPath) -> Result<Self, RiftError> {
-        static PROJECT: LazyLock<SourceResolverId> =
-            LazyLock::new(|| SourceResolverId(Arc::from("project")));
         let key = SourcePath::from_project(path).map_err(|cause| {
             errors::core::source_unit_id_invalid_key()
                 .identity("source_unit")
@@ -340,7 +343,7 @@ impl SourceUnitId {
         }
     }
 
-    /// Defining released owner, absent for a generic resolver unit.
+    /// Defining released owner, absent for a project file or typeshed stub.
     #[must_use]
     pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolAddressNamespace> {
         self.owner.as_deref()
@@ -365,7 +368,7 @@ impl SourceUnitId {
         owner: rift_protocol::identity::SymbolAddressNamespace,
         path: &str,
     ) -> Result<Self, RiftError> {
-        rift_protocol::identity::released_source_identity(&owner, path)
+        rift_protocol::identity::SourceAddress::released_file(&owner, path)
             .map_err(|_| errors::core::identity_invalid().error())?;
         let resolver = match &owner {
             rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
@@ -384,57 +387,72 @@ impl SourceUnitId {
         })
     }
 
-    /// Parses canonical `rift://source/` identity.
+    /// Parses the canonical source address of a project file, released file or typeshed stub.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] for invalid structure, coordinates, or encoding.
+    /// Returns [`RiftError`] for another address, a state selector or invalid encoding.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SOURCE_UNIT_ID_BYTES_MAX {
-            return errors::core::source_unit_id_too_long()
-                .identity("source_unit")
-                .fail();
-        }
-        let address = value.strip_prefix(SOURCE_UNIT_URI_PREFIX).ok_or_else(|| {
+        let address = rift_protocol::identity::SourceAddress::parse(value)?;
+        Self::from_address(&address)
+    }
+
+    /// The unit a canonical source address with no state selector names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for a state selector, fileless key, range or invalid path.
+    pub fn from_address(
+        address: &rift_protocol::identity::SourceAddress,
+    ) -> Result<Self, RiftError> {
+        let invalid = || {
             errors::core::source_unit_id_invalid_address()
                 .identity("source_unit")
                 .error()
-        })?;
-        let (resolver, encoded_key) =
-            address.split_once(SOURCE_UNIT_SEPARATOR).ok_or_else(|| {
-                errors::core::source_unit_id_invalid_address()
-                    .identity("source_unit")
-                    .error()
-            })?;
-        if rift_protocol::identity::released_source_resolver_is_valid(resolver) {
-            let (owner, path) = rift_protocol::identity::parse_released_source_identity(value)
-                .map_err(|_| {
-                    errors::core::source_unit_id_invalid_address()
-                        .identity("source_unit")
-                        .error()
-                })?;
-            return Self::for_address_owner(owner, &path);
+        };
+        if address.range().is_some() {
+            return Err(invalid());
         }
-        let resolver = SourceResolverId::new(resolver).map_err(|cause| {
-            errors::core::source_unit_id_invalid_resolver()
-                .identity("source_unit")
-                .cause(cause)
-                .error()
-        })?;
-        let decoded = decode_unit_key(encoded_key)?;
-        let key = SourcePath::new(decoded).map_err(|cause| {
-            errors::core::source_unit_id_invalid_key()
-                .identity("source_unit")
-                .cause(cause)
-                .error()
-        })?;
-        let identity = Self::new(resolver, key)?;
-        if identity.to_string() != value {
-            return errors::core::source_unit_id_non_canonical()
-                .identity("source_unit")
-                .fail();
+        if let Some(path) = address.local_path() {
+            return Self::new(PROJECT.clone(), SourcePath::new(path)?);
         }
-        Ok(identity)
+        let (owner, path) = address.released_path().ok_or_else(invalid)?;
+        if owner == *TYPESHED_RUNTIME && rift_protocol::source_bytes::is_typeshed_stub_path(path) {
+            return Self::new(EXTERNAL.clone(), SourcePath::new(path)?);
+        }
+        Self::for_address_owner(owner, path)
+    }
+
+    /// The canonical source address of this file, with no state selector.
+    ///
+    /// # Panics
+    /// Panics if the unit violates the owner, path or encoded-length invariants checked by
+    /// its constructors.
+    #[must_use]
+    pub fn address(&self) -> rift_protocol::identity::SourceAddress {
+        match (&self.owner, self.resolver.as_str()) {
+            (Some(owner), _) => {
+                rift_protocol::identity::SourceAddress::released_file(owner, self.key.as_str())
+            }
+            (None, "external") => rift_protocol::identity::SourceAddress::released_file(
+                &TYPESHED_RUNTIME,
+                self.key.as_str(),
+            ),
+            _ => rift_protocol::identity::SourceAddress::local_file(self.key.as_str()),
+        }
+        .unwrap_or_else(|error| {
+            panic!("a validated source unit must form a source address: {error}")
+        })
+    }
+
+    /// The path this file's declarations embed in their symbol addresses after the language.
+    #[must_use]
+    pub fn identity_path(&self) -> String {
+        rift_protocol::identity::file_identity_path(
+            self.owner.as_deref(),
+            self.resolver.as_str(),
+            self.key.as_str(),
+        )
     }
 
     /// Returns resolver identity.
@@ -448,28 +466,6 @@ impl SourceUnitId {
     pub const fn key(&self) -> &SourcePath {
         &self.key
     }
-
-    fn encoded_len(&self) -> usize {
-        if let Some(owner) = &self.owner {
-            return rift_protocol::identity::released_source_identity(owner, self.key.as_str())
-                .map_or(usize::MAX, |value| value.len());
-        }
-        SOURCE_UNIT_URI_PREFIX.len()
-            + self.resolver.as_str().len()
-            + SOURCE_UNIT_SEPARATOR_BYTES
-            + self
-                .key
-                .as_str()
-                .bytes()
-                .map(|byte| {
-                    if rift_protocol::identity::source_unit_key_byte_is_safe(byte) {
-                        1
-                    } else {
-                        PERCENT_ESCAPE_BYTES
-                    }
-                })
-                .sum::<usize>()
-    }
 }
 
 impl FromStr for SourceUnitId {
@@ -482,28 +478,8 @@ impl FromStr for SourceUnitId {
 
 impl fmt::Display for SourceUnitId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(owner) = &self.owner {
-            let value = rift_protocol::identity::released_source_identity(owner, self.key.as_str())
-                .map_err(|_| fmt::Error)?;
-            return formatter.write_str(&value);
-        }
-        write!(
-            formatter,
-            "{SOURCE_UNIT_URI_PREFIX}{}{SOURCE_UNIT_SEPARATOR}",
-            self.resolver
-        )?;
-        formatter.write_str(&rift_protocol::identity::encode_source_unit_key(
-            self.key.as_str(),
-        ))
+        fmt::Display::fmt(&self.address(), formatter)
     }
-}
-
-fn decode_unit_key(value: &str) -> Result<String, RiftError> {
-    rift_protocol::identity::decode_source_unit_key(value).map_err(|_| {
-        errors::core::source_unit_id_invalid_encoding()
-            .identity("source_unit")
-            .error()
-    })
 }
 
 /// Invalid zero revision.
@@ -568,8 +544,7 @@ impl get_size2::GetSize for SourceUnitId {
 
 #[cfg(test)]
 mod tests {
-    use rift_error::RiftError;
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use std::fmt::Write as _;
     use std::hash::{Hash as _, Hasher as _};
     use std::str::FromStr as _;
@@ -579,9 +554,7 @@ mod tests {
         ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
         WorkspaceId, declaration_address, encode_path,
     };
-    use crate::constants::{
-        SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_URI_PREFIX,
-    };
+    use crate::constants::SOURCE_RESOLVER_ID_BYTES_MAX;
     use crate::{PackageIdentity, ProjectPath, SourcePath};
 
     #[test]
@@ -691,37 +664,23 @@ mod tests {
     }
 
     #[test]
-    fn syntax_provider_identity_keeps_the_bound_and_complete_overflow_digest() {
+    fn syntax_provider_identity_keeps_complete_structural_addresses() {
         let prefix = "rift://symbol/";
-        let address = format!(
-            "{prefix}{}",
-            "a".repeat(crate::PROVIDER_SYMBOL_ID_BYTES_MAX - prefix.len())
-        );
-        assert_eq!(
-            ProviderSymbolId::for_symbol(&address)
-                .expect("exact provider bound")
-                .as_str(),
-            address
-        );
-        let longer = format!("{address}a");
-        let key = ProviderSymbolId::for_symbol(&longer).expect("bounded complete digest");
-        assert_eq!(
-            key.as_str(),
-            "sha256:afca4347c349131eb81815478c51fe2fbb86a598f99fff2ae3aa45c041645319"
-        );
-        assert_eq!(key.as_str().len(), 71);
-        assert!(key.as_str().starts_with("sha256:"));
-        assert_eq!(
-            key,
-            ProviderSymbolId::for_symbol(&longer).expect("same address same key")
-        );
-        assert_ne!(
-            key,
-            ProviderSymbolId::for_symbol(&format!("{address}b"))
-                .expect("different owner or path keeps distinct key")
-        );
-        assert!(ProviderSymbolId::for_symbol("sha256:unbound").is_err());
-        assert!(ProviderSymbolId::for_symbol(&format!("{longer}\n")).is_err());
+        for length in [8_192, 8_193, 32_768] {
+            let address = format!("{prefix}{}", "a".repeat(length));
+            let key = ProviderSymbolId::for_symbol(&address).expect("structural address");
+            assert_eq!(key.as_str(), address);
+            assert_eq!(
+                key,
+                ProviderSymbolId::for_symbol(&address).expect("same address")
+            );
+            assert_ne!(
+                key,
+                ProviderSymbolId::for_symbol(&format!("{address}b")).expect("distinct address")
+            );
+            assert!(ProviderSymbolId::for_symbol(&format!("{address}\n")).is_err());
+        }
+        assert!(ProviderSymbolId::for_symbol("unbound").is_err());
     }
 
     #[test]
@@ -734,60 +693,26 @@ mod tests {
 
     #[test]
     fn identities_reject_ambiguous_values() {
-        let resolver =
-            SourceResolverId::new("rift.sources.project").expect("valid source resolver fixture");
+        let resolver = SourceResolverId::new("project").expect("valid source resolver fixture");
         let key = SourcePath::new("src/café file.rs").expect("valid source key fixture");
         let identity = SourceUnitId::new(resolver, key).expect("identity fits protocol bound");
         assert_eq!(
             identity.to_string(),
-            "rift://source/rift.sources.project/src/caf%C3%A9%20file.rs"
+            "rift://source?namespace=local&path=src/caf%C3%A9%20file.rs"
         );
-        let parsed = SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+        let parsed = SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
             .expect("canonical source-unit identity parses");
         let expected = SourceUnitId::new(
-            SourceResolverId::new("rift.sources.project").expect("valid resolver"),
+            SourceResolverId::new("project").expect("valid resolver"),
             SourcePath::new("src/lib.rs").expect("valid key"),
         )
         .expect("source-unit fixture is valid");
         assert_eq!(parsed, expected);
-        let invalid_resolver = SourceUnitId::parse("rift://source/Rift/src/lib.rs")
-            .expect_err("uppercase resolver is invalid");
-        assert_eq!(
-            invalid_resolver.slug().as_str(),
-            "rift.core.source_unit_id_invalid_resolver"
-        );
-        let non_canonical = SourceUnitId::parse("rift://source/rift.sources.project/src%2flib.rs")
+        let non_canonical = SourceUnitId::parse("rift://source?namespace=local&path=src%2Flib.rs")
             .expect_err("non-canonical escape is invalid");
         assert_eq!(
             non_canonical.slug().as_str(),
             "rift.core.source_unit_id_non_canonical"
-        );
-    }
-
-    #[test]
-    fn source_unit_identity_enforces_encoded_uri_bound() {
-        let resolver = SourceResolverId::new("r").expect("valid resolver");
-        let overhead = format!("{SOURCE_UNIT_URI_PREFIX}r/").len();
-        let encoded_budget = SOURCE_UNIT_ID_BYTES_MAX - overhead;
-        let percent_count = encoded_budget / super::PERCENT_ESCAPE_BYTES;
-        let safe_count = encoded_budget % super::PERCENT_ESCAPE_BYTES;
-        let exact_key = format!("{}{}", "%".repeat(percent_count), "a".repeat(safe_count));
-        let exact = SourceUnitId::new(
-            resolver.clone(),
-            SourcePath::new(exact_key).expect("valid exact-bound key"),
-        )
-        .expect("encoded identity at bound is valid");
-        assert_eq!(exact.to_string().len(), SOURCE_UNIT_ID_BYTES_MAX);
-
-        let over_key = format!("{}%", exact.key());
-        let over_bound = SourceUnitId::new(
-            resolver,
-            SourcePath::new(over_key).expect("decoded key remains bounded"),
-        )
-        .expect_err("identity above the encoded bound is invalid");
-        assert_eq!(
-            over_bound.slug().as_str(),
-            "rift.core.source_unit_id_too_long"
         );
     }
 
@@ -801,15 +726,6 @@ mod tests {
         assert_eq!(
             resolver_error.to_string(),
             "source resolver identity is not canonical lowercase syntax: identity source_resolver; \
-             correct the reported field and resend the request"
-        );
-
-        let unit_error = SourceUnitId::parse("rift://source/Rift/src/lib.rs")
-            .expect_err("invalid resolver must fail unit identity");
-        assert!(std::error::Error::source(&unit_error).is_some());
-        assert_eq!(
-            unit_error.to_string(),
-            "source-unit resolver identity is invalid: source resolver identity is not canonical lowercase syntax: identity source_resolver; correct the reported field and resend the request: identity source_unit; \
              correct the reported field and resend the request"
         );
     }
@@ -829,56 +745,90 @@ mod tests {
     }
 
     #[test]
-    fn unit_identity_rejects_malformed_addresses() {
-        let missing_prefix =
-            SourceUnitId::parse("not-a-rift-source-uri").expect_err("missing prefix is invalid");
-        assert_eq!(
-            missing_prefix.slug().as_str(),
-            "rift.core.source_unit_id_invalid_address"
-        );
-        let missing_separator = SourceUnitId::parse("rift://source/resolverwithoutseparator")
-            .expect_err("missing separator is invalid");
-        assert_eq!(
-            missing_separator.slug().as_str(),
-            "rift.core.source_unit_id_invalid_address"
-        );
-
-        let oversized = format!(
-            "{SOURCE_UNIT_URI_PREFIX}{}",
-            "a".repeat(SOURCE_UNIT_ID_BYTES_MAX)
-        );
-        let over_bound = SourceUnitId::parse(&oversized).expect_err("oversized address");
-        assert_eq!(
-            over_bound.slug().as_str(),
-            "rift.core.source_unit_id_too_long"
+    fn unit_identity_rejects_malformed_and_stateful_addresses() {
+        for (value, slug) in [
+            (
+                "not-a-rift-source-uri",
+                "rift.core.source_unit_id_invalid_address",
+            ),
+            (
+                "rift://source?namespace=local&revision=main&path=src/lib.rs",
+                "rift.core.source_unit_id_invalid_address",
+            ),
+            (
+                "rift://source?namespace=local&path=src/lib.rs#0-1",
+                "rift.core.source_unit_id_invalid_address",
+            ),
+            (
+                "rift://source?namespace=cargo&registry=crates.io&package=demo&path=src/lib.rs",
+                "rift.core.source_unit_id_invalid_address",
+            ),
+            (
+                "rift://source?namespace=local&key=expansion:1",
+                "rift.core.source_unit_id_invalid_address",
+            ),
+            (
+                "rift://source?namespace=local&path=..",
+                "rift.core.source_unit_id_invalid_address",
+            ),
+            (
+                "rift://source?namespace=local&path=%G0",
+                "rift.core.source_unit_id_invalid_encoding",
+            ),
+            (
+                "rift://source?namespace=local&path=%FF",
+                "rift.core.source_unit_id_invalid_encoding",
+            ),
+            (
+                "rift://source?namespace=local&path=src%2Flib.rs",
+                "rift.core.source_unit_id_non_canonical",
+            ),
+        ] {
+            let error = SourceUnitId::parse(value).expect_err("refused source address");
+            assert_eq!(error.slug().as_str(), slug, "{value}");
+        }
+        assert!(
+            SourceUnitId::new(
+                SourceResolverId::new("custom").expect("valid resolver"),
+                SourcePath::new("src/lib.rs").expect("valid key"),
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn source_unit_parser_keeps_custom_keys_separate_from_released_owners() {
+    fn source_unit_parser_keeps_project_files_separate_from_released_owners() {
         for value in [
-            "rift://source/project/registry.example/demo/file.rs",
-            "rift://source/custom/registry.example/demo/file.rs",
-            "rift://source/project/src/file~2.rs",
+            "rift://source?namespace=local&path=registry.example/demo/file.rs",
+            "rift://source?namespace=local&path=src/file~2.rs",
         ] {
-            let id = SourceUnitId::parse(value).expect("custom source key");
+            let id = SourceUnitId::parse(value).expect("project source");
             assert_eq!(id.to_string(), value);
             assert_eq!(
-                id.key().as_str(),
-                value.splitn(5, '/').nth(4).expect("source key")
+                Some(id.key().as_str()),
+                value.strip_prefix("rift://source?namespace=local&path=")
             );
             assert!(id.owner.is_none());
         }
-        let runtime = "rift://source/stdlib/cpython/~/Lib/sys.py";
+        let runtime = "rift://source?namespace=stdlib&runtime=cpython&path=Lib/sys.py";
         let id = SourceUnitId::parse(runtime).expect("runtime source owner");
         assert!(matches!(
             id.source_owner(),
             Some(rift_protocol::identity::SymbolNamespace::Runtime { .. })
         ));
         assert_eq!(id.to_string(), runtime);
+        assert_eq!(id.identity_path(), "stdlib/cpython/Lib/sys.py");
+        let stub = format!(
+            "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-{}/stdlib/sys.pyi",
+            "a".repeat(40)
+        );
+        let id = SourceUnitId::parse(&stub).expect("typeshed stub");
+        assert!(id.source_owner().is_none());
+        assert_eq!(id.resolver().as_str(), "external");
+        assert_eq!(id.to_string(), stub);
         for value in [
-            "rift://source/project/a//b",
-            "rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py",
+            "rift://source?namespace=local&path=a//b",
+            "rift://source?namespace=stdlib&runtime=cpython@3.12.9&path=Lib/sys.py",
         ] {
             assert!(SourceUnitId::parse(value).is_err(), "{value}");
         }
@@ -886,9 +836,13 @@ mod tests {
 
     #[test]
     fn project_source_units_keep_the_canonical_codec_and_share_the_validated_path() {
-        for name in ["src/a.rs", "docs/café #~%.md", "src/call+name@main.rs"] {
+        for (name, spelled) in [
+            ("src/a.rs", "src/a.rs"),
+            ("docs/café #~%.md", "docs/caf%C3%A9%20%23~%25.md"),
+            ("src/call+name@main.rs", "src/call%2Bname@main.rs"),
+        ] {
             let path = ProjectPath::new(name).expect("valid project path");
-            let expected = format!("rift://source/project/{}", encode_path(name));
+            let expected = format!("rift://source?namespace=local&path={spelled}");
             let current = SourceUnitId::for_project(&path).expect("project source identity");
             assert_eq!(current.to_string(), expected);
             assert_eq!(current, SourceUnitId::parse(&expected).expect("source URI"));
@@ -896,14 +850,17 @@ mod tests {
         }
         let root = ProjectPath::new("").expect("workspace root");
         let current = SourceUnitId::for_project(&root).expect_err("missing source path");
-        let parsed = SourceUnitId::parse("rift://source/project/").expect_err("missing URI key");
-        assert_eq!(current.slug(), parsed.slug());
+        assert_eq!(
+            current.slug().as_str(),
+            "rift.core.source_unit_id_invalid_key"
+        );
     }
 
     #[test]
     fn source_unit_clones_share_the_released_owner() {
-        let unit = SourceUnitId::parse("rift://source/stdlib/cpython/~/Lib/sys.py")
-            .expect("runtime source owner");
+        let unit =
+            SourceUnitId::parse("rift://source?namespace=stdlib&runtime=cpython&path=Lib/sys.py")
+                .expect("runtime source owner");
         let clone = unit.clone();
         assert_eq!(unit, clone);
         assert!(std::ptr::eq(
@@ -914,54 +871,13 @@ mod tests {
     }
 
     #[test]
-    fn unit_identity_rejects_malformed_percent_escapes() {
-        for address in [
-            "rift://source/r/%G0",
-            "rift://source/r/%1",
-            "rift://source/r/%FF",
-            "rift://source/r/a b",
-        ] {
-            let error = SourceUnitId::parse(address).expect_err("malformed escape is invalid");
-            assert_eq!(
-                error.slug().as_str(),
-                "rift.core.source_unit_id_invalid_encoding",
-                "address={address}"
-            );
-        }
-    }
-
-    #[test]
-    fn unit_identity_reports_decoded_key_violation_as_source() {
-        let error = SourceUnitId::parse("rift://source/rift.sources.project/..")
-            .expect_err("dot-segment key must be rejected");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.core.source_unit_id_invalid_key"
-        );
-        assert_eq!(
-            std::error::Error::source(&error)
-                .and_then(|source| source.downcast_ref::<RiftError>())
-                .map(|source| source.slug().as_str()),
-            Some("rift.core.path_dot_segment")
-        );
-        assert!(std::error::Error::source(&error).is_some());
-
-        let non_canonical = SourceUnitId::parse("rift://source/rift.sources.project/src%2flib.rs")
-            .expect_err("non-canonical encoding must be rejected");
-        assert_eq!(
-            non_canonical.slug().as_str(),
-            "rift.core.source_unit_id_non_canonical"
-        );
-        assert!(std::error::Error::source(&non_canonical).is_none());
-    }
-
-    #[test]
     fn unit_identity_exposes_resolver_and_implements_from_str() {
-        let identity = SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+        let identity = SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
             .expect("canonical identity parses");
-        assert_eq!(identity.resolver().as_str(), "rift.sources.project");
+        assert_eq!(identity.resolver().as_str(), "project");
+        assert_eq!(identity.identity_path(), "project/src/lib.rs");
 
-        let parsed = SourceUnitId::from_str("rift://source/rift.sources.project/src/lib.rs")
+        let parsed = SourceUnitId::from_str("rift://source?namespace=local&path=src/lib.rs")
             .expect("FromStr delegates to parse");
         assert_eq!(parsed, identity);
     }
@@ -976,7 +892,7 @@ mod tests {
             }
         }
 
-        let resolver = SourceResolverId::new("r").expect("valid resolver");
+        let resolver = SourceResolverId::new("project").expect("valid resolver");
         let key = SourcePath::new("lib.rs").expect("valid key");
         let identity = SourceUnitId::new(resolver, key).expect("identity fits protocol bound");
 
@@ -1006,73 +922,6 @@ mod tests {
         let _: &dyn std::error::Error = &error;
     }
 
-    fn context_pairs(error: &RiftError) -> Vec<(&'static str, String)> {
-        error.context().collect()
-    }
-
-    #[test]
-    fn source_unit_id_error_context_covers_every_kind() {
-        let too_long = SourceUnitId::parse(&format!(
-            "{SOURCE_UNIT_URI_PREFIX}{}",
-            "a".repeat(SOURCE_UNIT_ID_BYTES_MAX)
-        ))
-        .expect_err("oversized address must be rejected");
-        assert_eq!(
-            too_long.slug().as_str(),
-            "rift.core.source_unit_id_too_long"
-        );
-        assert_eq!(
-            context_pairs(&too_long),
-            vec![("identity", "source_unit".to_owned()),]
-        );
-
-        let invalid_address = SourceUnitId::parse("not-a-rift-source-uri")
-            .expect_err("missing prefix must be rejected");
-        assert_eq!(
-            invalid_address.slug().as_str(),
-            "rift.core.source_unit_id_invalid_address"
-        );
-
-        let invalid_resolver = SourceUnitId::parse("rift://source/Rift/src/lib.rs")
-            .expect_err("uppercase resolver must be rejected");
-        assert_eq!(
-            invalid_resolver.slug().as_str(),
-            "rift.core.source_unit_id_invalid_resolver"
-        );
-        let cause = std::error::Error::source(&invalid_resolver)
-            .and_then(|source| source.downcast_ref::<RiftError>())
-            .expect("invalid resolver is retained as cause");
-        assert_eq!(
-            cause.slug().as_str(),
-            "rift.core.resolver_id_invalid_character"
-        );
-
-        let invalid_encoding = SourceUnitId::parse("rift://source/r/%G0")
-            .expect_err("malformed percent escape must be rejected");
-        assert_eq!(
-            invalid_encoding.slug().as_str(),
-            "rift.core.source_unit_id_invalid_encoding"
-        );
-
-        let invalid_key = SourceUnitId::parse("rift://source/rift.sources.project/..")
-            .expect_err("dot-segment key must be rejected");
-        assert_eq!(
-            invalid_key.slug().as_str(),
-            "rift.core.source_unit_id_invalid_key"
-        );
-        let cause = std::error::Error::source(&invalid_key)
-            .and_then(|source| source.downcast_ref::<RiftError>())
-            .expect("invalid source path is retained as cause");
-        assert_eq!(cause.slug().as_str(), "rift.core.path_dot_segment");
-
-        let non_canonical = SourceUnitId::parse("rift://source/rift.sources.project/src%2flib.rs")
-            .expect_err("non-canonical encoding must be rejected");
-        assert_eq!(
-            non_canonical.slug().as_str(),
-            "rift.core.source_unit_id_non_canonical"
-        );
-    }
-
     #[test]
     fn every_identity_family_validates_and_displays() {
         assert_eq!(
@@ -1080,12 +929,12 @@ mod tests {
             "workspace"
         );
         assert_eq!(
-            SymbolFqdn::parse("rift://symbol/local/~/python/rift#main")
+            SymbolAddress::parse("rift://symbol/python/rift#main")
                 .expect("canonical FQDN")
                 .to_string(),
-            "rift://symbol/local/~/python/rift#main"
+            "rift://symbol/python/rift#main"
         );
-        assert!(SymbolFqdn::parse("beacon").is_err());
+        assert!(SymbolAddress::parse("beacon").is_err());
         assert_eq!(
             ProviderId::new("syntax").expect("valid id").to_string(),
             "syntax"
@@ -1127,7 +976,10 @@ mod tests {
         let path = ProjectPath::new("src/lib.rs").expect("valid path");
         let unit = SourceUnitId::for_package(&package("cargo", "helper", "0.1.0"), &path)
             .expect("unit fits protocol bound");
-        assert_eq!(unit.to_string(), "rift://source/cargo/helper/~/src/lib.rs");
+        assert_eq!(
+            unit.to_string(),
+            "rift://source?namespace=cargo&package=helper&path=src/lib.rs"
+        );
         assert_eq!(unit.resolver().as_str(), "cargo");
         assert_eq!(unit.key().as_str(), "src/lib.rs");
     }

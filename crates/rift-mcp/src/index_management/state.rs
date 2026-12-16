@@ -341,7 +341,7 @@ pub(super) fn spawn(
     root: &Path,
     directory: &Path,
     mode: &'static str,
-    max_revisions: u64,
+
     projects: bool,
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
@@ -352,7 +352,7 @@ pub(super) fn spawn(
         .create(true)
         .open(&path)
         .map_err(|error| disk(&path, error))?;
-    crate::spawn::spawn_detached_index(root, (mode, max_revisions, projects), log)
+    crate::spawn::spawn_detached_index(root, (mode, projects), log)
         .map_err(|error| disk(&path, error))
 }
 

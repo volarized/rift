@@ -1,9 +1,10 @@
 //! Physical property scopes in a written default-exported array.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{
     ByteRange, ScopedIdentityAnchors, StaticBodyMember, SyntaxExportKind, SyntaxSymbol,
 };
@@ -21,11 +22,11 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         if withheld.is_empty()
-            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+            || ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -105,18 +106,18 @@ impl<'source> FileScopes<'source> {
     }
 }
 
-type Holders<'source> = BTreeMap<ByteRange, (&'source str, SymbolFqdn)>;
+type Holders<'source> = BTreeMap<ByteRange, (&'source str, SymbolAddress)>;
 
 fn remember_holder<'source>(
     source: &str,
     property: &'source SyntaxSymbol,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     holders: &mut Holders<'source>,
 ) {
     if property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str()) {
         return;
     }
-    let Ok(owner) = SymbolFqdn::parse(id.as_str()) else {
+    let Ok(owner) = SymbolAddress::parse(id.as_str()) else {
         return;
     };
     let Some(value) = property
@@ -142,7 +143,7 @@ fn place_children<'source>(
     written: impl Iterator<Item = Property<'source>>,
     counts: &BTreeMap<(ByteRange, String), usize>,
     holders: &mut Holders<'source>,
-    occupied: &mut BTreeSet<SymbolFqdn>,
+    occupied: &mut BTreeSet<SymbolAddress>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
     // Every written pair starts before the properties of its literal value.

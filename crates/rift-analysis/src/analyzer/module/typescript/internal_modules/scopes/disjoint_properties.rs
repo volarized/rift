@@ -1,11 +1,10 @@
 //! Module declarations and object keys that share a spelling.
 
-use rift_syntax::{
-    EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName,
-};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, ScopedIdentityAnchors, StaticBindingKind, StaticFacts,
     SyntaxSymbol,
@@ -22,11 +21,11 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         if repeated.is_empty()
-            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+            || ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -94,12 +93,13 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -178,7 +178,7 @@ impl<'source> FileScopes<'source> {
         facts: &'source StaticFacts,
         restored: BTreeMap<&'source str, &'source SyntaxSymbol>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let module = facts.has_javascript_module_statement();
@@ -251,7 +251,7 @@ impl<'source> FileScopes<'source> {
         file: &SelectedFile<'source>,
         facts: &StaticFacts,
         roots: BTreeMap<&'source str, &'source SyntaxSymbol>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         fallback: &ScopedIdentityAnchors,
         placed: &mut ScopedIdentityAnchors,
     ) {
@@ -290,7 +290,7 @@ impl<'source> FileScopes<'source> {
             {
                 Some(id.clone())
             } else if symbol.kind == EcmaScriptSymbolKind::Property.as_str() {
-                SymbolFqdn::parse(parent_id.as_str())
+                SymbolAddress::parse(parent_id.as_str())
                     .ok()
                     .and_then(|identity| literal_property_identity(&identity, &symbol.name))
             } else {
@@ -340,7 +340,7 @@ impl<'source> FileScopes<'source> {
         symbols: &[SyntaxSymbol],
         classes: &BTreeMap<&str, ByteRange>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         for symbol in symbols {

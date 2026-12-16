@@ -8,9 +8,22 @@ use rift_protocol::read::SymbolKind;
 use super::*;
 
 fn analyze(text: &str) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("pkg/models.py").expect("valid fixture path");
     let document = PythonSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Python fixture must parse");
     assert!(!document.has_errors());
     document
@@ -148,7 +161,7 @@ fn test_annotated_locals_keep_the_enclosing_callable_and_source_range() {
 }
 
 #[test]
-fn test_empty_python_module_keeps_a_source_facet() {
+fn test_empty_python_module_keeps_a_source_contribution() {
     let document = analyze("");
     let module = symbol(&document, ".");
     assert_eq!(module.kind, "module");
@@ -158,7 +171,7 @@ fn test_empty_python_module_keeps_a_source_facet() {
 }
 
 #[test]
-fn test_python_modules_without_tokens_keep_a_source_facet() {
+fn test_python_modules_without_tokens_keep_a_source_contribution() {
     for text in ["\n", "   \n\n", "\r\n", " ", "\t\n", "# c\n"] {
         let document = analyze(text);
         let [module] = document.symbols() else {

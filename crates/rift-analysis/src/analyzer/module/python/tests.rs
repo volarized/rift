@@ -181,21 +181,16 @@ fn unsupported_setuptools_configuration_never_supplies_roots() {
 }
 
 #[test]
-fn explicit_setuptools_module_count_refuses_one_over_bound() {
+fn explicit_setuptools_modules_are_all_retained() {
     let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
-    let modules = (0..=crate::PACKAGE_IMPORT_ENTRIES_MAX)
+    let modules = (0..5_000)
         .map(|index| format!("'module_{index}'"))
         .collect::<Vec<_>>()
         .join(",");
     let text = SETUPTOOLS.replace("['main','helper']", &format!("[{modules}]"));
-    assert!(
-        build_paths(
-            PackageSource::new(&metadata_path, &text),
-            &[],
-            SyntaxLimits::DEFAULT
-        )
-        .is_none()
-    );
+    let metadata = PackageSource::new(&metadata_path, &text);
+    let paths = build_paths(metadata, &[], SyntaxLimits::DEFAULT).expect("every module");
+    assert!(paths.len() > 5_000, "{}", paths.len());
 }
 
 #[cfg(unix)]
@@ -767,25 +762,8 @@ fn excluded_package_directories_do_not_establish_import_roots() {
     }
 }
 
-/// An `__all__` that lists a name imported from a module the package does not hold leaves the
-/// re-export unresolved, so the package's identities are not complete.
-#[test]
-fn listed_import_of_an_uncaptured_module_leaves_identities_incomplete() {
-    let analysis = crate::analyzer::fixture::package_analysis(
-        rift_syntax::ShippedLanguage::Python,
-        vec![(
-            "pkg/__init__.py",
-            "from typing import Any\n__all__ = [\"Any\"]\n",
-        )],
-    );
-    let coverage = &analysis.publication().coverage;
-    assert!(!coverage.is_empty());
-    assert!(coverage.iter().all(|coverage| !coverage.identity_complete));
-}
-
-/// Publishes `selected` as a Python runtime library and reads its alias edges and
-/// whether every coverage record establishes identity.
-fn published_aliases(selected: &[(&str, &str)]) -> (Vec<(String, String)>, bool) {
+/// Publishes `selected` as a Python runtime library and reads its alias edges.
+fn published_aliases(selected: &[(&str, &str)]) -> Vec<(String, String)> {
     let runtime = rift_protocol::read::RuntimeIdentity {
         runtime: "python".to_owned(),
         version: "3.14.7".to_owned(),
@@ -823,7 +801,7 @@ fn published_aliases(selected: &[(&str, &str)]) -> (Vec<(String, String)>, bool)
     .expect("same owner and original layout");
     let analysis = crate::PackageAnalyzer::analyze(input, 1).expect("runtime publication");
     let publication = analysis.publication();
-    let prefix = "rift://symbol/stdlib/python/~/python/";
+    let prefix = "rift://symbol/python/";
     let mut aliases = publication
         .edges
         .iter()
@@ -836,12 +814,8 @@ fn published_aliases(selected: &[(&str, &str)]) -> (Vec<(String, String)>, bool)
         })
         .collect::<Vec<_>>();
     aliases.sort();
-    assert!(!publication.coverage.is_empty());
-    let complete = publication
-        .coverage
-        .iter()
-        .all(|coverage| coverage.identity_complete);
-    (aliases, complete)
+
+    aliases
 }
 
 /// A package's re-export of its own selected submodule, `from . import sub as sub`,
@@ -850,7 +824,7 @@ fn published_aliases(selected: &[(&str, &str)]) -> (Vec<(String, String)>, bool)
 #[test]
 fn reexported_selected_submodule_aliases_its_module() {
     for submodule in ["pkg/sub.py", "pkg/sub/__init__.py"] {
-        let (aliases, complete) = published_aliases(&[
+        let aliases = published_aliases(&[
             ("pkg/__init__.py", "from . import sub as sub\n"),
             (submodule, SOURCE),
         ]);
@@ -859,7 +833,6 @@ fn reexported_selected_submodule_aliases_its_module() {
             [("pkg#sub".to_owned(), "pkg/sub".to_owned())],
             "{submodule}"
         );
-        assert!(complete, "{submodule}");
     }
 }
 
@@ -870,7 +843,7 @@ fn reexported_selected_submodule_aliases_its_module() {
 #[test]
 fn listed_selected_submodule_aliases_its_module() {
     for submodule in ["pkg/sub.py", "pkg/sub/__init__.py"] {
-        let (aliases, complete) = published_aliases(&[
+        let aliases = published_aliases(&[
             (
                 "pkg/__init__.py",
                 "from . import sub\n__all__ = [\"sub\"]\n",
@@ -882,17 +855,15 @@ fn listed_selected_submodule_aliases_its_module() {
             [("pkg#sub".to_owned(), "pkg/sub".to_owned())],
             "{submodule}"
         );
-        assert!(complete, "{submodule}");
     }
 }
 
 /// A re-export of a submodule the selection does not hold stays unresolved.
 #[test]
 fn reexported_unselected_submodule_stays_unresolved() {
-    let (aliases, complete) = published_aliases(&[
+    let aliases = published_aliases(&[
         ("pkg/__init__.py", "from . import sub as sub\n"),
         ("pkg/other.py", SOURCE),
     ]);
     assert!(aliases.is_empty(), "{aliases:?}");
-    assert!(!complete);
 }

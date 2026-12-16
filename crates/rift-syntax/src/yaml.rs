@@ -12,7 +12,7 @@
 //!   collection - names by its own source bytes. A key spelling no
 //!   characters (`''`) names nothing and emits no symbol.
 //! - A key whose bytes hold a control character - a block scalar under `?`,
-//!   literal or folded - or pass `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes names
+//!   literal or folded - names
 //!   nothing either: the document leaves the entry out with every entry
 //!   nested in its value, whose qualified name would carry the same bytes,
 //!   and counts them.
@@ -373,7 +373,7 @@ impl SyntaxProvider for YamlSyntaxProvider {
             symbols,
             tree.root_node().has_error(),
         )
-        .with_source_witness(source.text)
+        .with_source_witness(source)
         .with_syntax_limits(limits))
     }
 
@@ -428,7 +428,7 @@ pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, ProjectPath};
+    use rift_core::ProjectPath;
 
     use super::*;
 
@@ -437,11 +437,18 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         YamlSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -736,11 +743,22 @@ mod tests {
 
     #[test]
     fn test_provider_enforces_source_syntax_element_and_depth_limits() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_and_depth_limits"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let bounded = |limits: SyntaxLimits, text: &str| {
             YamlSyntaxProvider::default().analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )
@@ -881,16 +899,16 @@ mod tests {
         assert_eq!(document.left_out_declaration_count(), 2);
     }
 
-    /// A key past `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes declares nothing, and
-    /// the plain key beside it stays.
+    /// Long keys retain their complete declaration beside neighboring entries.
     #[test]
-    fn test_a_key_past_the_name_bound_emits_no_symbol() {
-        let text = format!(
-            "{}: 1\nplain: 2\n",
-            "k".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX + 1)
-        );
+    fn test_a_long_key_emits_its_complete_symbol() {
+        let name = "k".repeat(8_193);
+        let text = format!("{name}: 1\nplain: 2\n");
         let document = analyze(&text);
-        assert_eq!(qualified_names(&document), [("plain", None)]);
-        assert_eq!(document.left_out_declaration_count(), 1);
+        assert_eq!(
+            qualified_names(&document),
+            [(name.as_str(), None), ("plain", None)]
+        );
+        assert_eq!(document.left_out_declaration_count(), 0);
     }
 }

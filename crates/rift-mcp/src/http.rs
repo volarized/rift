@@ -1481,7 +1481,6 @@ mod tests {
             pid: 1,
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
@@ -1786,7 +1785,6 @@ mod tests {
                 token: mint_token().expect("token must mint"),
                 identity: ProductIdentity {
                     version: "0.0.9".to_owned(),
-                    schema_digest: "b".repeat(64),
                 },
                 server_configuration: ServerConfiguration::default(),
                 stop: CancellationToken::new(),
@@ -1856,7 +1854,6 @@ mod tests {
             token: mint_token().expect("token must mint"),
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server_configuration: ServerConfiguration::default(),
             stop: CancellationToken::new(),
@@ -1914,7 +1911,6 @@ mod tests {
             token: mint_token()?,
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server_configuration: ServerConfiguration::default(),
             stop: stop.clone(),
@@ -2008,7 +2004,6 @@ mod tests {
             token: mint_token().expect("token must mint"),
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server_configuration: ServerConfiguration::default(),
             stop: stop.clone(),
@@ -2359,7 +2354,6 @@ mod tests {
                 pid: std::process::id(),
                 identity: ProductIdentity {
                     version: "0.0.109".to_owned(),
-                    schema_digest: "0".repeat(64),
                 },
                 server: rift_protocol::configuration::ServerConfiguration::default(),
                 root: None,
@@ -2513,7 +2507,6 @@ mod tests {
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server_configuration: ServerConfiguration::default(),
             stop: CancellationToken::new(),

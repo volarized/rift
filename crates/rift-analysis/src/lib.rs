@@ -3,13 +3,11 @@
 #[cfg(feature = "collector")]
 mod analyzer;
 #[cfg(feature = "collector")]
-pub use analyzer::module::build_paths;
+pub use analyzer::module::{build_paths, module_context_paths};
 #[cfg(feature = "archive")]
 pub mod archive;
 mod chunk;
 pub mod documentation;
-#[cfg(feature = "collector")]
-mod edge;
 mod enclosing;
 #[cfg(feature = "collector")]
 mod framework;
@@ -25,35 +23,26 @@ mod semantic;
 mod source;
 #[cfg(feature = "collector")]
 mod static_resolution;
-mod traversal;
 
 #[cfg(feature = "collector")]
 pub use analyzer::{
-    AnalyzedFile, PackageAnalysis, PackageAnalyzer, PackageLanguage, RustLspDeclaration,
-    RustLspDeclarationAdmission, RustLspDeclarationFile, RustLspForeignDeclarationFile,
-    RustLspForeignDeclarationRole, RustLspMacroAdmission, RustLspMacroConstantFile,
-    RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
-    RustLspMacroReference, RustLspMacroReferenceEdges, RustLspMacroSite, RustLspOperatorDefinition,
-    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm,
+    AnalyzedFile, PackageAnalysis, PackageAnalyzer, PackageLanguage, StubForm,
     public_qualified_names,
 };
 pub use chunk::{TextChunk, text_chunks};
-#[cfg(feature = "collector")]
-pub use edge::{EDGES_MAX, Edge, EdgeStore};
 pub use enclosing::EnclosingDefinitions;
 #[cfg(feature = "collector")]
 pub use framework::{FrameworkContext, ResolvedFramework};
 #[cfg(feature = "collector")]
 pub use glob::{ForceIncludeReach, PathMatcher, PathVerdict};
 pub use input::{
-    ArchiveMemberKind, ExactPackageInput, ExactPackageLimits, PACKAGE_IMPORT_BYTES_MAX,
-    PACKAGE_IMPORT_ENTRIES_MAX, PackageImportRoot, PackageImportRootOrigin, PackageSource,
+    ArchiveMemberKind, ExactPackageInput, ExactPackageLimits, PackageImportRoot,
+    PackageImportRootOrigin, PackageSource,
 };
 #[cfg(feature = "collector")]
 pub use input::{ModuleObservation, ModulePlacementInput, PackageDependency, RustTarget};
 pub use revision::{
-    ManifestError, analyzer_digest, analyzer_manifest_path, analyzer_revision,
-    render_analyzer_manifest,
+    ManifestError, analyzer_manifest_path, analyzer_revision, render_analyzer_manifest,
 };
 #[cfg(feature = "collector")]
 pub use selection::{
@@ -62,12 +51,13 @@ pub use selection::{
 };
 #[cfg(feature = "collector")]
 pub use semantic::{
-    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
-    WorkspaceSemantics,
+    BuiltSemantics, FileModuleUse, PlacedDocument, PreparedProjectSemantics, PreparedSemantics,
+    StaticUsage, StaticUse, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
-pub use source::{FileDigest, IndexedFile};
-pub use traversal::{TraversalWalk, walk_traversal_capped, walk_traversal_capped_async};
+pub use source::{
+    FileKey, IndexedFile, StaticReplayArtifact, StaticReplayContext, StaticReplaySource,
+};
 
 #[cfg(feature = "collector")]
 mod package_syntax;
@@ -75,3 +65,9 @@ mod package_syntax;
 pub use package_syntax::{
     PackageSyntax, PackageSyntaxIdentity, PackageSyntaxSource, PackageSyntaxWork,
 };
+
+#[cfg(all(test, feature = "collector"))]
+mod test_capture;
+
+#[cfg(feature = "collector")]
+pub use static_resolution::edge_kind;

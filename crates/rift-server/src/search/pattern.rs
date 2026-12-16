@@ -9,43 +9,25 @@ use rift_core::ProjectPath;
 use rift_core::line::{line_of, line_starts, without_ending};
 use rift_error::{ErrorContext, ErrorValue, errors};
 use rift_index::{
-    PatternCandidate, PatternCandidates, SymbolMatch, TextSourceFile, UnindexedRows, WorkspaceIndex,
+    PatternCandidate, PatternCandidates, SymbolMatch, TextSourceFile, WorkspaceIndex,
 };
 use rift_protocol::configuration::SearchConfiguration;
 use rift_protocol::read::{
-    MatchedField, ReadWarning, ResultOrder, SEARCH_PATTERN_CHARS_MAX, SOURCE_WARNINGS_MAX,
-    SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
-    TextRange,
+    MatchedField, ResultOrder, SEARCH_PATTERN_CHARS_MAX, SearchHit, SearchHitTarget, SearchParams,
+    SearchParamsTarget, SearchResult, SearchScope, TextRange,
 };
 use rift_ranking::{IdentifierMatchClass, Pattern};
 
 use super::{
-    HitPayloads, SelectedPaths, StoreAnswer, bound_hits, build_symbol_hit, includes, order_hits,
+    HitPayloads, SelectedPaths, StoreAnswer, build_symbol_hit, includes, order_hits,
     populate_symbol_lines, text_file_hit_target,
 };
-use crate::read::{
-    ReadService, RiftError, file_id, page, project_path, results_truncation_warning,
-};
+use crate::read::{ReadService, RiftError, page, project_path};
 
 /// The `[search]` bounds one `pattern` search runs under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "each field is one bound, named for the quantity it caps"
-)]
 pub struct PatternBounds {
     compiled_bytes_max: usize,
-    candidate_rows_max: u32,
-    verified_bytes_max: u64,
-    matches_per_file_max: usize,
-}
-
-impl PatternBounds {
-    /// Rows of the trigram index one pattern's candidate selection reads at most.
-    #[must_use]
-    pub const fn candidate_rows_max(self) -> u32 {
-        self.candidate_rows_max
-    }
 }
 
 impl From<&SearchConfiguration> for PatternBounds {
@@ -54,10 +36,6 @@ impl From<&SearchConfiguration> for PatternBounds {
     fn from(search: &SearchConfiguration) -> Self {
         Self {
             compiled_bytes_max: usize::try_from(search.pattern_compiled_size.bytes())
-                .unwrap_or(usize::MAX),
-            candidate_rows_max: u32::try_from(search.pattern_candidate_rows).unwrap_or(u32::MAX),
-            verified_bytes_max: search.pattern_verified_size.bytes(),
-            matches_per_file_max: usize::try_from(search.pattern_matches_per_file)
                 .unwrap_or(usize::MAX),
         }
     }
@@ -200,57 +178,31 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
     offset(span.start)..offset(span.end)
 }
 
-/// What one verification pass gathered: the hits, the bytes it read, and the files it cut
-/// at their match bound.
+/// The hits of one verification pass.
 struct Verification {
     target: SearchParamsTarget,
     payloads: HitPayloads,
-    bounds: PatternBounds,
     results: Vec<SearchHit>,
-    verified_bytes: u64,
-    cut: Vec<ProjectPath>,
 }
 
 impl Verification {
-    fn new(target: SearchParamsTarget, payloads: HitPayloads, bounds: PatternBounds) -> Self {
+    fn new(target: SearchParamsTarget, payloads: HitPayloads) -> Self {
         Self {
             target,
             payloads,
-            bounds,
             results: Vec::new(),
-            verified_bytes: 0,
-            cut: Vec::new(),
         }
     }
 
-    /// Verifies one candidate's spans, refusing once the pass has read past the
-    /// `[search]` key `pattern_verified_size`.
+    /// Verifies every selected span of one candidate.
     fn verify(&mut self, candidate: &Candidate<'_>, pattern: &Pattern) -> Result<(), RiftError> {
         let spans = candidate.spans();
-        let bytes: usize = spans.iter().map(ExactSizeIterator::len).sum();
-        self.verified_bytes = self
-            .verified_bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.verified_bytes > self.bounds.verified_bytes_max {
-            return errors::server::read_invalid()
-                .field("pattern")
-                .violation(format!(
-                    "more than {} bytes to verify, the [search] pattern_verified_size bound; \
-                     narrow `pattern` or `paths`",
-                    self.bounds.verified_bytes_max
-                ))
-                .fail();
-        }
         let text = candidate.file.content();
         let found = spans
             .into_iter()
             .flat_map(|span| pattern.matches(text, span));
         let mut file = FileMatches::new(candidate);
-        for (position, matched) in found.enumerate() {
-            if position == self.bounds.matches_per_file_max {
-                self.cut.push(candidate.path().clone());
-                break;
-            }
+        for matched in found {
             self.record(&mut file, &matched)?;
         }
         Ok(())
@@ -318,7 +270,7 @@ impl<'a> PatternDeclaration<'a> {
         let range = hit.range.as_ref()?;
         let file = match (&hit.path, &hit.unit) {
             (Some(path), _) => DeclarationFile::Path(path.0.as_str()),
-            (None, Some(unit)) => DeclarationFile::Unit(unit.0.as_str()),
+            (None, Some(unit)) => DeclarationFile::Unit(unit.as_str()),
             (None, None) => return None,
         };
         Some(Self {
@@ -423,32 +375,18 @@ fn matched_line<'t>(text: &'t str, starts: &[usize], line: u64) -> &'t str {
     without_ending(&text[start..end])
 }
 
-/// The one warning naming the files cut at their match bound, at most
-/// `SOURCE_WARNINGS_MAX` of them, or none when no file was cut.
-fn matches_truncation_warning(cut: &[ProjectPath], bounds: PatternBounds) -> Option<ReadWarning> {
-    if cut.is_empty() {
-        return None;
-    }
-    Some(ReadWarning::PatternMatchesTruncated {
-        matches_per_file: u64::try_from(bounds.matches_per_file_max).unwrap_or(u64::MAX),
-        files: cut.iter().take(SOURCE_WARNINGS_MAX).map(file_id).collect(),
-    })
-}
-
 impl ReadService {
     /// Answers the project side of a `pattern` search.
     ///
     /// The store's candidates name the files and rows to verify; a notebook and a file
     /// holding a line longer than one chunk join them whole, and so does every
-    /// `paths.force_include` file. A pattern with no prefilter, or a store that did not
-    /// answer, verifies every held file whole under the same bounds. The hits carry no
+    /// `paths.force_include` file. A pattern with no prefilter verifies every held file
+    /// whole under the same bounds. The hits carry no
     /// score, so `relevance` keeps them in path order, then by offset, a declaration at
     /// its first match. A `global` scope verifies no project file: its matches come from
     /// the packages alone, which the caller adds.
     ///
-    /// Rows the trigram index lacks are verified beside the ones it selected while both
-    /// fit the `[search]` bounds, so the answer stays complete; past them the answer
-    /// covers the rows the index holds and warns `pattern_index_preparing`.
+    /// The caller waits for trigram readiness before selecting the store's rows.
     pub(super) fn search_pattern(
         &self,
         params: &SearchParams,
@@ -456,33 +394,22 @@ impl ReadService {
         store: &StoreAnswer,
     ) -> Result<SearchResult, RiftError> {
         self.accept_search_revision(params)?;
-        let bounds = store.pattern_bounds();
         let limit = super::search_page_limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
-        let (candidates, preparing) = if params.scope == SearchScope::Global {
-            (Vec::new(), None)
+        let candidates = if params.scope == SearchScope::Global {
+            Vec::new()
         } else {
-            self.pattern_candidates(pattern, store.pattern_candidates(), &selected, bounds)?
+            self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
         };
-        let results_max = self.index().results_max();
-        let mut verification =
-            Verification::new(params.target, HitPayloads::requested(params), bounds);
+        let mut verification = Verification::new(params.target, HitPayloads::requested(params));
         for candidate in &candidates {
-            if verification.results.len() >= results_max {
-                break;
-            }
             verification.verify(candidate, pattern)?;
         }
         let mut results = verification.results;
         let mut warnings = self.warnings();
         warnings.extend(selected.warnings());
-        warnings.extend(matches_truncation_warning(&verification.cut, bounds));
-        warnings.extend(preparing);
         if params.order != ResultOrder::Relevance {
             order_hits(&mut results, params.order);
-        }
-        if let Some(bound) = bound_hits(&mut results, results_max) {
-            warnings.push(results_truncation_warning(bound));
         }
         let (mut results, pagination) = page(results, params.page, limit);
         populate_symbol_lines(&mut results, self.index(), selected.force_include.as_ref())?;
@@ -495,48 +422,33 @@ impl ReadService {
         })
     }
 
-    /// The files to verify, in path order, and the warning the answer carries when rows
-    /// the trigram index lacks were left out.
-    ///
-    /// The store's selection stands when the pattern has a prefilter and the store
-    /// answered, merged with the rows the index lacks when the store listed them and the
-    /// merged set fits `pattern_verified_size`; every searched file otherwise. Each set is
-    /// screened by the request's `paths`, and every `paths.force_include` file joins whole.
+    /// The store's selected rows in path order, screened by the request's `paths`, with
+    /// every `paths.force_include` file whole. A pattern without a prefilter scans files.
     fn pattern_candidates<'a>(
         &'a self,
         pattern: &Pattern,
         selection: Option<&'a PatternCandidates>,
         selected: &'a SelectedPaths,
-        bounds: PatternBounds,
-    ) -> Result<(Vec<Candidate<'a>>, Option<ReadWarning>), RiftError> {
+    ) -> Result<Vec<Candidate<'a>>, RiftError> {
         let index = self.index();
         let Some(selection) = selection.filter(|_| pattern.prefilter().is_some()) else {
             let every = index
                 .searched_text_files()
                 .map(|file| Candidate::whole(index, file))
                 .collect();
-            return Ok((self.screened(every, selected), None));
+            return Ok(self.screened(every, selected));
         };
-        if let Some(rows_max) = selection.truncated_at() {
-            return errors::server::read_invalid()
-                .field("pattern")
-                .violation(format!(
-                    "more than {rows_max} candidate rows, the [search] pattern_candidate_rows \
-                     bound; narrow `pattern` or `paths`"
+        if let Some(unindexed) = selection.unindexed() {
+            return errors::server::read_unavailable()
+                .operation("pattern search")
+                .detail(format!(
+                    "indexing: {} of {} rows of file text are in the trigram index",
+                    unindexed.prepared(),
+                    unindexed.total(),
                 ))
                 .fail();
         }
-        let held = self.screened(self.selected_candidates(selection.candidates()), selected);
-        let Some(unindexed) = selection.unindexed() else {
-            return Ok((held, None));
-        };
-        if let Some(completed) = unindexed.completed() {
-            let complete = self.screened(self.selected_candidates(completed), selected);
-            if planned_bytes(&complete) <= bounds.verified_bytes_max {
-                return Ok((complete, None));
-            }
-        }
-        Ok((held, Some(pattern_index_preparing(unindexed))))
+        Ok(self.screened(self.selected_candidates(selection.candidates()), selected))
     }
 
     /// `chosen`, screened by the request's `paths`, with every `paths.force_include` file
@@ -580,30 +492,5 @@ impl ReadService {
             .whole_file_candidates()
             .map(|file| Candidate::whole(index, file));
         rows.chain(whole).collect()
-    }
-}
-
-/// The bytes of text verifying every one of `candidates` reads.
-fn planned_bytes(candidates: &[Candidate<'_>]) -> u64 {
-    let bytes: usize = candidates
-        .iter()
-        .flat_map(Candidate::spans)
-        .map(|span| span.len())
-        .sum();
-    u64::try_from(bytes).unwrap_or(u64::MAX)
-}
-
-/// The warning an answer carries when it covers the rows the trigram index holds alone.
-fn pattern_index_preparing(unindexed: &UnindexedRows) -> ReadWarning {
-    let prepared = unindexed.prepared();
-    let total = unindexed.total();
-    ReadWarning::PatternIndexPreparing {
-        prepared,
-        total,
-        detail: format!(
-            "{prepared} of {total} rows of file text are in the trigram index, so a match in \
-             the other rows is missing from this answer; resend the request once the trigram \
-             index has caught up"
-        ),
     }
 }

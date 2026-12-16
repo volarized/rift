@@ -23,7 +23,7 @@ enum Name<'source> {
     Refused,
     Declared(Target<'source>),
     /// A declaration of a dependency or the standard library.
-    External(rift_protocol::identity::SymbolFqdn),
+    External(super::super::external::ExternalTarget),
 }
 
 impl Name<'_> {
@@ -98,9 +98,7 @@ impl<'source> Index<'source> {
                 None if !parameters => file.target_at(name),
                 _ => continue,
             };
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let Some(target) = target else {
                 continue;
             };
@@ -130,10 +128,8 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for site in reads {
-            if !work.charge() {
-                return;
-            }
-            if file.proves_local_reassignment(&site, work) {
+            work.charge();
+            if file.proves_local_reassignment(&site) {
                 self.record_python_local_read(file, site.read, site.target, result);
             }
         }
@@ -147,9 +143,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for &(read, name) in file.facts.python_captured_local_reads() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(target) = file.python_captured_local_target(read, name, work) {
                 self.record_python_local_read(file, read, target, result);
             }
@@ -164,9 +158,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for &(read, name) in file.facts.python_receiver_reads() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if !file.is_python_property_receiver(name)
                 && let Some(target) = file.python_receiver_read_target(read, name, work)
             {
@@ -198,9 +190,7 @@ impl<'source> Index<'source> {
                 {
                     continue;
                 }
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if file.is_python_property_receiver(name)
                     && let Some(target) = file.python_parameter_read_target(read, name, work)
                 {
@@ -208,9 +198,7 @@ impl<'source> Index<'source> {
                 }
             }
             for &(read, name) in file.facts.python_receiver_reads() {
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if file.is_python_property_receiver(name)
                     && let Some(target) = file.python_receiver_read_target(read, name, work)
                 {
@@ -228,9 +216,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for &(read, name) in file.facts.python_variadic_reads() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(target) = file
                 .python_parameter_read_target(read, name, work)
                 .filter(|target| target.symbol.is_python_variadic_parameter())
@@ -254,9 +240,7 @@ impl<'source> Index<'source> {
             if !symbol.is_python_overload_parameter() {
                 continue;
             }
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if file.enclosing_callable(read).is_some_and(|caller| {
                 matches!(
                     caller.symbol.python_overload,
@@ -285,9 +269,7 @@ impl<'source> Index<'source> {
             .filter(|file| !file.python_comprehension_bindings.is_empty())
         {
             for &read in file.facts.python_comprehension_reads() {
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if let Some(target) = file.python_comprehension_read_target(read, work) {
                     result.record(self.python_access(file, read, ReferenceRole::Read, target));
                 }
@@ -355,9 +337,7 @@ impl<'source> Index<'source> {
                 let Some(&Some(symbol)) = bindings.get(&name) else {
                     continue;
                 };
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 let target = Target {
                     file: file.document,
                     symbol,
@@ -502,7 +482,7 @@ impl<'source> Index<'source> {
         let Some(name) = file.text(range) else {
             return Name::Refused;
         };
-        if file.blocked(range.start, work) {
+        if file.blocked(range.start) {
             return Name::Refused;
         }
         let around = file.bindings_around(name, range).collect::<Vec<_>>();
@@ -583,12 +563,10 @@ impl<'source> Index<'source> {
             && held
                 .iter()
                 .any(|binding| !shares(binding.kind) && file.target_at(binding.name).is_none());
-        if parameter || file.blocked(range.start, work) {
+        if parameter || file.blocked(range.start) {
             return Name::Refused;
         }
-        let Some(ran) = file.python_ran(held, scope, range.start, work) else {
-            return Name::Refused;
-        };
+        let ran = file.python_ran(held, scope, range.start, work);
         if !class {
             // The declaration has not run where the variables of its name alone have.
             return if ran.is_empty() {
@@ -636,14 +614,12 @@ impl<'source> Index<'source> {
         if module.is_empty() && reached.is_empty() {
             return Name::Local;
         }
-        if file.blocked(position, work) {
+        if file.blocked(position) {
             return Name::Refused;
         }
         if let Some(first) = module.first() {
             let scope = Scope::of(file, first);
-            let Some(ran) = file.python_ran(module, scope, position, work) else {
-                return Name::Refused;
-            };
+            let ran = file.python_ran(module, scope, position, work);
             reached.splice(..0, ran);
         }
         if reached.is_empty() {
@@ -674,9 +650,7 @@ impl<'source> Index<'source> {
         let mut imported = false;
         let mut undeclared = false;
         for binding in bindings {
-            if !work.charge() {
-                return Name::Refused;
-            }
+            work.charge();
             let import = imports(binding);
             imported |= import;
             let named = if import {
@@ -813,7 +787,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         range: ByteRange,
-        target: rift_protocol::identity::SymbolFqdn,
+        target: super::super::external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
         let mut external = Self::external_site(file, range, range, ReferenceRole::Read, target)?;
         external.edge_from = file
@@ -869,7 +843,7 @@ impl<'source> File<'source> {
         read: ByteRange,
         work: &mut Work,
     ) -> Option<&'source StaticBinding> {
-        if self.blocked(read.start, work) {
+        if self.blocked(read.start) {
             return None;
         }
         let spelling = self.text(read)?;
@@ -961,7 +935,7 @@ impl<'source> File<'source> {
             || target.symbol.container.as_deref() != Some(caller.symbol.qualified_name.as_str())
             || !body.encloses(read)
             || item.end > read.start
-            || !self.python_local_read_allowed(read, work)
+            || !self.python_local_read_allowed(read)
         {
             return None;
         }
@@ -981,8 +955,7 @@ impl<'source> File<'source> {
             return (!target.symbol.is_python_parameter())
                 .then_some(LocalReadScope::Reassigned(scope));
         }
-        (!self.local_deleted_before(spelling, scope, read.start, work))
-            .then_some(LocalReadScope::Single)
+        (!self.local_deleted_before(spelling, scope, read.start)).then_some(LocalReadScope::Single)
     }
 
     fn python_captured_local_target(
@@ -1000,14 +973,14 @@ impl<'source> File<'source> {
             || !outer_body.encloses(target.symbol.item_range)
             || target.symbol.item_range.end > caller.symbol.item_range.start
             || target.symbol.container.as_deref() != Some(outer.symbol.qualified_name.as_str())
-            || !self.python_local_read_allowed(read, work)
+            || !self.python_local_read_allowed(read)
         {
             return None;
         }
         let spelling = self.text(read)?;
         let (scope, bindings) = self.python_local_binding_scope(spelling, read, work)?;
         if scope.range != outer.symbol.item_range
-            || self.local_deleted_before(spelling, scope, scope.range.end, work)
+            || self.local_deleted_before(spelling, scope, scope.range.end)
         {
             return None;
         }
@@ -1016,17 +989,17 @@ impl<'source> File<'source> {
             .find(|binding| Scope::of(self, binding) == scope)?;
         (first.name == name
             && first.available_from <= caller.symbol.item_range.start
-            && self.local_assignments_agree(scope, target, work))
+            && self.local_assignments_agree(scope, target))
         .then_some(target)
     }
 
-    fn python_local_read_allowed(&self, read: ByteRange, work: &mut Work) -> bool {
+    fn python_local_read_allowed(&self, read: ByteRange) -> bool {
         !self.in_python_annotation(read.start)
             && self
                 .python_expressions
                 .resolve(read.start, read.end)
                 .is_none()
-            && !self.blocked(read.start, work)
+            && !self.blocked(read.start)
     }
 
     fn python_local_binding_scope(
@@ -1046,45 +1019,29 @@ impl<'source> File<'source> {
             .then_some((selected.scope, bindings))
     }
 
-    fn local_deleted_before(
-        &self,
-        spelling: &str,
-        scope: Scope,
-        before: u64,
-        work: &mut Work,
-    ) -> bool {
+    fn local_deleted_before(&self, spelling: &str, scope: Scope, before: u64) -> bool {
         self.python_deletions
             .get(&(spelling, scope.range))
             .into_iter()
             .flatten()
-            .any(|deletion| !work.charge() || deletion.name.end <= before)
+            .any(|deletion| deletion.name.end <= before)
     }
 
-    fn proves_local_reassignment(
-        &self,
-        site: &ReassignedLocalRead<'source>,
-        work: &mut Work,
-    ) -> bool {
+    fn proves_local_reassignment(&self, site: &ReassignedLocalRead<'source>) -> bool {
         let spelling = site.target.symbol.name.as_str();
-        !self.local_deleted_before(spelling, site.scope, site.read.start, work)
-            && self.local_assignments_agree(site.scope, site.target, work)
+        !self.local_deleted_before(spelling, site.scope, site.read.start)
+            && self.local_assignments_agree(site.scope, site.target)
     }
 
-    fn local_assignments_agree(
-        &self,
-        scope: Scope,
-        target: Target<'source>,
-        work: &mut Work,
-    ) -> bool {
+    fn local_assignments_agree(&self, scope: Scope, target: Target<'source>) -> bool {
         self.by_name
             .get(target.symbol.name.as_str())
             .into_iter()
             .flatten()
             .all(|binding| {
-                if !work.charge()
-                    || (binding.kind == StaticBindingKind::PythonNonlocal
-                        && scope.range.encloses(binding.scope)
-                        && scope.range != binding.scope)
+                if binding.kind == StaticBindingKind::PythonNonlocal
+                    && scope.range.encloses(binding.scope)
+                    && scope.range != binding.scope
                 {
                     return false;
                 }
@@ -1129,15 +1086,13 @@ impl<'source> File<'source> {
         scope: Scope,
         position: u64,
         work: &mut Work,
-    ) -> Option<Vec<&'source StaticBinding>> {
+    ) -> Vec<&'source StaticBinding> {
         if !self.python_ordered(scope, position) {
-            return Some(bindings);
+            return bindings;
         }
         let mut ran = Vec::new();
         for binding in bindings {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let declared = self.target_at(binding.name);
             let end = declared.map_or(0, |target| target.symbol.item_range.end);
             let end = end.max(binding.available_from).max(binding.name.end);
@@ -1145,7 +1100,7 @@ impl<'source> File<'source> {
                 ran.push(binding);
             }
         }
-        Some(ran)
+        ran
     }
 
     /// Whether the code at `position` runs in the order of the statements of `scope`: no

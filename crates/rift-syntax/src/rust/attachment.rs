@@ -601,11 +601,18 @@ mod tests {
     }
 
     fn symbols(text: &str) -> Vec<SyntaxSymbol> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::symbols").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )

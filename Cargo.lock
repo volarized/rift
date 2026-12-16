@@ -4230,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "rift"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "anstream",
  "anstyle",
@@ -4249,6 +4249,7 @@ dependencies = [
  "oxrdf",
  "regex",
  "reqwest",
+ "rift-analysis",
  "rift-core",
  "rift-error",
  "rift-history",
@@ -4280,11 +4281,11 @@ dependencies = [
 
 [[package]]
 name = "rift-analysis"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
- "data-encoding",
  "flate2",
  "get-size2",
+ "getrandom 0.4.3",
  "ignore",
  "jsonschema",
  "percent-encoding",
@@ -4304,7 +4305,6 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "serde_json_lenient",
- "sha2",
  "tar",
  "tempfile",
  "toml",
@@ -4319,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "rift-cloud-client"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "anyhow",
  "axum",
@@ -4349,13 +4349,14 @@ dependencies = [
 
 [[package]]
 name = "rift-collect"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
- "lsp-types",
  "rift-core",
  "rift-error",
  "rift-lsp",
+ "rift-protocol",
  "rift-syntax",
+ "rift-tracing",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -4368,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "get-size2",
  "jsonschema",
@@ -4379,7 +4380,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sha2",
  "strum",
  "tokio",
  "toml",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "rift-dependency"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "ignore",
  "rift-core",
@@ -4402,7 +4402,7 @@ dependencies = [
 
 [[package]]
 name = "rift-error"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "rift-error-macros",
  "serde",
@@ -4410,25 +4410,23 @@ dependencies = [
 
 [[package]]
 name = "rift-error-macros"
-version = "0.0.125"
+version = "0.0.126"
 
 [[package]]
 name = "rift-history"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "data-encoding",
- "digest-io",
  "gix",
  "rift-core",
  "rift-error",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 
 [[package]]
 name = "rift-history-store"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "rift-core",
  "rift-error",
@@ -4437,6 +4435,7 @@ dependencies = [
  "rift-tracing",
  "rusqlite",
  "same-file",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4444,11 +4443,9 @@ dependencies = [
 
 [[package]]
 name = "rift-index"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "async-trait",
- "data-encoding",
- "fs4",
  "get-size2",
  "ignore",
  "nix 0.32.0",
@@ -4467,7 +4464,6 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "toasty",
  "toasty-core",
@@ -4478,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "rift-lsp"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "globset",
  "lsp-types",
@@ -4495,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "rift-mcp"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "axum",
  "data-encoding",
@@ -4517,6 +4513,7 @@ dependencies = [
  "rift-history-store",
  "rift-index",
  "rift-protocol",
+ "rift-provider",
  "rift-ranking",
  "rift-search",
  "rift-server",
@@ -4536,6 +4533,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml_edit",
  "tower-service",
  "ty_vendored",
  "unicode-width",
@@ -4545,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocol"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "get-size2",
  "jsonschema",
@@ -4558,7 +4556,6 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "serde_path_to_error",
- "sha2",
  "strum",
  "unicode-ident",
  "url",
@@ -4566,21 +4563,19 @@ dependencies = [
 
 [[package]]
 name = "rift-provider"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "get-size2",
  "rift-core",
  "rift-error",
  "rift-protocol",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
 name = "rift-ranking"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
- "data-encoding",
  "get-size2",
  "regex",
  "regex-automata",
@@ -4588,38 +4583,39 @@ dependencies = [
  "rift-core",
  "rift-error",
  "serde",
- "sha2",
 ]
 
 [[package]]
 name = "rift-schema-export"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "jsonschema",
  "rift-analysis",
  "rift-cloud-client",
  "rift-mcp",
  "rift-protocol",
+ "schemars 1.2.3",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "rift-search"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "data-encoding",
  "oxrdf",
  "oxttl",
+ "rift-analysis",
  "rift-core",
  "rift-error",
  "rift-index",
  "rift-protocol",
+ "rift-provider",
  "rift-ranking",
  "rift-tracing",
  "serde",
  "serde_json",
- "sha2",
  "sparesults",
  "spareval",
  "spargebra",
@@ -4631,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -4641,6 +4637,7 @@ dependencies = [
  "lsp-types",
  "rapidfuzz",
  "rayon",
+ "rift-analysis",
  "rift-core",
  "rift-dependency",
  "rift-error",
@@ -4662,7 +4659,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "toml_edit",
@@ -4676,7 +4672,7 @@ dependencies = [
 
 [[package]]
 name = "rift-syntax"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "cpu-time",
  "get-size2",
@@ -4711,7 +4707,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tracing"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "getrandom 0.4.3",
  "jiff 1.0.3",
@@ -4750,7 +4746,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tracing-macros"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -7317,7 +7313,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.125"
+version = "0.0.126"
 dependencies = [
  "rift-error",
  "serde",

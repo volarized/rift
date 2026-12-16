@@ -22,6 +22,8 @@ TEST_ATTRIBUTE = re.compile(r"#\[(?:tokio::)?test\b")
 MODULE_DECLARATION = re.compile(r"^mod (\w+);", re.MULTILINE)
 
 EXPECTED_EDGES = {
+    # Development edge only: shared proxy fixtures use the analyzer public-address projection.
+    "rift -> rift-analysis",
     "rift -> rift-core",
     "rift -> rift-error",
     # Development edges only: share the surface-validation fixture with the proxy suite.
@@ -41,6 +43,8 @@ EXPECTED_EDGES = {
     "rift-collect -> rift-core",
     "rift-collect -> rift-error",
     "rift-collect -> rift-lsp",
+    "rift-collect -> rift-protocol",
+    "rift-collect -> rift-tracing",
     "rift-collect -> rift-syntax",
     "rift-core -> rift-protocol",
     "rift-core -> rift-error",
@@ -85,6 +89,7 @@ EXPECTED_EDGES = {
     "rift-mcp -> rift-history-store",
     "rift-mcp -> rift-index",
     "rift-mcp -> rift-protocol",
+    "rift-mcp -> rift-provider",
     "rift-mcp -> rift-ranking",
     "rift-mcp -> rift-search",
     "rift-mcp -> rift-server",
@@ -96,8 +101,10 @@ EXPECTED_EDGES = {
     "rift-protocol -> rift-error",
     "rift-ranking -> rift-core",
     "rift-ranking -> rift-error",
+    "rift-search -> rift-analysis",
     "rift-search -> rift-core",
     "rift-search -> rift-index",
+    "rift-search -> rift-provider",
     "rift-search -> rift-protocol",
     "rift-search -> rift-ranking",
     "rift-search -> rift-error",
@@ -106,6 +113,7 @@ EXPECTED_EDGES = {
     "rift-schema-export -> rift-cloud-client",
     "rift-schema-export -> rift-mcp",
     "rift-schema-export -> rift-protocol",
+    "rift-server -> rift-analysis",
     "rift-server -> rift-core",
     "rift-server -> rift-error",
     "rift-server -> rift-dependency",

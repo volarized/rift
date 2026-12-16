@@ -69,6 +69,8 @@ impl GitIndexSource {
             index,
             options: self.options,
             prefix: self.prefix.clone(),
+            #[cfg(unix)]
+            device: stat.status.device,
         })
     }
 }
@@ -77,6 +79,8 @@ impl GitIndexSource {
 /// entry names.
 #[derive(Clone)]
 pub struct GitIndexSnapshot {
+    #[cfg(unix)]
+    device: u64,
     index: Arc<gix::index::File>,
     options: gix::index::entry::stat::Options,
     prefix: String,
@@ -102,7 +106,39 @@ impl GitIndexSnapshot {
     /// modification time precedes the index file's.
     #[must_use]
     pub fn blob(&self, path: &str, file: &std::fs::File) -> Option<FileIdentity> {
-        use gix::index::entry::{Flags, Mode, Stage, Stat};
+        use gix::index::entry::Stat;
+
+        let (entry, executable) = self.checked_entry(path)?;
+        let metadata = gix::index::fs::Metadata::from_file(file).ok()?;
+        if !metadata.is_file() || (cfg!(unix) && metadata.is_executable() != executable) {
+            return None;
+        }
+        let stat = Stat::from_fs(&metadata).ok()?;
+        let options = self.options;
+        #[cfg(unix)]
+        let options = if options.check_stat && metadata.dev() == self.device {
+            // File and index share a clock: retain nanoseconds for the racy test.
+            // Git's checkStat and trustctime policy still governs stat matching.
+            gix::index::entry::stat::Options {
+                use_nsec: true,
+                ..options
+            }
+        } else {
+            options
+        };
+        if !entry.stat.matches(&stat, options)
+            || entry.stat.is_racy(self.index.timestamp(), options)
+        {
+            return None;
+        }
+        blob_identity(entry, metadata.len())
+    }
+
+    /// The unconflicted entry Git checks at the workspace path `path`, and whether its
+    /// mode is executable: a regular file neither assumed valid, skipped in the worktree,
+    /// nor only intended to add.
+    fn checked_entry(&self, path: &str) -> Option<(&gix::index::Entry, bool)> {
+        use gix::index::entry::{Flags, Mode, Stage};
 
         let repository_path = if self.prefix.is_empty() {
             path.to_owned()
@@ -124,22 +160,17 @@ impl GitIndexSnapshot {
             Mode::FILE_EXECUTABLE => true,
             _ => return None,
         };
-        let metadata = gix::index::fs::Metadata::from_file(file).ok()?;
-        if !metadata.is_file() || (cfg!(unix) && metadata.is_executable() != executable) {
-            return None;
-        }
-        let stat = Stat::from_fs(&metadata).ok()?;
-        if !entry.stat.matches(&stat, self.options)
-            || entry.stat.is_racy(self.index.timestamp(), self.options)
-        {
-            return None;
-        }
-        let id = <[u8; 20]>::try_from(entry.id.as_bytes()).ok()?;
-        Some(FileIdentity::Blob {
-            id: GitBlobId::from_bytes(id),
-            length: metadata.len(),
-        })
+        Some((entry, executable))
     }
+}
+
+/// The identity of the blob `entry` stages, for a working-tree file of `length` bytes.
+fn blob_identity(entry: &gix::index::Entry, length: u64) -> Option<FileIdentity> {
+    let id = <[u8; 20]>::try_from(entry.id.as_bytes()).ok()?;
+    Some(FileIdentity::Blob {
+        id: GitBlobId::from_bytes(id),
+        length,
+    })
 }
 
 #[cfg(test)]

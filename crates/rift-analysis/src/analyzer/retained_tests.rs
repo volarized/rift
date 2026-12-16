@@ -21,27 +21,15 @@ fn explicit_retention_keeps_complete_source_and_current_declaration_ranges() {
         defaults
             .with_retained_source_bytes(
                 u32::try_from(source.len()).expect("fixture size"),
-                (source.len() * 4) as u64,
+                (source.len() * 5) as u64,
             )
             .expect("retention bounds"),
     )
     .expect("complete analysis");
-    assert!(complete.warnings.iter().all(|warning| matches!(
-        warning,
-        rift_protocol::index::PackageAnalysisWarning::PublicationTruncated { collection, .. }
-            if collection == "local_declarations"
-    )));
+    assert!(complete.warnings.is_empty());
     assert!(complete.units[0].source_complete);
     assert_eq!(complete.units[0].source, source);
     assert_eq!(complete.units[0].unit, cut.units[0].unit);
-    assert_eq!(
-        complete.units[0].content_digest,
-        cut.units[0].content_digest
-    );
-    assert_eq!(
-        complete.units[0].content_digest,
-        super::text_digest(&source)
-    );
     let full_document = complete
         .documents
         .iter()
@@ -51,23 +39,21 @@ fn explicit_retention_keeps_complete_source_and_current_declaration_ranges() {
         .documents
         .iter()
         .find(|document| document.file_content.is_some())
-        .expect("truncated file document");
-    assert_eq!(
-        full_document.content_digest,
-        complete.units[0].content_digest
-    );
-    assert_eq!(
-        cut_document.content_digest,
-        super::text_digest(cut_document.file_content.as_deref().expect("retained text"))
-    );
-    assert_ne!(full_document.content_digest, cut_document.content_digest);
-    assert_eq!(complete.declarations.len(), 1);
-    let cut_run = cut
-        .declarations
-        .iter()
-        .find(|row| row.symbol.as_str().ends_with("#run"))
-        .expect("original function");
-    let full_run = &complete.declarations[0];
+        .expect("cut file document");
+    assert_eq!(full_document.identity, cut_document.identity);
+    assert_eq!(full_document.unit, cut_document.unit);
+    assert_eq!(full_document.file_content.as_deref(), Some(source.as_str()));
+    assert_eq!(complete.declarations.len(), cut.declarations.len());
+    let find_run = |publication: &rift_protocol::index::PackagePublication| {
+        publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str().ends_with("#run"))
+            .cloned()
+            .expect("original function")
+    };
+    let cut_run = find_run(&cut);
+    let full_run = find_run(&complete);
     assert_eq!(full_run.symbol, cut_run.symbol);
     assert_eq!(full_run.range, cut_run.range);
     assert!(full_run.source_complete);
@@ -180,7 +166,7 @@ fn utf8_cut_and_overflow_refusal_keep_full_byte_accounting() {
 
 #[test]
 fn publication_retention_counts_file_documents_and_public_declaration_copies() {
-    for (source, copies) in [("fn run() {}", 3), ("pub fn run() {}", 4)] {
+    for (source, copies) in [("fn run() {}", 4), ("pub fn run() {}", 5)] {
         let source_bytes = source.len() as u64;
         let maximum = source_bytes * copies;
         let defaults = ExactPackageLimits::new(2, source_bytes + CARGO_MANIFEST.len() as u64);
@@ -225,6 +211,12 @@ fn analyze(
     source: &str,
     limits: ExactPackageLimits,
 ) -> Result<rift_protocol::index::PackagePublication, rift_error::RiftError> {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let package = super::fixture::identity();
     let owner = package.namespace().expect("fixture owner");
     let language = Language {
@@ -238,7 +230,7 @@ fn analyze(
         SourceKind::Authored,
     )?;
     let path = ProjectPath::new("src/lib.rs")?;
-    let files = [PackageSource::new(&path, source)];
+    let files = [PackageSource::new(&path, source).with_identity(&fixture_file_key_1)];
     let manifest_path = ProjectPath::new("Cargo.toml")?;
     let context = [PackageSource::new(&manifest_path, CARGO_MANIFEST)];
     let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)?

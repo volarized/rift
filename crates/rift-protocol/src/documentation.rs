@@ -4,75 +4,21 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
+use crate::configuration::{ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
+    DerivationRevision, Language, PathPattern, ProjectPath, SourceAddress, SymbolAddress,
+    SymbolOrigin, TextRange,
 };
 use crate::source::pattern_list_violation;
 
-/// Full lowercase SHA-256 digest for documentation content and identity.
+/// Structural address of a documentation block or reference.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 #[schemars(transparent)]
-pub struct DocumentationDigest(
-    #[schemars(length(min = 64, max = 64))]
-    #[schemars(example = &"3f9a1c2e7b4d6a09876543210fedcba9876543210fedcba9876543210fedcba")]
-    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
-    pub String,
-);
+pub struct DocumentationRecordKey(#[schemars(length(min = 1), regex(pattern = r"^\["))] pub String);
 
-/// Selected sources one collection accepts.
-pub const DOCUMENTATION_SOURCES_MAX: u32 = 100_000;
-/// Supported selected sources one documentation collection accepts.
-pub const DOCUMENTATION_SOURCES_CEILING: u32 = 5_000_000;
-/// Source bytes one parser accepts.
-pub const DOCUMENTATION_SOURCE_BYTES_MAX: u32 = 4 << 20;
-/// Supported source bytes one documentation parser accepts.
-pub const DOCUMENTATION_SOURCE_BYTES_CEILING: u32 = 64 << 20;
-/// Source bytes one collection accepts together.
-pub const DOCUMENTATION_TOTAL_BYTES_MAX: u64 = 512 << 20;
-/// Supported source bytes one documentation collection accepts together.
-pub const DOCUMENTATION_TOTAL_BYTES_CEILING: u64 = 64 << 30;
-/// Blocks one collection retains. The fastapi corpus tree's translated documentation
-/// alone holds 124,000.
-pub const DOCUMENTATION_BLOCKS_MAX: u32 = 250_000;
-/// Supported blocks one documentation collection retains.
-pub const DOCUMENTATION_BLOCKS_CEILING: u32 = 50_000_000;
-/// Links or reference candidates one collection retains. The fastapi corpus tree holds
-/// 21,000 links and 52,000 unresolved reference spellings.
-pub const DOCUMENTATION_REFERENCES_MAX: u32 = 250_000;
-/// Supported links or reference candidates one documentation collection retains.
-pub const DOCUMENTATION_REFERENCES_CEILING: u32 = 50_000_000;
-/// Heading levels one block retains.
-pub const DOCUMENTATION_HEADING_DEPTH_MAX: u32 = 512;
-/// Supported heading levels one documentation block retains.
-pub const DOCUMENTATION_HEADING_DEPTH_CEILING: u32 = 65_536;
-/// Bytes one authored heading, destination, or reference spelling retains.
-pub const DOCUMENTATION_TEXT_BYTES_MAX: u32 = 4_096;
-/// Supported bytes one authored documentation spelling retains.
-pub const DOCUMENTATION_TEXT_BYTES_CEILING: u32 = 1 << 20;
-/// Warnings one collection retains.
-pub const DOCUMENTATION_WARNINGS_MAX: u32 = 256;
-/// Supported warnings one documentation collection retains.
-pub const DOCUMENTATION_WARNINGS_CEILING: u32 = 65_536;
-/// References one symbol read retains.
-pub const DOCUMENTATION_SYMBOL_REFERENCES_MAX: u32 = 32;
-/// Bytes one documentation excerpt retains.
-pub const DOCUMENTATION_EXCERPT_BYTES_MAX: u32 = 16 << 10;
-/// License files one selected source may name.
-pub const DOCUMENTATION_LICENSE_FILES_MAX: u32 = 256;
-/// Default blocks one documentation layer holds.
-pub const DOCUMENTATION_LAYER_BLOCKS_MAX: u32 = 2_000_000;
-/// Supported blocks one documentation layer holds.
-pub const DOCUMENTATION_LAYER_BLOCKS_CEILING: u32 = 100_000_000;
-/// Default ranking identity mappings one documentation layer holds.
-pub const DOCUMENTATION_MAPPINGS_MAX: u32 = 6_000_000;
-/// Supported ranking identity mappings one documentation layer holds.
-pub const DOCUMENTATION_MAPPINGS_CEILING: u32 = 300_000_000;
 /// Bytes an authored notebook cell identifier may carry.
 pub const NOTEBOOK_CELL_ID_BYTES_MAX: u32 = 64;
-/// Physical JSON string ranges one selected cell may carry.
-pub const NOTEBOOK_SOURCE_RANGES_MAX: u32 = 250_000;
 
 /// The selected source's format.
 #[derive(
@@ -106,7 +52,7 @@ pub enum DocumentationSourceIdentity {
     /// A source unit supplied by an exact package adapter.
     Package {
         /// Canonical package source identity.
-        unit: SourceUnitId,
+        unit: SourceAddress,
     },
 }
 
@@ -181,19 +127,17 @@ pub struct DocumentationLicense {
     /// Collection does not infer a license from source text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
-    /// License files whose bytes the adapter verified.
+    /// License files declared by the source adapter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<DocumentationLicenseFile>,
 }
 
-/// One license file's address and byte digest.
+/// One license file's address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicenseFile {
     /// Path relative to the source's project or package root.
     pub path: ProjectPath,
-    /// Digest of the license file's original bytes.
-    pub digest: DocumentationDigest,
 }
 
 /// Source facts shared by every block belonging to one content owner.
@@ -202,10 +146,6 @@ pub struct DocumentationLicenseFile {
 pub struct DocumentationSource {
     /// Canonical address of the bytes block ranges use.
     pub identity: DocumentationContentIdentity,
-    /// Source revision supplied by the caller.
-    pub revision: DocumentationDigest,
-    /// Digest of the content owner's exact bytes.
-    pub content_digest: DocumentationDigest,
     /// Ownership and generation facts supplied by the caller.
     pub origin: SymbolOrigin,
     /// Parser selected for these bytes.
@@ -263,12 +203,10 @@ pub struct DocumentationChunk {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationBlock {
-    /// Digest of canonical source identity and structural position.
-    pub identity: DocumentationDigest,
-    /// Source record containing revision, format, origin, and license facts.
+    /// Source, range, kind, and owning declaration of this block.
+    pub identity: DocumentationRecordKey,
+    /// Source record containing format, origin, and license facts.
     pub source: DocumentationContentIdentity,
-    /// Digest of the block's exact bytes.
-    pub content_digest: DocumentationDigest,
     /// Headings owning the block, in increasing depth order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heading_path: Vec<DocumentationHeading>,
@@ -286,7 +224,7 @@ pub struct DocumentationBlock {
     pub chunks: Vec<DocumentationChunk>,
     /// Owning declaration for an attached comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<SymbolFqdn>,
+    pub symbol: Option<SymbolAddress>,
 }
 
 /// An authored link's resolved destination.
@@ -296,7 +234,7 @@ pub enum DocumentationTarget {
     /// A collected documentation block.
     Block {
         /// Stable block identity.
-        identity: DocumentationDigest,
+        identity: DocumentationRecordKey,
     },
     /// A location inside one content owner.
     Source {
@@ -308,7 +246,7 @@ pub enum DocumentationTarget {
     /// One exact declaration.
     Symbol {
         /// Target declaration identity.
-        symbol: SymbolFqdn,
+        symbol: SymbolAddress,
     },
 }
 
@@ -349,7 +287,7 @@ pub enum DocumentationLinkResolution {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLink {
     /// Block containing the link.
-    pub block: DocumentationDigest,
+    pub block: DocumentationRecordKey,
     /// Authored destination text.
     pub authored: String,
     /// Destination range in the block's content owner.
@@ -378,12 +316,12 @@ pub enum DocumentationReferenceEvidence {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationReference {
-    /// Digest of block, target, evidence, spelling, and occurrence ordinal.
-    pub identity: DocumentationDigest,
+    /// Structural key of block, range, target, and evidence.
+    pub identity: DocumentationRecordKey,
     /// Block containing this reference.
-    pub block: DocumentationDigest,
+    pub block: DocumentationRecordKey,
     /// Exact declaration this reference describes.
-    pub target: SymbolFqdn,
+    pub target: SymbolAddress,
     /// Reference range in its content owner.
     pub range: TextRange,
     /// Exact authored spelling.
@@ -397,7 +335,7 @@ pub struct DocumentationReference {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationReferenceCandidate {
     /// Block containing the candidate.
-    pub block: DocumentationDigest,
+    pub block: DocumentationRecordKey,
     /// Exact source range of the inline code content.
     pub range: TextRange,
     /// Authored declaration spelling.
@@ -419,8 +357,6 @@ pub struct DocumentationCoverage {
     pub parsed: u32,
     /// Sources omitted because their format or content was refused.
     pub omitted: u32,
-    /// Sources whose output reached a collection bound.
-    pub truncated: u32,
     /// Fields left out of parsed sources, counted apart from the warnings a collection
     /// retains.
     pub fields_omitted: DocumentationFieldsOmitted,
@@ -431,8 +367,6 @@ pub struct DocumentationCoverage {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationFieldsOmitted {
-    /// Fields an accepted text or heading bound cannot hold.
-    pub limit_exceeded: u64,
     /// Fields their block cannot place: a range outside the block, a repeated link range,
     /// or a heading that is blank or out of level order.
     pub omitted_range: u64,
@@ -458,8 +392,6 @@ pub enum DocumentationStage {
 pub enum DocumentationWarningKind {
     /// Source bytes or their format are unavailable.
     SourceUnavailable,
-    /// Retained source ends before an addressed range.
-    SourceTruncated,
     /// Format and extension do not select a supported parser.
     UnsupportedFormat,
     /// Parser refused malformed source.
@@ -489,9 +421,7 @@ pub struct DocumentationWarning {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationIndex {
     /// Revision of extraction, identity, linking, and chunk rules.
-    pub documentation_revision: Digest,
-    /// Digest of sorted source identities, content digests, formats, and origins.
-    pub selection_digest: DocumentationDigest,
+    pub documentation_revision: DerivationRevision,
     /// Source facts in content identity order.
     pub sources: Vec<DocumentationSource>,
     /// Blocks in source, range, kind, and identity order.
@@ -502,8 +432,6 @@ pub struct DocumentationIndex {
     pub references: Vec<DocumentationReference>,
     /// Unresolved spellings used for incremental invalidation.
     pub unresolved_references: Vec<DocumentationReferenceCandidate>,
-    /// Counts describing the accepted collection.
-    pub coverage: DocumentationCoverage,
     /// Source-specific incomplete conditions.
     pub warnings: Vec<DocumentationWarning>,
 }
@@ -514,10 +442,10 @@ pub struct DocumentationIndex {
 pub struct DocumentationHit {
     /// Exact block metadata, including source identity and range.
     pub block: DocumentationBlock,
-    /// Origin, revision, format, and license of the content owner.
+    /// Origin, format, and license of the content owner.
     pub source: DocumentationSource,
     /// Documentation revision under which this block was published.
-    pub documentation_revision: Digest,
+    pub documentation_revision: DerivationRevision,
 }
 
 /// One exact declaration reference and the documentation containing it.
@@ -528,33 +456,26 @@ pub struct DocumentationReferenceHit {
     pub reference: DocumentationReference,
     /// Source block and its origin facts.
     pub documentation: DocumentationHit,
-    /// Bytes read from the existing content owner within the response bound.
+    /// Bytes read from the existing content owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(max = 16_384))]
     pub excerpt: Option<String>,
 }
 
-/// Bounded documentation context requested for one exact declaration.
+/// Documentation context requested for one exact declaration.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationContext {
     /// Documentation revision used for the reverse reference lookup.
-    pub documentation_revision: Digest,
+    pub documentation_revision: DerivationRevision,
     /// References ordered by evidence, source, block range, and identity.
-    #[schemars(length(max = 32))]
     pub references: Vec<DocumentationReferenceHit>,
-    /// Whether the reference count or total excerpt bytes reached its bound.
-    pub truncated: bool,
-    /// Incomplete source conditions for requested excerpts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 65_536))]
+    /// Source conditions sent to the operator log.
+    #[serde(skip)]
     pub warnings: Vec<DocumentationWarning>,
 }
 
 /// Entries `documentation.exclude` or `documentation.force_include` may hold, at most.
 pub const DOCUMENTATION_PATTERNS_MAX: usize = 512;
-/// Parser progress callbacks one documentation source may consume.
-pub const DOCUMENTATION_PROGRESS_CALLBACKS_MAX: u32 = 131_072;
 
 /// The `[documentation]` table: which documentation files the index collects beside the
 /// source. By default every Markdown, MDX, reStructuredText, plain text, and notebook file is
@@ -562,7 +483,6 @@ pub const DOCUMENTATION_PROGRESS_CALLBACKS_MAX: u32 = 131_072;
 /// translated copies.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-#[schemars(transform = crate::schema::declare_documentation_ranges)]
 pub struct DocumentationConfiguration {
     /// Whether documentation files are collected at all. `false` collects none; the
     /// documentation comments attached to declarations stay.
@@ -575,42 +495,6 @@ pub struct DocumentationConfiguration {
     /// [`PathPattern`] syntax. A match `exclude` also names is still left out.
     #[schemars(length(max = 512))]
     pub force_include: Vec<PathPattern>,
-    /// Selected documentation sources one collection accepts.
-    #[schemars(range(min = 1, max = 5_000_000))]
-    pub max_sources: u32,
-    /// Source bytes one documentation parser accepts.
-    pub max_file: ByteSize,
-    /// Source bytes one documentation collection accepts together.
-    pub max_total: ByteSize,
-    /// Documentation blocks one collection retains.
-    #[schemars(range(min = 1, max = 50_000_000))]
-    pub max_blocks: u32,
-    /// Links, fragments, or reference candidates one collection retains.
-    #[schemars(range(min = 1, max = 50_000_000))]
-    pub max_references: u32,
-    /// Bytes one heading, language, destination, or reference spelling retains.
-    pub max_text: ByteSize,
-    /// Heading levels one documentation block retains.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub max_heading_depth: u32,
-    /// Warnings one documentation collection retains.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub max_warnings: u32,
-    /// Syntax syntax elements one documentation parser accepts.
-    #[schemars(range(min = 1, max = 100_000_000))]
-    pub max_syntax_elements: u32,
-    /// Nesting one documentation parser accepts.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub max_depth: u32,
-    /// Progress callbacks one reStructuredText parser accepts.
-    #[schemars(range(min = 1, max = 4_294_967_295_u64))]
-    pub max_progress: u32,
-    /// Blocks one documentation layer holds across its collections.
-    #[schemars(range(min = 1, max = 100_000_000))]
-    pub max_layer_blocks: u32,
-    /// Ranking identity mappings one documentation layer holds.
-    #[schemars(range(min = 1, max = 300_000_000))]
-    pub max_mappings: u32,
 }
 
 impl Default for DocumentationConfiguration {
@@ -619,21 +503,6 @@ impl Default for DocumentationConfiguration {
             enabled: true,
             exclude: Vec::new(),
             force_include: Vec::new(),
-            max_sources: DOCUMENTATION_SOURCES_MAX,
-            max_file: ByteSize::from_bytes(u64::from(DOCUMENTATION_SOURCE_BYTES_MAX)),
-            max_total: ByteSize::from_bytes(DOCUMENTATION_TOTAL_BYTES_MAX),
-            max_blocks: DOCUMENTATION_BLOCKS_MAX,
-            max_references: DOCUMENTATION_REFERENCES_MAX,
-            max_text: ByteSize::from_bytes(u64::from(DOCUMENTATION_TEXT_BYTES_MAX)),
-            max_heading_depth: DOCUMENTATION_HEADING_DEPTH_MAX,
-            max_warnings: DOCUMENTATION_WARNINGS_MAX,
-            max_syntax_elements: u32::try_from(crate::configuration::SYNTAX_ELEMENTS_DEFAULT)
-                .expect("syntax element default fits u32"),
-            max_depth: u32::try_from(crate::configuration::SYNTAX_DEPTH_DEFAULT)
-                .expect("syntax depth default fits u32"),
-            max_progress: DOCUMENTATION_PROGRESS_CALLBACKS_MAX,
-            max_layer_blocks: DOCUMENTATION_LAYER_BLOCKS_MAX,
-            max_mappings: DOCUMENTATION_MAPPINGS_MAX,
         }
     }
 }
@@ -652,84 +521,6 @@ impl DocumentationConfiguration {
     /// key then list order.
     pub(crate) fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
-            (
-                "documentation.max_sources",
-                u64::from(self.max_sources),
-                1,
-                u64::from(DOCUMENTATION_SOURCES_CEILING),
-            ),
-            (
-                "documentation.max_file",
-                self.max_file.bytes(),
-                1,
-                u64::from(DOCUMENTATION_SOURCE_BYTES_CEILING),
-            ),
-            (
-                "documentation.max_total",
-                self.max_total.bytes(),
-                1,
-                DOCUMENTATION_TOTAL_BYTES_CEILING,
-            ),
-            (
-                "documentation.max_blocks",
-                u64::from(self.max_blocks),
-                1,
-                u64::from(DOCUMENTATION_BLOCKS_CEILING),
-            ),
-            (
-                "documentation.max_references",
-                u64::from(self.max_references),
-                1,
-                u64::from(DOCUMENTATION_REFERENCES_CEILING),
-            ),
-            (
-                "documentation.max_text",
-                self.max_text.bytes(),
-                1,
-                u64::from(DOCUMENTATION_TEXT_BYTES_CEILING),
-            ),
-            (
-                "documentation.max_heading_depth",
-                u64::from(self.max_heading_depth),
-                1,
-                u64::from(DOCUMENTATION_HEADING_DEPTH_CEILING),
-            ),
-            (
-                "documentation.max_warnings",
-                u64::from(self.max_warnings),
-                1,
-                u64::from(DOCUMENTATION_WARNINGS_CEILING),
-            ),
-            (
-                "documentation.max_syntax_elements",
-                u64::from(self.max_syntax_elements),
-                1,
-                crate::configuration::SYNTAX_ELEMENTS_MAX,
-            ),
-            (
-                "documentation.max_depth",
-                u64::from(self.max_depth),
-                1,
-                crate::configuration::SYNTAX_DEPTH_MAX,
-            ),
-            (
-                "documentation.max_progress",
-                u64::from(self.max_progress),
-                1,
-                u64::from(u32::MAX),
-            ),
-            (
-                "documentation.max_layer_blocks",
-                u64::from(self.max_layer_blocks),
-                1,
-                u64::from(DOCUMENTATION_LAYER_BLOCKS_CEILING),
-            ),
-            (
-                "documentation.max_mappings",
-                u64::from(self.max_mappings),
-                1,
-                u64::from(DOCUMENTATION_MAPPINGS_CEILING),
-            ),
             (
                 "documentation.exclude",
                 self.exclude.len() as u64,
@@ -750,57 +541,18 @@ impl DocumentationConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DOCUMENTATION_PATTERNS_MAX, DocumentationCoverage, DocumentationDigest,
-        DocumentationFieldsOmitted,
-    };
+    use super::{DOCUMENTATION_PATTERNS_MAX, DocumentationRecordKey};
     use crate::configuration::{ConfigurationViolation, WorkspaceConfiguration};
     use crate::read::PathPattern;
 
     #[test]
-    fn coverage_always_states_left_out_fields() {
-        let coverage = DocumentationCoverage {
-            selected: 1,
-            parsed: 1,
-            ..DocumentationCoverage::default()
-        };
-        let mut written = serde_json::to_value(&coverage).expect("coverage");
+    fn documentation_record_keys_carry_structural_addresses() {
+        let key = DocumentationRecordKey("[\"block\",\"README.md\",0,12]".to_owned());
+        let encoded = serde_json::to_string(&key).expect("key encodes");
         assert_eq!(
-            written["fields_omitted"],
-            serde_json::json!({"limit_exceeded": 0, "omitted_range": 0})
+            serde_json::from_str::<DocumentationRecordKey>(&encoded).expect("key decodes"),
+            key
         );
-        let read: DocumentationCoverage =
-            serde_json::from_value(written.clone()).expect("stated zero counts");
-        assert_eq!(read, coverage);
-
-        let left_out = DocumentationCoverage {
-            fields_omitted: DocumentationFieldsOmitted {
-                limit_exceeded: 1,
-                omitted_range: 2,
-            },
-            ..coverage
-        };
-        let read: DocumentationCoverage =
-            serde_json::from_value(serde_json::to_value(&left_out).expect("coverage"))
-                .expect("stated counts");
-        assert_eq!(read, left_out);
-
-        written
-            .as_object_mut()
-            .expect("coverage object")
-            .remove("fields_omitted");
-        serde_json::from_value::<DocumentationCoverage>(written)
-            .expect_err("coverage without left out fields");
-    }
-
-    #[test]
-    fn documentation_digest_schema_requires_full_sha256() {
-        let schema = serde_json::to_value(schemars::schema_for!(DocumentationDigest))
-            .expect("schema serializes");
-        assert_eq!(schema["type"], "string");
-        assert_eq!(schema["minLength"], 64);
-        assert_eq!(schema["maxLength"], 64);
-        assert_eq!(schema["pattern"], "^[0-9a-f]{64}$");
     }
 
     #[test]

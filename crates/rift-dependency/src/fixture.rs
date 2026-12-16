@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use rift_core::{FileIdentity, GitBlobId};
+
 use crate::resolver::{
     CommandFailure, CommandOutput, ContextInputs, FileObservation, StaticInputs, ToolchainCommand,
 };
@@ -17,7 +19,8 @@ use crate::resolver::{
 #[derive(Debug, Default)]
 pub(crate) struct RecordedInspector {
     collection: rift_protocol::dependencies::DependenciesCollectionConfiguration,
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    files: BTreeMap<PathBuf, (Vec<u8>, FileIdentity)>,
+    scripted: u8,
     directories: BTreeSet<PathBuf>,
     commands: BTreeMap<String, Result<CommandOutput, CommandFailure>>,
     canonical: BTreeMap<PathBuf, PathBuf>,
@@ -35,7 +38,8 @@ impl RecordedInspector {
         self
     }
 
-    /// Scripts one file's content; its parent directories exist too.
+    /// Scripts one file's content under a blob identity no earlier script used; its
+    /// parent directories exist too.
     pub(crate) fn with_file(
         mut self,
         path: impl Into<PathBuf>,
@@ -47,7 +51,13 @@ impl RecordedInspector {
             self.directories.insert(directory.to_path_buf());
             ancestor = directory.parent();
         }
-        self.files.insert(path, content.into());
+        let content = content.into();
+        self.scripted = self.scripted.wrapping_add(1);
+        let identity = FileIdentity::Blob {
+            id: GitBlobId::from_bytes([self.scripted; 20]),
+            length: content.len() as u64,
+        };
+        self.files.insert(path, (content, identity));
         self
     }
 
@@ -135,10 +145,13 @@ impl StaticInputs for RecordedInspector {
         self.asked.push(format!("read {}", spelled(path)));
         match self.files.get(path) {
             None => FileObservation::Absent,
-            Some(bytes) if bytes.len() as u64 > bytes_max => FileObservation::OverBound {
+            Some((bytes, _)) if bytes.len() as u64 > bytes_max => FileObservation::OverBound {
                 bytes: bytes.len() as u64,
             },
-            Some(bytes) => FileObservation::Bytes(bytes.clone()),
+            Some((bytes, identity)) => FileObservation::Bytes {
+                bytes: bytes.clone(),
+                identity: *identity,
+            },
         }
     }
 
@@ -147,7 +160,7 @@ impl StaticInputs for RecordedInspector {
         self.canonical.get(path).cloned()
     }
 
-    fn list_directory(&mut self, path: &Path, entries_max: usize) -> Vec<String> {
+    fn list_directory(&mut self, path: &Path) -> Vec<String> {
         self.asked.push(format!("list {}", spelled(path)));
         let mut names: BTreeSet<String> = BTreeSet::new();
         for candidate in self.directories.iter().chain(self.files.keys()) {
@@ -157,7 +170,7 @@ impl StaticInputs for RecordedInspector {
                 names.insert(name.to_owned());
             }
         }
-        names.into_iter().take(entries_max).collect()
+        names.into_iter().collect()
     }
 }
 

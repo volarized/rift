@@ -1,4 +1,4 @@
-//! Verified archive bytes shared by local cache and release adapters.
+//! Archive members shared by local cache and release adapters.
 //!
 //! This module reads bytes supplied by its caller. It writes no files and starts no processes.
 
@@ -10,9 +10,8 @@ use std::{
 };
 
 use crate::input::ArchiveMemberKind;
-use rift_core::{FileDigest, ProjectPath, constants::PROJECT_PATH_BYTES_MAX};
+use rift_core::{ProjectPath, constants::PROJECT_PATH_BYTES_MAX};
 use rift_error::errors;
-use sha2::{Digest, Sha256, Sha512};
 use unicode_normalization::UnicodeNormalization;
 use zstd::stream::raw::{self, Operation};
 
@@ -25,15 +24,6 @@ pub enum ArchiveFormat {
     TarGzip,
     /// ZIP archive with a supported compression method.
     Zip,
-}
-
-/// Expected digest obtained independently from exact release metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ArchiveDigest {
-    /// SHA-256 digest used by Cargo and `PyPI`.
-    Sha256([u8; 32]),
-    /// SHA-512 digest accepted from npm integrity metadata.
-    Sha512([u8; 64]),
 }
 
 /// How the reader treats a regular file whose declared size exceeds the member byte bound.
@@ -261,10 +251,9 @@ impl ArchiveOmission {
     }
 }
 
-/// Complete regular files in canonical path order, after digest and archive validation.
+/// Complete regular files in canonical path order after container validation.
 #[derive(Debug)]
 pub struct ArchiveFiles {
-    digest: FileDigest,
     files: BTreeMap<ProjectPath, Vec<u8>>,
     members: BTreeMap<String, ArchiveMemberKind>,
     skipped_links: Vec<ProjectPath>,
@@ -273,12 +262,6 @@ pub struct ArchiveFiles {
 }
 
 impl ArchiveFiles {
-    /// Digest of the verified compressed archive bytes.
-    #[must_use]
-    pub const fn digest(&self) -> FileDigest {
-        self.digest
-    }
-
     /// Admitted normalized member paths and entry kinds before source selection.
     /// Paths retain the original archive root even when regular files remove it. A member
     /// omitted as [`ArchiveOmissionReason::NonCanonicalUnicode`] is not admitted, so a caller
@@ -321,7 +304,7 @@ impl ArchiveFiles {
         &self.omissions
     }
 
-    /// Paths of regular files that an earlier member named with different bytes.
+    /// Paths of regular files that an earlier member also named.
     ///
     /// The last member of a path is the one kept, or the one omitted.
     #[must_use]
@@ -531,8 +514,6 @@ pub enum ArchiveError {
     InvalidLimits,
     /// Compressed bytes exceed their bound.
     CompressedLimit,
-    /// Archive bytes differ from the expected release digest.
-    DigestMismatch,
     /// Container data, compression, CRC, or metadata is invalid.
     InvalidArchive(InvalidArchiveReason),
     /// A member or decompressed quantity exceeds its bound.
@@ -552,8 +533,6 @@ pub enum ArchiveError {
     RootMismatch,
     /// The caller's reader failed.
     Read(ErrorKind),
-    /// The caller's reader returned other bytes, or another count of them, than it did before.
-    ReaderChanged,
 }
 
 impl ArchiveError {
@@ -570,13 +549,11 @@ impl std::fmt::Display for ArchiveError {
             Self::Read(kind) => return write!(f, "archive reader failed: {kind}"),
             Self::InvalidLimits => "archive limits are invalid",
             Self::CompressedLimit => "archive exceeds its compressed byte bound",
-            Self::DigestMismatch => "archive digest differs from exact release metadata",
             Self::InvalidArchive(reason) => return write!(f, "archive data is invalid: {reason}"),
             Self::WorkLimit => "archive reads exceed their work bound",
             Self::DuplicatePath => "archive contains a duplicate path",
             Self::UnsupportedEntry => "archive entry type is unsupported",
             Self::RootMismatch => "archive member is outside its exact release root",
-            Self::ReaderChanged => "archive reader returned other bytes than before",
         };
         f.write_str(message)
     }
@@ -584,7 +561,7 @@ impl std::fmt::Display for ArchiveError {
 
 impl std::error::Error for ArchiveError {}
 
-/// Verifies the complete archive before extracting regular files into memory.
+/// Extracts regular archive members into memory.
 ///
 /// `root` names an exact top-level directory from release metadata. `None` preserves paths. The
 /// directory that holds the root, `./`, lies outside no root.
@@ -597,7 +574,7 @@ impl std::error::Error for ArchiveError {}
 /// never opened, and its path is carried in [`ArchiveFiles::skipped_links`].
 /// The last regular file of one normalized path is kept, in archive order for tar and in central
 /// directory order for ZIP, as tar extraction keeps it. [`ArchiveFiles::replaced`] lists the path
-/// when an earlier file of it had different bytes. Repeated directories and links, a path that
+/// when an earlier file named the same path. Repeated directories and links, a path that
 /// changes its member type, and file-parent collisions are refused.
 /// Every repeated member consumes the same member, decompressed-byte, and work bounds.
 /// A regular file over the member byte bound refuses the archive unless the limits select
@@ -606,22 +583,14 @@ impl std::error::Error for ArchiveError {}
 /// archive's own spelling, so two names that are equal only in Unicode NFC stay two members.
 ///
 /// # Errors
-/// Returns [`ArchiveError`] when the digest, paths, member types, container, or bounds fail.
+/// Returns [`ArchiveError`] when paths, member types, container, or bounds fail.
 pub fn read_archive(
     bytes: &[u8],
     format: ArchiveFormat,
-    expected: &ArchiveDigest,
     root: Option<&str>,
     limits: ArchiveLimits,
 ) -> Result<ArchiveFiles, ArchiveError> {
-    read_archive_from(
-        Cursor::new(bytes),
-        format,
-        expected,
-        root,
-        limits,
-        &|_, _| true,
-    )
+    read_archive_from(Cursor::new(bytes), format, root, limits, &|_, _| true)
 }
 
 /// Reads an archive as [`read_archive`] does, from a seekable reader, and retains the bytes of
@@ -632,20 +601,17 @@ pub fn read_archive(
 /// dropped as they are decoded, and [`ArchiveFiles::omissions`] lists it as
 /// [`ArchiveOmissionReason::Unselected`].
 ///
-/// The reader is read from its start: once for the digest, and then once for tar and in
-/// local-header order for ZIP members. It serves exactly the bytes whose digest was established: each block read
-/// later is compared with the digest of the first pass before a byte of it is used. The reader
-/// keeps buffers, the digest states of its blocks, the member inventory, and the selected files;
-/// the container is never held whole.
+/// The caller supplies one immutable release capture. The reader starts at its beginning
+/// and visits ZIP payloads in local-header order. A bounded block cache serves seeks without
+/// retaining the complete container.
 ///
 /// # Errors
 /// Returns [`ArchiveError`] as [`read_archive`] does, [`ArchiveError::Read`] when the reader
-/// fails, [`ArchiveError::ReaderChanged`] when it serves other bytes than before, and
+/// fails, and
 /// [`ArchiveError::WorkLimit`] when the container makes it read more blocks than its bound.
 pub fn read_archive_from(
     mut reader: impl Read + Seek,
     format: ArchiveFormat,
-    expected: &ArchiveDigest,
     root: Option<&str>,
     limits: ArchiveLimits,
     keep: &dyn Fn(&ProjectPath, u64) -> bool,
@@ -656,7 +622,7 @@ pub fn read_archive_from(
             return Err(ArchiveError::unsafe_path(root));
         }
     }
-    let mut source = Source::verified(&mut reader, expected, limits)?;
+    let mut source = Source::new(&mut reader, limits)?;
     let result = read_source(&mut source, format, root, limits, keep);
     match source.failure {
         Some(error) => Err(error),
@@ -686,10 +652,10 @@ fn read_source<R: Read + Seek>(
         ArchiveFormat::TarGzip => read_tar_gzip(source, input_bytes, &mut output)?,
         ArchiveFormat::Zip => read_zip(source, input_bytes, &mut output)?,
     }
-    Ok(output.into_files(source.digest))
+    Ok(output.into_files())
 }
 
-/// Bytes of one block of the caller's reader, read and compared at once.
+/// Bytes of one cached block of the caller's reader.
 const BLOCK_BYTES: usize = 64 * 1024;
 /// Blocks held at once.
 const BLOCKS_HELD: usize = 4;
@@ -708,18 +674,10 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, ArchiveError
     Ok(filled)
 }
 
-/// The caller's reader, after one pass over it established its digest.
-///
-/// That pass keeps the state of the digest before every block. A block read later must lead
-/// from its state to the next one, and every byte is served from such a block, so no byte is
-/// used that the archive's digest does not cover. Comparing a block costs one digest of it, and
-/// the states take about 112 bytes for each block of the compressed byte bound.
+/// A seekable reader with a bounded cache of decoded input blocks.
 struct Source<'a, R> {
     reader: &'a mut R,
-    digest: FileDigest,
     length: u64,
-    /// The digest of the archive before each block, and after the last one.
-    states: Vec<Sha256>,
     /// The blocks held, the latest first.
     held: Vec<(usize, Vec<u8>)>,
     position: u64,
@@ -729,60 +687,17 @@ struct Source<'a, R> {
 }
 
 impl<'a, R: Read + Seek> Source<'a, R> {
-    /// Reads the whole reader through one block and compares its digest with the expected one.
-    /// The reader serves exactly the bytes it reports, so every later bound counts the bytes
-    /// the digest covers.
-    fn verified(
-        reader: &'a mut R,
-        expected: &ArchiveDigest,
-        limits: ArchiveLimits,
-    ) -> Result<Self, ArchiveError> {
+    fn new(reader: &'a mut R, limits: ArchiveLimits) -> Result<Self, ArchiveError> {
         let failed = |error: std::io::Error| ArchiveError::Read(error.kind());
         let length = reader.seek(SeekFrom::End(0)).map_err(failed)?;
         if length == 0 || length > limits.compressed_bytes as u64 {
             return Err(ArchiveError::CompressedLimit);
         }
-        reader.seek(SeekFrom::Start(0)).map_err(failed)?;
-        let mut sha256 = Sha256::new();
-        let mut sha512 = matches!(expected, ArchiveDigest::Sha512(_)).then(Sha512::new);
-        let mut states = vec![Sha256::new()];
-        let mut buffer = vec![0; BLOCK_BYTES];
-        let mut served = 0_u64;
-        loop {
-            let read = fill(reader, &mut buffer)?;
-            let Some(block) = buffer.get(..read).filter(|block| !block.is_empty()) else {
-                break;
-            };
-            served += read as u64;
-            if served > length {
-                return Err(ArchiveError::ReaderChanged);
-            }
-            sha256.update(block);
-            if let Some(sha512) = &mut sha512 {
-                sha512.update(block);
-            }
-            states.push(sha256.clone());
-        }
-        if served != length {
-            return Err(ArchiveError::ReaderChanged);
-        }
-        let actual = <[u8; 32]>::from(sha256.finalize());
-        let verified = match expected {
-            ArchiveDigest::Sha256(expected) => actual == *expected,
-            ArchiveDigest::Sha512(expected) => {
-                sha512.is_some_and(|sha512| <[u8; 64]>::from(sha512.finalize()) == *expected)
-            }
-        };
-        if !verified {
-            return Err(ArchiveError::DigestMismatch);
-        }
-        // One tar pass or every ZIP member reads each block, a ZIP directory is read again, and a member costs a few blocks of its own.
-        let reads = (states.len() as u64 + limits.members as u64 + 1024).saturating_mul(4);
+        let reads =
+            (length.div_ceil(BLOCK_BYTES as u64) + limits.members as u64 + 1024).saturating_mul(4);
         Ok(Self {
             reader,
-            digest: FileDigest::from_bytes(actual),
             length,
-            states,
             held: Vec::with_capacity(BLOCKS_HELD),
             position: 0,
             reads,
@@ -794,8 +709,7 @@ impl<'a, R: Read + Seek> Source<'a, R> {
         self.position = 0;
     }
 
-    /// Moves block `index` to the front of the blocks held, reading and comparing it when it
-    /// is not one of them.
+    /// Moves block `index` to the front of the cache, reading it on a cache miss.
     fn hold(&mut self, index: usize) -> Result<(), ArchiveError> {
         if let Some(held) = self.held.iter().position(|(block, _)| *block == index) {
             if let Some(held) = self.held.get_mut(..=held) {
@@ -804,9 +718,6 @@ impl<'a, R: Read + Seek> Source<'a, R> {
             return Ok(());
         }
         self.reads = self.reads.checked_sub(1).ok_or(ArchiveError::WorkLimit)?;
-        let [before, after] = self.states.get(index..index + 2).unwrap_or_default() else {
-            return Err(ArchiveError::ReaderChanged);
-        };
         let start = index as u64 * BLOCK_BYTES as u64;
         let mut block = if self.held.len() < BLOCKS_HELD {
             Vec::new()
@@ -819,9 +730,8 @@ impl<'a, R: Read + Seek> Source<'a, R> {
             .seek(SeekFrom::Start(start))
             .map_err(|error| ArchiveError::Read(error.kind()))?;
         let read = fill(self.reader, &mut block)?;
-        let state = before.clone().chain_update(&block);
-        if read != length || state.finalize() != after.clone().finalize() {
-            return Err(ArchiveError::ReaderChanged);
+        if read != length {
+            return Err(ArchiveError::Read(ErrorKind::UnexpectedEof));
         }
         self.held.insert(0, (index, block));
         Ok(())
@@ -2143,28 +2053,12 @@ struct ArchiveOutput<'a> {
     replaced: BTreeSet<ArchivePath>,
 }
 
-/// One omitted member; the length and digest of a file are compared when its path repeats.
+/// Metadata for the last omitted member of one archive path.
 #[derive(Eq, PartialEq)]
 struct OmittedContent {
     kind: ArchiveMemberKind,
     reason: ArchiveOmissionReason,
     size: u64,
-    digest: [u8; 32],
-}
-
-/// Digests written bytes without retaining them.
-#[derive(Default)]
-struct DigestWriter(Sha256);
-
-impl std::io::Write for DigestWriter {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// A member whose path and byte bounds were accepted in directory order.
@@ -2208,7 +2102,7 @@ impl MemberPlan {
                 Ok(MemberContent::Retained(path, content))
             }
             Self::Omit { path, reason, size } => {
-                let mut writer = DigestWriter::default();
+                let mut writer = std::io::sink();
                 let read = std::io::copy(&mut reader.take(size + 1), &mut writer)
                     .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
                 if read != size {
@@ -2222,7 +2116,6 @@ impl MemberPlan {
                         kind: ArchiveMemberKind::File,
                         reason,
                         size,
-                        digest: writer.0.finalize().into(),
                     },
                 ))
             }
@@ -2373,7 +2266,7 @@ impl<'a> ArchiveOutput<'a> {
         Ok(plan)
     }
 
-    /// Publishes already checked content without decoding or hashing it again.
+    /// Publishes already decoded content in directory order.
     fn publish(&mut self, content: MemberContent) {
         match content {
             MemberContent::Empty => {}
@@ -2384,11 +2277,8 @@ impl<'a> ArchiveOutput<'a> {
 
     /// Retains one regular file's bytes in place of an earlier file of its path.
     fn retain(&mut self, path: ProjectPath, content: Vec<u8>) {
-        let replaced = self.omitted.remove(path.as_str()).is_some()
-            || self
-                .files
-                .get(&path)
-                .is_some_and(|earlier| *earlier != content);
+        let replaced =
+            self.omitted.remove(path.as_str()).is_some() || self.files.contains_key(&path);
         if replaced {
             self.replaced.insert(ArchivePath(path.as_str().to_owned()));
         }
@@ -2397,11 +2287,8 @@ impl<'a> ArchiveOutput<'a> {
 
     /// Records a checked omission in place of an earlier file of its path.
     fn omit(&mut self, path: ArchivePath, content: OmittedContent) {
-        let replaced = self.files.remove(path.as_str()).is_some()
-            || self
-                .omitted
-                .get(&path)
-                .is_some_and(|earlier| *earlier != content);
+        let replaced =
+            self.files.remove(path.as_str()).is_some() || self.omitted.contains_key(&path);
         if replaced {
             self.replaced.insert(path.clone());
         }
@@ -2429,16 +2316,14 @@ impl<'a> ArchiveOutput<'a> {
             kind,
             reason: ArchiveOmissionReason::NonCanonicalUnicode,
             size: 0,
-            digest: Sha256::digest([]).into(),
         };
         self.omitted.insert(path, content);
     }
 
-    fn into_files(mut self, digest: FileDigest) -> ArchiveFiles {
+    fn into_files(mut self) -> ArchiveFiles {
         self.seen
             .retain(|path, _| ProjectPath::new(path.as_str()).is_ok());
         ArchiveFiles {
-            digest,
             files: self.files,
             members: self.seen,
             skipped_links: self.skipped_links,

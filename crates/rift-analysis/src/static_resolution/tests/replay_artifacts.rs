@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use rift_core::ProjectPath;
 
-use super::{ParsedSource, WORK_MAX, parse_sources, resolution_from_parsed, resolve_unshared};
+use super::{
+    ParsedSource, parse_sources, parse_sources_with_keys, resolution_from_parsed, resolve_unshared,
+};
 use crate::static_resolution::StaticResolution;
 
 const SOURCES: [(&str, &str); 2] = [
@@ -25,99 +27,136 @@ const PACKAGE: [(&str, &str); 1] = [(
     "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\"}}",
 )];
 
-type Artifacts = BTreeMap<ProjectPath, Arc<[u8]>>;
+type Artifacts = BTreeMap<ProjectPath, crate::StaticReplayArtifact>;
 
 fn pass(parsed: &[ParsedSource], artifacts: Option<&Artifacts>) -> StaticResolution {
     resolution_from_parsed(
         "typescript",
         &SOURCES,
         &PACKAGE,
-        WORK_MAX,
         parsed,
-        &|graph, documents, namespace, budget| match artifacts {
+        &|graph, documents, namespace| match artifacts {
             Some(artifacts) => crate::static_resolution::resolve_reusing_with_artifacts(
                 graph,
                 documents,
                 &[],
                 namespace,
-                budget,
                 None,
-                &|path| artifacts.get(path).cloned(),
+                &|path, context| {
+                    artifacts
+                        .get(path)
+                        .filter(|row| row.context.as_ref() == context.as_ref())
+                        .map(|row| Arc::clone(&row.bytes))
+                },
             ),
-            None => crate::static_resolution::resolve_reusing(
-                graph,
-                documents,
-                &[],
-                namespace,
-                budget,
-                None,
-            ),
+            None => {
+                crate::static_resolution::resolve_reusing(graph, documents, &[], namespace, None)
+            }
         },
     )
 }
 
 /// Restores every row from `artifacts` after a restart and compares it with a cold pass.
-fn restored_rows(artifacts: &Artifacts) -> usize {
-    let parsed = parse_sources(&SOURCES);
+fn restored_rows(artifacts: &Artifacts, keys: &[rift_core::FileKey]) -> usize {
+    let parsed = parse_sources_with_keys(&SOURCES, keys);
     let mut restored = pass(&parsed, Some(artifacts));
-    let cold = resolution_from_parsed(
-        "typescript",
-        &SOURCES,
-        &PACKAGE,
-        WORK_MAX,
-        &parsed,
-        &resolve_unshared,
-    );
+    let cold = resolution_from_parsed("typescript", &SOURCES, &PACKAGE, &parsed, &resolve_unshared);
     let replay = restored.replay.take().expect("new replay");
     assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
     replay.restored
 }
 
 /// Encodes every row of a first pass, with that pass.
-fn stored_rows() -> (StaticResolution, Artifacts) {
+fn stored_rows() -> (StaticResolution, Artifacts, Vec<rift_core::FileKey>) {
     let parsed = parse_sources(&SOURCES);
     let mut initial = pass(&parsed, None);
     let replay = initial.replay.take().expect("retained replay");
     let artifacts = parsed
         .iter()
-        .map(|(path, _)| {
+        .map(|(path, _, _)| {
             (
                 path.clone(),
-                Arc::from(replay.encode_path(path, None).expect("checked row")),
+                replay.encode_path(path, None).expect("checked row"),
             )
         })
         .collect::<Artifacts>();
-    (initial, artifacts)
+    let keys = parsed
+        .iter()
+        .map(|(_, facts, _)| facts.source_identity().expect("captured file").clone())
+        .collect();
+    (initial, artifacts, keys)
 }
 
 #[test]
 fn dependency_and_assigned_member_rows_restore_after_restart() {
-    let (initial, artifacts) = stored_rows();
+    let (initial, artifacts, keys) = stored_rows();
     assert!(
         initial
             .external
             .iter()
             .any(|occurrence| occurrence.target.as_str()
-                == "rift://symbol/npm/zod/~/typescript/zod#z/string"),
+                == "rift://symbol/typescript/zod#z/string"),
         "{:?}",
         initial.external
     );
-    assert_eq!(restored_rows(&artifacts), SOURCES.len());
+    assert_eq!(restored_rows(&artifacts, &keys), SOURCES.len());
 
-    // A stored dependency target that is no symbol FQDN refuses only its own row.
+    // A stored dependency target that is no symbol address refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
-    let text = String::from_utf8(artifacts[&main].to_vec()).expect("textual row");
-    assert!(text.contains("rift://symbol/npm/zod/~/typescript/zod#z/string"));
+    let text = String::from_utf8(artifacts[&main].bytes.to_vec()).expect("textual row");
+    assert!(text.contains("rift://symbol/typescript/zod#z/string"));
     let mut damaged = artifacts.clone();
     damaged.insert(
-        main,
-        Arc::from(
-            text.replace(
-                "rift://symbol/npm/zod/~/typescript/zod#z/string",
-                "rift://symbol/npm/zod/~/typescript/zod#",
-            )
-            .into_bytes(),
-        ),
+        main.clone(),
+        crate::StaticReplayArtifact {
+            bytes: Arc::from(
+                text.replace(
+                    "rift://symbol/typescript/zod#z/string",
+                    "rift://symbol/typescript/zod#%",
+                )
+                .into_bytes(),
+            ),
+            ..artifacts[&main].clone()
+        },
     );
-    assert_eq!(restored_rows(&damaged), SOURCES.len() - 1);
+    assert_eq!(restored_rows(&damaged, &keys), SOURCES.len() - 1);
+}
+
+#[test]
+fn stored_source_keys_require_the_current_placement_and_binding_admission() {
+    let (_, artifacts, keys) = stored_rows();
+    let main = ProjectPath::new("main.ts").expect("fixture path");
+    let bytes = &artifacts[&main].bytes;
+    let header = bytes
+        .iter()
+        .position(|byte| *byte == b'{')
+        .expect("payload");
+    let original: serde_json::Value = serde_json::from_slice(&bytes[header..]).expect("artifact");
+    for member in ["placement", "package_binding_admission"] {
+        let mut row = original.clone();
+        match member {
+            "placement" => {
+                row["source"][member][2] = "rift://source?namespace=local&path=other.ts".into();
+            }
+            _ => row["source"][member]
+                .as_array_mut()
+                .expect("admissions")
+                .push(true.into()),
+        }
+        let mut changed = bytes[..header].to_vec();
+        serde_json::to_writer(&mut changed, &row).expect("encode artifact");
+        let mut supplied = artifacts.clone();
+        supplied.insert(
+            main.clone(),
+            crate::StaticReplayArtifact {
+                bytes: changed.into(),
+                ..artifacts[&main].clone()
+            },
+        );
+        assert_eq!(
+            restored_rows(&supplied, &keys),
+            SOURCES.len() - 1,
+            "{member}"
+        );
+    }
 }

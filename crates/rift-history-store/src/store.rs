@@ -9,7 +9,9 @@ use rift_core::constants::{INDEX_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
 use rift_error::{RiftError, errors};
 use rift_tracing::Held;
 
-use crate::database::{StoreFiller, StoreReader, create_schema, drop_scope, has_scope};
+use crate::database::{
+    StoreFiller, StoreReader, create_schema, drop_scope, find_scope, has_scope, scopes,
+};
 use crate::lock::{FILL_LOCK_NAME, LIVE_LOCK_NAME, lock_live, open_lock};
 use crate::namespace::Namespace;
 
@@ -149,13 +151,21 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     /// Opens or creates the store and takes its live lock shared, which keeps
-    /// every sweep off its files while this handle lives.
+    /// every sweep off its files while this handle lives. Incompatible history tables
+    /// are rebuilt within their scope, preserving other derivations in the same file.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the folder refuses the store, the live
     /// lock cannot be held, or `SQLite` refuses the file.
     pub fn open(location: &StoreLocation) -> Result<Self, RiftError> {
+        Self::open_checked(location, &mut || {})
+    }
+
+    pub(crate) fn open_checked(
+        location: &StoreLocation,
+        after_scope: &mut dyn FnMut(),
+    ) -> Result<Self, RiftError> {
         std::fs::create_dir_all(&location.folder).map_err(|source| {
             errors::history_store::folder()
                 .operation("create store folder")
@@ -163,11 +173,37 @@ impl HistoryStore {
                 .detail(source)
                 .error()
         })?;
+        if location.shared {
+            for _ in 0..crate::lock::LIVE_LOCK_ATTEMPTS_MAX {
+                let scope = create_schema(&location.database(), Some(&location.revision))?;
+                let key = scope
+                    .id()
+                    .ok_or_else(|| {
+                        errors::history_store::database()
+                            .operation("read history scopes")
+                            .detail("repository scope has no ID")
+                            .error()
+                    })?
+                    .to_string();
+                after_scope();
+                let live = lock_live(&location.file(&key, LIVE_LOCK_SUFFIX))?;
+                // No SQL writer is held while waiting for the live lock. A sweep can
+                // retire this scope before that lock is acquired; retry its new ID.
+                if find_scope(&location.database(), &location.revision)? == Some(scope) {
+                    return Ok(Self {
+                        location: location.clone(),
+                        scope,
+                        live: Arc::new(live),
+                    });
+                }
+            }
+            return errors::history_store::lock_unstable()
+                .path(&location.folder)
+                .attempts(crate::lock::LIVE_LOCK_ATTEMPTS_MAX)
+                .fail();
+        }
         let live = lock_live(&location.file(&location.revision, LIVE_LOCK_SUFFIX))?;
-        let scope = create_schema(
-            &location.database(),
-            location.shared.then_some(location.revision.as_str()),
-        )?;
+        let scope = create_schema(&location.database(), None)?;
         Ok(Self {
             location: location.clone(),
             scope,
@@ -191,8 +227,11 @@ impl HistoryStore {
     /// answers the same path, so the lanes of one process share their filler by it.
     #[must_use]
     pub fn fill_lock_path(&self) -> PathBuf {
-        self.location
-            .file(&self.location.revision, FILL_LOCK_SUFFIX)
+        let key = self
+            .scope
+            .id()
+            .map_or_else(|| self.location.revision.clone(), |id| id.to_string());
+        self.location.file(&key, FILL_LOCK_SUFFIX)
     }
 
     /// Takes the fill lock and a write connection, or `None` while another
@@ -246,6 +285,31 @@ impl HistoryStore {
     /// are reported in [`SweptRevisions::failures`] and leave the rest of the
     /// sweep running.
     pub fn sweep(&self) -> Result<SweptRevisions, RiftError> {
+        if self.location.shared {
+            let mut swept = SweptRevisions::default();
+            for (scope, revision) in scopes(&self.location.database())? {
+                if scope != self.scope {
+                    let key = scope
+                        .id()
+                        .ok_or_else(|| {
+                            errors::history_store::database()
+                                .operation("read history scopes")
+                                .detail("repository scope has no ID")
+                                .error()
+                        })?
+                        .to_string();
+                    self.sweep_revision(
+                        &revision,
+                        &key,
+                        Some(scope),
+                        &self.location.file(&key, LIVE_LOCK_SUFFIX),
+                        &mut swept,
+                    );
+                }
+            }
+            swept.deleted.sort();
+            return Ok(swept);
+        }
         let folder = &self.location.folder;
         let entries = std::fs::read_dir(folder).map_err(|source| {
             errors::history_store::folder()
@@ -273,7 +337,7 @@ impl HistoryStore {
             if revision == self.location.revision {
                 continue;
             }
-            self.sweep_revision(revision, &entry.path(), &mut swept);
+            self.sweep_revision(revision, revision, None, &entry.path(), &mut swept);
         }
         swept.deleted.sort();
         Ok(swept)
@@ -282,7 +346,14 @@ impl HistoryStore {
     /// Deletes one released revision's files, its live lock last, while
     /// holding that lock exclusively. A lock another server holds is skipped;
     /// a lock the sweep cannot open or try is recorded in `swept.failures`.
-    fn sweep_revision(&self, revision: &str, live: &Path, swept: &mut SweptRevisions) {
+    fn sweep_revision(
+        &self,
+        revision: &str,
+        key: &str,
+        scope: Option<Namespace>,
+        live: &Path,
+        swept: &mut SweptRevisions,
+    ) {
         let lock = match lock_released(live) {
             Ok(Some(lock)) => lock,
             Ok(None) => return,
@@ -292,27 +363,31 @@ impl HistoryStore {
             }
         };
         let mut files = Vec::new();
-        if self.location.shared {
-            if let Err(error) = drop_scope(&self.location.database(), revision) {
-                swept.failures.push(error);
-                return;
-            }
-        } else {
+        if scope.is_none() {
             files.extend(
                 std::iter::once(DATABASE_SUFFIX)
                     .chain(DATABASE_COMPANION_SUFFIXES)
                     .map(|suffix| self.location.file(revision, suffix)),
             );
         }
-        files.push(self.location.file(revision, FILL_LOCK_SUFFIX));
-        files.push(live.to_owned());
+        files.push(self.location.file(key, FILL_LOCK_SUFFIX));
         for file in files {
             if let Err(failure) = remove_released(&file) {
-                // The live lock stays while any other file of the revision
-                // does, so a later sweep finds the revision again.
+                // Keep the scope and live lock until every companion file is gone,
+                // so a later sweep can retry a refused deletion.
                 swept.failures.push(failure);
                 return;
             }
+        }
+        if let Some(scope) = scope
+            && let Err(error) = drop_scope(&self.location.database(), revision, scope)
+        {
+            swept.failures.push(error);
+            return;
+        }
+        if let Err(failure) = remove_released(live) {
+            swept.failures.push(failure);
+            return;
         }
         drop(lock);
         swept.deleted.push(revision.to_owned());

@@ -1,0 +1,586 @@
+//! Candidate metadata derived from original provider contributions, before public address grouping.
+
+use rift_core::{Contribution, ContributionKey, ContributionReference, SymbolRecord};
+use rift_protocol::language::ShippedLanguage;
+use rift_protocol::{
+    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress},
+    read::{SourceLocation, TextRange},
+    symbol_read::{SymbolBinding, SymbolCandidatesParams},
+};
+use rift_provider::{
+    CandidateContribution, NormalizedGraph, SymbolAssembler, SymbolCandidateCatalog,
+    SymbolCandidateIdentity,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use super::super::{IndexedFile, ProjectPath, WorkspaceIndex};
+use rift_error::RiftError;
+
+mod directory;
+pub(in crate::workspace) use directory::CandidateReads;
+
+impl WorkspaceIndex {
+    /// The language family whose declarations can bind one static use.
+    pub(crate) fn occurrence_language(
+        language: &rift_protocol::read::Language,
+    ) -> rift_protocol::read::Language {
+        use rift_syntax::ShippedLanguage;
+        if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
+            ShippedLanguage::JavaScript.language()
+        } else {
+            language.clone()
+        }
+    }
+
+    /// Retains the contributions `request`'s address names and its binding and source
+    /// select, before response bounds.
+    ///
+    /// # Errors
+    /// Returns the original provider or identity failure when the metadata of a selected
+    /// candidate cannot be established.
+    pub fn symbol_candidates(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let address = &request.fqdn;
+        // The declaration inventory the publication prepared for its reads carries the
+        // coverage; a candidate read never walks the workspace again.
+        let complete = !self.inventory_partial()
+            && self
+                .symbol_declarations
+                .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
+                .as_ref()
+                .map_err(Clone::clone)?
+                .semantic_language_complete(&address.language());
+        let graph = self.normalized_graph();
+        let positions = self.candidate_reads.positions(graph, address);
+        let catalog = catalog(graph, request, &positions, complete, &self.files)?;
+        let mut rows = catalog.contributions().cloned().collect::<Vec<_>>();
+        for row in self.file_module_contributions(address)? {
+            if selects_coordinates(request, &row.source().uri)
+                && request
+                    .binding
+                    .as_ref()
+                    .is_none_or(|selected| selected == row.identity().binding())
+                && !rows.iter().any(|held| {
+                    held.identity() == row.identity() && held.source().uri == row.source().uri
+                })
+            {
+                rows.push(row);
+            }
+        }
+        Ok(SymbolCandidateCatalog::new(rows, catalog.is_complete()))
+    }
+
+    /// Reads the finite file spellings of an ECMAScript module without walking other files.
+    fn file_module_contributions(
+        &self,
+        address: &rift_protocol::identity::SymbolAddress,
+    ) -> Result<Vec<CandidateContribution>, RiftError> {
+        use rift_syntax::{EcmaScriptExtension as Ext, ShippedLanguage};
+        let language = address.language();
+        if !address.path().declarations().is_empty()
+            || ![ShippedLanguage::JavaScript, ShippedLanguage::TypeScript]
+                .iter()
+                .any(|shipped| shipped.language() == language)
+        {
+            return Ok(Vec::new());
+        }
+        let module = address.path().specifier();
+        let origin = rift_core::ContributionOrigin::new(
+            Some(SourceLocation::Project { package: None }),
+            rift_protocol::read::SourceKind::Authored,
+        )?;
+        let mut rows = Vec::new();
+        for extension in [
+            Ext::Dmts,
+            Ext::Dcts,
+            Ext::Dts,
+            Ext::Mts,
+            Ext::Cts,
+            Ext::Tsx,
+            Ext::Ts,
+            Ext::Jsx,
+            Ext::Mjs,
+            Ext::Cjs,
+            Ext::Js,
+        ] {
+            let path = format!("{module}{}", extension.as_str());
+            let Some(file) = self.files.get(path.as_str()) else {
+                continue;
+            };
+            if file.syntax().language().name != language.name {
+                continue;
+            }
+            let owner = address.clone();
+            let source = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
+                .range(TextRange {
+                    start: 0,
+                    end: file.source().len() as u64,
+                })
+                .build()?;
+            let facts = rift_core::PortableSymbolFacts::new(
+                file.syntax().language().clone(),
+                &module,
+                &module,
+                rift_protocol::read::ExactKind("module".into()),
+            )
+            .kinds(vec![rift_protocol::read::SymbolKind::Module]);
+            rows.push(CandidateContribution::new(
+                module_identity(&owner)?,
+                address.clone(),
+                source,
+                &facts,
+                &origin,
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// Candidates of every symbol in `language`, the targets a static use can reach.
+    pub(crate) fn occurrence_candidates(
+        &self,
+        language: ShippedLanguage,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let graph = self.normalized_graph();
+        let mut rows = Vec::new();
+        for position in 0..graph.record_count() {
+            let Some((_, Some(owner))) = graph.record_state(position) else {
+                continue;
+            };
+            if !ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
+                owner == language || owner.is_ecmascript() && language.is_ecmascript()
+            }) {
+                continue;
+            }
+            let address = owner.clone();
+            let request = SymbolCandidatesParams {
+                fqdn: address,
+                revision: None,
+                source: None,
+                binding: None,
+                include: BTreeSet::new(),
+                max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+                page: 1,
+            };
+            rows.extend(contributions(graph, &request, &[position], &self.files)?.0);
+        }
+        Ok(SymbolCandidateCatalog::new(rows, false))
+    }
+
+    /// Candidates of the file modules of `language` that own a static use and that no
+    /// record declares: the module itself, with each file holding its uses as source.
+    pub(crate) fn module_candidates(
+        &self,
+        language: &str,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let language = Self::occurrence_language(&rift_protocol::read::Language {
+            name: language.to_owned(),
+            dialect: None,
+        });
+        let graph = self.normalized_graph();
+        let declared = (0..graph.record_count())
+            .filter_map(|position| graph.record_state(position)?.1)
+            .collect::<BTreeSet<_>>();
+        let origin = rift_core::ContributionOrigin::new(
+            Some(SourceLocation::Project { package: None }),
+            rift_protocol::read::SourceKind::Authored,
+        )?;
+        let mut modules = BTreeSet::new();
+        for row in self.static_uses() {
+            let Some(owner) = row.owner else { continue };
+            let module = owner.path().declarations().is_empty()
+                && Self::occurrence_language(&owner.language()) == language
+                && !declared.contains(owner);
+            if module {
+                modules.insert((owner, row.source.unit().key().as_str()));
+            }
+        }
+        let mut rows = Vec::with_capacity(modules.len());
+        for (owner, path) in modules {
+            let Some(file) = self.files.get(path) else {
+                continue;
+            };
+            let uri =
+                SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
+                    .range(TextRange {
+                        start: 0,
+                        end: file.source().len() as u64,
+                    })
+                    .build()?;
+            let name = owner.path().specifier();
+            let facts = rift_core::PortableSymbolFacts::new(
+                file.syntax().language().clone(),
+                &name,
+                &name,
+                rift_protocol::read::ExactKind("module".to_owned()),
+            )
+            .kinds(vec![rift_protocol::read::SymbolKind::Module]);
+            rows.push(CandidateContribution::new(
+                module_identity(owner)?,
+                owner.clone(),
+                uri,
+                &facts,
+                &origin,
+            ));
+        }
+        Ok(SymbolCandidateCatalog::new(rows, false))
+    }
+}
+
+/// The candidate of a file module no record declares: the module is its own member.
+pub(crate) fn module_identity(
+    module: &SymbolAddress,
+) -> Result<SymbolCandidateIdentity, RiftError> {
+    let member = ContributionReference::new(
+        rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?,
+        rift_core::ProviderSymbolId::for_symbol(module.as_str())?,
+    );
+    Ok(SymbolCandidateIdentity::new(
+        module.clone(),
+        SymbolBinding::default(),
+        member,
+    ))
+}
+
+/// Candidates `request` selects among the records at `positions`, the current records its
+/// address names.
+fn catalog(
+    graph: &NormalizedGraph,
+    request: &SymbolCandidatesParams,
+    positions: &[usize],
+    complete: bool,
+    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+) -> Result<SymbolCandidateCatalog, RiftError> {
+    let (rows, grouped) = contributions(graph, request, positions, files)?;
+    Ok(SymbolCandidateCatalog::new(rows, complete && grouped))
+}
+
+/// The candidate contributions `request` selects among the records at `positions`, and
+/// whether every record holds at least one contribution with facts.
+///
+/// Binding and source selection precede grouping and assembly, so an unselected
+/// contribution never fails the read.
+fn contributions(
+    graph: &NormalizedGraph,
+    request: &SymbolCandidatesParams,
+    positions: &[usize],
+    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+    let mut complete = true;
+    let mut rows = Vec::new();
+    for &position in positions {
+        let Some((_, Some(owner))) = graph.record_state(position) else {
+            continue;
+        };
+        // A package owner names exactly one registry among its contributions.
+        single_registry(graph, position)?;
+        let members = graph
+            .record_contributions(position)
+            .filter(|row| row.facts().is_some())
+            .collect::<Vec<_>>();
+        if members.is_empty() {
+            complete = false;
+            continue;
+        }
+        for (binding, members) in candidate_groups(owner, &members, files, request) {
+            append_group(graph, owner, request, binding, &members, files, &mut rows)?;
+        }
+    }
+    Ok((rows, complete))
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum CandidateGroup {
+    /// The members of one normalized record, the membership its providers established.
+    Record,
+    /// A TypeScript declaration merge within its source dialect.
+    Merged(Option<String>),
+    /// One independent declaration: every member describing it, from any provider.
+    Declaration(DeclarationKey),
+}
+
+/// The declaration one contribution describes: its declaration binding, or its own
+/// provider reference when it binds no source.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum DeclarationKey {
+    Bound(String, u64, u64),
+    Unbound(ContributionReference),
+}
+
+impl DeclarationKey {
+    fn of(binding: &rift_core::DeclarationBinding) -> Self {
+        Self::Bound(
+            binding.unit().to_string(),
+            binding.range().start(),
+            binding.range().end(),
+        )
+    }
+
+    /// The declaration `member` describes. Equivalence evidence naming another member's
+    /// declaration, or stating it describes another member, takes that declaration, so
+    /// evidence of one declaration from several providers stays one declaration.
+    fn described(member: &Contribution, members: &[&Contribution]) -> Self {
+        let stated = member
+            .equivalence()
+            .iter()
+            .find_map(|evidence| match evidence {
+                rift_core::EquivalenceEvidence::Declaration(binding) => Some(Self::of(binding)),
+                rift_core::EquivalenceEvidence::Explicit(target) => members
+                    .iter()
+                    .find(|other| other.key().reference() == target)
+                    .and_then(|other| other.source())
+                    .map(Self::of),
+                rift_core::EquivalenceEvidence::Candidate(_) => None,
+            });
+        stated
+            .or_else(|| member.source().map(Self::of))
+            .unwrap_or_else(|| Self::Unbound(member.key().reference().clone()))
+    }
+}
+
+type Group<'graph> = ((SymbolBinding, CandidateGroup), Vec<&'graph Contribution>);
+/// Groups the members `request`'s binding selects. A record's members are one candidate,
+/// the membership its providers established, except where the language makes declarations
+/// at one address independent: Java overloads and TypeScript declarations outside a
+/// declaration merge. Grouping weighs every member, so a selected candidate keeps the
+/// identity an unselected read gives it.
+fn candidate_groups<'graph>(
+    owner: &SymbolAddress,
+    members: &[&'graph Contribution],
+    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+    request: &SymbolCandidatesParams,
+) -> Vec<Group<'graph>> {
+    // A TypeScript source anchored under a JavaScript owner carries the resolver's
+    // established declaration alias. Keep its overloads with that implementation.
+    let typescript = ShippedLanguage::of(&owner.language())
+        .is_some_and(ShippedLanguage::is_typescript)
+        || members.iter().any(|member| {
+            member.facts().is_some_and(|facts| {
+                ShippedLanguage::of(source_language(member, facts, files))
+                    .is_some_and(ShippedLanguage::is_typescript)
+            })
+        });
+    let java = ShippedLanguage::of(&owner.language()) == Some(ShippedLanguage::Java);
+    let merge_dialect = |member: &Contribution| {
+        member
+            .facts()
+            .filter(|_| {
+                ShippedLanguage::of(&owner.language()).is_some_and(ShippedLanguage::is_typescript)
+            })
+            .and_then(|facts| source_language(member, facts, files).dialect.clone())
+    };
+    let mut declarations = BTreeMap::<_, (usize, usize, bool)>::new();
+    for member in members {
+        let counts = declarations
+            .entry((
+                member.candidate_binding().cloned().unwrap_or_default(),
+                merge_dialect(member),
+            ))
+            .or_default();
+        match member.facts().map(|facts| facts.kind().0.as_str()) {
+            Some("class") => counts.0 += 1,
+            Some("enum") => counts.1 += 1,
+            Some("function") => counts.2 = true,
+            _ => {}
+        }
+    }
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for member in members {
+        let binding = member.candidate_binding().cloned().unwrap_or_default();
+        if request
+            .binding
+            .as_ref()
+            .is_some_and(|selected| selected != &binding)
+        {
+            continue;
+        }
+        let kind = member
+            .facts()
+            .map(|facts| facts.kind().0.as_str())
+            .unwrap_or_default();
+        let dialect = merge_dialect(member);
+        let independent = if typescript
+            && typescript_merge(kind, declarations[&(binding.clone(), dialect.clone())])
+        {
+            // These declarations share an established TypeScript identity. Type aliases
+            // and ordinary values remain independent of that declaration group.
+            CandidateGroup::Merged(dialect)
+        } else if java || typescript {
+            CandidateGroup::Declaration(DeclarationKey::described(member, members))
+        } else {
+            CandidateGroup::Record
+        };
+        groups
+            .entry((binding, independent))
+            .or_default()
+            .push(*member);
+    }
+    groups.into_iter().collect()
+}
+
+fn typescript_merge(kind: &str, (classes, enums, functions): (usize, usize, bool)) -> bool {
+    match (classes, enums, functions) {
+        (0, 0, _) => matches!(kind, "interface" | "function" | "method" | "namespace"),
+        (1, 0, false) => matches!(kind, "class" | "interface" | "namespace"),
+        (0, 1.., false) => matches!(kind, "enum" | "namespace"),
+        _ => false,
+    }
+}
+
+fn append_group(
+    graph: &NormalizedGraph,
+    owner: &SymbolAddress,
+    request: &SymbolCandidatesParams,
+    (binding, _): (SymbolBinding, CandidateGroup),
+    members: &[&Contribution],
+    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+    rows: &mut Vec<CandidateContribution>,
+) -> Result<(), RiftError> {
+    let mut sources = Vec::with_capacity(members.len());
+    for member in members {
+        let Some(source_facts) = member.facts() else {
+            continue;
+        };
+        let uri = match source_address(member) {
+            Ok(uri) if selects_coordinates(request, &uri) => uri,
+            Ok(_) => continue,
+            // A source-selected read cannot select a source without an address.
+            Err(_) if request.source.is_some() => continue,
+            Err(error) => return Err(error),
+        };
+        sources.push((*member, source_facts, uri));
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    // The identity and facts weigh every member of the group, selected or not.
+    let mut keys = members
+        .iter()
+        .map(|member| member.key().clone())
+        .collect::<Vec<ContributionKey>>();
+    keys.sort();
+    let Some(representative) = keys.first() else {
+        return Ok(());
+    };
+    let identity =
+        SymbolCandidateIdentity::new(owner.clone(), binding, representative.reference().clone());
+    let record = SymbolRecord::new(
+        graph.index_revision(),
+        Some(owner.clone()),
+        rift_core::SymbolResolution::Established,
+        keys,
+    )?;
+    let assembled = SymbolAssembler::assemble_declaration_facts(graph, &record, &[])
+        .ok_or_else(|| rift_error::errors::index::workspace_provider().error())?;
+    let facts = assembled
+        .facts()
+        .ok_or_else(|| rift_error::errors::index::workspace_provider().error())?;
+    for (member, source_facts, uri) in sources {
+        rows.push(
+            CandidateContribution::new(
+                identity.clone(),
+                request.fqdn.clone(),
+                uri,
+                source_facts,
+                member.origin(),
+            )
+            .with_member(member.key().reference().clone())
+            .with_language(source_language(member, source_facts, files).clone())
+            .with_symbol(facts),
+        );
+    }
+    Ok(())
+}
+
+/// Whether `uri` names the namespace, target and range `request`'s source selects. The
+/// catalog checks the context selectors a local source gains once it is read in context.
+fn selects_coordinates(request: &SymbolCandidatesParams, uri: &SourceAddress) -> bool {
+    request.source.as_ref().is_none_or(|selected| {
+        selected.namespace() == uri.namespace()
+            && selected.target() == uri.target()
+            && selected
+                .range()
+                .is_none_or(|range| uri.range() == Some(range))
+    })
+}
+
+fn source_language<'source>(
+    member: &Contribution,
+    facts: &'source rift_core::PortableSymbolFacts,
+    files: &'source BTreeMap<ProjectPath, Arc<IndexedFile>>,
+) -> &'source rift_protocol::read::Language {
+    member
+        .source()
+        .and_then(|source| files.get(source.unit().key().as_str()))
+        .map_or_else(|| facts.language(), |file| file.syntax().language())
+}
+
+/// The source address of `member`, derived from its declaration binding and origin.
+fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
+    let target = match member.source() {
+        Some(source) => SourceTarget::Path(source.unit().key().as_str().to_owned()),
+        None => {
+            return rift_error::errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("the provider has not established a fileless source origin")
+                .fail();
+        }
+    };
+    let mut builder = match member.origin().location() {
+        Some(SourceLocation::Dependency { package }) => {
+            let namespace = match package.manager.as_str() {
+                "cargo" => SourceNamespace::Cargo,
+                "npm" => SourceNamespace::Npm,
+                "pypi" => SourceNamespace::Pypi,
+                "maven" => SourceNamespace::Maven,
+                _ => return rift_error::errors::analysis::package_input_identity_invalid().fail(),
+            };
+            SourceAddress::builder(namespace, target)
+                .selector("registry", &package.registry)
+                .selector("package", &package.name)
+                .selector("revision", &package.version)
+        }
+        Some(SourceLocation::Stdlib {
+            runtime: Some(runtime),
+        }) => SourceAddress::builder(SourceNamespace::Stdlib, target)
+            .selector("runtime", &runtime.runtime)
+            .selector("revision", &runtime.version),
+        Some(SourceLocation::Project { .. }) | None => {
+            SourceAddress::builder(SourceNamespace::Local, target)
+        }
+        Some(SourceLocation::Stdlib { runtime: None } | SourceLocation::External {}) => {
+            return rift_error::errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("the provider has not established the source origin")
+                .fail();
+        }
+    };
+    if let Some(source) = member.source() {
+        builder = builder.range(TextRange {
+            start: source.range().start(),
+            end: source.range().end(),
+        });
+    }
+    builder.build()
+}
+
+fn single_registry(graph: &NormalizedGraph, position: usize) -> Result<(), RiftError> {
+    let registries = graph
+        .record_contributions(position)
+        .filter_map(|member| match member.origin().location() {
+            Some(SourceLocation::Dependency { package }) => Some(package.registry.as_str()),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    if registries.len() > 1 {
+        return rift_error::errors::analysis::package_input_identity_invalid().fail();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

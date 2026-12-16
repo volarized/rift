@@ -125,6 +125,7 @@ async fn modern_client(
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<()>,
 )> {
+    crate::global_api::configure_empty(root)?;
     let server =
         rift_mcp::RiftMcp::build(root, rift_index::WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);

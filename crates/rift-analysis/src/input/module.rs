@@ -1,10 +1,9 @@
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{
-    SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolNamespace, parse_local_scope,
-};
+use rift_protocol::identity::{SymbolNamespace, parse_local_scope};
 use rift_protocol::read::Language;
 use rift_syntax::SyntaxLimits;
 
@@ -35,6 +34,11 @@ pub struct ModulePlacementInput<'input> {
 }
 
 impl<'input> ModulePlacementInput<'input> {
+    /// The identity key one of this input's sources stands under.
+    pub(crate) fn source_identity(&self, source: PackageSource<'_>) -> rift_core::FileKey {
+        source.release_identity(self.namespace, self.release_version.unwrap_or_default())
+    }
+
     pub(super) fn from_package(input: &ExactPackageInput<'input>) -> Self {
         Self {
             namespace: input.namespace,
@@ -45,10 +49,7 @@ impl<'input> ModulePlacementInput<'input> {
             files: input.files,
             context_sources: input.context_sources,
             import_roots: input.import_roots,
-            files_max: input
-                .limits
-                .files_max()
-                .min(input.limits.publication().units) as usize,
+            files_max: input.limits.files_max() as usize,
             bytes_max: input.limits.bytes_max(),
             syntax: input.limits.syntax(),
             library: input.library,
@@ -179,7 +180,7 @@ impl<'input> ModulePlacementInput<'input> {
         let _bytes = flags.iter().try_fold(bytes, |bytes, flag| {
             counted_bytes(bytes, flag.len(), self.bytes_max)
         })?;
-        if self.language.name != "rust"
+        if ShippedLanguage::of(self.language) != Some(ShippedLanguage::Rust)
             || !(manifest.as_str() == "Cargo.toml" || manifest.as_str().ends_with("/Cargo.toml"))
             || original.is_none()
             || !crate::analyzer::module::rust_configuration_is_valid(flags)
@@ -327,7 +328,7 @@ impl<'input> ModulePlacementInput<'input> {
         root: PackageSource<'input>,
     ) -> Result<Self, RiftError> {
         if namespace != self.namespace
-            || self.language.name != "rust"
+            || ShippedLanguage::of(self.language) != Some(ShippedLanguage::Rust)
             || self.language.dialect.is_some()
         {
             return Err(invalid());
@@ -422,7 +423,7 @@ impl<'input> ModulePlacementInput<'input> {
         self.syntax
     }
 
-    /// Returns captured Cargo targets and literal module paths needed by selected declarations.
+    /// Returns module sources and package entries needed by selected declarations.
     ///
     /// The supplied inventory contains paths from the same committed tree. Returned paths
     /// request source witnesses; they do not establish object identities.
@@ -522,11 +523,8 @@ fn validate_modules(
         })?;
     for module in modules {
         bytes = counted_bytes(bytes, module.module.len(), input.bytes_max)?;
-        if module.module.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(invalid());
-        }
-        SymbolFqdn::new(
-            input.namespace.clone(),
+        crate::PackageAnalyzer::symbol_address(
+            &(input.namespace.clone()),
             input.language,
             &rift_protocol::identity::SymbolPath::module_specifier(module.module, Vec::new()),
         )

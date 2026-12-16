@@ -65,17 +65,17 @@ in two modes:
 The information provided by both of these servers is inherently deterministic because it is
 based on source code facts and derived from them by logically aligned algorithms.
 
-## Symbols, facets, and edges
+## Symbols, sources, and edges
 
 We consider the whole codebase a collection of symbols. Symbols are logical objects, represented
-by several facets. Symbols can logically relate to one another. Each such logical relation is an
+by several sources. Symbols can logically relate to one another. Each such logical relation is an
 edge. Edges can be different in terms of their source and contribution - some of them are
 collected via static analysis, some of them use language-specific engines, and some of them are
 retrieved via the standard LSP protocol.
 
-A facet is one declaration of a symbol: its location, its source, and its syntax structure. A
-symbol declared once has one facet. Prettier's `format` function is declared twice in its
-`index.d.ts`, so its symbol has two facets.
+A contribution is one declaration of a symbol: its location, its source, and its syntax structure. A
+symbol declared once has one contribution. Prettier's `format` function is declared twice in its
+`index.d.ts`, so its symbol has two sources.
 
 An edge connects one symbol to another, such as a call from a function to its callee. In the
 [MCP guide's example project](/docs/mcp#agent-workflow-caption), `main` calls `load_config`, and
@@ -183,7 +183,7 @@ and syntax identifies the declaration that holds each callee's name.
 
 A callee in a standard library or an OSS package has no declaration in the local index. When
 its package or runtime is known, the answer names it with that symbol identity, such as
-`rift://symbol/stdlib/cpython/~/python/builtins#len`. Otherwise a warning counts it. At the
+`rift://symbol/python/builtins#len`. Otherwise a warning counts it. At the
 next depth, each callee in the project becomes the declaration whose calls Rift requests.
 
 <VersionBadge version="v0.0.73" inline /> A walk that reaches a symbol of an OSS package or a

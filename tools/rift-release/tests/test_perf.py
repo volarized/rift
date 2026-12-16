@@ -53,7 +53,7 @@ def test_span_parser_separates_index_request_background_and_keeps_idle(
 ) -> None:
     contexts = [
         "component=index epoch=4 trigger=filesystem",
-        "component=mcp operation=tools/call tool=facets",
+        "component=mcp operation=tools/call tool=symbols",
         "component=worker operation=worker.run work=background workspace validation",
     ]
     text = (

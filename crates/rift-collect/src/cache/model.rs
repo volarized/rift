@@ -7,7 +7,15 @@
     producer, category, unit, release, origin, revision, context, source, sequence
 )]
 #[unique(
-    producer, category, unit, release, origin, revision, context, source, witness
+    producer,
+    category,
+    unit,
+    release,
+    origin,
+    revision,
+    context,
+    source,
+    dependencies
 )]
 pub(super) struct Checkpoint {
     #[key]
@@ -21,8 +29,6 @@ pub(super) struct Checkpoint {
     revision: Vec<u8>,
     context: Vec<u8>,
     source: Vec<u8>,
-    witness: Vec<u8>,
     dependencies: Vec<u8>,
-    checksum: Vec<u8>,
     record: Vec<u8>,
 }

@@ -1,204 +1,348 @@
-//! The MCP request and result of an edge read: the known edges of one symbol or a list.
+//! The MCP request and result of an edge read: candidate-bound occurrences of each symbol.
+
+use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{KnownRegistry, Registry, ReleaseOrigin, SymbolFqdn};
-use crate::read::{ExactKind, ReadWarning, TraversalDirection};
+use crate::identity::{SourceAddress, SymbolAddress};
+use crate::producer::FactProducer;
+use crate::read::{
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT,
+    Pagination, ReadWarning, TextRange, TraversalDirection,
+};
 use crate::revision::Revision;
-use crate::symbol_read::{SYMBOL_FQDNS_MAX, SymbolFqdns, SymbolUnavailableReason};
+use crate::symbol_read::SymbolFqdns;
+use crate::symbol_read::{
+    SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
+};
 
-/// Most edges one symbol's entry lists.
-pub const SYMBOL_EDGES_MAX: u64 = 10_000;
+/// Optional projections of an edge read. An omitted member is `false`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [{"providers": true}]))]
+pub struct EdgesInclude {
+    /// Attaches the sorted providers that reported each edge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub providers: bool,
+}
 
-/// Reads the known edges of one symbol, or of each symbol of a list, at a selected revision.
+/// Reads the edges of each selected candidate of one symbol address, or of a list.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
-    {"fqdn": "rift://symbol/local/~/rust/app/parser#parse"},
-    {"fqdn": ["rift://symbol/local/~/rust/app/parser#parse", "rift://symbol/local/~/rust/app/parser#Parser"]}
+    {"fqdn": "rift://symbol/typescript/app/parser#parse"},
+    {"fqdn": "rift://symbol/typescript/app/parser#parse", "direction": "out", "include": {"providers": true}}
 ]))]
 pub struct EdgesParams {
-    /// Canonical symbol address, or a list of distinct addresses. The answer holds one
-    /// entry per address, in request order.
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(
+        default,
+        deserialize_with = "crate::identity::deserialize_mcp_context",
+        skip_serializing_if = "crate::identity::SymbolNamespace::is_local"
+    )]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    #[schemars(extend("default" = {"kind": "local"}))]
+    pub context: crate::identity::SymbolNamespace,
+    /// Public symbol address, or a bounded list of distinct addresses.
     pub fqdn: SymbolFqdns,
-    /// Selects the defining registry of a package symbol.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<KnownRegistry>,
-    /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
-    /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
+    /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+    /// Selects contributions before candidate grouping. Outgoing edges start at a selected
+    /// contribution; incoming edges reach one through their `target_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAddress>,
+    /// Complete resolver binding of one candidate. Partial bindings do not match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SymbolBinding>,
+    /// `in` or `out` reads one direction. Omitted reads both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<TraversalDirection>,
+    /// Projections attached to each edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<EdgesInclude>,
+    /// One-based candidate page after selection.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Opaque continuation of one requested symbol's entries on the selected candidate page.
+    /// The caller **MUST** continue that symbol with the same selection, direction and `max_results`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_cursor: Option<String>,
+    /// Candidates and edge entries per page, at most 10,000. A physical occurrence
+    /// with several claims stays together and can exceed the entry limit.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
+    pub max_results: u64,
 }
 
-/// One known edge of a symbol.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolEdge {
-    /// Whether the edge arrives at (`in`) or leaves (`out`) the selected symbol.
-    pub direction: TraversalDirection,
-    /// The edge kind from its provider.
-    pub kind: ExactKind,
-    /// The symbol FQDN at the other end of the edge.
-    pub symbol: SymbolFqdn,
+fn default_page() -> u64 {
+    PAGE_DEFAULT
+}
+fn default_max_results() -> u64 {
+    MAX_RESULTS_DEFAULT
 }
 
-/// The known edges of one requested symbol, its definite absence, or a typed cause of
-/// unavailability.
+impl EdgesParams {
+    /// The candidate selection of one address, shared with `symbols`.
+    #[must_use]
+    pub fn candidate(&self, fqdn: &SymbolAddress) -> SymbolCandidatesParams {
+        SymbolCandidatesParams {
+            fqdn: fqdn.clone(),
+            revision: self.revision.clone(),
+            source: self.source.clone(),
+            binding: self.binding.clone(),
+            include: BTreeSet::new(),
+            page: self.page,
+            max_results: self.max_results,
+        }
+    }
+
+    /// The directions this request reads, `in` before `out`.
+    #[must_use]
+    pub fn directions(&self) -> Vec<TraversalDirection> {
+        self.direction.map_or_else(
+            || vec![TraversalDirection::In, TraversalDirection::Out],
+            |direction| vec![direction],
+        )
+    }
+}
+
+/// Exact target coordinates and resolver facts the provider established for one occurrence.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SymbolEdges {
-    /// The symbol was established at the selected revision; its known edges follow.
-    Found {
-        /// The requested symbol FQDN.
-        fqdn: SymbolFqdn,
-        /// The revision the edges were read at.
-        revision: Revision,
-        /// The origin selected for a package release.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<ReleaseOrigin>,
-        /// Known edges, `in` before `out`, each once, in deterministic order.
-        #[schemars(length(max = SYMBOL_EDGES_MAX))]
-        edges: Vec<SymbolEdge>,
-        /// Read conditions sent to the server log.
-        #[serde(skip)]
-        warnings: Vec<ReadWarning>,
-    },
-    /// The selected revision proved the symbol absent.
-    Missing {
-        /// The requested symbol FQDN.
-        fqdn: SymbolFqdn,
-        /// The revision searched for the symbol.
-        revision: Revision,
-        /// The origin searched for this package symbol.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<ReleaseOrigin>,
-        /// Read conditions sent to the server log.
-        #[serde(skip)]
-        warnings: Vec<ReadWarning>,
-    },
-    /// The read could not establish the symbol or its edges.
-    Unavailable {
-        /// The requested symbol FQDN.
-        fqdn: SymbolFqdn,
-        /// The selected revision, when established.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revision: Option<Revision>,
-        /// The cause of unavailability.
-        reason: SymbolUnavailableReason,
-        /// Read conditions sent to the server log.
-        #[serde(skip)]
-        warnings: Vec<ReadWarning>,
-    },
+#[serde(deny_unknown_fields)]
+pub struct EdgeTargetBinding {
+    /// Resolver facts of the target candidate, when its address alone does not select it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<SymbolBinding>,
+    /// Byte offsets of the callable scope or local declaration inside `target_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<TextRange>,
+    /// Address of a callable scope outside `target_source`, such as a generated scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAddress>,
 }
 
-impl SymbolEdges {
-    /// The answer for `fqdn` when its read failed with `reason`.
+/// One physical occurrence of an edge.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeEntry {
+    /// Byte range of the occurrence in the file of `from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<TextRange>,
+    /// Address of an occurrence outside the file of `from`, such as a fileless origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAddress>,
+    /// How the provider established this occurrence.
+    pub derivation: EdgeDerivation,
+    /// Likelihood of a `heuristic` occurrence, from 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 1))]
+    pub confidence: Option<f64>,
+    /// The established target contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_source: Option<SourceAddress>,
+    /// Target resolver facts and exact scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_binding: Option<EdgeTargetBinding>,
+    /// External producer name and revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<FactProducer>,
+}
+
+/// Occurrences of one source contribution reaching one target candidate under one exact kind.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateEdge {
+    /// The source contribution that owns the occurrences.
+    pub from: SourceAddress,
+    /// The owner's symbol address, on incoming edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_symbol: Option<SymbolAddress>,
+    /// The owner's `binding` selector, when its address alone does not select it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_binding: Option<SymbolBinding>,
+    /// The target symbol address.
+    pub to: SymbolAddress,
+    /// Providers that reported these occurrences, with `include.providers`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub providers: BTreeSet<EdgeProvider>,
+    /// The relation in the provider's vocabulary.
+    pub kind: ExactKind,
+    /// Portable relations. Empty keeps an unmapped exact kind.
+    pub kinds: Vec<EdgeKind>,
+    /// Physical occurrences in source order.
+    #[schemars(length(min = 1))]
+    pub entries: Vec<EdgeEntry>,
+}
+
+/// One selected candidate and its edges.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateEdges {
+    /// Complete resolver facts when the source addresses alone do not select this candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SymbolBinding>,
+    /// Selected contributions of the candidate.
+    pub sources: Vec<SourceAddress>,
+    /// This page of edges in the selected directions. Empty adjacency keeps its candidate.
+    pub edges: Vec<CandidateEdge>,
+}
+
+/// Candidate edges of one requested symbol address.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolEdgesResult {
+    /// Requested public symbol address.
+    pub fqdn: SymbolAddress,
+    /// Independent candidates in deterministic order.
+    #[schemars(length(max = SYMBOL_MAX_RESULTS))]
+    pub candidates: Vec<CandidateEdges>,
+    /// Candidate page and total after source and binding selection.
+    pub pagination: Pagination,
+    /// Opaque continuation of edge entries within this candidate page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+impl SymbolEdgesResult {
+    /// The requested public symbol address.
     #[must_use]
-    pub const fn unavailable(fqdn: SymbolFqdn, reason: SymbolUnavailableReason) -> Self {
-        Self::Unavailable {
+    pub const fn fqdn(&self) -> &SymbolAddress {
+        &self.fqdn
+    }
+
+    /// Checks the selected address, binding, sources and exact candidate page, and that every
+    /// edge leaves a selected contribution or reaches the address in a requested direction.
+    #[must_use]
+    pub fn is_valid_for_request(
+        &self,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+    ) -> bool {
+        let Self {
             fqdn,
-            revision: None,
-            reason,
-            warnings: Vec::new(),
-        }
-    }
-
-    /// The requested symbol FQDN.
-    #[must_use]
-    pub const fn fqdn(&self) -> &SymbolFqdn {
-        match self {
-            Self::Found { fqdn, .. }
-            | Self::Missing { fqdn, .. }
-            | Self::Unavailable { fqdn, .. } => fqdn,
-        }
-    }
-
-    /// The requested symbol FQDN, for a boundary that rewrites its owner.
-    pub const fn fqdn_mut(&mut self) -> &mut SymbolFqdn {
-        match self {
-            Self::Found { fqdn, .. }
-            | Self::Missing { fqdn, .. }
-            | Self::Unavailable { fqdn, .. } => fqdn,
-        }
-    }
-
-    /// The revision this entry was read at, absent only from an unavailable read that
-    /// established none.
-    #[must_use]
-    pub const fn revision(&self) -> Option<&Revision> {
-        match self {
-            Self::Found { revision, .. } | Self::Missing { revision, .. } => Some(revision),
-            Self::Unavailable { revision, .. } => revision.as_ref(),
-        }
-    }
-
-    /// The known edges: empty unless the symbol was found.
-    #[must_use]
-    pub fn edges(&self) -> &[SymbolEdge] {
-        match self {
-            Self::Found { edges, .. } => edges,
-            Self::Missing { .. } | Self::Unavailable { .. } => &[],
-        }
-    }
-
-    /// The read conditions sent to the server log.
-    pub const fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
-        match self {
-            Self::Found { warnings, .. }
-            | Self::Missing { warnings, .. }
-            | Self::Unavailable { warnings, .. } => warnings,
-        }
+            candidates,
+            pagination,
+            next_cursor,
+        } = self;
+        next_cursor.as_ref().is_none_or(|cursor| !cursor.is_empty())
+            && fqdn == &request.fqdn
+            && request.accepts_page(pagination, candidates.len())
+            && candidates.iter().all(|candidate| {
+                request.binding.as_ref().is_none_or(|binding| {
+                    candidate
+                        .binding
+                        .as_ref()
+                        .unwrap_or(&SymbolBinding::default())
+                        == binding
+                }) && !candidate.sources.is_empty()
+                    && candidate
+                        .sources
+                        .iter()
+                        .all(|source| request.accepts_retained_source(source))
+                    && candidate.edges.iter().all(|edge| {
+                        edge.kind.is_valid()
+                            && !edge.entries.is_empty()
+                            && directions
+                                .iter()
+                                .any(|direction| candidate.holds(edge, *direction, &request.fqdn))
+                    })
+            })
     }
 }
 
-/// One entry per requested symbol FQDN, in request order.
+impl CandidateEdges {
+    /// Whether `edge` leaves one of this candidate's sources (outgoing), or reaches the
+    /// candidate at `fqdn` (incoming). Each incoming entry names this candidate's target
+    /// evidence, or is a competing claim at a use another entry of this answer reaches the
+    /// candidate at.
+    fn holds(
+        &self,
+        edge: &CandidateEdge,
+        direction: TraversalDirection,
+        fqdn: &SymbolAddress,
+    ) -> bool {
+        match direction {
+            TraversalDirection::Out => self
+                .sources
+                .iter()
+                .any(|source| SymbolCandidatesParams::accepts_selected_source(source, &edge.from)),
+            TraversalDirection::In => {
+                edge.from_symbol.is_some()
+                    && edge.entries.iter().all(|entry| {
+                        (&edge.to == fqdn && self.targets(entry))
+                            || self.disputes(&edge.from, entry, fqdn)
+                    })
+            }
+        }
+    }
+
+    /// Whether `entry` names this candidate's target evidence: one of its sources, or only
+    /// resolver facts of its binding.
+    fn targets(&self, entry: &EdgeEntry) -> bool {
+        let facts = entry
+            .target_binding
+            .as_ref()
+            .and_then(|binding| binding.facts.as_ref());
+        match (&entry.target_source, facts) {
+            (Some(target), _) => self
+                .sources
+                .iter()
+                .any(|source| SymbolCandidatesParams::accepts_selected_source(source, target)),
+            (None, Some(facts)) => self.binding.as_ref() == Some(facts),
+            (None, None) => true,
+        }
+    }
+
+    /// Whether another incoming entry from the same file reaches this candidate at the use of
+    /// `entry`.
+    fn disputes(&self, from: &SourceAddress, entry: &EdgeEntry, fqdn: &SymbolAddress) -> bool {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                &edge.to == fqdn
+                    && edge.from_symbol.is_some()
+                    && edge.from.without_range() == from.without_range()
+            })
+            .flat_map(|edge| &edge.entries)
+            .any(|other| {
+                other.range == entry.range && other.source == entry.source && self.targets(other)
+            })
+    }
+}
+
+/// Candidate edges in the same order as the requested addresses.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"symbols": [{
-        "outcome": "found",
-        "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
-        "edges": [
-            {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app#main"},
-            {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app/lexer#next"}
-        ]
-    }]}
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"sources":["rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48"],"edges":[{"from":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","to":"rift://symbol/typescript/app/lexer#next","kind":"calls","kinds":["calls"],"entries":[{"range":{"start":30,"end":36},"derivation":"resolution","target_source":"rift://source?namespace=local&project=local&worktree=local&path=lexer.ts#0-31"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
 ]))]
 pub struct EdgesResult {
-    /// The edges of each requested symbol FQDN, in request order.
+    /// Publication shared by every candidate in this result.
+    pub revision: Revision,
+    /// Candidate edges for each requested address.
     #[schemars(length(min = 1, max = SYMBOL_FQDNS_MAX))]
-    pub symbols: Vec<SymbolEdges>,
+    pub symbols: Vec<SymbolEdgesResult>,
+    /// Read conditions recorded in the server log.
+    #[serde(skip)]
+    pub warnings: Vec<ReadWarning>,
 }
 
 impl EdgesResult {
-    /// Checks that a backend answered each requested address, in request order, with edges
-    /// in deterministic order and each edge once.
+    /// Checks that every result answers its requested public address.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &EdgesParams) -> bool {
-        let registry = request.registry.map(Registry::from);
         self.symbols.len() == request.fqdn.as_slice().len()
-            && self.symbols.iter().zip(&request.fqdn).all(|(entry, fqdn)| {
-                let edges = entry.edges();
-                let answered = entry
-                    .revision()
-                    .is_none_or(|revision| revision.answers_for_symbol(fqdn));
-                let package = fqdn.namespace().is_package();
-                let selected = match entry {
-                    SymbolEdges::Found { origin, .. } | SymbolEdges::Missing { origin, .. } => {
-                        ReleaseOrigin::valid_selection(package, origin.as_ref(), registry.as_ref())
-                    }
-                    SymbolEdges::Unavailable { .. } => package || request.registry.is_none(),
-                };
-                entry.fqdn() == fqdn
-                    && selected
-                    && answered
-                    && u64::try_from(edges.len()).is_ok_and(|count| count <= SYMBOL_EDGES_MAX)
-                    && edges.iter().all(|edge| edge.kind.is_valid())
-                    && edges.windows(2).all(|pair| pair[0] < pair[1])
-            })
+            && self
+                .symbols
+                .iter()
+                .zip(&request.fqdn)
+                .all(|(answer, fqdn)| {
+                    answer.is_valid_for_request(&request.candidate(fqdn), &request.directions())
+                })
     }
 }
 
@@ -207,58 +351,148 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ID: &str = "rift://symbol/local/~/rust/app/parser#parse";
+    const ID: &str = "rift://symbol/typescript/app/parser#parse";
 
     #[test]
-    fn edges_name_in_and_out_and_refuse_the_former_directions()
+    fn candidates_carry_occurrence_entries_and_empty_selections()
     -> Result<(), Box<dyn std::error::Error>> {
-        let request: EdgesParams = serde_json::from_value(json!({"fqdn": [ID]}))?;
-        let answer: EdgesResult = serde_json::from_value(json!({"symbols": [{
-            "outcome": "found",
-            "fqdn": ID,
-            "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
-            "edges": [
-                {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app#main"},
-                {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app/lexer#next"}
+        let request: EdgesParams = serde_json::from_value(json!({
+            "fqdn": [ID, "rift://symbol/typescript/app#main"],
+            "direction": "out",
+            "include": {"providers": true}
+        }))?;
+        let answer: EdgesResult = serde_json::from_value(json!({
+            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "symbols": [
+                {"fqdn": ID, "candidates": [{
+                    "sources": ["rift://source?namespace=local&path=parser.ts#0-48"],
+                    "edges": [{
+                        "from": "rift://source?namespace=local&path=parser.ts#0-48",
+                        "to": "rift://symbol/typescript/app/lexer#next",
+                        "providers": ["static"],
+                        "kind": "calls",
+                        "kinds": ["calls"],
+                        "entries": [{"range": {"start": 30, "end": 36}, "derivation": "resolution"}]
+                    }]
+                }], "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}},
+                {"fqdn": "rift://symbol/typescript/app#main", "candidates": [], "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}}
             ]
-        }]}))?;
+        }))?;
         assert!(answer.is_valid_for_request(&request));
-        for former in ["incoming", "outgoing"] {
-            assert!(
-                serde_json::from_value::<SymbolEdge>(json!({
-                    "direction": former, "kind": "calls", "symbol": ID
-                }))
-                .is_err()
-            );
-        }
+        let mut invalid_cursor = answer.clone();
+        invalid_cursor.symbols[0].next_cursor = Some(String::new());
+        assert!(!invalid_cursor.is_valid_for_request(&request));
         let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
         let validator = jsonschema::validator_for(&schema)?;
         assert!(validator.is_valid(&json!({"fqdn": ID})));
         assert!(!validator.is_valid(&json!({"fqdn": ID, "include": ["edges"]})));
+        assert!(!validator.is_valid(&json!({"fqdn": ID, "direction": "incoming"})));
+        let empty: SymbolEdgesResult = serde_json::from_value(json!({
+            "fqdn": ID,
+            "candidates": [{"sources": ["rift://source?namespace=local&path=parser.ts#0-48"], "edges": [{
+                "from": "rift://source?namespace=local&path=parser.ts#0-48",
+                "to": ID, "kind": "calls", "kinds": ["calls"], "entries": []
+            }]}],
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+        }))?;
+        assert!(!empty.is_valid_for_request(
+            &request.candidate(&request.fqdn.as_slice()[0]),
+            &request.directions()
+        ));
         Ok(())
     }
 
     #[test]
-    fn each_entry_names_its_outcome() -> Result<(), Box<dyn std::error::Error>> {
-        const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
-        let request: EdgesParams =
-            serde_json::from_value(json!({"fqdn": [ID, "rift://symbol/local/~/rust/app#main"]}))?;
-        let answer: EdgesResult = serde_json::from_value(json!({"symbols": [
-            {"outcome": "missing", "fqdn": ID, "revision": TREE},
-            {"outcome": "unavailable", "fqdn": "rift://symbol/local/~/rust/app#main", "reason": "read_failed"}
-        ]}))?;
-        assert!(answer.is_valid_for_request(&request));
-        assert!(answer.symbols.iter().all(|entry| entry.edges().is_empty()));
-        for refused in [
-            json!({"outcome": "found", "fqdn": ID, "edges": []}),
-            json!({"outcome": "missing", "fqdn": ID, "revision": TREE, "edges": []}),
-            json!({"fqdn": ID, "revision": TREE, "edges": []}),
-        ] {
-            assert!(
-                serde_json::from_value::<SymbolEdges>(refused.clone()).is_err(),
-                "{refused}"
-            );
-        }
+    fn validation_matches_selected_sources_page_and_direction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let answer = |edge: serde_json::Value, total: u64| {
+            serde_json::from_value::<SymbolEdgesResult>(json!({
+                "fqdn": ID,
+                "candidates": [{
+                    "sources": ["rift://source?namespace=local&path=parser.ts#0-48"],
+                    "edges": [edge]
+                }],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": total}
+            }))
+        };
+        let outgoing = json!({
+            "from": "rift://source?namespace=local&path=parser.ts#0-48",
+            "to": "rift://symbol/typescript/app/lexer#next",
+            "kind": "calls", "kinds": ["calls"],
+            "entries": [{"range": {"start": 30, "end": 36}, "derivation": "resolution"}]
+        });
+        let request: EdgesParams = serde_json::from_value(json!({"fqdn": ID, "direction": "out"}))?;
+        let candidate = request.candidate(&request.fqdn.as_slice()[0]);
+        let out = [TraversalDirection::Out];
+        let incoming = [TraversalDirection::In];
+        assert!(answer(outgoing.clone(), 1)?.is_valid_for_request(&candidate, &out));
+        assert!(!answer(outgoing.clone(), 1)?.is_valid_for_request(&candidate, &incoming));
+        assert!(!answer(outgoing.clone(), 2)?.is_valid_for_request(&candidate, &out));
+        let empty_page: SymbolEdgesResult = serde_json::from_value(json!({
+            "fqdn": ID, "candidates": [],
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+        }))?;
+        assert!(!empty_page.is_valid_for_request(&candidate, &out));
+        let other_file: EdgesParams = serde_json::from_value(json!({
+            "fqdn": ID, "source": "rift://source?namespace=local&path=other.ts"
+        }))?;
+        let other_file = other_file.candidate(&other_file.fqdn.as_slice()[0]);
+        assert!(!answer(outgoing, 1)?.is_valid_for_request(&other_file, &out));
+        let reaching = json!({
+            "from": "rift://source?namespace=local&path=main.ts#0-20",
+            "from_symbol": "rift://symbol/typescript/app#main",
+            "to": ID,
+            "kind": "calls", "kinds": ["calls"],
+            "entries": [{"range": {"start": 5, "end": 10}, "derivation": "resolution"}]
+        });
+        assert!(answer(reaching.clone(), 1)?.is_valid_for_request(&candidate, &incoming));
+        assert!(!answer(reaching, 1)?.is_valid_for_request(&candidate, &out));
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_entries_name_the_selected_target_or_dispute_its_use()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reaching = |target: &str, facts: Option<serde_json::Value>| {
+            let mut entry = json!({
+                "range": {"start": 5, "end": 10}, "derivation": "resolution",
+                "target_source": target
+            });
+            if let Some(facts) = facts {
+                entry["target_binding"] = json!({"facts": facts});
+            }
+            json!({
+                "from": "rift://source?namespace=local&path=main.ts#0-20",
+                "from_symbol": "rift://symbol/typescript/app#main",
+                "to": ID,
+                "kind": "calls", "kinds": ["calls"],
+                "entries": [entry]
+            })
+        };
+        let answer = |edges: Vec<serde_json::Value>| {
+            serde_json::from_value::<SymbolEdgesResult>(json!({
+                "fqdn": ID,
+                "candidates": [{
+                    "sources": ["rift://source?namespace=local&path=parser.ts#0-48"],
+                    "edges": edges
+                }],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            }))
+        };
+        let request: EdgesParams = serde_json::from_value(json!({"fqdn": ID, "direction": "in"}))?;
+        let candidate = request.candidate(&request.fqdn.as_slice()[0]);
+        let incoming = [TraversalDirection::In];
+        let selected = reaching("rift://source?namespace=local&path=parser.ts#0-48", None);
+        let other = reaching("rift://source?namespace=local&path=other.ts#0-48", None);
+        assert!(answer(vec![selected.clone()])?.is_valid_for_request(&candidate, &incoming));
+        assert!(!answer(vec![other.clone()])?.is_valid_for_request(&candidate, &incoming));
+        assert!(answer(vec![selected, other])?.is_valid_for_request(&candidate, &incoming));
+        let mut binding_only = reaching("", Some(json!({"module": "other"})));
+        binding_only["entries"][0]
+            .as_object_mut()
+            .ok_or("entry")?
+            .remove("target_source");
+        assert!(!answer(vec![binding_only])?.is_valid_for_request(&candidate, &incoming));
         Ok(())
     }
 }

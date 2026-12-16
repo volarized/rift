@@ -4,8 +4,8 @@
 //! bytes and nothing else. Global ingestion derives the global index's searchable rows
 //! from it, so physical storage may change while this model does not.
 //!
-//! Every collection is in stable identity order and every stored record carries a digest
-//! over its own canonical content, so two publications are comparable record by record.
+//! Every collection is in stable identity order. The package release and source path
+//! identify files; symbol addresses and source ranges identify declarations.
 //! A package index stores a publication as a [`PackageRecordFile`]: an RFC 8785 canonical
 //! artifact that groups records by source unit and addresses each unit by its
 //! package-relative path. `rift_core::package_records` writes and reads it.
@@ -15,10 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod artifact;
 mod record_form;
-pub use artifact::{
-    PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX, PackageArtifact, WheelTag,
-    python_identifier_is_valid,
-};
+pub use artifact::{PackageArtifact, WheelTag, python_identifier_is_valid};
 pub use record_form::{
     NamespaceSymbolPath, PackageDeclarationRecord, PackageDocumentRecord, PackageEdgeRecord,
     PackageObjectRecord, PackageOccurrenceRecord, PackageRecordCounts, PackageRecordFile,
@@ -30,37 +27,25 @@ pub use crate::stored_edge::StoredEdge;
 
 use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
-use crate::producer::{FactCoverage, FactKind, FactProducer};
+use crate::producer::FactProducer;
 use crate::read::{
-    Digest, EdgeKind, Language, ProjectPath, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
+    DerivationRevision, Language, ProjectPath, SourceAddress, Symbol, SymbolAddress, SymbolOrigin,
     TextRange,
 };
 use crate::revision::Revision;
 
-/// Source units one publication may carry.
-pub const PACKAGE_UNITS_MAX: u32 = 100_000;
-/// Symbols one publication may carry.
-pub const PACKAGE_SYMBOLS_MAX: u32 = 1_000_000;
-/// Search documents one publication may carry: one per symbol plus one per selected file.
-pub const PACKAGE_DOCUMENTS_MAX: u32 = 1_100_000;
-/// Analysis warnings one publication may carry.
-pub const PACKAGE_WARNINGS_MAX: u32 = 256;
 /// Default bytes one record's retained source may hold.
 pub const PACKAGE_SOURCE_BYTES_MAX: u32 = 1 << 20;
 /// Largest supported retained source, matching the package archive member ceiling.
 pub const PACKAGE_SOURCE_BYTES_CEILING: u32 = 64 << 20;
-/// Ranking terms one search document may carry.
-pub const PACKAGE_IDENTIFIER_TERMS_MAX: u32 = 1_024;
 
-/// Supported source-unit capacity; the default remains [`PACKAGE_UNITS_MAX`].
+/// Most source units one publication record may declare.
 pub const PACKAGE_UNITS_CEILING: u32 = 5_000_000;
-/// Supported declaration capacity; the default remains [`PACKAGE_SYMBOLS_MAX`].
+/// Most declarations one publication record may declare.
 pub const PACKAGE_SYMBOLS_CEILING: u32 = 50_000_000;
-/// Supported search-document capacity; the default remains [`PACKAGE_DOCUMENTS_MAX`].
+/// Most search documents one publication record may declare.
 pub const PACKAGE_DOCUMENTS_CEILING: u32 = PACKAGE_UNITS_CEILING + PACKAGE_SYMBOLS_CEILING;
-/// Supported warning capacity; the default remains [`PACKAGE_WARNINGS_MAX`].
-pub const PACKAGE_WARNINGS_CEILING: u32 = 65_536;
-/// Supported identifier-term capacity; the default remains [`PACKAGE_IDENTIFIER_TERMS_MAX`].
+/// Most identifier terms one search document may declare.
 pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 
 /// One package or runtime namespace's analyzed source, as the analyzer publishes it.
@@ -69,19 +54,14 @@ pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackagePublication {
-    /// The analyzer that produced it: the digest of the grammar versions and extraction
-    /// source the run depended on. Two publications with equal package bytes and equal
-    /// `analyzer_revision` are equal.
-    pub analyzer_revision: Digest,
+    /// The origin and serial of the analyzer build that produced the publication.
+    pub analyzer_revision: DerivationRevision,
     /// Defining package, runtime, or compiler namespace. It names no version: every symbol FQDN
     /// and source unit of the publication carries this namespace across releases.
     pub namespace: SymbolNamespace,
     /// The one release this publication analyzed, a release revision of `namespace`, as
     /// `rift://revision/cargo/demo@1.0.0`.
     pub revision: Revision,
-    /// The digest of the package source this publication was produced from, over every
-    /// unit's path and content in unit order.
-    pub source_digest: Digest,
     /// Every analyzed source unit, in unit identity order.
     #[schemars(length(max = 5_000_000))]
     pub units: Vec<PackageSourceUnit>,
@@ -108,9 +88,6 @@ pub struct PackagePublication {
     /// Selected immutable artifact when the caller established its identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<PackageArtifact>,
-    /// Independent coverage of each selected language. Unknown applicability is not
-    /// complete, even when every selected source was parsed.
-    pub coverage: Vec<PackageCoverage>,
     /// Every search document, in document identity order.
     #[schemars(length(max = 55_000_000))]
     pub documents: Vec<PackageDocument>,
@@ -119,38 +96,7 @@ pub struct PackagePublication {
     /// What the analyzer could not do, in the order it met each. Absent when the run
     /// analyzed every selected file whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 65_536))]
     pub warnings: Vec<PackageAnalysisWarning>,
-}
-
-/// Independent coverage of one selected language and its edge kinds.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackageCoverage {
-    /// Language this coverage describes.
-    pub language: Language,
-    /// Every source in the accepted inventory was retained and analyzed.
-    pub inventory_complete: bool,
-    /// Every retained object and binding has an established canonical identity.
-    pub identity_complete: bool,
-    /// Selected artifact and platform or export conditions establish this scope.
-    pub applicability_complete: bool,
-    /// Coverage of each edge kind, independent of identity lookup.
-    pub edges: Vec<EdgeCoverage>,
-    /// The fact kinds produced for this language, each with its producer. An entry makes no
-    /// completeness claim, and a kind no entry names was not produced.
-    pub facts: Vec<FactCoverage>,
-}
-
-impl PackageCoverage {
-    /// Whether `producer` produced facts of `kind` for this language; `None` names the
-    /// built-in analyzer.
-    #[must_use]
-    pub fn covers(&self, kind: FactKind, producer: Option<&FactProducer>) -> bool {
-        self.facts
-            .iter()
-            .any(|fact| fact.kind == kind && fact.producer.as_ref() == producer)
-    }
 }
 
 /// One place a unit's source names a symbol.
@@ -158,15 +104,15 @@ impl PackageCoverage {
 #[serde(deny_unknown_fields)]
 pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The unit carrying the occurrence.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
     /// unit.
     pub range: TextRange,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<crate::read::SourceUnitSpan>,
+    pub target_source: Option<crate::read::SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<crate::revision::Revision>,
@@ -176,37 +122,22 @@ pub struct PackageOccurrence {
     pub producer: Option<FactProducer>,
 }
 
-/// Coverage of one edge kind within a selected language.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeCoverage {
-    /// Edge kind this coverage describes.
-    pub kind: EdgeKind,
-    /// Whether every edge in the accepted scope was captured.
-    pub complete: bool,
-}
-
 /// One analyzed file of a package.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageSourceUnit {
     /// The unit this file is filed under.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The file's path relative to the package root.
     pub path: ProjectPath,
     /// The language whose provider parsed it.
     pub language: Language,
-    /// The digest of the file's whole bytes, whatever `source` retained.
-    pub content_digest: Digest,
     /// The file's source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,
     /// Whether `source` holds the whole file. `false` means the bytes were cut at the
-    /// bound; `content_digest` still covers the whole file.
+    /// bound.
     pub source_complete: bool,
-    /// The digest of this record's canonical content, so two publications compare record
-    /// by record.
-    pub digest: Digest,
 }
 
 /// One declaration a package's source carries.
@@ -217,11 +148,11 @@ pub struct PackageSourceUnit {
 #[serde(deny_unknown_fields)]
 pub struct PackageSymbol {
     /// The declaration's identity.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The declaration's byte range inside its unit.
     pub range: TextRange,
     /// The grammar kind of the declaration's item syntax element, the syntax element spanning `range`,
@@ -245,8 +176,6 @@ pub struct PackageSymbol {
     /// Whether the declaration is public under its language's own rules. A consumer
     /// answering a package read serves public declarations alone.
     pub public: bool,
-    /// The digest of this record's canonical content.
-    pub digest: Digest,
 }
 
 /// What one search document ranks.
@@ -274,13 +203,11 @@ pub struct PackageDocument {
     /// What the document ranks.
     pub kind: PackageDocumentKind,
     /// The unit the document was built from.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The language whose provider parsed the unit.
     pub language: Language,
     /// Logical namespace of the document, across releases.
     pub namespace: SymbolNamespace,
-    /// The digest of the content this document was built from.
-    pub content_digest: Digest,
     /// The declaration name, or the file name including its extension.
     pub name: String,
     /// The container-qualified name. Absent on a file document.
@@ -307,8 +234,6 @@ pub struct PackageDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 67_108_864))]
     pub file_content: Option<String>,
-    /// The digest of this record's canonical content.
-    pub digest: Digest,
 }
 
 /// What an analyzer run could not do.
@@ -326,7 +251,7 @@ pub enum PackageAnalysisWarning {
     IdentityUnresolved {
         /// Physical source unit carrying the retained facts.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Original declaration range in that unit.
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<TextRange>,
@@ -338,7 +263,7 @@ pub enum PackageAnalysisWarning {
     ObjectUnavailable {
         /// Physical source unit carrying the retained facts, when one exists.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Original declaration range in that unit.
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<TextRange>,
@@ -387,8 +312,8 @@ mod facts;
 mod tests {
     use super::{
         PACKAGE_DOCUMENTS_CEILING, PACKAGE_IDENTIFIER_TERMS_CEILING, PACKAGE_SOURCE_BYTES_CEILING,
-        PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING, PACKAGE_WARNINGS_CEILING,
-        PackageAnalysisWarning, PackageDocumentKind, PackagePublication,
+        PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING, PackageAnalysisWarning,
+        PackageDocumentKind, PackagePublication,
     };
     use crate::read::ProjectPath;
     use serde_json::json;
@@ -420,11 +345,6 @@ mod tests {
                 "documents",
                 &properties["documents"]["maxItems"],
                 PACKAGE_DOCUMENTS_CEILING,
-            ),
-            (
-                "warnings",
-                &properties["warnings"]["maxItems"],
-                PACKAGE_WARNINGS_CEILING,
             ),
         ];
         for (field, found, expected) in cases {
@@ -483,13 +403,6 @@ mod tests {
                 );
             }
         }
-        let public = serde_json::to_value(schemars::schema_for!(crate::read::Symbol))
-            .expect("public symbol schema");
-        assert_eq!(
-            public["properties"]["name"]["maxLength"],
-            json!(crate::read::SYMBOL_NAME_CHARACTERS_MAX),
-            "public object names retain the public character bound"
-        );
         assert!(
             schema["properties"]["objects"]["items"]["properties"]["name"]["maxLength"].is_null(),
             "artifact complete-record byte bounds remain independent of public character bounds"

@@ -35,15 +35,18 @@ fn named_commonjs_analysis(
     let language = ShippedLanguage::JavaScript.language();
     let paths = ["index.js", "lib/entry.js", "lib/request.js", "lib/other.js"]
         .map(|path| rift_core::ProjectPath::new(path).expect("fixture path"));
+    let texts = [
+        "module.exports = require('./lib/entry');",
+        entry,
+        target,
+        "exports.check = function () {};",
+    ];
+    let keys = texts.map(crate::test_capture::digest);
     let sources = paths
         .iter()
-        .zip([
-            "module.exports = require('./lib/entry');",
-            entry,
-            target,
-            "exports.check = function () {};",
-        ])
-        .map(|(path, source)| crate::PackageSource::new(path, source))
+        .zip(texts)
+        .zip(&keys)
+        .map(|((path, source), key)| crate::PackageSource::new(path, source).with_identity(key))
         .collect::<Vec<_>>();
     let metadata_path = rift_core::ProjectPath::new("package.json").expect("metadata path");
     let metadata_source = if conflicting_subpath {
@@ -108,7 +111,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
     assert_eq!(cold.publication(), cached.publication());
     let root = symbol_at(&cold, "lib/request.js", "requestRoot")
         .expect("named forwarding admits the exact local declaration");
-    let root_id = rift_protocol::identity::SymbolFqdn::parse(root.symbol.as_str())
+    let root_id = rift_protocol::identity::SymbolAddress::parse(root.symbol.as_str())
         .expect("defining package identity");
     assert_eq!(
         root_id.qualified_path(),
@@ -120,7 +123,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#request"))
         .expect("named forward published");
-    let alias_id = rift_protocol::identity::SymbolFqdn::parse(alias.symbol.as_str())
+    let alias_id = rift_protocol::identity::SymbolAddress::parse(alias.symbol.as_str())
         .expect("forwarded package identity");
     assert_eq!(
         alias_id.qualified_path(),
@@ -195,7 +198,7 @@ fn named_commonjs_forwarding_refuses_unproved_or_colliding_owners() {
         // Without a forward the file is named by its path, unless another file's entry has
         // that name.
         let root = symbol_at(&result, "lib/request.js", "requestRoot").map(|row| {
-            rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
+            rift_protocol::identity::SymbolAddress::parse(row.symbol.as_str())
                 .expect("package identity")
                 .qualified_path()
                 .clone()
@@ -359,7 +362,7 @@ fn declaration_at<'publication>(
         .publication()
         .units
         .iter()
-        .find(|unit| unit.unit.0 == held.placement.unit().to_string())?;
+        .find(|unit| unit.unit.as_str() == held.placement.unit().to_string())?;
     analysis.publication().declarations.iter().find(|symbol| {
         symbol.unit == unit.unit
             && symbol.range.start == syntax.item_range.start
@@ -428,7 +431,7 @@ fn assert_unique_identities(analysis: &super::PackageAnalysis) {
             symbol
                 .fqdn
                 .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str)
+                .map(rift_protocol::identity::SymbolAddress::as_str)
         })
         .collect();
     assert_eq!(
@@ -440,18 +443,6 @@ fn assert_unique_identities(analysis: &super::PackageAnalysis) {
             .count(),
         "no two records share one identity"
     );
-    for object in publication
-        .objects
-        .iter()
-        .filter(|object| object.fqdn.is_none())
-    {
-        let coverage = publication
-            .coverage
-            .iter()
-            .find(|coverage| coverage.language == object.language)
-            .expect("unresolved object language has coverage");
-        assert!(!coverage.identity_complete);
-    }
     assert!(
         publication
             .declarations
@@ -1126,7 +1117,8 @@ fn test_syntax_element_declare_module_members_join_the_runtime_module() {
             .count(),
         3
     );
-    let unit = rift_core::SourceUnitId::parse(&companion.unit.0).expect("physical companion unit");
+    let unit =
+        rift_core::SourceUnitId::parse(companion.unit.as_str()).expect("physical companion unit");
     assert_eq!(unit.key().as_str(), "fs.d.ts");
     assert!(unit.source_owner().is_some_and(|owner| matches!(owner,
         rift_protocol::identity::SymbolNamespace::Package { manager, name, .. }
@@ -1185,7 +1177,7 @@ fn test_a_joined_declaration_records_its_stub_forms_and_ranges() {
         .iter()
         .find(|held| held.file().path().as_str() == "mod.pyi")
         .expect("the stub is analyzed");
-    assert_eq!(stub_file.placement.identity_path(), "pypi/beacon/~/mod.pyi");
+    assert_eq!(stub_file.placement.identity_path(), "pypi/beacon/mod.pyi");
 
     let identities: Vec<String> = forms
         .iter()
@@ -1253,9 +1245,8 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     use rift_core::{ContributionOrigin, SourceKind, SourceLocation};
     use rift_protocol::documentation::DocumentationConfiguration;
     use rift_protocol::read::{PackageIdentity, PathPattern};
-    use sha2::Digest as _;
 
-    use crate::archive::{ArchiveDigest, ArchiveFormat, ArchiveLimits, read_archive};
+    use crate::archive::{ArchiveFormat, ArchiveLimits, read_archive};
     use crate::{
         DocumentationSelection, ExactPackageInput, ExactPackageLimits, PackageAnalyzer,
         PackageFileSelection, PackageImportRoot, PackageImportRootOrigin, PackageLanguage,
@@ -1305,15 +1296,13 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(&tar).expect("a gzip stream");
     let archive = gzip.finish().expect("a gzip archive");
-    let digest = ArchiveDigest::Sha256(sha2::Sha256::digest(&archive).into());
     let files = read_archive(
         &archive,
         ArchiveFormat::TarGzip,
-        &digest,
         Some("beacon-1.0.0"),
         ArchiveLimits::default(),
     )
-    .expect("a verified archive");
+    .expect("a decoded archive");
 
     let documentation = DocumentationSelection::new(&DocumentationConfiguration::default())
         .expect("the documentation selection compiles");
@@ -1391,7 +1380,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     let start = symbol_at(&analysis, "beacon/__init__.py", "start").expect("start joins");
     assert_eq!(
         start.symbol.as_str().to_owned(),
-        "rift://symbol/pypi/beacon/~/python/beacon#start"
+        "rift://symbol/python/beacon#start"
     );
     assert_eq!(
         binding_signature_displays(
@@ -1412,33 +1401,28 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
         start.symbol
     );
     assert_unique_identities(&analysis);
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.applicability_complete)
-    );
+
     let documented: Vec<&str> = publication
         .documentation
         .sources
         .iter()
         .filter_map(|source| match &source.identity.source {
             rift_protocol::documentation::DocumentationSourceIdentity::Package { unit } => {
-                Some(unit.0.as_str())
+                Some(unit.as_str())
             }
             rift_protocol::documentation::DocumentationSourceIdentity::Project { .. } => None,
         })
         .collect();
-    assert!(documented.iter().any(|unit| unit.ends_with("/README.md")));
+    assert!(documented.iter().any(|unit| unit.ends_with("README.md")));
     assert!(
         documented
             .iter()
-            .any(|unit| unit.ends_with("/docs/guide.md"))
+            .any(|unit| unit.ends_with("docs/guide.md"))
     );
     assert!(!documented.iter().any(|unit| unit.contains("CHANGELOG")));
     assert!(
         documented
             .iter()
-            .any(|unit| unit.ends_with("/docs/internal/notes.md"))
+            .any(|unit| unit.ends_with("docs/internal/notes.md"))
     );
 }

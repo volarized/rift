@@ -7,7 +7,7 @@ use rift_core::{
     SourceApplicability, SourceRange, SourceRevision, TreeRevision,
 };
 use rift_protocol::read::{EdgeDerivation, EdgeKind, ExactKind};
-use rift_provider::{Normalizer, ProviderPublication, PublicationLimits, PublicationSet};
+use rift_provider::{Normalizer, ProviderPublication, PublicationSet};
 
 const SOURCE: &str = "// é\npub fn start() { finish(); finish(); }\npub fn finish() {}\n";
 
@@ -15,7 +15,7 @@ const SOURCE: &str = "// é\npub fn start() { finish(); finish(); }\npub fn fini
 fn package_stores_python_direct_function_local_reads() {
     let source = "def choose(parameter: int) -> int:\n    local = parameter\n    def nested() -> int:\n        local = 7\n        return local\n    return local + nested()\n";
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let rows = result
         .edges
         .iter()
@@ -79,7 +79,7 @@ const PYTHON_REASSIGNED_LOCAL_SOURCE: &str = concat!(
 fn package_stores_python_reassigned_local_reads_in_their_own_scope() {
     let source = PYTHON_REASSIGNED_LOCAL_SOURCE;
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let id = |scope| format!("{module}#{scope}");
     let declarations: Vec<_> = result
         .declarations
@@ -216,7 +216,7 @@ const PYTHON_PARAMETER_SOURCE: &str = concat!(
 fn package_stores_python_function_parameter_names_and_reads() {
     let source = PYTHON_PARAMETER_SOURCE;
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let id = |relative: &str| format!("{module}#{relative}");
     let offset = |prefix: &str, spelling: &str| {
         u64::try_from(
@@ -319,18 +319,12 @@ const PYTHON_RECEIVER_SOURCE: &str = concat!(
     "    return value\n",
 );
 
-fn is_python_receiver_fixture_name(symbol: &str) -> bool {
-    ["/current/self", "/call_current/self", "/factory/cls"]
-        .iter()
-        .any(|suffix| symbol.ends_with(suffix))
-}
-
 #[test]
 fn package_retains_python_method_receiver_declarations() {
     let source = PYTHON_RECEIVER_SOURCE;
     let files = [("click.py", source)];
     let complete = publication(&files, None, &["click"]);
-    let parameter = |owner, name| format!("rift://symbol/pypi/click/~/python/click#{owner}/{name}");
+    let parameter = |owner, name| format!("rift://symbol/python/click#{owner}/{name}");
     for (owner, written, name) in [
         ("Counter/current", "def current(self)", "self"),
         ("Counter/call_current", "def call_current(self)", "self"),
@@ -359,46 +353,6 @@ fn package_retains_python_method_receiver_declarations() {
             "{symbol}"
         );
     }
-    let prior = publication_with_configuration(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: 9,
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-    );
-    assert_eq!(
-        prior.declarations,
-        complete
-            .declarations
-            .iter()
-            .filter(|entry| !is_python_receiver_fixture_name(entry.symbol.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        prior.edges,
-        complete
-            .edges
-            .iter()
-            .filter(|entry| !is_python_receiver_fixture_name(entry.to.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    );
-    for (caller, target) in [
-        ("#Counter/call_current", "#Counter/current"),
-        ("#Counter/factory", "#Counter"),
-    ] {
-        assert!(
-            prior.edges.iter().any(|edge| {
-                edge.kinds == [EdgeKind::Calls]
-                    && edge.from.as_str().ends_with(caller)
-                    && edge.to.as_str().ends_with(target)
-            }),
-            "{caller}"
-        );
-    }
 }
 
 #[test]
@@ -425,21 +379,6 @@ fn package_python_method_receiver_reads_follow_earlier_edges() {
             "{target}"
         );
     }
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| !is_python_receiver_fixture_name(edge.to.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let tight = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    assert_eq!(tight.declarations, complete.declarations);
-    assert_eq!(tight.edges, prior);
 }
 
 #[test]
@@ -489,7 +428,7 @@ fn package_python_lambda_parameters_keep_their_own_body_reads() {
     let default = offset("target=target:", 7);
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.to.as_str() == "rift://symbol/pypi/click/~/python/click#target"
+            && edge.to.as_str() == "rift://symbol/python/click#target"
             && edge
                 .occurrence
                 .as_ref()
@@ -506,24 +445,6 @@ fn package_python_lambda_parameters_keep_their_own_body_reads() {
             .iter()
             .any(|entry| entry.symbol.as_str().ends_with("#observed/direct"))
     );
-    let edges = result
-        .edges
-        .iter()
-        .filter(|edge| !parameters.contains(&edge.to))
-        .cloned()
-        .collect::<Vec<_>>();
-    let capped = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: u32::try_from(declarations.len()).expect("declaration count"),
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-        Some(edges.len()),
-    );
-    assert_eq!(capped.declarations, declarations);
-    assert_eq!(capped.edges, edges);
 }
 
 #[test]
@@ -537,7 +458,7 @@ fn package_python_assignment_expressions_keep_the_target_and_reads() {
         "        return target, ordinary\n",
         "    return target\n",
     );
-    const SYMBOL: &str = "rift://symbol/pypi/click/~/python/click#observed/target";
+    const SYMBOL: &str = "rift://symbol/python/click#observed/target";
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
     let offset =
@@ -571,38 +492,6 @@ fn package_python_assignment_expressions_keep_the_target_and_reads() {
             offset("    return target\n") + 11,
         ],
     );
-    let incumbent_edges = complete
-        .edges
-        .iter()
-        .filter(|edge| edge.to.as_str() != SYMBOL)
-        .cloned()
-        .collect::<Vec<_>>();
-    let capped = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(incumbent_edges.len()),
-    );
-    assert_eq!(capped.declarations, complete.declarations);
-    assert_eq!(capped.edges, incumbent_edges);
-    let incumbent_declarations = complete
-        .declarations
-        .iter()
-        .filter(|entry| entry.symbol.as_str() != SYMBOL)
-        .cloned()
-        .collect::<Vec<_>>();
-    let capped_symbols = publication_with_configuration(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: u32::try_from(incumbent_declarations.len()).expect("declaration count"),
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-    );
-    assert_eq!(capped_symbols.declarations, incumbent_declarations);
-    assert_eq!(capped_symbols.edges, incumbent_edges);
 }
 
 #[test]
@@ -668,7 +557,7 @@ fn package_python_context_and_handler_aliases_keep_authored_body_reads() {
         "    return item, error\n",
     );
     let result = publication(&[("click.py", SOURCE)], None, &["click"]);
-    let id = |suffix: &str| format!("rift://symbol/pypi/click/~/python/click#{suffix}");
+    let id = |suffix: &str| format!("rift://symbol/python/click#{suffix}");
     for (owner, name, declared, read) in [
         ("selected", "item", "as item:", "return item"),
         ("paired", "first", "as (first,", "return first,"),
@@ -712,7 +601,7 @@ fn package_python_context_and_handler_aliases_keep_authored_body_reads() {
         assert_eq!(occurrence.unit, declaration.unit);
         assert_eq!(occurrence.range.start, read_start);
         assert_eq!(occurrence.range.end, read_start + length);
-        let target = edge.target_facet.as_ref().expect("authored alias target");
+        let target = edge.target_source.as_ref().expect("authored alias target");
         assert_eq!(target.unit, declaration.unit);
         assert_eq!(target.range, declaration.range);
     }
@@ -727,106 +616,6 @@ fn package_python_context_and_handler_aliases_keep_authored_body_reads() {
         };
         assert_eq!(edge.from.as_str(), id("outer"));
     }
-}
-
-#[test]
-fn package_python_context_aliases_use_remaining_publication_capacity() {
-    const SOURCE: &str = concat!(
-        "def manager(): return None\n",
-        "def observed():\n",
-        "    with manager() as item:\n",
-        "        return item\n",
-        "def extra():\n",
-        "    with manager() as item:\n",
-        "        return item\n",
-        "def later():\n",
-        "    if (retained := 1): return retained\n",
-    );
-    let files = [("click.py", SOURCE)];
-    let complete = publication(&files, None, &["click"]);
-    let alias = |symbol: &rift_protocol::identity::SymbolFqdn| {
-        ["#observed/item", "#extra/item"]
-            .iter()
-            .any(|suffix| symbol.as_str().ends_with(suffix))
-    };
-    let incumbent_declarations = complete
-        .declarations
-        .iter()
-        .filter(|row| !alias(&row.symbol))
-        .cloned()
-        .collect::<Vec<_>>();
-    let incumbent_edges = complete
-        .edges
-        .iter()
-        .filter(|edge| !alias(&edge.to))
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(
-        complete.declarations.len(),
-        incumbent_declarations.len() + 2
-    );
-    assert_eq!(complete.edges.len(), incumbent_edges.len() + 2);
-    let call = incumbent_edges
-        .iter()
-        .find(|edge| {
-            edge.kinds == [EdgeKind::Calls]
-                && edge.from.as_str().ends_with("#observed")
-                && edge.to.as_str().ends_with("#manager")
-        })
-        .expect("manager call to the module function");
-    let site = call.occurrence.as_ref().expect("written manager call");
-    let start = SOURCE.find("with manager()").expect("context clause") + "with ".len();
-    assert_eq!(offset_in(site.range.start), start);
-    assert_eq!(offset_in(site.range.end), start + "manager()".len());
-    assert!(incumbent_edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#later/retained")
-    }));
-
-    let symbols = u32::try_from(incumbent_declarations.len()).expect("symbol count");
-    let configuration = |symbols| rift_protocol::configuration::PackageConfiguration {
-        symbols,
-        ..rift_protocol::configuration::PackageConfiguration::default()
-    };
-    let limited = publication_with_configuration(&files, None, &["click"], configuration(symbols));
-    assert_eq!(limited.declarations, incumbent_declarations);
-    assert_eq!(limited.edges, incumbent_edges);
-    let partial =
-        publication_with_configuration(&files, None, &["click"], configuration(symbols + 1));
-    assert_eq!(
-        partial
-            .declarations
-            .iter()
-            .filter(|row| !alias(&row.symbol))
-            .cloned()
-            .collect::<Vec<_>>(),
-        incumbent_declarations
-    );
-    assert_eq!(
-        partial
-            .declarations
-            .iter()
-            .filter(|row| alias(&row.symbol))
-            .count(),
-        1
-    );
-    assert_eq!(
-        partial
-            .edges
-            .iter()
-            .filter(|edge| !alias(&edge.to))
-            .cloned()
-            .collect::<Vec<_>>(),
-        incumbent_edges
-    );
-
-    let edge_limited = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(incumbent_edges.len()),
-    );
-    assert_eq!(edge_limited.edges, incumbent_edges);
 }
 
 #[test]
@@ -850,7 +639,7 @@ fn package_python_loop_targets_keep_authored_declarations() {
         ("pairs", "key", "for key, amount in"),
         ("pairs", "amount", "for key, amount in"),
     ] {
-        let symbol = format!("rift://symbol/pypi/click/~/python/click#{owner}/{name}");
+        let symbol = format!("rift://symbol/python/click#{owner}/{name}");
         let start =
             SOURCE.find(written).expect("written loop") + written.find(name).expect("target name");
         assert!(
@@ -863,38 +652,6 @@ fn package_python_loop_targets_keep_authored_declarations() {
             "{symbol}"
         );
     }
-    let limited = publication_with_configuration(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: 7,
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-    );
-    assert_eq!(
-        limited.declarations,
-        complete
-            .declarations
-            .iter()
-            .filter(|entry| {
-                !["#collect/item", "#pairs/key", "#pairs/amount"]
-                    .iter()
-                    .any(|suffix| entry.symbol.as_str().ends_with(suffix))
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    );
-    let incumbent_edges = complete
-        .edges
-        .into_iter()
-        .filter(|edge| {
-            !["#collect/item", "#pairs/key", "#pairs/amount"]
-                .iter()
-                .any(|suffix| edge.to.as_str().ends_with(suffix))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(limited.edges, incumbent_edges);
 }
 
 #[test]
@@ -1013,30 +770,13 @@ fn package_python_comprehensions_keep_exact_bindings_and_scope_reads() {
     read(
         "return label, one",
         "label",
-        "rift://symbol/pypi/click/~/python/click#gather/label",
+        "rift://symbol/python/click#gather/label",
     );
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
             && edge.from.as_str().ends_with("#gather")
-            && edge.to.as_str() == "rift://symbol/pypi/click/~/python/click#choices"
+            && edge.to.as_str() == "rift://symbol/python/click#choices"
     }));
-
-    let targets = [first, amount, inner, outer, choices, item, entry];
-    let incumbent = result
-        .edges
-        .iter()
-        .filter(|edge| !targets.contains(&edge.to.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let tight = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(incumbent.len()),
-    );
-    assert_eq!(tight.declarations, result.declarations);
-    assert_eq!(tight.edges, incumbent);
 }
 
 #[test]
@@ -1051,7 +791,7 @@ fn package_python_variadic_parameters_keep_names_and_reads() {
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
     for (name, signature) in [("values", "*values"), ("options", "**options")] {
-        let symbol = format!("rift://symbol/pypi/click/~/python/click#collect/{name}");
+        let symbol = format!("rift://symbol/python/click#collect/{name}");
         let declaration_start = SOURCE.find(signature).expect("written parameter")
             + signature.find(name).expect("parameter name");
         let read_start = SOURCE.rfind(name).expect("written read");
@@ -1079,26 +819,7 @@ fn package_python_variadic_parameters_keep_names_and_reads() {
             "{symbol}"
         );
     }
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            !["#collect/values", "#collect/options"]
-                .iter()
-                .any(|suffix| edge.to.as_str().ends_with(suffix))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    assert_eq!(limited.declarations, complete.declarations);
-    assert_eq!(limited.edges, prior);
-    assert!(limited.edges.iter().any(|edge| {
+    assert!(complete.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#Control/existing/self")
     }));
 }
@@ -1115,49 +836,6 @@ fn package_python_parameter_keeps_original_symbols_and_local_reads_under_caps() 
     let files = [("click.py", SOURCE)];
     let original = publication(&files, None, &["click"]);
     let parameter = |id: &str| id.ends_with("#choose/parameter");
-    let symbol_limited = publication_with_configuration(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: 4,
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-    );
-    assert_eq!(
-        symbol_limited.declarations,
-        original
-            .declarations
-            .iter()
-            .filter(|entry| !parameter(entry.symbol.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        symbol_limited.edges,
-        original
-            .edges
-            .iter()
-            .filter(|edge| !parameter(edge.to.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        symbol_limited
-            .edges
-            .iter()
-            .any(|edge| edge.kinds == [EdgeKind::Calls])
-    );
-    assert_eq!(
-        symbol_limited
-            .edges
-            .iter()
-            .filter(|edge| {
-                edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#choose/local")
-            })
-            .count(),
-        2
-    );
     assert!(
         original
             .edges
@@ -1304,25 +982,31 @@ fn paired_python_analysis(
 }
 
 #[test]
-fn paired_python_imports_refuse_a_competing_module() {
+fn python_imports_select_a_regular_package_over_its_paired_module_file() {
     let analysis = fixture::package_analysis(
         ShippedLanguage::Python,
         vec![
             ("pkg/__init__.py", ""),
-            ("pkg/model.py", "def build(): return 1\n"),
-            ("pkg/model.pyi", "def build() -> int: ...\n"),
+            ("pkg/model.py", "def shadowed(): return 1\n"),
+            ("pkg/model.pyi", "def shadowed() -> int: ...\n"),
             ("pkg/model/__init__.py", "def build(): return 2\n"),
             (
                 "pkg/consumer.py",
-                "from pkg.model import build\ndef run(): return build()\n",
+                "from pkg.model import build, shadowed\n\
+                 def run(): return build()\n\
+                 def stale(): return shadowed()\n",
             ),
         ],
     );
-    assert!(!analysis.publication().edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/consumer#run")
-            && edge.to.as_str().ends_with("/model#build")
-    }));
+    let calls = |from: &str, to: &str| {
+        analysis.publication().edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.from.as_str().ends_with(from)
+                && edge.to.as_str().ends_with(to)
+        })
+    };
+    assert!(calls("/consumer#run", "/model#build"));
+    assert!(!calls("/consumer#stale", "/model#shadowed"));
 }
 
 fn source_span(source: &str, range: SourceRange) -> &str {
@@ -1340,7 +1024,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
                   type Bounded[\n    T: Bound,  # bound of the alias\n] = list[T]\n\
                   def accept(value: Values[int]) -> Values[int]: return value\n";
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let identity = |name| format!("{module}#{name}");
     for alias in ["Plain", "Values", "WithDefault", "Bounded"] {
         let name = identity(alias);
@@ -1386,7 +1070,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
 #[test]
 fn package_preserves_python_edges_beside_type_parameter_defaults() {
     let prefix = "import math\ndef leaf(): pass\ndef f(): leaf()\n";
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let report = |suffix| {
         let source = format!("{prefix}{suffix}");
         publication(&[("click.py", &source)], None, &["click"])
@@ -1655,7 +1339,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
     .expect("admitted TypeScript package");
     let (publication, files, semantics, _) = analysis.into_parts();
     let unit = files[0].placement.unit().to_string();
-    let target = "rift://symbol/npm/zod/~/typescript/zod#ZodType";
+    let target = "rift://symbol/typescript/zod#ZodType";
     let rows = |edges: &[rift_protocol::index::StoredEdge]| {
         let mut rows = edges
             .iter()
@@ -1683,24 +1367,17 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
         panic!("one alias, parameter and return type use")
     };
     let expected = [
+        ("rift://symbol/typescript/beacon#Schema".to_owned(), *alias),
         (
-            "rift://symbol/npm/beacon/~/typescript/beacon#Schema".to_owned(),
-            *alias,
-        ),
-        (
-            "rift://symbol/npm/beacon/~/typescript/beacon#accept".to_owned(),
+            "rift://symbol/typescript/beacon#accept".to_owned(),
             *parameter,
         ),
         (
-            "rift://symbol/npm/beacon/~/typescript/beacon#accept".to_owned(),
+            "rift://symbol/typescript/beacon#accept".to_owned(),
             *returns,
         ),
     ];
-    let stored = semantics
-        .edges()
-        .edges()
-        .map(crate::edge::Edge::to_protocol)
-        .collect::<Vec<_>>();
+    let stored = super::static_edges(&semantics, &publication.revision).collect::<Vec<_>>();
     assert_eq!(rows(&stored), expected);
     assert_eq!(rows(&publication.edges), expected);
 }
@@ -1754,80 +1431,12 @@ pub fn caller() -> u8 { child::leaf() }
     .0;
     assert!(publication.declarations.iter().any(|declaration| {
         declaration.symbol.as_str().ends_with("/beacon/child#leaf")
-            && declaration.unit.as_str().ends_with("/src/child.rs")
+            && declaration.unit.as_str().ends_with("src/child.rs")
     }));
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str().ends_with("/beacon#caller")
             && edge.to.as_str().ends_with("/beacon/child#leaf")
             && edge.kinds == [EdgeKind::Calls]
-    }));
-}
-
-#[test]
-fn package_rust_module_source_facet_keeps_written_declaration_and_existing_caps() {
-    let root = "pub mod child; pub fn call() { child::run(); }";
-    let child = "// é\npub fn run() {}\n";
-    let path = ProjectPath::new("src/lib.rs").expect("library root");
-    let child_path = ProjectPath::new("src/child.rs").expect("authored module file");
-    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let package = fixture::identity();
-    let owner = package.namespace().expect("cargo owner");
-    let language = fixture::language(ShippedLanguage::Rust);
-    let origin = fixture::origin(&package);
-    let sources = [
-        PackageSource::new(&path, root),
-        PackageSource::new(&child_path, child),
-    ];
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
-    )];
-    let analyze = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("package declaration cap");
-        let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
-            .expect("exact source inventory")
-            .with_framework_context(&metadata, &[])
-            .expect("checked Cargo manifest");
-        PackageAnalyzer::analyze(input, 1).expect("package analysis")
-    };
-    let baseline = analyze(4);
-    let admitted = analyze(5);
-    let baseline = baseline.publication();
-    let admitted = admitted.publication();
-    let facet = admitted
-        .declarations
-        .iter()
-        .find(|row| {
-            row.symbol.as_str().ends_with("/beacon/child")
-                && row.unit.as_str().ends_with("/src/child.rs")
-        })
-        .expect("whole-file facet of the accepted module");
-    assert_eq!(facet.syntax_element_kind.as_deref(), Some("source_file"));
-    assert_eq!(facet.range.start, 0);
-    assert_eq!(
-        facet.range.end,
-        u64::try_from(child.len()).expect("file byte length")
-    );
-    assert_eq!(facet.source, child);
-    assert!(facet.source_complete);
-    assert!(admitted.declarations.iter().any(|row| {
-        row.symbol == facet.symbol
-            && row.unit.as_str().ends_with("/src/lib.rs")
-            && row.source == "pub mod child;"
-    }));
-    assert_eq!(baseline.declarations.len() + 1, admitted.declarations.len());
-    assert!(
-        baseline
-            .declarations
-            .iter()
-            .all(|row| admitted.declarations.contains(row))
-    );
-    assert_eq!(baseline.units, admitted.units);
-    assert_eq!(baseline.edges, admitted.edges);
-    assert!(admitted.edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Calls] && edge.to.as_str().ends_with("/beacon/child#run")
     }));
 }
 
@@ -2901,9 +2510,9 @@ impl GraphFixture {
         }
     }
 
-    fn identity(&self, name: &str) -> rift_protocol::identity::SymbolFqdn {
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            self.namespace.clone(),
+    fn identity(&self, name: &str) -> rift_protocol::identity::SymbolAddress {
+        let identity = crate::PackageAnalyzer::symbol_address(
+            &(self.namespace.clone()),
             &self
                 .anchor_language
                 .as_ref()
@@ -2915,7 +2524,7 @@ impl GraphFixture {
             ),
         )
         .expect("current logical identity");
-        rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("symbol address")
+        rift_protocol::identity::SymbolAddress::parse(identity.as_str()).expect("symbol address")
     }
 
     fn reference(&self, name: &str) -> ContributionReference {
@@ -2959,19 +2568,13 @@ impl GraphFixture {
     }
 
     fn graph_with_contributions(contributions: Vec<Contribution>) -> WorkspaceSemantics {
-        let limits = PublicationLimits::new(1, 2, 2).expect("graph bounds");
         let publication = ProviderPublication::new(
             Self::provider(),
             ProviderRevision::new(1).expect("provider revision"),
             contributions,
-            limits,
         )
         .expect("captured contributions");
-        let publications = std::sync::Arc::new(
-            PublicationSet::empty(limits)
-                .replaced(publication)
-                .expect("bounded publication set"),
-        );
+        let publications = std::sync::Arc::new(PublicationSet::empty().replaced(publication));
         let graph = Normalizer::normalize(
             IndexRevision::new(1).expect("index revision"),
             SourceRevision::new(1).expect("source revision"),
@@ -2980,7 +2583,7 @@ impl GraphFixture {
             None,
         )
         .expect("normalized graph");
-        WorkspaceSemantics::from_graph(graph, Self::provider(), 16)
+        WorkspaceSemantics::from_graph(graph, Self::provider())
     }
 
     fn named_contribution(
@@ -3072,25 +2675,26 @@ impl GraphFixture {
             &sources,
             limits,
         )?;
-        publish(&input, self.analysis.files(), semantics, false, None)
-            .map(|(publication, _)| publication)
+        publish(&input, self.analysis.files(), semantics, false).map(|(publication, _)| publication)
     }
 }
 
 #[test]
-fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
+fn full_artifact_names_keep_their_public_character_classification() {
     let fixture = GraphFixture::new();
     for (name, public) in [
         ("n".repeat(4096), true),
         ("n".repeat(4097), false),
         ("é".repeat(4096), true),
         ("n".repeat(8192), false),
+        ("n".repeat(8193), false),
+        ("é".repeat(4097), false),
     ] {
         assert!(rift_core::is_portable_name(&name));
         let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, Vec::new(), true)
-                .expect("provider name within byte bound"),
+                .expect("complete provider name"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
@@ -3110,12 +2714,7 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
                 if field == "name" && *bound == 4096)),
             !public
         );
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .all(|coverage| coverage.identity_complete == public)
-        );
+
         let schema: serde_json::Value =
             serde_json::from_str(&rift_protocol::schema::package_index_schema_document())
                 .expect("artifact schema");
@@ -3124,10 +2723,6 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
             .expect("publication records");
         let value = serde_json::from_str(&artifact).expect("artifact");
         assert!(validator.is_valid(&value));
-    }
-    for name in ["n".repeat(8193), "é".repeat(4097)] {
-        assert!(!rift_core::is_portable_name(&name));
-        assert!(fixture.named_contribution(&name, Vec::new(), true).is_err());
     }
 }
 
@@ -3181,12 +2776,7 @@ fn source_less_wide_objects_roundtrip_all_facts_and_edge_occurrences() {
         );
         assert_eq!(publication.units[0].source, SOURCE);
         assert!(publication.units[0].source_complete);
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .all(|coverage| !coverage.identity_complete)
-        );
+
         assert!(publication.warnings.iter().any(|warning| matches!(warning,
             PackageAnalysisWarning::ObjectUnavailable { unit: None, range: None, qualified_name, field, bound }
                 if qualified_name == "beacon::wide" && field == "name" && *bound == 4096)));
@@ -3262,12 +2852,7 @@ fn public_name_omission_retains_original_source_binding_and_artifact_object() {
             .iter()
             .any(|document| document.kind == PackageDocumentKind::Symbol)
     );
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert!(publication.warnings.iter().any(|warning| matches!(warning,
         PackageAnalysisWarning::ObjectUnavailable { unit: Some(unit), range: Some(range), qualified_name, field, bound }
             if unit == &binding.unit && range == &binding.range && qualified_name == &name
@@ -3296,11 +2881,10 @@ fn source_less_objects_keep_logical_runtime_origin() {
     assert_eq!(publication.objects.len(), 2);
     assert!(publication.declarations.is_empty());
     for object in &publication.objects {
-        let identity = rift_protocol::identity::SymbolFqdn::parse(
+        rift_protocol::identity::SymbolAddress::parse(
             object.fqdn.as_ref().expect("established identity").as_str(),
         )
         .expect("canonical runtime identity");
-        assert!(identity.matches_namespace(&fixture.namespace));
         assert_eq!(object.origin.runtime.as_ref(), Some(&runtime));
         assert!(object.origin.package.is_none());
     }
@@ -3352,6 +2936,11 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
     let fixture = GraphFixture::new();
     let mut foreign = GraphFixture::new();
     foreign.namespace = SymbolNamespace::Local;
+    foreign.origin = ContributionOrigin::new(
+        Some(rift_core::SourceLocation::Project { package: None }),
+        rift_core::SourceKind::Authored,
+    )
+    .expect("local source context");
     let mut local = foreign.graph(Vec::new());
     let publication = fixture
         .publication(&mut local, ExactPackageLimits::new(1, 1024))
@@ -3411,12 +3000,7 @@ fn assert_foreign_facts_retained(publication: &PackagePublication) {
         BTreeSet::from(["start", "finish"])
     );
     assert!(publication.declarations.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert_eq!(
         publication
             .warnings
@@ -3484,12 +3068,6 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
         .collect::<BTreeSet<_>>();
     assert_eq!(starts, BTreeSet::from([first, second]));
     assert_eq!(semantics.graph().edges().len(), 2);
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| coverage.edges.is_empty())
-    );
 }
 
 #[test]
@@ -3504,12 +3082,6 @@ fn absent_derivation_keeps_graph_fact_without_portable_edge() {
         .expect("unresolved edge projection");
     assert_eq!(semantics.graph().edges().len(), 1);
     assert!(publication.edges.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| coverage.edges.is_empty())
-    );
 }
 
 #[test]
@@ -3533,36 +3105,9 @@ fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
         .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("unavailable occurrence projection");
     assert!(publication.edges.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert_eq!(publication.units[0].source, SOURCE);
     assert_eq!(semantics.graph().edges().len(), 1);
-}
-
-#[test]
-fn edge_bound_keeps_captured_graph_immutable() {
-    let fixture = GraphFixture::new();
-    let mut semantics = fixture.graph(vec![
-        fixture.edge(fixture.occurrence(0, 1)),
-        fixture.edge(fixture.occurrence(1, 2)),
-    ]);
-    let publication = fixture
-        .publication(
-            &mut semantics,
-            ExactPackageLimits::new(1, 1024)
-                .with_edges(1)
-                .expect("portable edge bound"),
-        )
-        .expect("bounded portable edges");
-    assert_eq!(publication.edges.len(), 1);
-    assert_eq!(semantics.graph().edges().len(), 2);
-    assert!(publication.warnings.iter().any(|warning| matches!(warning,
-        PackageAnalysisWarning::PublicationTruncated { collection, bound }
-            if collection == "edges" && *bound == 1)));
 }
 
 #[test]
@@ -3584,7 +3129,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
             .iter()
             .find(|object| object.name == name)
             .expect("full omitted object");
-        assert!(object.fqdn.is_none());
+        assert!(object.fqdn.is_some());
         assert_eq!(object.name_is_public(), characters <= 4096);
         assert_eq!(object.signatures.len(), 1);
         assert!(object.signatures[0].display.contains(&name));
@@ -3605,24 +3150,16 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
                 .any(|document| document.kind == PackageDocumentKind::Symbol
                     && document.name == "finish")
         );
-        assert!(
-            !publication
+        assert_eq!(
+            publication
                 .documents
                 .iter()
-                .any(|document| document.name == name)
+                .any(|document| document.name == name),
+            characters <= 4096
         );
         assert_eq!(publication.units[0].source, source);
         assert!(publication.units[0].source_complete);
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .all(|coverage| !coverage.identity_complete)
-        );
-        assert!(publication.warnings.iter().any(|warning| matches!(warning,
-            PackageAnalysisWarning::IdentityUnresolved { unit: Some(unit), range: Some(range), qualified_name }
-            if unit == &publication.units[0].unit && qualified_name == &name
-                && source[usize::try_from(range.start).expect("item start")..usize::try_from(range.end).expect("item end")].contains(&name))));
+
         assert_eq!(
             publication.warnings.iter().any(|warning| matches!(warning,
             PackageAnalysisWarning::ObjectUnavailable { field, bound, qualified_name, .. }
@@ -3646,88 +3183,11 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
     }
 }
 #[test]
-fn package_python_local_reads_keep_earlier_supplemental_reads_at_the_cap() {
-    let package = rift_protocol::read::PackageIdentity {
-        manager: "pypi".to_owned(),
-        registry: "pypi.org".to_owned(),
-        name: "click".to_owned(),
-        version: "8.3.3".to_owned(),
-    };
-    let owner = package.namespace().expect("package owner");
-    let origin = ContributionOrigin::new(
-        Some(rift_core::SourceLocation::Dependency { package }),
-        rift_core::SourceKind::Authored,
-    )
-    .expect("authored source");
-    let language = Language {
-        name: "python".to_owned(),
-        dialect: None,
-    };
-    let path = ProjectPath::new("click.py").expect("source path");
-    let text = concat!(
-        "sentinel = 1\n",
-        "def a_local():\n",
-        "    local_value = 2\n",
-        "    return local_value\n",
-        "def z_prior():\n",
-        "    return sentinel\n",
-    );
-    let source = [PackageSource::new(&path, text)];
-    let roots = [PackageImportRoot::new(
-        None,
-        vec!["click".to_owned()],
-        PackageImportRootOrigin::PyModules,
-    )
-    .expect("declared module root")];
-    for (cap, expected) in [
-        (5, &[("#z_prior", "#sentinel", 97_u64, 105_u64)][..]),
-        (
-            6,
-            &[
-                ("#a_local", "#a_local/local_value", 59, 70),
-                ("#z_prior", "#sentinel", 97, 105),
-            ][..],
-        ),
-    ] {
-        let limits = ExactPackageLimits::new(1, 4096)
-            .with_edges(cap)
-            .expect("bounded edges");
-        let input = ExactPackageInput::new(&owner, &language, &origin, &source, limits)
-            .expect("valid source")
-            .with_import_roots(&roots)
-            .expect("stable module scope");
-        let analysis = PackageAnalyzer::analyze(input, 1).expect("analyzed package");
-        let edges = &analysis.publication().edges;
-        assert_eq!(edges.len(), cap);
-        assert_eq!(
-            edges
-                .iter()
-                .filter(|edge| edge.kinds == [EdgeKind::Contains])
-                .count(),
-            4
-        );
-        for (from, to, start, end) in expected {
-            assert!(
-                edges.iter().any(|edge| {
-                    edge.kinds == [EdgeKind::Reads]
-                        && edge.from.as_str().ends_with(from)
-                        && edge.to.as_str().ends_with(to)
-                        && edge.occurrence.as_ref().is_some_and(|site| {
-                            site.range.start == *start && site.range.end == *end
-                        })
-                }),
-                "{from} {to} capacity {cap}"
-            );
-        }
-    }
-}
-
-#[test]
 fn package_python_value_parameters_preserve_required_provider_slots() {
-    parameter_provider_bound(rift_syntax::ShippedLanguage::Python, 2);
+    value_parameter_slots(rift_syntax::ShippedLanguage::Python, 2);
 }
 
-fn parameter_provider_bound(shipped: rift_syntax::ShippedLanguage, prior: u32) {
+fn value_parameter_slots(shipped: rift_syntax::ShippedLanguage, prior: u32) {
     let mut package = fixture::identity();
     let (file, text, manifest, roots) = if shipped == rift_syntax::ShippedLanguage::TypeScript {
         package.manager = "npm".to_owned();
@@ -3766,58 +3226,51 @@ fn parameter_provider_bound(shipped: rift_syntax::ShippedLanguage, prior: u32) {
         .map(|text| PackageSource::new(&metadata, text))
         .into_iter()
         .collect::<Vec<_>>();
-    for (bound, optional) in [(prior, false), (prior + 1, true)] {
-        let limits = ExactPackageLimits::new(2, 4096)
-            .with_declarations(bound)
-            .expect("provider declaration bound");
-        let exact = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
-            .expect("valid source")
-            .with_framework_context(&manifest, &[])
-            .expect("authored metadata")
-            .with_import_roots(&roots)
-            .expect("authored route");
-        let analysis = PackageAnalyzer::analyze(exact, 1).expect("primary declaration accepted");
-        let publication = analysis.publication();
-        assert_eq!(
-            publication.declarations.len(),
-            usize::try_from(bound).expect("small bound")
-        );
+    let limits = ExactPackageLimits::new(2, 4096);
+    let exact = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
+        .expect("valid source")
+        .with_framework_context(&manifest, &[])
+        .expect("authored metadata")
+        .with_import_roots(&roots)
+        .expect("authored route");
+    let analysis = PackageAnalyzer::analyze(exact, 1).expect("primary declaration accepted");
+    let publication = analysis.publication();
+    assert_eq!(
+        publication.declarations.len(),
+        usize::try_from(prior + 1).expect("small count")
+    );
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .any(|row| row.symbol.as_str().ends_with("#choose"))
+    );
+    if shipped == rift_syntax::ShippedLanguage::Python {
         assert!(
             publication
                 .declarations
                 .iter()
-                .any(|row| row.symbol.as_str().ends_with("#choose"))
-        );
-        if shipped == rift_syntax::ShippedLanguage::Python {
-            assert!(
-                publication
-                    .declarations
-                    .iter()
-                    .any(|row| row.symbol.as_str().ends_with("/click"))
-            );
-        }
-        assert_eq!(
-            publication.declarations.iter().any(|row| row
-                .symbol
-                .as_str()
-                .ends_with("#choose/value")
-                && row.source == "value"),
-            optional
-        );
-        assert_eq!(
-            publication
-                .edges
-                .iter()
-                .any(|edge| edge.kinds == [EdgeKind::Reads]
-                    && edge.to.as_str().ends_with("#choose/value")),
-            optional
+                .any(|row| row.symbol.as_str().ends_with("/click"))
         );
     }
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .any(|row| row.symbol.as_str().ends_with("#choose/value") && row.source == "value")
+    );
+    assert!(
+        publication
+            .edges
+            .iter()
+            .any(|edge| edge.kinds == [EdgeKind::Reads]
+                && edge.to.as_str().ends_with("#choose/value"))
+    );
 }
 
 #[test]
 fn package_typescript_value_parameters_preserve_required_provider_slots() {
-    parameter_provider_bound(rift_syntax::ShippedLanguage::TypeScript, 1);
+    value_parameter_slots(rift_syntax::ShippedLanguage::TypeScript, 2);
 }
 
 #[test]
@@ -3841,7 +3294,7 @@ unknown('w', function () {
 ";
     const MANIFEST: &str =
         r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
-    const PREFIX: &str = "rift://symbol/npm/beacon/~/javascript/beacon#";
+    const PREFIX: &str = "rift://symbol/javascript/beacon#";
     let result = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
         vec![("index.js", SOURCE)],
@@ -3883,7 +3336,7 @@ unknown('w', function () {
     assert_ne!(first.symbol, other.symbol);
     assert_ne!(second.symbol, other.symbol);
     for (row, scopes) in [(second, "helper#1"), (other, "helper#3")] {
-        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("scoped identity");
+        let identity = SymbolAddress::parse(row.symbol.as_str()).expect("scoped identity");
         assert_eq!(identity.path().module(), ["beacon"]);
         assert_eq!(identity.path().declarations(), [scopes]);
     }
@@ -3968,7 +3421,7 @@ fn package_stores_javascript_named_function_parameters_and_reads() {
 }
 
 #[test]
-fn package_javascript_parameters_follow_typescript_parameters_under_provider_bound() {
+fn package_javascript_and_typescript_parameters_publish_with_their_reads() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
@@ -3990,45 +3443,27 @@ fn package_javascript_parameters_follow_typescript_parameters_under_provider_bou
         r#"{"name":"beacon","version":"1.0.0","main":"a.mjs","types":"index.ts"}"#,
     )];
 
-    for (bound, expected) in [
-        (2, &[][..]),
-        (3, &["value"][..]),
-        (4, &["gift", "value"][..]),
-    ] {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("provider declaration bound");
-        let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
-            .expect("package input")
-            .with_framework_context(&metadata, &[])
-            .expect("authored metadata");
-        let analysis = PackageAnalyzer::analyze(input, 1).expect("primary declarations accepted");
-        let publication = analysis.publication();
-        let parameters = publication
-            .objects
-            .iter()
-            .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
-            .map(|object| object.name.as_str())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            parameters,
-            expected.iter().copied().collect(),
-            "bound {bound}, declarations {:?}, warnings {:?}",
-            publication
-                .declarations
-                .iter()
-                .map(|row| &row.symbol)
-                .collect::<Vec<_>>(),
-            publication.warnings
-        );
-        let reads = publication
-            .edges
-            .iter()
-            .filter(|edge| edge.kinds == [EdgeKind::Reads])
-            .filter_map(|edge| edge.to.as_str().rsplit('/').next())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(reads, parameters);
-    }
+    let limits = ExactPackageLimits::new(3, 4096);
+    let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
+        .expect("package input")
+        .with_framework_context(&metadata, &[])
+        .expect("authored metadata");
+    let analysis = PackageAnalyzer::analyze(input, 1).expect("primary declarations accepted");
+    let publication = analysis.publication();
+    let parameters = publication
+        .objects
+        .iter()
+        .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
+        .map(|object| object.name.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(parameters, BTreeSet::from(["gift", "value"]));
+    let reads = publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [EdgeKind::Reads])
+        .filter_map(|edge| edge.to.as_str().rsplit('/').next())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(reads, parameters);
 }
 
 #[test]
@@ -4084,37 +3519,4 @@ fn package_retains_typescript_method_parameters_and_body_reads() {
             .collect::<Vec<_>>();
         assert_eq!(uses, read.into_iter().collect::<Vec<_>>());
     }
-
-    let mut package = fixture::identity();
-    package.manager = "npm".to_owned();
-    package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.namespace().expect("package identity");
-    let origin = fixture::origin(&package);
-    let language = fixture::language(ShippedLanguage::TypeScript);
-    let path = ProjectPath::new("index.ts").expect("source path");
-    let manifest = ProjectPath::new("package.json").expect("metadata path");
-    let sources = [PackageSource::new(&path, SOURCE)];
-    let metadata = [PackageSource::new(
-        &manifest,
-        r#"{"name":"beacon","version":"1.0.0","types":"index.ts"}"#,
-    )];
-    let limits = ExactPackageLimits::new(2, 4096)
-        .with_declarations(6)
-        .expect("five ordinary declarations and one parameter");
-    let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
-        .expect("package input")
-        .with_framework_context(&metadata, &[])
-        .expect("authored metadata");
-    let bounded = PackageAnalyzer::analyze(input, 1).expect("primary declarations accepted");
-    let parameters = bounded
-        .publication()
-        .objects
-        .iter()
-        .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
-        .map(|object| object.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(parameters, ["name"]);
-    assert!(bounded.publication().edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#choose/name")
-    }));
 }

@@ -17,7 +17,6 @@ fn document(path: &str, text: &str, doc: &str) -> LexicalDocumentRecord {
         identity: format!("file/{path}"),
         path: path.to_owned(),
         kind: "text_file".into(),
-        digest: "digest".into(),
         byte_length: i64::try_from(text.len()).expect("fixture byte length"),
         byte_offset: Some(0),
         name: Some(path.into()),
@@ -38,7 +37,7 @@ fn lexical_projection<'a>(
         path,
         file: Some(GenerationFile {
             source,
-            source_digest: rift_core::FileDigest::of(source.as_bytes()),
+            source_key: crate::test_capture(source),
             executable: false,
             lexical: Some(bytes),
             lexical_context: None,
@@ -131,27 +130,13 @@ fn assert_matches_native(
     ] {
         let query = ParsedQuery::parse(text)?;
         for phase in [QueryPhase::Precise, QueryPhase::Broad] {
-            for (path, limit) in [
-                (None, 10),
-                (None, 1),
-                (Some(&paths[0]), 1),
-                (Some(&paths[1]), 0),
-            ] {
-                let expected = native(items, &query, phase, path, limit + 1)?;
-                let ranking = view.search_lexical(generation, &query, phase, path, limit)?;
-                assert_eq!(
-                    ranking.truncated_at(),
-                    (expected.len() > limit as usize).then_some(limit),
-                    "{text}"
-                );
+            for path in [None, Some(&paths[0]), Some(&paths[1])] {
+                let expected = native(items, &query, phase, path, u32::MAX)?;
+                let ranking = view.search_lexical(generation, &query, phase, path)?;
                 let actual = ranking
                     .matches()
                     .iter()
                     .map(|m| (m.identity().as_str().to_owned(), m.rank(), m.fields()))
-                    .collect::<Vec<_>>();
-                let expected = expected
-                    .into_iter()
-                    .take(limit as usize)
                     .collect::<Vec<_>>();
                 assert_eq!(
                     actual, expected,
@@ -213,7 +198,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
     }
     let invalid = ParsedQuery::parse("\"alpha\0gamma\"")?;
     assert!(
-        view.search_lexical(after.id, &invalid, QueryPhase::Precise, None, 1)
+        view.search_lexical(after.id, &invalid, QueryPhase::Precise, None)
             .is_err()
     );
     let terms = BodyTerms::of(&ParsedQuery::parse("alpha gamma beta")?);
@@ -289,17 +274,12 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
             })
             .collect(),
     );
-    let same_row = view.pattern_candidates(base.id, &all, true, 1)?;
+    let same_row = view.pattern_candidates(base.id, &all, true)?;
     let candidates = same_row.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].path(), &b);
     assert_eq!(candidates[0].spans(), std::slice::from_ref(&(0..7)));
-    assert_eq!(
-        view.pattern_candidates(base.id, &all, false, 3)?
-            .truncated_at(),
-        Some(3)
-    );
-    let cross = view.pattern_candidates(base.id, &all, false, 4)?;
+    let cross = view.pattern_candidates(base.id, &all, false)?;
     assert_eq!(
         cross
             .candidates()
@@ -320,11 +300,11 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
     }];
     let head = staged(&view, Some(base.id), "edit", &edit)?;
     assert!(
-        view.pattern_candidates(head.id, &all, true, 0)?
+        view.pattern_candidates(head.id, &all, true)?
             .candidates()
             .is_empty()
     );
-    let cross = view.pattern_candidates(head.id, &all, false, 2)?;
+    let cross = view.pattern_candidates(head.id, &all, false)?;
     assert_eq!(cross.candidates()[0].path(), &a);
     let wrong = [lexical_projection(&b, "bad", &a_bytes)];
     assert!(
@@ -344,12 +324,22 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
     })?;
     // Each live path keeps its own projection, an empty one included.
     assert_eq!(counts, (3, 2, 2, 2));
-    assert_eq!(view.pattern_candidates(head.id, &all, false, 2)?, cross);
+    assert_eq!(view.pattern_candidates(head.id, &all, false)?, cross);
     Ok(())
 }
 
 #[test]
 fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() -> TestResult {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
@@ -363,7 +353,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
             path: &path,
             file: Some(GenerationFile {
                 source: text,
-                source_digest: rift_core::FileDigest::of(text.as_bytes()),
+                source_key: fixture_file_key_1.clone(),
                 executable: false,
                 lexical: Some(&bytes),
                 lexical_context: None,
@@ -396,7 +386,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
     let filter =
         rift_ranking::Prefilter::Literal(std::collections::BTreeSet::from(["bef".to_owned()]));
     for (snapshot, matches) in [(&pinned, 1), (&current, 0)] {
-        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None, 1)?;
+        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None)?;
         assert_eq!(hits.matches().len(), matches);
         assert_eq!(
             snapshot.lexical_frequencies(&terms)?.rows_holding("before"),
@@ -404,7 +394,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
         );
         assert_eq!(
             snapshot
-                .pattern_candidates(&filter, true, 1)?
+                .pattern_candidates(&filter, true)?
                 .candidates()
                 .len(),
             matches
@@ -425,6 +415,16 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
 
 #[test]
 fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestResult {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::each_generation_keeps_its_exact_document_range_through_compaction"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
@@ -441,7 +441,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
             path: &path,
             file: Some(GenerationFile {
                 source: revision,
-                source_digest: rift_core::FileDigest::of(revision.as_bytes()),
+                source_key: fixture_file_key_1.clone(),
                 executable: false,
                 lexical: Some(&bytes),
                 lexical_context: None,
@@ -487,7 +487,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
         rift_ranking::Prefilter::Literal(std::collections::BTreeSet::from(["sea".to_owned()]));
     for (snapshot, start) in [(&pinned, 0), (&current, 4)] {
         let range = start..start + u64::try_from(content.len())?;
-        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None, 1)?;
+        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None)?;
         assert_eq!(hits.matches().len(), 1);
         assert_eq!(hits.matches()[0].file_range(), Some(&range));
         assert_eq!(
@@ -496,21 +496,20 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
                 .rows_holding("searchable"),
             1
         );
-        let rows = snapshot.pattern_candidates(&filter, true, 1)?;
+        let rows = snapshot.pattern_candidates(&filter, true)?;
         assert_eq!(rows.candidates()[0].spans(), &[range]);
     }
     Ok(())
 }
 
 #[test]
-fn a_generation_past_units_max_is_refused_and_a_removal_frees_its_units() -> TestResult {
+fn a_generation_keeps_added_units_and_applies_removals() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
         .repository_view(&SymbolNamespace::Local, "p")?
-        .ok_or("missing repository")?
-        .with_units_max(1);
+        .ok_or("missing repository")?;
     let a = ProjectPath::new("a.txt")?;
     let b = ProjectPath::new("b.txt")?;
     let one = |path: &ProjectPath, text: &str| {
@@ -528,21 +527,29 @@ fn a_generation_past_units_max_is_refused_and_a_removal_frees_its_units() -> Tes
     else {
         panic!("base conflict")
     };
-    let refused = view
-        .publish_with(
-            Some(base.id),
-            Some(base.id),
-            "over",
-            None,
-            &[lexical_projection(&b, "beta", &b_bytes)],
-            mark_ready,
-        )
-        .expect_err("a second unit passes the bound");
+    let published = view.publish_with(
+        Some(base.id),
+        Some(base.id),
+        "over",
+        None,
+        &[lexical_projection(&b, "beta", &b_bytes)],
+        mark_ready,
+    )?;
+    let PublishResult::Published(added) = published else {
+        panic!("publication conflict")
+    };
+    assert_eq!(view.head()?, Some(added.clone()));
     assert_eq!(
-        refused.slug(),
-        rift_error::errors::index::lexical_unit_limit::SLUG
+        view.search_lexical(
+            added.id,
+            &ParsedQuery::parse("alpha beta")?,
+            QueryPhase::Broad,
+            None
+        )?
+        .matches()
+        .len(),
+        2
     );
-    assert_eq!(view.head()?, Some(base.clone()));
     let replaced = [
         GenerationChange {
             path: &a,
@@ -552,8 +559,8 @@ fn a_generation_past_units_max_is_refused_and_a_removal_frees_its_units() -> Tes
     ];
     assert!(matches!(
         view.publish_with(
-            Some(base.id),
-            Some(base.id),
+            Some(added.id),
+            Some(added.id),
             "moved",
             None,
             &replaced,
@@ -569,7 +576,6 @@ fn declaration(path: &str, identity: &str, name: &str, offset: i64) -> LexicalDo
         identity: identity.to_owned(),
         path: path.to_owned(),
         kind: "symbol".into(),
-        digest: "digest".into(),
         byte_length: 8,
         byte_offset: Some(offset),
         name: Some(name.into()),
@@ -589,7 +595,7 @@ fn history(
     text: &str,
 ) -> Result<Vec<HistoryRow>, Box<dyn std::error::Error>> {
     Ok(read
-        .search_history(&ParsedQuery::parse(text)?, QueryPhase::Broad, None, 10)?
+        .search_history(&ParsedQuery::parse(text)?, QueryPhase::Broad, None)?
         .iter()
         .map(|hit| {
             (
@@ -616,7 +622,6 @@ fn encode(records: &[LexicalDocumentRecord]) -> serde_json::Result<Vec<u8>> {
                     identity: record.identity.clone(),
                     path: record.path.clone(),
                     kind: record.kind.clone(),
-                    digest: record.digest.clone(),
                     byte_length: record.byte_length,
                     byte_offset: record.byte_offset,
                     name: record.name.clone(),
@@ -667,7 +672,7 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
         path,
         file: Some(GenerationFile::source(
             text,
-            rift_core::FileDigest::of(text.as_bytes()),
+            crate::test_capture(text),
             false,
         )),
     };
@@ -714,24 +719,26 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
     assert!(history(&read, "steady")?.is_empty());
     assert!(history(&read, "before")?.is_empty());
     // The declaration's text reads out of the file version its retained commit published.
-    let retired =
-        read.search_history(&ParsedQuery::parse("retired")?, QueryPhase::Broad, None, 10)?;
+    let retired = read.search_history(&ParsedQuery::parse("retired")?, QueryPhase::Broad, None)?;
     assert_eq!(retired[0].generation(), c1.id);
     assert_eq!(read.history_text(&retired[0])?.as_deref(), Some("b1 text"));
-    // The limit is applied after one row stands for each identity.
+    // Every distinct historical identity is retained.
     let both = read.search_history(
         &ParsedQuery::parse("signal retired")?,
         QueryPhase::Broad,
         None,
-        1,
     )?;
-    assert_eq!(both.len(), 1);
+    assert_eq!(
+        both.iter()
+            .map(|matched| matched.lexical().identity().as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["sym/a/beacon", "sym/b/retired"])
+    );
     // A second snapshot of the same generation answers the same rows on its own connection.
     let second = read.second()?.expect("the store holds the generation");
     assert_eq!(history(&second, "retired")?, history(&read, "retired")?);
     // The served tree's own answer is unchanged.
-    let current =
-        read.search_lexical(&ParsedQuery::parse("steady")?, QueryPhase::Broad, None, 10)?;
+    let current = read.search_lexical(&ParsedQuery::parse("steady")?, QueryPhase::Broad, None)?;
     assert_eq!(current.matches().len(), 1);
     Ok(())
 }

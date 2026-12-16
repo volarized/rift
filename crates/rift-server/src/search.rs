@@ -38,15 +38,14 @@ use rift_index::{
     TextSourceFile, WorkspaceIndex,
 };
 use rift_protocol::read::{
-    CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, MatchedField, PathPattern, PathSelector,
-    ProjectPath as WireProjectPath, ReadWarning, ResultOrder, RevisionId, SOURCE_WARNINGS_MAX,
-    SearchChange, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
-    SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    MatchedField, PathPattern, PathSelector, ProjectPath as WireProjectPath, ReadWarning,
+    ResultOrder, SOURCE_WARNINGS_MAX, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget,
+    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
-    PARSED_QUERY_MEMBERS_MAX, ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity,
-    RankingInput, RankingInputKind, RankingWeights, SearchableField, fuse,
+    ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity, RankingInput, RankingInputKind,
+    RankingWeights, SearchableField, fuse,
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
@@ -54,12 +53,9 @@ use crate::engine_read::EngineReferences;
 use crate::read::file_id;
 use crate::read::{
     CURRENT_TREE_ALONE, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
-    project_path, results_truncation_warning, source_warnings, text_range,
-    validate_requested_packages, wire_symbol,
+    project_path, source_warnings, text_range, validate_requested_packages, wire_symbol,
 };
-use crate::traversal::{
-    TraversalReport, collect_traversal_hits, traversal_truncation_warning, validate_traversal,
-};
+use crate::traversal::{collect_traversal_hits, validate_traversal};
 
 /// What the search store answered for one request, and the shares the three ranking
 /// inputs fuse under.
@@ -322,15 +318,6 @@ fn parsed_query(query: &str) -> Result<ParsedQuery, RiftError> {
     })
 }
 
-/// The warning a query the parser narrowed carries: the terms the bound dropped matched
-/// nothing, so the caller shortens the question rather than reading the answer as though
-/// every term had been asked for.
-fn query_narrowing_warning() -> ReadWarning {
-    ReadWarning::QueryNarrowed {
-        terms_max: u64::try_from(PARSED_QUERY_MEMBERS_MAX).unwrap_or(u64::MAX),
-    }
-}
-
 impl ReadService {
     /// Searches one publication, fusing the caller's identifiers with what the search
     /// store answered.
@@ -441,26 +428,17 @@ impl ReadService {
         let limit = search_page_limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let payloads = HitPayloads::requested(params);
-        // The whole candidate pool is collected up to the index's own `results_max` bound -
-        // bounded work whatever the page size - then ordered and truncated to that same
-        // bound, so `pagination.pages` counts the full result set and every page is
-        // one window of the same ordering.
-        let fetch_limit = self.index().results_max();
 
         let mut results = Vec::new();
         let mut warnings = self.initial_search_warnings(&selected, params.target, references);
-        let mut ranked_truncated_at = None;
         if let Some(query) = query {
             let parsed = parsed_query(query)?;
-            if parsed.is_narrowed() {
-                warnings.push(query_narrowing_warning());
-            }
             let criteria = SearchCriteria {
                 query: &parsed,
                 target: params.target,
                 payloads,
             };
-            ranked_truncated_at = self.collect_query_hits(
+            self.collect_query_hits(
                 criteria,
                 &params.scope,
                 &selected,
@@ -468,7 +446,6 @@ impl ReadService {
                 (&mut results, &mut warnings),
             )?;
         }
-        let mut traversal_report = TraversalReport::default();
         // `validate_search` refuses a `traversal` naming no `seed`, and one beside
         // `change`, so a walk here always starts at its `seed`.
         if let Some(traversal) = params.traversal.as_ref()
@@ -478,7 +455,7 @@ impl ReadService {
                 SearchParamsTarget::All | SearchParamsTarget::Symbol
             )
         {
-            traversal_report = collect_traversal_hits(
+            collect_traversal_hits(
                 self,
                 selected.matcher.as_ref(),
                 self.index().root(),
@@ -488,22 +465,10 @@ impl ReadService {
                 &mut results,
             )?;
         }
-        // Either bound reaching `results_max` costs the caller the same hits, so the two
-        // carry one warning: the candidate pool cut before resolution, and the hit set
-        // cut after it.
-        retain_public_symbol_hits(
-            &mut results,
-            &mut warnings,
-            &[Some(self.index()), selected.force_include.as_ref()],
-        )?;
-        let results_max_reached =
-            order_and_bound_hits(&mut results, params.order, fetch_limit).or(ranked_truncated_at);
+        order_hits(&mut results, params.order);
         let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
         warnings.extend(payload_warnings);
-        Ok((
-            output,
-            Self::search_warnings(warnings, traversal_report, results_max_reached),
-        ))
+        Ok((output, warnings))
     }
 
     fn populate_search_payloads(
@@ -599,24 +564,6 @@ impl ReadService {
         Ok(())
     }
 
-    /// The warnings one search answer carries: those the collection gathered - the
-    /// snapshot's own and the force-included files it left out - then what the traversal
-    /// lane reported, and the result bound when the pool reached it.
-    fn search_warnings(
-        mut warnings: Vec<ReadWarning>,
-        traversal: TraversalReport,
-        results_max_reached: Option<usize>,
-    ) -> Vec<ReadWarning> {
-        warnings.extend(traversal.coverage_missing);
-        if traversal.truncated {
-            warnings.push(traversal_truncation_warning());
-        }
-        if let Some(results_max) = results_max_reached {
-            warnings.push(results_truncation_warning(results_max));
-        }
-        warnings
-    }
-
     /// Compiles `selector` into the files the request reaches: no matcher when neither
     /// `include` nor `exclude` is set, no force-include index when `force_include` is
     /// empty.
@@ -652,19 +599,8 @@ impl ReadService {
         })
     }
 
-    /// Fuses the two ranking inputs for one `query` and resolves what they ordered,
-    /// answering the candidate bound when fusion stopped at it.
-    ///
-    /// The precise phase runs first, over the identifier ranking this method builds and
-    /// whatever the store answered. The broad phase joins it only when the precise
-    /// answer left the candidate pool short, and its identities append after the precise
-    /// ones, so one index's widened hit can never displace another index's exact hit.
-    /// History rows join last, only when both current phases left the pool short, so a
-    /// hit of the served tree always ranks before a hit only retained revisions hold.
-    ///
-    /// Every input is screened by the request's own `paths` and `target` filters before
-    /// it is fused, so a candidate the request cannot answer never occupies a slot in the
-    /// bounded pool.
+    /// Fuses every matching identity, appending broad and history matches after precise
+    /// matches. Path and target filters screen every input before fusion.
     fn collect_query_hits(
         &self,
         criteria: SearchCriteria<'_>,
@@ -672,12 +608,11 @@ impl ReadService {
         selected: &SelectedPaths,
         (query, store): (&ParsedQuery, &StoreAnswer),
         (results, warnings): (&mut Vec<SearchHit>, &mut Vec<ReadWarning>),
-    ) -> Result<Option<usize>, RiftError> {
+    ) -> Result<(), RiftError> {
         rift_tracing::traced!(component = "search", operation = "search.query_hits", {
             let index = self.index();
             let root = index.root();
             let matcher = selected.matcher.as_ref();
-            let fetch_limit = index.results_max();
             let sources = IdentifierSources {
                 project: scope != &SearchScope::Global,
                 force_include: (scope != &SearchScope::Global)
@@ -715,7 +650,7 @@ impl ReadService {
             let mut inputs = vec![rift_tracing::traced!(
                 component = "search",
                 operation = "search.identifier_ranking",
-                { identifier_input(index, matcher, root, query, sources, fetch_limit) }
+                { identifier_input(index, matcher, root, query, sources) }
             )?];
             inputs.extend(store.precise().iter().cloned());
             let screened = screen.projected(&inputs, query, QueryPhase::Precise)?;
@@ -723,34 +658,30 @@ impl ReadService {
                 component = "search",
                 operation = "search.fusion",
                 phase = "precise",
-                { fuse(&screened, store.weights(), QueryPhase::Precise, fetch_limit) }
+                { fuse(&screened, store.weights(), QueryPhase::Precise) }
             );
-            // The widened inputs join only when the precise phase came up short: a full pool
-            // leaves no slot a broad match could take.
-            if ranked.len() < fetch_limit {
+            {
                 let screened = screen.projected(store.broad(), query, QueryPhase::Broad)?;
                 let broad = rift_tracing::traced!(
                     component = "search",
                     operation = "search.fusion",
                     phase = "broad",
-                    { fuse(&screened, store.weights(), QueryPhase::Broad, fetch_limit) }
+                    { fuse(&screened, store.weights(), QueryPhase::Broad) }
                 );
-                ranked.append_phase(broad, fetch_limit);
+                ranked.append_phase(broad);
             }
-            // History is the last phase: it takes only the slots both current phases left.
-            if ranked.len() < fetch_limit
-                && let Some(history) = store.history_input()
-            {
+            // History follows every current match.
+            if let Some(history) = store.history_input() {
                 let screened = screen.projected(&[history], query, QueryPhase::Precise)?;
                 let history = rift_tracing::traced!(
                     component = "search",
                     operation = "search.fusion",
                     phase = "history",
-                    { fuse(&screened, store.weights(), QueryPhase::Precise, fetch_limit) }
+                    { fuse(&screened, store.weights(), QueryPhase::Precise) }
                 );
-                ranked.append_phase(history, fetch_limit);
+                ranked.append_phase(history);
             }
-            let ranked = screen.with_body_matches(ranked, fetch_limit);
+            let ranked = screen.with_body_matches(ranked);
             rift_tracing::traced!(component = "search", operation = "search.hit_resolution", {
                 resolve_ranked_hits(
                     index,
@@ -761,7 +692,7 @@ impl ReadService {
                     results,
                 )
             })?;
-            Ok(ranked.truncated_at())
+            Ok(())
         })
     }
 
@@ -773,7 +704,7 @@ impl ReadService {
     /// what lets the same change set be written twice: two rebuilds captured from one
     /// publication both write what they read, and the second leaves what the first left.
     ///
-    /// Each named path this snapshot holds is recorded with its content digest, so a later
+    /// Each named path this snapshot holds is recorded with its file identity, so a later
     /// process can compare its own build with what the store derived its rows from.
     #[must_use]
     pub fn lexical_change(&self, changes: &PathChanges) -> LexicalChange {
@@ -789,7 +720,7 @@ impl ReadService {
     }
 
     /// Derives the lexical write for `paths`, whatever moved them: the stored units under
-    /// every path go, and the units and content digests this snapshot holds for them land.
+    /// every path go, and the units and file identities this snapshot holds for them land.
     ///
     /// A path this snapshot no longer holds contributes nothing but its deletion.
     #[must_use]
@@ -800,7 +731,7 @@ impl ReadService {
         let replaced: Vec<ProjectPath> = paths.into_iter().cloned().collect();
         let recorded = replaced
             .iter()
-            .filter_map(|path| Some((path.clone(), self.file_digest(path)?)))
+            .filter_map(|path| Some((path.clone(), self.file_key(path)?.clone())))
             .collect();
         let inserted = self.index().index_documents_for(&replaced);
         LexicalChange::new(replaced, inserted).with_recorded(recorded)
@@ -1022,17 +953,11 @@ fn validate_traversal_seed(
     Ok(())
 }
 
-/// Refuses a `change` beside a field that selects another result set or another tree, and
-/// a revision spelling that breaks the charset [`RevisionId`] advertises. A working-tree
-/// `head` names no revision, so it has no spelling to check.
-///
-/// The `change` block names both sides of the comparison itself, so `revision` has nothing
-/// left to address, and `query` selects a result set of its own. A `scope` past `local`
-/// follows the rule every revision-addressed read applies, since package facts are
-/// served for the current tree alone. A `traversal` is refused beside a comparison by
-/// [`validate_traversal_seed`], since no lane serves the walk from a comparison's changed
-/// declarations.
-fn validate_change(change: &SearchChange, params: &SearchParams) -> Result<(), RiftError> {
+/// Validates each side's Source selectors and rejects competing search selections.
+fn validate_change(
+    change: &rift_protocol::change::ChangeParams,
+    params: &SearchParams,
+) -> Result<(), RiftError> {
     if params.revision.is_some() {
         return errors::server::read_invalid()
             .field("change")
@@ -1051,17 +976,14 @@ fn validate_change(change: &SearchChange, params: &SearchParams) -> Result<(), R
             .violation(CURRENT_TREE_ALONE)
             .fail();
     }
-    let sides = [
-        (CHANGE_BASE_FIELD, Some(&change.base)),
-        (CHANGE_HEAD_FIELD, change.head.revision()),
-    ];
-    for (field, revision) in sides {
-        if let Some(violation) = revision.and_then(RevisionId::violation) {
-            return errors::server::read_invalid()
+    for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
+        state.source("selection").map_err(|error| {
+            errors::server::read_invalid()
                 .field(field)
-                .violation(violation.as_str())
-                .fail();
-        }
+                .violation("invalid_source")
+                .cause(error)
+                .error()
+        })?;
     }
     Ok(())
 }
@@ -1150,21 +1072,18 @@ pub(crate) fn includes(matcher: Option<&PathMatcher>, root: &Path, path: &Projec
 /// of the two rather than by whichever was written first.
 ///
 /// Work is bounded twice over: the query contributes at most
-/// `IDENTIFIER_CANDIDATES_MAX` candidates, and each index answers at most `bound` of
-/// them.
+/// its configured number of candidates, and each index observes all their matches.
 fn identifier_input(
     index: &WorkspaceIndex,
     matcher: Option<&PathMatcher>,
     root: &Path,
     query: &ParsedQuery,
     sources: IdentifierSources<'_>,
-    bound: usize,
 ) -> Result<RankingInput, RiftError> {
     let mut ranking = IdentifierRanking::new();
     if sources.project {
         index.observe_identifiers(
             query,
-            bound,
             |file| includes(matcher, root, file.path()),
             &mut ranking,
         )?;
@@ -1172,9 +1091,9 @@ fn identifier_input(
     if let Some(extra) = sources.force_include {
         // A force-included file is reached by a glob the request named, so the
         // selector's `exclude` does not take it back.
-        extra.observe_identifiers(query, bound, |_| true, &mut ranking)?;
+        extra.observe_identifiers(query, |_| true, &mut ranking)?;
     }
-    Ok(ranking.into_input(bound))
+    Ok(ranking.into_input())
 }
 
 /// Which indexes the identifier ranking reads.
@@ -1184,18 +1103,7 @@ struct IdentifierSources<'a> {
     force_include: Option<&'a WorkspaceIndex>,
 }
 
-/// The request's own filters, applied to a ranked identity before it is fused.
-///
-/// A candidate the request cannot answer must not occupy a slot in the bounded candidate
-/// pool. `results_max` full-text matches outside the `paths` selector would otherwise
-/// fill that pool, leave the matches inside the selector unranked, and answer nothing;
-/// the same holds for a pool of declarations under `target: "file"`, which also skips the
-/// broad phase because the pool came back full.
-///
-/// The screen is the one place those filters run, so a filter cannot be applied to one
-/// input and forgotten on another. Each identity costs one resolution against the
-/// selected indexes, and every input the store and the identifier ranking answer with is
-/// already bounded by `results_max`.
+/// The request's path and target filters, applied before fusion.
 #[derive(Clone, Copy)]
 struct CandidateScreen<'a> {
     index: &'a WorkspaceIndex,
@@ -1289,11 +1197,11 @@ impl CandidateScreen<'_> {
         )
     }
 
-    /// `ranked` with the declarations its first file rows hold placed at the first file
+    /// `ranked` with the declarations its file rows hold placed at the first file
     /// row's place, when this request matches bodies; `ranked` unchanged otherwise.
-    fn with_body_matches(&self, ranked: RankedCandidates, keep_max: usize) -> RankedCandidates {
+    fn with_body_matches(&self, ranked: RankedCandidates) -> RankedCandidates {
         match self.body {
-            Some(body) => body.placed(self.index, ranked, keep_max),
+            Some(body) => body.placed(self.index, ranked),
             None => ranked,
         }
     }
@@ -1313,7 +1221,7 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
+    let mut symbols: BTreeMap<SymbolAddress, usize> = results
         .iter()
         .enumerate()
         .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
@@ -1410,10 +1318,10 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
     })
 }
 
-/// Keeps the best-ranked facet and combines fields that matched the same symbol.
+/// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolFqdn, usize>,
+    symbols: &mut BTreeMap<SymbolAddress, usize>,
     hit: SearchHit,
 ) {
     if let Some(identity) = hit_symbol_fqdn(&hit) {
@@ -1853,128 +1761,13 @@ pub(crate) fn find_symbol_hit_mut<'a>(
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
         | SearchHitTarget::Documentation { .. }
         | SearchHitTarget::Commit { .. } => None,
     }
-}
-
-fn retained_hit_qualified_name(
-    hit: &SearchHit,
-    symbol: &Symbol,
-    indices: &[Option<&WorkspaceIndex>],
-) -> Result<String, RiftError> {
-    let mut qualified = None;
-    if let (Some(path), Some(range)) = (&hit.path, hit.range.as_ref()) {
-        let path = rift_core::ProjectPath::new(path.0.clone())?;
-        for index in indices.iter().flatten() {
-            if let Some(file) = index.file(&path) {
-                for facts in file
-                    .syntax()
-                    .symbols()
-                    .iter()
-                    .chain(file.syntax().left_out_symbols())
-                {
-                    if facts.name == symbol.name
-                        && facts.range.start == range.start
-                        && facts.range.end == range.end
-                        && file.syntax().language() == &symbol.language
-                    {
-                        match &qualified {
-                            Some(previous) if previous != &facts.qualified_name => {
-                                return errors::server::read_unavailable()
-                                    .operation("search")
-                                    .detail("retained declaration qualification is ambiguous")
-                                    .fail();
-                            }
-                            _ => qualified = Some(facts.qualified_name.clone()),
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(qualified) = qualified {
-        return Ok(qualified);
-    }
-    if let Some(id) = &symbol.fqdn {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-        for index in indices.iter().flatten() {
-            if let Some(readable) = index.object_by_identity(&id)? {
-                return Ok(readable.facts().qualified_name().to_owned());
-            }
-        }
-    }
-    errors::server::read_unavailable()
-        .operation("search")
-        .detail("retained declaration qualification is unavailable")
-        .fail()
-}
-
-pub(crate) fn retain_public_symbol_hits(
-    results: &mut Vec<SearchHit>,
-    warnings: &mut Vec<ReadWarning>,
-    indices: &[Option<&WorkspaceIndex>],
-) -> Result<(), RiftError> {
-    if results.iter().all(
-        |hit| !matches!(&hit.hit, SearchHitTarget::Symbol { symbol } if !symbol.name_is_public()),
-    ) {
-        return Ok(());
-    }
-    let mut retained = Vec::with_capacity(results.len());
-    for hit in std::mem::take(results) {
-        if let SearchHitTarget::Symbol { symbol } = &hit.hit
-            && !symbol.name_is_public()
-        {
-            let unit = match (&hit.unit, &hit.path) {
-                (Some(unit), _) => Some(unit.clone()),
-                (None, Some(path)) => Some(crate::read::source_unit_id(
-                    &rift_core::ProjectPath::new(path.0.clone())?,
-                )),
-                (None, None) => None,
-            };
-            let qualified_name = retained_hit_qualified_name(&hit, symbol, indices)?;
-            let (unit, range) = match (unit, hit.range) {
-                (Some(unit), Some(range)) => (Some(unit), Some(range)),
-                _ => (None, None),
-            };
-            warnings.push(crate::read::object_unavailable_at(
-                &qualified_name,
-                unit,
-                range,
-            ));
-        } else {
-            retained.push(hit);
-        }
-    }
-    *results = retained;
-    Ok(())
-}
-
-/// Orders the whole pool, then cuts it to `results_max`, answering that bound when the
-/// pool reached it. Every collector stops at `results_max`, so a pool of exactly that
-/// many hits counts as reached: the answer warns that the bound was met, whether or not
-/// a hit past it existed.
-fn order_and_bound_hits(
-    results: &mut Vec<SearchHit>,
-    order: ResultOrder,
-    results_max: usize,
-) -> Option<usize> {
-    rift_tracing::traced!(component = "search", operation = "search.order", {
-        order_hits(results, order);
-        bound_hits(results, results_max)
-    })
-}
-
-/// Cuts an ordered hit set to the server's result bound, answering the bound when the set
-/// reached it so the answer can warn `results_truncated`.
-pub(crate) fn bound_hits(results: &mut Vec<SearchHit>, results_max: usize) -> Option<usize> {
-    let reached = results.len() >= results_max;
-    results.truncate(results_max);
-    reached.then_some(results_max)
 }
 
 /// Sorts merged hits by the request's `order`, every order ending in a hit's own stable wire
@@ -2036,13 +1829,11 @@ mod tests {
     use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
     use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
     use rift_protocol::read::{
-        MatchedField, ReadWarning, ResultOrder, SearchParams, SearchParamsTarget, SearchResult,
-        SourceUnitId,
+        MatchedField, ResultOrder, SearchParams, SearchParamsTarget, SearchResult, SourceAddress,
     };
     use rift_ranking::{
-        DocumentIdentity, DocumentKind, FieldSet, PARSED_QUERY_MEMBERS_MAX, ParsedQuery,
-        QueryPhase, RankedIdentity, RankingInput, RankingInputKind, RankingWeights,
-        SearchableField, fuse,
+        DocumentIdentity, DocumentKind, FieldSet, ParsedQuery, QueryPhase, RankedIdentity,
+        RankingInput, RankingInputKind, RankingWeights, SearchableField, fuse,
     };
     use rift_search::{RevisionScoped, SearchIndex};
     use serde_json::json;
@@ -2105,7 +1896,7 @@ mod tests {
         query: &ParsedQuery,
         phase: QueryPhase,
     ) -> TestResult<Vec<RankingInput>> {
-        let ranked = store.rank(revision, query, phase, 32).await?;
+        let ranked = store.rank(revision, query, phase).await?;
         let RevisionScoped::Matched(ranking) = ranked else {
             return Err("the store must hold the revision it was just stamped with".into());
         };
@@ -2146,7 +1937,6 @@ mod tests {
             &screen.screened(inputs)?,
             configured_weights(),
             QueryPhase::Precise,
-            32,
         );
         let mut results = Vec::new();
         super::resolve_ranked_hits(
@@ -2174,7 +1964,7 @@ mod tests {
             project: true,
             force_include: None,
         };
-        let input = super::identifier_input(index, None, index.root(), &parsed, sources, 32)?;
+        let input = super::identifier_input(index, None, index.root(), &parsed, sources)?;
         let criteria = SearchCriteria {
             query: &parsed,
             target,
@@ -2405,11 +2195,11 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Fix the release notes\n",
-                "message_truncated": false,
+
                 "author": {"name": "Rift Fixture", "email": "fixture@rift.invalid"},
                 "timestamp": "2026-01-01T00:03:00+00:00",
                 "paths": ["NOTES.md"],
-                "paths_truncated": false
+
             }}
         });
         let hit = serde_json::from_value(wire)?;
@@ -2719,10 +2509,9 @@ impl Tower {
         Ok(())
     }
 
-    /// The candidate pool stops at `results_max` whatever the page size asked for: the
-    /// third matching declaration never enters it, and the answer warns the bound.
+    /// Every matching declaration enters the pool before response paging.
     #[test]
-    fn search_pool_stops_at_the_result_bound_and_leaves_a_later_candidate_out() -> TestResult {
+    fn search_pool_keeps_every_matching_declaration() -> TestResult {
         let directory = tempfile::tempdir()?;
         captured_rust_library(directory.path(), "lib.rs")?;
         fs::write(
@@ -2731,7 +2520,7 @@ impl Tower {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -2747,16 +2536,9 @@ impl Tower {
             [
                 local_identity("rust", &["beacon", "beacon_alpha"]),
                 local_identity("rust", &["beacon", "beacon_beta"]),
+                local_identity("rust", &["beacon", "beacon_gamma"]),
             ],
             "{result:#?}"
-        );
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { results_max } if *results_max == 2)),
-            "{:?}",
-            result.warnings
         );
         Ok(())
     }
@@ -2791,7 +2573,7 @@ impl Tower {
         fs::write(directory.path().join("notes.txt"), "lookout marker")?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -2831,7 +2613,7 @@ impl Tower {
         fs::write(directory.path().join("src/keep.txt"), "lookout marker")?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -2847,11 +2629,9 @@ impl Tower {
         Ok((directory, service, store))
     }
 
-    /// The candidate pool reaches `results_max` and still resolves to fewer hits, because
-    /// every chunk of one split text file collapses into that file. The answer warns the
-    /// bound all the same: the candidates past it never reach a page.
+    /// Chunks collapse into one file hit while matches from other files remain.
     #[test]
-    fn search_warns_the_result_bound_when_fusion_cut_the_pool() -> TestResult {
+    fn search_keeps_files_after_collapsing_chunk_matches() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("guide.txt"), "word ".repeat(1000))?;
         fs::write(directory.path().join("notes.txt"), "word marker")?;
@@ -2860,7 +2640,7 @@ impl Tower {
         let text_inclusion = rift_core::TextFileInclusion::new(vec!["**".to_owned()], 1_024);
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 65_536, 131_072, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 65_536, 131_072, 8)?,
             &SourceVisibility::default(),
             &text_inclusion,
             HistoryConfiguration::default(),
@@ -2892,39 +2672,10 @@ impl Tower {
             "max_results": 10
         }))?;
         let result = service.search(&params, &store)?;
-        assert_eq!(hit_identities(&result), ["guide.txt"], "{result:#?}");
-        assert!(
-            result.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::ResultsTruncated { results_max } if *results_max == 2
-            )),
-            "{:?}",
-            result.warnings
-        );
-        Ok(())
-    }
-
-    /// A query past the parser's member bound drops its shortest unquoted terms, and the
-    /// answer says so rather than reading as though every term had been matched.
-    #[test]
-    fn search_warns_query_narrowed_when_the_parser_dropped_terms() -> TestResult {
-        let (_directory, service) = fixture()?;
-        let query = (0..PARSED_QUERY_MEMBERS_MAX + 8)
-            .map(|index| format!("beacon{index}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let params: SearchParams = serde_json::from_value(json!({
-            "query": query,
-            "max_results": 10
-        }))?;
-        let result = service.search(&params, &StoreAnswer::identifier_only())?;
-        assert!(
-            result.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::QueryNarrowed { terms_max } if *terms_max == 32
-            )),
-            "{:?}",
-            result.warnings
+        assert_eq!(
+            hit_identities(&result),
+            ["guide.txt", "notes.txt"],
+            "{result:#?}"
         );
         Ok(())
     }
@@ -3147,13 +2898,8 @@ impl Tower {
         let mut with_unanswered = answered.clone();
         with_unanswered.push(RankingInput::unanswered(RankingInputKind::Lexical));
 
-        let without = fuse(&answered, configured_weights(), QueryPhase::Precise, 32);
-        let with = fuse(
-            &with_unanswered,
-            configured_weights(),
-            QueryPhase::Precise,
-            32,
-        );
+        let without = fuse(&answered, configured_weights(), QueryPhase::Precise);
+        let with = fuse(&with_unanswered, configured_weights(), QueryPhase::Precise);
 
         assert_eq!(
             with.candidates(),
@@ -3215,8 +2961,9 @@ impl Tower {
     #[test]
     fn search_on_a_captured_snapshot_refuses_a_change_comparison() -> TestResult {
         let (_directory, service) = fixture()?;
-        let params: SearchParams =
-            serde_json::from_value(json!({"change": {"base": "main", "head": "HEAD"}}))?;
+        let params: SearchParams = serde_json::from_value(
+            json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}}),
+        )?;
 
         let error = service
             .search(&params, &StoreAnswer::identifier_only())
@@ -3235,9 +2982,7 @@ impl Tower {
         Ok(())
     }
 
-    /// Collection is bounded by `results_max` whatever the page size, so a `limit` above
-    /// that bound serves the whole bounded result set as one page, and the answer warns
-    /// `results_truncated` naming the bound.
+    /// A page large enough for the full match set returns every hit.
     #[test]
     fn search_limit_above_the_result_bound_serves_the_whole_set_on_one_page() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -3247,7 +2992,7 @@ impl Tower {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 1)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -3260,33 +3005,10 @@ impl Tower {
         let value =
             serde_json::to_value(service.search(&params, &StoreAnswer::identifier_only())?)?;
         let results = value["results"].as_array().ok_or("results must be array")?;
-        assert_eq!(results.len(), 1, "{results:#?}");
+        assert_eq!(results.len(), 2, "{results:#?}");
         assert_eq!(
             value["pagination"],
-            json!({"page": 1, "pages": 1, "max_results": 2, "total": 1})
-        );
-        assert!(
-            value["warnings"].as_array().is_some_and(|warnings| {
-                warnings.contains(&json!({ "code": "results_truncated", "results_max": 1 }))
-            }),
-            "{value:#}"
-        );
-        Ok(())
-    }
-
-    /// A result set under `results_max` carries no `results_truncated` warning.
-    #[test]
-    fn search_under_the_result_bound_carries_no_results_truncated_warning() -> TestResult {
-        let (_directory, service) = fixture()?;
-        let params: SearchParams = serde_json::from_value(json!({ "query": "Beacon" }))?;
-        let result = service.search(&params, &StoreAnswer::identifier_only())?;
-        assert!(
-            !result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. })),
-            "{:?}",
-            result.warnings
+            json!({"page": 1, "pages": 1, "max_results": 2, "total": 2})
         );
         Ok(())
     }
@@ -3475,8 +3197,8 @@ impl Tower {
                 assert!(
                     !hit["kinds"]
                         .as_array()
-                        .is_some_and(|facets| facets.contains(&json!("public"))),
-                    "{name} must not carry public facet"
+                        .is_some_and(|contributions| contributions.contains(&json!("public"))),
+                    "{name} must not carry public contribution"
                 );
             }
         }
@@ -3916,15 +3638,14 @@ impl Tower {
         Ok(())
     }
 
-    /// A force-included declaration at the portable name bound retains its original
-    /// source and bounded provider key, even when its logical identity is unresolved.
+    /// A force-included long declaration retains its original source and structural
+    /// provider key.
     #[test]
-    fn search_force_include_keeps_an_exact_bound_name_without_a_false_source_warning() -> TestResult
-    {
+    fn search_force_include_keeps_a_long_name_without_a_false_source_warning() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join(".gitignore"), "wide.rs\n")?;
         fs::write(directory.path().join("lib.rs"), "pub fn kept() {}\n")?;
-        let name = "S".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX);
+        let name = "S".repeat(8_192);
         let source = format!("pub struct {name};\n");
         fs::write(directory.path().join("wide.rs"), &source)?;
         let service = ReadService::build(
@@ -4024,7 +3745,7 @@ impl Tower {
     }
 
     /// A `force_include` within its bound is built even when the persistent index alone
-    /// fills `results_max`: the request still answers, and its warnings are the ones the
+    /// holds matching declarations: the request still answers, and its warnings are the ones the
     /// same query carries without the selector.
     #[test]
     fn search_force_include_within_bound_beside_a_full_index_still_answers() -> TestResult {
@@ -4040,7 +3761,7 @@ impl Tower {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 1)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -4193,7 +3914,7 @@ impl Tower {
         let names_deep = value["warnings"].as_array().is_some_and(|warnings| {
             warnings.iter().any(|warning| {
                 warning["code"] == "source_unavailable"
-                    && warning["unit"] == "rift://source/project/deep.rs"
+                    && warning["unit"] == "rift://source?namespace=local&path=deep.rs"
             })
         });
         assert!(!names_deep, "{value:#}");
@@ -4343,7 +4064,7 @@ impl Tower {
         fs::write(directory.path().join("binary.unknown"), b"binary\0payload")?;
         fs::write(directory.path().join("invalid.unknown"), [0xff, 0xfe])?;
         fs::write(directory.path().join("oversized.unknown"), vec![b'x'; 33])?;
-        let limits = WorkspaceIndexLimits::new(10, 32, 1_024, 8, 10)?;
+        let limits = WorkspaceIndexLimits::new(10, 32, 1_024, 8)?;
         let service = ReadService::build(
             directory.path(),
             limits,
@@ -4461,7 +4182,7 @@ impl Tower {
     #[test]
     fn resolve_ranked_hits_resolves_a_project_declaration_and_skips_a_package_unit() -> TestResult {
         let (_directory, service) = project_fixture("pub fn beacon() {}\n")?;
-        let package_unit = "rift://source/cargo/helper/~/src/lib.rs";
+        let package_unit = "rift://source?namespace=cargo&package=helper&path=src/lib.rs";
         let input = lexical_input(vec![
             (
                 declaration_identity("src/lib.rs", "beacon")?,
@@ -4936,18 +4657,18 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons\n",
-                "message_truncated": false,
+
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": [],
-                "paths_truncated": false
+
             }},
             "score": score,
             "matched_by": ["content"],
             "path": path
         }))
         .map(|mut hit: SearchHit| {
-            hit.unit = unit.map(|unit| SourceUnitId(unit.to_owned()));
+            hit.unit = unit.map(|unit| SourceAddress::parse(unit).expect("source address"));
             hit
         })
         .expect("a commit hit stub")
@@ -4961,14 +4682,14 @@ impl Tower {
             commit_hit_stub(
                 "9c1d4e70",
                 None,
-                Some("rift://source/cargo/zeta/~/src/lib.rs"),
+                Some("rift://source?namespace=cargo&package=zeta&path=src/lib.rs"),
                 0.5,
             ),
             file_hit_stub("z.rs", 0.5),
             commit_hit_stub(
                 "9c1d4e71",
                 None,
-                Some("rift://source/cargo/alpha/~/src/lib.rs"),
+                Some("rift://source?namespace=cargo&package=alpha&path=src/lib.rs"),
                 0.5,
             ),
         ];
@@ -4978,7 +4699,9 @@ impl Tower {
             .map(|hit| {
                 (
                     hit.path.as_ref().map(|path| path.0.as_str()),
-                    hit.unit.as_ref().map(|unit| unit.0.as_str()),
+                    hit.unit
+                        .as_ref()
+                        .map(rift_protocol::identity::SourceAddress::as_str),
                 )
             })
             .collect();
@@ -4986,8 +4709,14 @@ impl Tower {
             located,
             [
                 (Some("z.rs"), None),
-                (None, Some("rift://source/cargo/alpha/~/src/lib.rs")),
-                (None, Some("rift://source/cargo/zeta/~/src/lib.rs")),
+                (
+                    None,
+                    Some("rift://source?namespace=cargo&package=alpha&path=src/lib.rs")
+                ),
+                (
+                    None,
+                    Some("rift://source?namespace=cargo&package=zeta&path=src/lib.rs")
+                ),
             ]
         );
     }
@@ -5110,8 +4839,8 @@ impl Tower {
     #[test]
     fn validate_search_refuses_a_traversal_riding_beside_a_comparison() {
         for change in [
-            json!({"base": "baseline"}),
-            json!({"base": "baseline", "head": {"kind": "working_tree"}}),
+            json!({"from": {"revision": "baseline"}}),
+            json!({"from": {"revision": "baseline"}, "to": {}}),
         ] {
             let params: SearchParams = serde_json::from_value(json!({
                 "change": change,
@@ -5163,7 +4892,7 @@ impl Tower {
                 "package facts are served for the current tree alone",
             ),
             (
-                json!({"change": {"base": "main"}, "packages": packages}),
+                json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}, "packages": packages}),
                 "packages",
                 "the local scope reads the project alone",
             ),
@@ -5217,6 +4946,95 @@ impl Tower {
                     .any(|(key, value)| key == "violation" && value == CURRENT_TREE_ALONE)
             );
         }
+        Ok(())
+    }
+    #[test]
+    fn search_keeps_distinct_files_after_collapsing_chunks() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("guide.txt"), "word ".repeat(1000))?;
+        fs::write(directory.path().join("notes.txt"), "word marker")?;
+        // The smallest accepted chunk bound against a several-kilobyte guide forces the
+        // file into more than one document, each of which the query matches.
+        let text_inclusion = rift_core::TextFileInclusion::new(vec!["**".to_owned()], 1_024);
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::new(10, 65_536, 131_072, 8)?,
+            &SourceVisibility::default(),
+            &text_inclusion,
+            HistoryConfiguration::default(),
+        )?;
+        let documents = service.index_documents();
+        let mut order: Vec<(DocumentIdentity, FieldSet)> = documents
+            .iter()
+            .filter(|document| document.identity().as_str().starts_with("guide.txt#"))
+            .map(|document| {
+                (
+                    document.identity().clone(),
+                    FieldSet::of(SearchableField::FileContent),
+                )
+            })
+            .collect();
+        assert!(
+            order.len() > 1,
+            "the oversized guide must split into more than one document: {order:?}"
+        );
+        order.truncate(2);
+        order.push((
+            DocumentIdentity::new("notes.txt")?,
+            FieldSet::of(SearchableField::FileContent),
+        ));
+        let store = StoreAnswer::new(vec![lexical_input(order)], Vec::new(), configured_weights());
+        let params: SearchParams = serde_json::from_value(json!({
+            "query": "word",
+            "target": "file",
+            "max_results": 10
+        }))?;
+        let result = service.search(&params, &store)?;
+        assert_eq!(
+            hit_identities(&result),
+            ["guide.txt", "notes.txt"],
+            "{result:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn search_pool_pages_every_matching_declaration() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        captured_rust_library(directory.path(), "lib.rs")?;
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_alpha() {}\npub fn beacon_beta() {}\npub fn beacon_gamma() {}\n",
+        )?;
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let mut params: SearchParams = serde_json::from_value(json!({
+            "query": "beacon",
+            "target": "symbol",
+            "max_results": 1
+        }))?;
+        let mut identities = Vec::new();
+        for page in 1..=3 {
+            params.page = page;
+            let result = service.search(&params, &StoreAnswer::identifier_only())?;
+            assert_eq!(result.pagination.total, 3);
+            assert_eq!(result.pagination.pages, 3);
+            assert_eq!(result.results.len(), 1);
+            identities.extend(hit_identities(&result));
+        }
+        assert_eq!(
+            identities,
+            [
+                local_identity("rust", &["beacon", "beacon_alpha"]),
+                local_identity("rust", &["beacon", "beacon_beta"]),
+                local_identity("rust", &["beacon", "beacon_gamma"]),
+            ]
+        );
         Ok(())
     }
 }

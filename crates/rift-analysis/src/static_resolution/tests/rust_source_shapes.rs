@@ -1,6 +1,6 @@
 //! Rust source shapes real crates write that each select or refuse one resolution path.
 
-use super::{WORK_MAX, resolution, source_of, target};
+use super::{resolution, source_of, target};
 use crate::static_resolution::StaticResolution;
 use rift_core::ReferenceRole;
 
@@ -8,12 +8,10 @@ const MANIFEST: (&str, &str) = (
     "Cargo.toml",
     "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n[features]\noff=[]\n",
 );
-const ROOT: &str = "rift://symbol/local/~/rust/fixture";
+const ROOT: &str = "rift://symbol/rust/fixture";
 
 fn rust(source: &str) -> StaticResolution {
-    let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST], WORK_MAX);
-    assert!(!result.exhausted, "{source}");
-    result
+    resolution("rust", &[("src/lib.rs", source)], &[MANIFEST])
 }
 
 /// The local target each occurrence of `role` at the written `site` names.
@@ -165,9 +163,8 @@ fn rust_self_method_calls_inside_arguments_resolve_across_impl_modules() {
             ("src/server/methods.rs", methods),
         ],
         &[MANIFEST],
-        WORK_MAX,
     );
-    assert!(!result.exhausted);
+
     for (path, text, site, method) in [
         ("src/server.rs", server, "self.b()", "b"),
         ("src/server/methods.rs", methods, "self.c()", "c"),
@@ -760,7 +757,7 @@ fn rust_formatting_trait_paths_and_long_runtime_paths() {
     let result = rust(source);
     assert_eq!(
         external(&result, source, "fmt::UpperHex::fmt(&self.0, f)"),
-        ["rift://symbol/stdlib/rust/~/rust/std/fmt#UpperHex/fmt"]
+        ["rift://symbol/rust/std/fmt#UpperHex/fmt"]
     );
     // Four segments name no module boundary unless the trait is a formatting trait.
     assert!(external(&result, source, "std::sync::Arc::new(1)").is_empty());
@@ -810,22 +807,6 @@ fn rust_late_passes_keep_only_complete_rows_under_every_budget() {
             "{site}: {expected:?}"
         );
     }
-    let mut exhausted = 0;
-    for work_max in 0..WORK_MAX {
-        let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST], work_max);
-        let found = rows(&result, source);
-        assert!(
-            found.is_subset(&expected),
-            "work_max={work_max}: {:?}",
-            found.difference(&expected).collect::<Vec<_>>()
-        );
-        if !result.exhausted {
-            assert_eq!(found, expected, "work_max={work_max}");
-            break;
-        }
-        exhausted += 1;
-    }
-    assert!(exhausted > 0);
 }
 
 #[test]
@@ -836,7 +817,7 @@ fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
     let result = rust(source);
     assert_eq!(
         external(&result, source, "platform::thread::yield_now()"),
-        ["rift://symbol/stdlib/rust/~/rust/std/thread#yield_now"]
+        ["rift://symbol/rust/std/thread#yield_now"]
     );
     assert!(external(&result, source, "platform::thread::park()").is_empty());
     assert!(external(&result, source, "crate::missing()").is_empty());
@@ -871,10 +852,10 @@ fn rust_local_path_dependencies_name_the_dependency_crate_from_edition_2018() {
             "[package]\nname = \"c\"\nversion = \"0.1.0\"\n\n[dependencies]\na = { path = \"../a\" }\n",
         ),
     ];
-    let result = resolution("rust", &files, &manifests, WORK_MAX);
-    assert!(!result.exhausted);
+    let result = resolution("rust", &files, &manifests);
+
     let from = |unit: &str| {
-        let unit = format!("rift://source/project/{unit}");
+        let unit = format!("rift://source?namespace=local&path={unit}");
         result
             .occurrences
             .iter()
@@ -935,15 +916,13 @@ fn rust_module_emissions_of_escaped_names_replay_like_a_cold_pass() {
             "rust",
             &FILES,
             &[MANIFEST],
-            WORK_MAX,
             &parsed,
-            &|graph, documents, namespace, budget| {
+            &|graph, documents, namespace| {
                 crate::static_resolution::resolve_reusing(
                     graph,
                     documents,
                     &[],
                     namespace,
-                    budget,
                     previous,
                 )
             },
@@ -953,14 +932,7 @@ fn rust_module_emissions_of_escaped_names_replay_like_a_cold_pass() {
     let mut second = pass(first.replay.as_deref());
     let replay = second.replay.take().expect("per-file receipts");
     assert!(replay.reused_rust_module_files > 0);
-    let cold = resolution_from_parsed(
-        "rust",
-        &FILES,
-        &[MANIFEST],
-        WORK_MAX,
-        &parsed,
-        &resolve_unshared,
-    );
+    let cold = resolution_from_parsed("rust", &FILES, &[MANIFEST], &parsed, &resolve_unshared);
     assert_eq!(format!("{second:?}"), format!("{cold:?}"));
     assert_eq!(
         call(&second, FILES[0].1, "child::naïve()"),
@@ -993,4 +965,37 @@ fn rust_cloned_and_function_field_values_keep_only_a_known_owner() {
     );
     // A called call names no field whose function type states the returned owner.
     assert!(call(&result, source, "picked.render()").is_empty());
+}
+
+#[test]
+fn rust_calls_select_the_function_in_the_value_namespace_beside_a_type_alias() {
+    let source = "pub type Beacon = u32;\n\
+                  #[allow(non_snake_case)]\n\
+                  pub fn Beacon() -> Beacon { 7 }\n\
+                  pub fn run() -> Beacon { Beacon() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "Beacon()"),
+        [format!("{ROOT}#Beacon")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "Beacon()"),
+        ["pub fn Beacon() -> Beacon { 7 }"]
+    );
+}
+
+#[test]
+fn rust_calls_through_a_renamed_import_select_the_imported_function() {
+    let source = "mod inner { pub fn helper() -> u8 { 1 } }\n\
+                  use inner::helper as renamed;\n\
+                  pub fn run() -> u8 { renamed() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "renamed()"),
+        [format!("{ROOT}/inner#helper")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "renamed()"),
+        ["pub fn helper() -> u8 { 1 }"]
+    );
 }

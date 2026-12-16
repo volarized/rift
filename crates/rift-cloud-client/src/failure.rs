@@ -18,6 +18,14 @@ pub(crate) fn remote(
             .capability("global edge operation")
             .error();
     }
+    if meta.status == 503
+        && let Some(problem) = problem.filter(|problem| readiness_problem(problem))
+    {
+        return rift_error::errors::server::read_unavailable()
+            .operation(operation)
+            .detail(&problem.detail)
+            .error();
+    }
     let metadata = serde_json::json!({
         "status": meta.status,
         "content_type": meta.content_type,
@@ -64,6 +72,14 @@ pub(crate) fn remote(
     }
 }
 
+pub(crate) fn readiness_problem(problem: &ProblemDetails) -> bool {
+    problem
+        .additional_properties
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        == Some("rift.server.read_unavailable")
+}
+
 /// The form the global API's read refusal message takes; the field and violation follow.
 const REFUSAL_PREFIX: &str = "the request does not match the documented form: field ";
 /// What separates the field from the violation in that message.
@@ -101,10 +117,12 @@ fn refused_field(problem: Option<&ProblemDetails>) -> (String, String) {
 }
 
 /// Whether `error` refuses one request rather than stating the endpoint's state: the global
-/// API answered 400 for it, or the request outgrew a body bound.
+/// API answered 400 for it, its publication is still being prepared, or the request
+/// outgrew a body bound.
 pub(crate) fn refuses_request_alone(error: &RiftError) -> bool {
     let slug = error.slug();
     slug == rift_error::errors::client::request_invalid::SLUG
+        || slug == rift_error::errors::server::read_unavailable::SLUG
         || (slug == rift_error::errors::client::body_limit::SLUG
             && error.fields().iter().any(|field| {
                 field.key() == "direction"

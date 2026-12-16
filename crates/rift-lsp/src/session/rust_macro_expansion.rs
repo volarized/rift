@@ -2,7 +2,7 @@
 
 use lsp_types::TextDocumentPositionParams;
 use lsp_types::request::Request;
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_error::RiftError;
 
 use super::{EngineSession, batch::complete_batch};
@@ -28,7 +28,7 @@ impl EngineSession {
     /// Inspects expansions at positions in the exact open Rust document.
     ///
     /// The caller establishes engine readiness and keeps the result separate from the
-    /// original file. A missing or different opened document provides no evidence.
+    /// original file. A missing or different opened version provides no evidence.
     /// # Errors
     /// Returns a typed error for invalid positions, batch bounds or exchange failures.
     /// # Cancel safety
@@ -36,11 +36,11 @@ impl EngineSession {
     pub async fn rust_macro_expansions(
         &mut self,
         path: &ProjectPath,
-        digest: FileDigest,
+        version: i32,
         positions: &[lsp_types::Position],
     ) -> Result<Option<Vec<Option<RustMacroExpansion>>>, RiftError> {
         let uri = self.document_uri(path)?;
-        if self.open_documents.get(&uri) != Some(&Some(digest)) {
+        if self.open_documents.get(&uri) != Some(&version) {
             return Ok(None);
         }
         let params = positions

@@ -16,9 +16,6 @@ use super::{Kinds, byte_range};
 use crate::ByteRange;
 use crate::extract::Visited;
 
-/// Maximum tags read from one documentation comment.
-const TAGS_MAX: usize = 64;
-
 /// The documentation comment last seen, waiting for the function written after it.
 #[derive(Default)]
 pub(in crate::static_analysis) struct Documentation {
@@ -468,74 +465,70 @@ fn name_range(source: &str, comment: ByteRange, name: &str, after: u64) -> Optio
 /// the braces; `name` is the next word, without the brackets of an optional parameter and
 /// its default value.
 fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
-    text.match_indices('@')
-        .take(TAGS_MAX)
-        .filter_map(move |(at, _)| {
-            let rest = &text[at + 1..];
-            let tag_length = rest
-                .find(|character: char| !character.is_ascii_alphabetic())
-                .unwrap_or(rest.len());
-            let tag = EcmaScriptDocTag::parse(&rest[..tag_length])?;
-            let after_tag = &rest[tag_length..];
-            let open = after_tag.len() - after_tag.trim_start().len();
-            if !after_tag[open..].starts_with('{') {
-                if !matches!(tag, EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback) {
-                    return None;
-                }
-                let after = after_tag.trim_start();
-                let name = if let Some(optional) = after.strip_prefix('[') {
-                    optional[..optional.find(']')?].split('=').next()?.trim()
-                } else {
-                    &after[..declaration_names_length(after)]
-                };
-                return Some(Tag {
-                    kind: tag,
-                    written: None,
-                    name_after: start.checked_add(u64::try_from(at + 1 + tag_length).ok()?)?,
-                    name: Some(name).filter(|name| !name.is_empty()),
-                });
+    text.match_indices('@').filter_map(move |(at, _)| {
+        let rest = &text[at + 1..];
+        let tag_length = rest
+            .find(|character: char| !character.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let tag = EcmaScriptDocTag::parse(&rest[..tag_length])?;
+        let after_tag = &rest[tag_length..];
+        let open = after_tag.len() - after_tag.trim_start().len();
+        if !after_tag[open..].starts_with('{') {
+            if !matches!(tag, EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback) {
+                return None;
             }
-            let body_start = at + 1 + tag_length + open + 1;
-            let mut depth = 1_u32;
-            let mut close = None;
-            for (offset, character) in text[body_start..].char_indices() {
-                match character {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(body_start + offset);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let close = close?;
-            let written = Some(ByteRange {
-                start: start.checked_add(u64::try_from(body_start).ok()?)?,
-                end: start.checked_add(u64::try_from(close).ok()?)?,
-            });
-            let after = text[close + 1..].trim_start();
+            let after = after_tag.trim_start();
             let name = if let Some(optional) = after.strip_prefix('[') {
-                let inner = &optional[..optional.find(']')?];
-                inner.split('=').next().map(str::trim)
+                optional[..optional.find(']')?].split('=').next()?.trim()
             } else {
-                let length = after
-                    .find(|character: char| {
-                        !(character.is_alphanumeric() || "_$.".contains(character))
-                    })
-                    .unwrap_or(after.len());
-                Some(&after[..length])
-            }
-            .filter(|name| !name.is_empty() && !name.contains('.'));
-            Some(Tag {
+                &after[..declaration_names_length(after)]
+            };
+            return Some(Tag {
                 kind: tag,
-                written,
-                name,
-                name_after: start.checked_add(u64::try_from(close + 1).ok()?)?,
-            })
+                written: None,
+                name_after: start.checked_add(u64::try_from(at + 1 + tag_length).ok()?)?,
+                name: Some(name).filter(|name| !name.is_empty()),
+            });
+        }
+        let body_start = at + 1 + tag_length + open + 1;
+        let mut depth = 1_u32;
+        let mut close = None;
+        for (offset, character) in text[body_start..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(body_start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        let written = Some(ByteRange {
+            start: start.checked_add(u64::try_from(body_start).ok()?)?,
+            end: start.checked_add(u64::try_from(close).ok()?)?,
+        });
+        let after = text[close + 1..].trim_start();
+        let name = if let Some(optional) = after.strip_prefix('[') {
+            let inner = &optional[..optional.find(']')?];
+            inner.split('=').next().map(str::trim)
+        } else {
+            let length = after
+                .find(|character: char| !(character.is_alphanumeric() || "_$.".contains(character)))
+                .unwrap_or(after.len());
+            Some(&after[..length])
+        }
+        .filter(|name| !name.is_empty() && !name.contains('.'));
+        Some(Tag {
+            kind: tag,
+            written,
+            name,
+            name_after: start.checked_add(u64::try_from(close + 1).ok()?)?,
         })
+    })
 }
 
 /// The comma-separated names of a template declaration, allowing spaces after commas.

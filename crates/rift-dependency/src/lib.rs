@@ -31,12 +31,12 @@ pub use context::{
     InstallLocation, resolve_context,
 };
 pub use jvm::{JvmBuildFile, JvmBuildSystem};
-pub use node::{node_package_dependencies, node_workspace_globs};
-pub use npm::{NpmResolver, npm_package_versions};
+pub use node::node_workspace_globs;
+pub use npm::NpmResolver;
 pub use resolver::{
-    CommandFailure, CommandOutput, ContextInputs, ContextRequest, DIRECTORY_ENTRIES_MAX,
-    DependencyResolver, FileObservation, LOCKFILE_BYTES_MAX, MANIFESTS_MAX, PACKAGES_MAX,
-    ResolverName, StaticInputs, TOOLCHAIN_OUTPUT_BYTES_MAX, ToolchainCommand,
+    CommandFailure, CommandOutput, ContextInputs, ContextRequest, DependencyResolver,
+    FileObservation, LOCKFILE_BYTES_MAX, PACKAGES_MAX, ResolverName, StaticInputs,
+    TOOLCHAIN_OUTPUT_BYTES_MAX, ToolchainCommand,
 };
 pub use resolvers::{is_claimed_manifest, is_context_input, resolvers};
 pub use stdlib::{

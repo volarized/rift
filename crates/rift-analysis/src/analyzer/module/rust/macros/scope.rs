@@ -1711,12 +1711,19 @@ mod tests {
     use super::{Scope, SelectedFile, Tokens};
 
     fn with_tokens(source: &str, check: impl FnOnce(&Tokens<'_>)) {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::with_tokens").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("original file path");
         let facts = RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1726,6 +1733,7 @@ mod tests {
             path: &path,
             source,
             syntax: &facts,
+            identity: fixture_file_key_1.clone(),
         };
         let tokens = Tokens::new(&file, None).expect("original complete source ranges");
         check(&tokens);
@@ -1996,6 +2004,16 @@ mod tests {
 
     #[test]
     fn literal_diagnostic_refuses_shadow_prelude_changes_and_computed_messages() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::literal_diagnostic_refuses_shadow_prelude_changes_and_computed_messages"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for source in [
             "#![no_std] compile_error!(\"message\");",
             "#![no_implicit_prelude] compile_error!(\"message\");",
@@ -2010,6 +2028,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
+                        identity: Some(&fixture_file_key_1),
                     },
                     SyntaxLimits::default(),
                 )
@@ -2019,6 +2038,7 @@ mod tests {
                 path: &path,
                 source,
                 syntax: &facts,
+                identity: fixture_file_key_1.clone(),
             };
             let allowed = Tokens::new(&file, None).is_some_and(|tokens| {
                 let (range, _, _) = facts

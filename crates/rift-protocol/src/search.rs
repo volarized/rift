@@ -5,8 +5,7 @@
 use crate::dependencies::RequestedPackage;
 use crate::read::{
     CommitAuthor, Edge, EdgeKind, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolVersionKind,
-    TextRange,
+    ReadWarning, RevisionId, SearchScope, SourceAddress, Symbol, SymbolAddress, TextRange,
 };
 use crate::schema;
 use schemars::JsonSchema;
@@ -223,7 +222,7 @@ pub struct SearchHit {
     /// declaration, or a `pattern` match. A hit in a file carries exactly one of `path` and
     /// `unit`; a commit hit carries neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,7 +239,7 @@ pub struct SearchHit {
     /// base-side identity, path, range, and source - the head side no longer holds it. A
     /// change hit carries no `score`, since a comparison ranks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<SymbolChange>,
+    pub change: Option<crate::change::ContributionChange>,
     /// The newest retained revision whose tree held the declaration, present on a hit the served
     /// tree no longer holds. Such a hit ranks after every hit of the served tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,25 +278,14 @@ pub enum SearchHitTarget {
     },
 }
 
-/// Most bytes of a commit message one [`CommitHit`] carries; a longer message is cut at
-/// the last character boundary within the bound.
-pub const COMMIT_MESSAGE_BYTES_MAX: usize = 4_096;
-
-/// Most changed paths one [`CommitHit`] lists.
-pub const COMMIT_PATHS_MAX: usize = 32;
-
 /// One commit whose message matched a commit search, as the history store holds it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitHit {
     /// The commit id, as the workspace's version control spells it.
     pub revision: RevisionId,
-    /// The commit message, cut at `COMMIT_MESSAGE_BYTES_MAX` bytes on a character boundary.
-    #[schemars(length(max = COMMIT_MESSAGE_BYTES_MAX))]
+    /// The full commit message.
     pub message: String,
-    /// Whether the message ran past `COMMIT_MESSAGE_BYTES_MAX` bytes, so `message` holds
-    /// its first bytes alone.
-    pub message_truncated: bool,
     /// Who authored the commit, as the version control records it.
     pub author: CommitAuthor,
     /// When the commit was committed, as RFC 3339 date-time carrying the recorded offset:
@@ -305,113 +293,14 @@ pub struct CommitHit {
     #[schemars(length(max = 64))]
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
-    /// at most `COMMIT_PATHS_MAX`. A path `[source]` leaves out of the index, or a lockfile
+    /// including every indexed path. A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
-    #[schemars(length(max = COMMIT_PATHS_MAX))]
     pub paths: Vec<ProjectPath>,
-    /// Whether the commit changed more paths than `paths` lists.
-    pub paths_truncated: bool,
 }
 
 /// Most characters one search `pattern` may hold, the unit the schema's `maxLength`
 /// counts; the server refuses a longer one naming the field.
 pub const SEARCH_PATTERN_CHARS_MAX: usize = 1_024;
-
-/// The field path the server names when a comparison's base revision spelling breaks the
-/// contract [`RevisionId`] advertises.
-pub const CHANGE_BASE_FIELD: &str = "change.base";
-
-/// The field path the server names when a comparison's head revision spelling breaks that
-/// same contract.
-pub const CHANGE_HEAD_FIELD: &str = "change.head";
-
-/// Default `head` for a change comparison: the revision the workspace's version control
-/// currently has checked out.
-pub const SEARCH_CHANGE_HEAD_DEFAULT: &str = "HEAD";
-
-/// Most changed paths one comparison reads. A comparison that reaches it answers from the
-/// paths that fit and warns `change_truncated`.
-pub const SEARCH_CHANGE_PATHS_MAX: u64 = 512;
-
-/// Two sides to compare. The answer is the declarations the two sides hold differently:
-/// `base` is the committed revision compared from, `head` the revision or the working tree
-/// compared to.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("examples" = [
-    {
-        "base": "main",
-        "head": "HEAD"
-    },
-    {
-        "base": "HEAD",
-        "head": {
-            "kind": "working_tree"
-        }
-    }
-]))]
-pub struct SearchChange {
-    /// The revision compared from - a branch, tag, or commit id as the workspace's version
-    /// control spells it.
-    pub base: RevisionId,
-    /// The side compared to: a revision spelled the same way, or the working tree.
-    /// Omitted, `HEAD`.
-    #[serde(default = "default_search_change_head")]
-    pub head: ChangeHead,
-}
-
-fn default_search_change_head() -> ChangeHead {
-    ChangeHead::Revision(RevisionId(SEARCH_CHANGE_HEAD_DEFAULT.to_owned()))
-}
-
-/// The side a comparison compares to: a committed revision, or the working tree with its
-/// uncommitted edits.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum ChangeHead {
-    /// A branch, tag, or commit id as the workspace's version control spells it.
-    Revision(RevisionId),
-    /// The working tree as the current index serves it: staged and unstaged edits, files
-    /// git does not track, and deleted files.
-    Tree(ChangeTree),
-}
-
-impl ChangeHead {
-    /// The revision this side names, or `None` for the working tree.
-    #[must_use]
-    pub const fn revision(&self) -> Option<&RevisionId> {
-        match self {
-            Self::Revision(revision) => Some(revision),
-            Self::Tree(_) => None,
-        }
-    }
-}
-
-/// A comparison side that names a tree rather than a revision, spelled
-/// `{"kind": "working_tree"}`: no revision spelling can collide with it.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChangeTree {
-    /// The working tree, uncommitted edits included.
-    WorkingTree,
-}
-
-/// How one declaration differs between the two compared revisions, and where it lives on
-/// each side.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolChange {
-    /// What the head revision did to the declaration.
-    pub kind: SymbolVersionKind,
-    /// Where the declaration lived at the base revision. Absent for a declaration the head
-    /// revision introduced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_path: Option<ProjectPath>,
-    /// Where the declaration lives at the head revision. Absent for a declaration the head
-    /// revision removed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head_path: Option<ProjectPath>,
-}
 
 /// Extra payload to attach to every hit. An omitted member is `false`. Every selected member
 /// costs response bytes per hit, so the caller requests only what it will read.
@@ -475,7 +364,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/~/rust/rift_server/read#ReadService",
+            "seed": "rift://symbol/rust/rift_server/read#ReadService",
             "direction": "in",
             "depth": 2,
             "kinds": [
@@ -487,7 +376,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/~/rust/rift_server/engine_read#resolve_symbol_callees",
+            "seed": "rift://symbol/rust/rift_server/engine_read#resolve_symbol_callees",
             "direction": "out",
             "kinds": [
                 "calls"
@@ -624,8 +513,7 @@ pub struct SearchParams {
     #[serde(default, skip_serializing_if = "SearchInclude::is_empty")]
     pub include: SearchInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. The server's result bound caps the set itself, and an
-    /// answer whose set reached it warns `results_truncated`.
+    /// `max_results` naming the field. Every match is available through paging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
     pub max_results: Option<u64>,
@@ -662,7 +550,7 @@ pub struct SearchParams {
     /// the two select different result sets; beside `traversal`, which no comparison
     /// serves; and beside a `scope` past `local`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<SearchChange>,
+    pub change: Option<crate::change::ChangeParams>,
 }
 
 fn default_search_params_target() -> SearchParamsTarget {
@@ -706,7 +594,7 @@ pub enum SearchParamsTarget {
                 "hit": {
                     "target": "symbol",
                     "symbol": {
-                        "fqdn": "rift://symbol/local/~/rust/app/config#load_config",
+                        "fqdn": "rift://symbol/rust/app/config#load_config",
                         "language": "rust",
                         "name": "load_config",
                         "kind": "function",
@@ -735,7 +623,7 @@ pub enum SearchParamsTarget {
                                             "start": 42,
                                             "end": 48
                                         },
-                                        "symbol": "rift://symbol/local/~/rust/app/config#Config"
+                                        "symbol": "rift://symbol/rust/app/config#Config"
                                     }
                                 ],
                                 "language": "rust",
@@ -821,8 +709,7 @@ pub enum SearchParamsTarget {
                     "target": "commit",
                     "commit": {
                         "revision": "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4",
-                        "message": "Bound comparisons at 512 changed paths\n\nA comparison that reaches the bound answers from the paths that fit and warns change_truncated.\n",
-                        "message_truncated": false,
+                        "message": "Page comparisons over every changed path\n\nA comparison keeps every changed path and pages the results.\n",
                         "author": {
                             "name": "Alice",
                             "email": "alice@example.com"
@@ -832,7 +719,6 @@ pub enum SearchParamsTarget {
                             "crates/rift-protocol/src/search.rs",
                             "crates/rift-server/src/change.rs"
                         ],
-                        "paths_truncated": false
                     }
                 }
             }
@@ -860,8 +746,8 @@ pub struct SearchResult {
     pub results: Vec<SearchHit>,
     /// Where this page sits in the full result set under the request's `max_results`.
     pub pagination: Pagination,
-    /// Warnings attached to this result. Absent when there is nothing to warn about.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Read conditions recorded in the server log.
+    #[serde(skip)]
     pub warnings: Vec<ReadWarning>,
 }
 
@@ -888,7 +774,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {
-        "seed": "rift://symbol/local/~/rust/rift_server/read#ReadService",
+        "seed": "rift://symbol/rust/rift_server/read#ReadService",
         "direction": "in",
         "depth": 1
     }
@@ -896,7 +782,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 pub struct SearchTraversal {
     /// The declaration the walk starts at. The seed itself is never a hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<SymbolFqdn>,
+    pub seed: Option<SymbolAddress>,
     /// Which edges the walk follows from each visited symbol: `in` reaches the
     /// declarations referencing it, `out` the declarations it calls. Omitted, `in`.
     #[serde(default = "default_search_traversal_direction")]
@@ -916,7 +802,7 @@ pub struct SearchTraversal {
     /// path is the shortest one the walk found. A `to` the walk cannot reach within `depth`
     /// answers empty, not refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<SymbolFqdn>,
+    pub to: Option<SymbolAddress>,
 }
 
 fn default_search_traversal_direction() -> TraversalDirection {
@@ -944,11 +830,10 @@ pub enum TraversalDirection {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeHead, ChangeTree, PAGE_DEFAULT, PAGE_LIMIT_MAX, PathPattern, PathPatternViolation,
-        RevisionId, SEARCH_CHANGE_HEAD_DEFAULT, SEARCH_PATTERN_CHARS_MAX,
+        PAGE_DEFAULT, PAGE_LIMIT_MAX, PathPattern, PathPatternViolation, SEARCH_PATTERN_CHARS_MAX,
         SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN,
-        SEARCH_TRAVERSAL_KINDS_MAX, SearchChange, SearchHit, SearchParams, SearchScope,
-        SearchTraversal, TraversalDirection,
+        SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchParams, SearchScope, SearchTraversal,
+        TraversalDirection,
     };
     use serde_json::json;
 
@@ -1129,23 +1014,17 @@ mod tests {
         );
     }
 
-    /// `#[schemars(length(max = ...))]` takes only literals, so this pins the bound both
-    /// reads advertise on `packages` to the constant the server enforces.
+    /// `#[schemars(length(max = ...))]` takes only literals, so this pins the bound search
+    /// advertises on `packages` to the constant the server enforces.
     #[test]
     fn packages_schema_bound_equals_the_enforced_constant() {
         use crate::dependencies::REQUESTED_PACKAGES_MAX;
-        let schemas = [
-            serde_json::to_value(schemars::schema_for!(SearchParams)).expect("schema"),
-            serde_json::to_value(schemars::schema_for!(crate::read::SymbolLookupParams))
-                .expect("schema"),
-        ];
-        for schema in schemas {
-            assert_eq!(
-                schema["properties"]["packages"]["maxItems"],
-                json!(REQUESTED_PACKAGES_MAX),
-                "{schema:#}"
-            );
-        }
+        let schema = serde_json::to_value(schemars::schema_for!(SearchParams)).expect("schema");
+        assert_eq!(
+            schema["properties"]["packages"]["maxItems"],
+            json!(REQUESTED_PACKAGES_MAX),
+            "{schema:#}"
+        );
     }
 
     /// A hop count and a path length name the same walk: `SearchTraversal.depth`,
@@ -1237,60 +1116,37 @@ mod tests {
         );
     }
 
-    /// `head` takes a `#[serde(default = ...)]` function compiled apart from the
-    /// schema; this pins the advertised default to the constant that function returns.
     #[test]
-    fn search_change_schema_head_default_equals_the_enforced_constant() {
-        let schema = serde_json::to_value(schemars::schema_for!(SearchChange)).expect("schema");
-        assert_eq!(
-            schema["properties"]["head"]["default"],
-            json!(SEARCH_CHANGE_HEAD_DEFAULT)
-        );
-    }
-
-    /// A `change` naming `base` alone compares it against `HEAD`.
-    #[test]
-    fn search_change_with_base_alone_compares_against_head() {
+    fn search_change_with_from_alone_compares_against_saved_files() {
         let params: SearchParams =
-            serde_json::from_value(json!({"change": {"base": "main"}})).expect("a change parses");
-        let change = params.change.expect("change must be present");
-        assert_eq!(change.base.0, "main");
-        assert_eq!(
-            change.head,
-            ChangeHead::Revision(RevisionId(SEARCH_CHANGE_HEAD_DEFAULT.to_owned()))
-        );
+            serde_json::from_value(json!({"change":{"from":{"revision":"main"}}}))
+                .expect("comparison");
+        let change = params.change.expect("selection");
+        assert_eq!(change.from.revision.as_deref(), Some("main"));
+        assert_eq!(change.to, crate::change::LocalState::default());
     }
 
-    /// A `head` object naming the working tree parses as the working-tree side, and a
-    /// string that spells the same words stays a revision.
     #[test]
-    fn search_change_head_names_the_working_tree_or_a_revision() {
-        let tree: SearchChange =
-            serde_json::from_value(json!({"base": "main", "head": {"kind": "working_tree"}}))
-                .expect("a working-tree head parses");
-        assert_eq!(tree.head, ChangeHead::Tree(ChangeTree::WorkingTree));
-        let branch: SearchChange =
-            serde_json::from_value(json!({"base": "main", "head": "working_tree"}))
-                .expect("a branch head parses");
-        assert_eq!(
-            branch.head.revision(),
-            Some(&RevisionId("working_tree".to_owned()))
-        );
-        let unknown: Result<SearchChange, _> =
-            serde_json::from_value(json!({"base": "main", "head": {"kind": "index"}}));
-        assert!(unknown.is_err(), "an unknown tree kind must fail");
+    fn search_change_selects_cached_saved_and_committed_states_independently() {
+        let selection: crate::change::ChangeParams = serde_json::from_value(
+            json!({"from":{"cached":true},"to":{"revision":"working_tree"}}),
+        )
+        .expect("independent states");
+        assert!(selection.from.cached);
+        assert_eq!(selection.to.revision.as_deref(), Some("working_tree"));
+        let conflicting = crate::change::LocalState {
+            cached: true,
+            revision: Some("HEAD".into()),
+            ..Default::default()
+        };
+        assert!(conflicting.source("lib.rs").is_err());
     }
 
-    /// `deny_unknown_fields` refuses a comparison naming a field this model never
-    /// served.
     #[test]
-    fn search_change_rejects_an_unknown_field() {
-        let result: Result<SearchChange, _> =
-            serde_json::from_value(json!({"base": "main", "worktree": true}));
-        assert!(
-            result.is_err(),
-            "an unknown comparison field must fail deserialization"
-        );
+    fn search_change_rejects_an_unknown_selector() {
+        let result: Result<crate::change::ChangeParams, _> =
+            serde_json::from_value(json!({"from":{"unknown":true}}));
+        assert!(result.is_err());
     }
 
     /// `deny_unknown_fields` refuses a request naming a field this model never served, such
@@ -1298,7 +1154,7 @@ mod tests {
     #[test]
     fn search_traversal_rejects_an_unknown_field() {
         let result: Result<SearchTraversal, _> = serde_json::from_value(json!({
-            "seed": "rift://symbol/local/~/rust/app#beacon",
+            "seed": "rift://symbol/rust/app#beacon",
             "intent": "trace"
         }));
         assert!(
@@ -1311,7 +1167,7 @@ mod tests {
     fn search_params_with_traversal_and_no_query_parses() {
         let params: SearchParams = serde_json::from_value(json!({
             "traversal": {
-                "seed": "rift://symbol/local/~/rust/app#beacon"
+                "seed": "rift://symbol/rust/app#beacon"
             }
         }))
         .expect("a traversal-only request must parse");

@@ -1,6 +1,6 @@
 //! The contract every language syntax provider serves.
 
-use rift_core::ProjectPath;
+use rift_core::{FileKey, ProjectPath};
 use rift_error::RiftError;
 use rift_error::errors;
 use rift_protocol::configuration::{
@@ -55,6 +55,11 @@ pub struct SyntaxSource<'a> {
     pub path: &'a ProjectPath,
     /// UTF-8 source text.
     pub text: &'a str,
+    /// Identity key of `text` the caller already holds: a Git blob or stat key for a file, the
+    /// key of the unit a package source came from. Facts record it, and every later check that
+    /// facts belong to a source compares keys; the provider never derives it from `text`.
+    /// `None` names text no file holds, such as a macro expansion: no check accepts such facts.
+    pub identity: Option<&'a FileKey>,
 }
 
 /// Bounded syntax acceptance limits.

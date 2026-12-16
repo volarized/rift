@@ -94,15 +94,32 @@ impl StaticInputs for FilesystemInputs<'_> {
         self.policy.collection
     }
 
-    /// The regular file at `path` when it fits `bytes_max`. A larger file
-    /// answers its size, and anything else answers absent.
+    /// The regular file at `path` when it fits `bytes_max`, named by the stat record of
+    /// the open handle taken before its bytes are read. A larger file answers its size,
+    /// and anything else answers absent.
     fn read_file(&mut self, path: &Path, bytes_max: u64) -> FileObservation {
-        match fs::metadata(path) {
-            Ok(metadata) if !metadata.is_file() => FileObservation::Absent,
-            Ok(metadata) if metadata.len() > bytes_max => FileObservation::OverBound {
+        use std::io::Read as _;
+
+        let Ok(mut file) = fs::File::open(path) else {
+            return FileObservation::Absent;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return FileObservation::Absent;
+        };
+        if !metadata.is_file() {
+            return FileObservation::Absent;
+        }
+        if metadata.len() > bytes_max {
+            return FileObservation::OverBound {
                 bytes: metadata.len(),
+            };
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => FileObservation::Bytes {
+                bytes,
+                identity: rift_core::FileIdentity::Stat(rift_core::FileStat::of(&metadata)),
             },
-            Ok(_) => fs::read(path).map_or(FileObservation::Absent, FileObservation::Bytes),
             Err(_) => FileObservation::Absent,
         }
     }
@@ -111,11 +128,9 @@ impl StaticInputs for FilesystemInputs<'_> {
         fs::canonicalize(path).ok()
     }
 
-    /// The UTF-8 entry names below `path`, in name order, at most `entries_max`.
-    /// The cut is the trait's contract: a directory past the bound answers its
-    /// first `entries_max` names and nothing marks the rest. An absent or
-    /// unreadable directory answers empty.
-    fn list_directory(&mut self, path: &Path, entries_max: usize) -> Vec<String> {
+    /// The UTF-8 entry names below `path`, in name order. An absent or unreadable
+    /// directory answers empty.
+    fn list_directory(&mut self, path: &Path) -> Vec<String> {
         let Ok(entries) = fs::read_dir(path) else {
             return Vec::new();
         };
@@ -124,7 +139,6 @@ impl StaticInputs for FilesystemInputs<'_> {
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
         names.sort_unstable();
-        names.truncate(entries_max);
         names
     }
 }
@@ -427,7 +441,7 @@ mod tests {
         use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
         use rift_protocol::configuration::{ByteSize, WorkspaceConfiguration};
 
-        let document = "[dependencies]\nresolution = 'static'\n[dependencies.collection]\nlockfile_size = '32mb'\ntoolchain_output = '128kb'\nmanifests = 257\npackages = 2\ndirectory_entries = 16385\npin_size = '128kb'\nproject_size = '2mb'\nrecord_size = '8mb'\nnesting_depth = 33\n";
+        let document = "[dependencies]\nresolution = 'static'\n[dependencies.collection]\nlockfile_size = '32mb'\ntoolchain_output = '128kb'\npackages = 2\npin_size = '128kb'\nproject_size = '2mb'\nrecord_size = '8mb'\nnesting_depth = 33\n";
         let accepted = accept_configuration::<WorkspaceConfiguration>(
             Some(document),
             &ConfigurationEnvironment::default(),
@@ -437,14 +451,11 @@ mod tests {
         let policy = ResolutionPolicy::from(&accepted.configuration().dependencies);
         let configured = FilesystemInputs::new(policy).collection();
         assert_eq!(configured.lockfile_size, ByteSize::from_bytes(32 << 20));
-        assert_eq!(configured.manifests, 257);
         assert_eq!(configured.packages, 2);
         let environment = ConfigurationEnvironment::from_variables([
             ("RIFT_DEPENDENCIES_COLLECTION_LOCKFILE_SIZE", "33mb"),
             ("RIFT_DEPENDENCIES_COLLECTION_TOOLCHAIN_OUTPUT", "129kb"),
-            ("RIFT_DEPENDENCIES_COLLECTION_MANIFESTS", "258"),
             ("RIFT_DEPENDENCIES_COLLECTION_PACKAGES", "1"),
-            ("RIFT_DEPENDENCIES_COLLECTION_DIRECTORY_ENTRIES", "16386"),
             ("RIFT_DEPENDENCIES_COLLECTION_PIN_SIZE", "129kb"),
             ("RIFT_DEPENDENCIES_COLLECTION_PROJECT_SIZE", "3mb"),
             ("RIFT_DEPENDENCIES_COLLECTION_RECORD_SIZE", "9mb"),
@@ -454,14 +465,12 @@ mod tests {
             accept_configuration::<WorkspaceConfiguration>(Some(document), &environment)
                 .expect("collection variables");
         assert_eq!(overridden.configuration().validate(), Ok(()));
-        assert_eq!(overridden.variables().len(), 9);
+        assert_eq!(overridden.variables().len(), 7);
         let policy = ResolutionPolicy::from(&overridden.configuration().dependencies);
         let actual = FilesystemInputs::new(policy).collection();
         assert_eq!(actual.lockfile_size, ByteSize::from_bytes(33 << 20));
         assert_eq!(actual.toolchain_output, ByteSize::from_bytes(129 << 10));
-        assert_eq!(actual.manifests, 258);
         assert_eq!(actual.packages, 1);
-        assert_eq!(actual.directory_entries, 16_386);
         assert_eq!(actual.pin_size, ByteSize::from_bytes(129 << 10));
         assert_eq!(actual.project_size, ByteSize::from_bytes(3 << 20));
         assert_eq!(actual.record_size, ByteSize::from_bytes(9 << 20));
@@ -533,26 +542,28 @@ mod tests {
             FileObservation::Absent,
             "a directory is not a file"
         );
+        let stat = rift_core::FileStat::of(&std::fs::metadata(&manifest).expect("stat"));
+        let read = FileObservation::Bytes {
+            bytes: b"[package]\n".to_vec(),
+            identity: rift_core::FileIdentity::Stat(stat),
+        };
         let within = inputs.read_file(&manifest, 64);
-        assert_eq!(within, FileObservation::Bytes(b"[package]\n".to_vec()));
+        assert_eq!(within, read);
         let exact = inputs.read_file(&manifest, 10);
-        assert_eq!(exact, FileObservation::Bytes(b"[package]\n".to_vec()));
+        assert_eq!(exact, read);
         let over = inputs.read_file(&manifest, 9);
         assert_eq!(over, FileObservation::OverBound { bytes: 10 });
     }
 
     #[test]
-    fn test_list_directory_sorts_names_and_stops_at_entries_max() {
+    fn test_list_directory_sorts_names() {
         let directory = tempfile::tempdir().expect("tempdir");
         for name in ["c", "a", "b"] {
             std::fs::write(directory.path().join(name), b"").expect("write entry");
         }
         let mut inputs = inputs();
-        assert_eq!(inputs.list_directory(directory.path(), 10), ["a", "b", "c"]);
-        assert_eq!(inputs.list_directory(directory.path(), 3), ["a", "b", "c"]);
-        assert_eq!(inputs.list_directory(directory.path(), 2), ["a", "b"]);
-        assert!(inputs.list_directory(directory.path(), 0).is_empty());
-        let missing = inputs.list_directory(&directory.path().join("missing"), 10);
+        assert_eq!(inputs.list_directory(directory.path()), ["a", "b", "c"]);
+        let missing = inputs.list_directory(&directory.path().join("missing"));
         assert!(missing.is_empty());
     }
 

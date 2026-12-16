@@ -7,7 +7,7 @@
 
 mod standard;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind};
 
@@ -36,9 +36,6 @@ impl ReceiverTag {
         }
     }
 }
-
-/// Types one written type dereferences to through standard pointers and containers.
-const BASES_MAX: usize = 16;
 
 /// Standard types that dereference to their first type argument.
 const POINTERS: [&str; 12] = [
@@ -98,9 +95,7 @@ impl<'source> Namespaces<'source> {
         let arguments = argument_ranges(file, written)?;
         let mut selected = None;
         for method in methods {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let declared = self.source_files.get(method.target.file.path.as_str())?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
             if self.header_admits((file, &arguments), (declared, header), work)?
@@ -169,7 +164,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
         depth: usize,
     ) -> Option<bool> {
-        if depth == 0 || !work.charge() {
+        if depth == 0 {
             return None;
         }
         let normalized = self.argument_type(site, work)?;
@@ -254,9 +249,7 @@ impl<'source> Namespaces<'source> {
                             let left = self.standard_name(site.0, argument.start, left_text, work);
                             let right =
                                 self.standard_name(declared.0, parameter.start, right_text, work);
-                            if work.exhausted {
-                                return None;
-                            }
+
                             match (left, right) {
                                 (Some(left), Some(right)) => left == right,
                                 _ => left_text == right_text,
@@ -280,12 +273,12 @@ impl<'source> Namespaces<'source> {
         mut site: (&'index File<'source>, ByteRange),
         work: &mut Work,
     ) -> Option<(&'index File<'source>, ByteRange)> {
-        for _ in 0..RECEIVER_DEPTH_MAX {
-            if !work.charge() {
-                return None;
-            }
+        // A site met twice is an alias cycle, which names no type.
+        let mut visited = BTreeSet::new();
+        while visited.insert((site.0.document.path.as_str(), site.1)) {
+            work.charge();
             if RustKeyword::SelfType.matches(site.0.text(site.1)?) {
-                site.1 = super::enclosing_inherent_impl(site.0, site.1.start, work)?.type_path;
+                site.1 = super::enclosing_inherent_impl(site.0, site.1.start)?.type_path;
                 // The impl's path range can omit its generic arguments.
                 if let Some(arguments) = arguments_after(site.0, site.1, work) {
                     site.1.end = arguments.end.checked_add(1)?;
@@ -352,7 +345,7 @@ impl<'source> Namespaces<'source> {
         };
         let written = &bases.first()?.references;
         references.extend(written.iter().copied());
-        self.package_candidates((owner, member), written, &mut candidates, work)?;
+        self.package_candidates((owner, member), written, &mut candidates)?;
         let mut probed = Vec::new();
         for (base, declared) in bases.iter().enumerate() {
             let mut references = if base == 0 {
@@ -404,7 +397,6 @@ impl<'source> Namespaces<'source> {
         (owner, member): (Target<'source>, &str),
         written: &[Reference],
         candidates: &mut Vec<Candidate<'source>>,
-        work: &mut Work,
     ) -> Option<()> {
         let unique = owner.symbol.name.starts_with("&mut");
         let mut owners = Vec::new();
@@ -435,7 +427,7 @@ impl<'source> Namespaces<'source> {
             }
             path.push(member.to_owned());
             for method in self.methods.get(&path).into_iter().flatten() {
-                if !work.charge() || !self.available(method.target) {
+                if !self.available(method.target) {
                     return None;
                 }
                 let mut references = match self_kind(method.target)? {
@@ -477,10 +469,15 @@ impl<'source> Namespaces<'source> {
         let mut bases = Vec::new();
         // References an alias is written behind.
         let mut before = Vec::new();
-        for _ in 0..BASES_MAX {
+        // An alias met twice is a cycle, which dereferences to nothing.
+        let mut aliases = BTreeSet::new();
+        loop {
             let (mut references, inner) = split_references(&written);
             references.splice(0..0, before.drain(..));
             if let Some(alias) = self.type_alias(file, range.start, inner, work) {
+                if !aliases.insert((alias.file.path.as_str(), alias.symbol.name_range)) {
+                    return None;
+                }
                 if alias.file.path != file.document.path {
                     file = self.source_files.get(alias.file.path.as_str())?;
                 }
@@ -493,7 +490,7 @@ impl<'source> Namespaces<'source> {
                 written = file.text(range)?.to_owned();
                 continue;
             }
-            let names = self.standard_names(file, range.start, inner, work)?;
+            let names = self.standard_names(file, range.start, inner, work);
             let next = dereferenced(&names, inner);
             bases.push(Base { references, names });
             let Some(next) = next else {
@@ -526,10 +523,7 @@ impl<'source> Namespaces<'source> {
         position: u64,
         written: &str,
         work: &mut Work,
-    ) -> Option<Vec<String>> {
-        if work.exhausted {
-            return None;
-        }
+    ) -> Vec<String> {
         if let Some(inner) = bracketed(written) {
             let (element, array) = match inner.1 {
                 Some(element) => (element, true),
@@ -547,13 +541,13 @@ impl<'source> Namespaces<'source> {
                 let path = element.split('<').next().unwrap_or_default().trim();
                 path.rsplit("::").next().unwrap_or_default()
             };
-            return Some(vec![kind.to_owned(), format!("{kind}:{element}")]);
+            return vec![kind.to_owned(), format!("{kind}:{element}")];
         }
         if written.starts_with("*const ") || written.starts_with("*mut ") {
-            return Some(vec![ReceiverTag::Pointer.as_str().to_owned()]);
+            return vec![ReceiverTag::Pointer.as_str().to_owned()];
         }
         let name = self.standard_name(file, position, written, work);
-        (!work.exhausted).then(|| name.into_iter().collect())
+        name.into_iter().collect()
     }
 
     /// The path below the root of the standard library that a written type path names.
@@ -592,11 +586,10 @@ impl<'source> Namespaces<'source> {
             Binding::Blocked => return None,
         };
         // A module of the package can forward the names of the standard library. Each step
-        // follows one binding of a module, so a cycle ends at the bound.
-        for _ in 0..RECEIVER_DEPTH_MAX {
-            if !work.charge() {
-                return None;
-            }
+        // follows one binding of a module; a path met twice is a cycle, which names nothing.
+        let mut visited = BTreeSet::new();
+        while visited.insert(path.clone()) {
+            work.charge();
             let head = path.first()?;
             if RUST_RUNTIME_CRATES.contains(&head.as_str()) {
                 return Some(path.get(1..)?.join("::"));
@@ -621,10 +614,10 @@ fn receiver_references(
     mut receiver: ByteRange,
     work: &mut Work,
 ) -> Option<Vec<Reference>> {
-    for _ in 0..RECEIVER_DEPTH_MAX {
-        if !work.charge() {
-            return None;
-        }
+    // Each initializer precedes the binding it initializes, so the walk moves backwards.
+    let mut visited = BTreeSet::new();
+    while visited.insert(receiver) {
+        work.charge();
         let name = file.text(receiver)?.trim();
         let Binding::Found(binding) = file.binding(name, receiver.start, is_value_binding, work)
         else {
@@ -824,7 +817,7 @@ impl ArgumentSite {
                 arguments_after(file, type_path, work)
             }
             Self::Enclosing => {
-                let implementation = super::enclosing_inherent_impl(file, position, work)?;
+                let implementation = super::enclosing_inherent_impl(file, position)?;
                 arguments_after(file, implementation.type_path, work)
             }
             Self::Owner(path) => arguments_after(file, path, work),
@@ -917,9 +910,7 @@ fn argument_structure(
             let mut nesting = 1usize;
             let mut end = index + 1;
             while let Some(&next) = tokens.get(end) {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let written = file.text(next)?;
                 if written.starts_with(open) {
                     nesting += 1;
@@ -964,9 +955,7 @@ fn argument_tokens(file: &File<'_>, range: ByteRange, work: &mut Work) -> Option
     let mut tokens = Vec::new();
     let mut chars = text.char_indices().peekable();
     while let Some((start, character)) = chars.next() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         if character.is_whitespace() {
             continue;
         }

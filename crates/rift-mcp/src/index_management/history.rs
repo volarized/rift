@@ -18,20 +18,15 @@ pub(super) fn sync(
     root: &Path,
     configuration: &ConfigurationState,
     mode: SyncMode,
-    max_revisions: u64,
+
     cancellation: &CancellationToken,
 ) -> Result<usize, RiftError> {
-    let mut history = configuration.history_configuration();
+    let history = configuration.history_configuration();
     if !history.enabled {
         return Ok(0);
     }
-    history.max_revisions = max_revisions;
-    // `--max-revisions` bounds every revision the sync selects; the configured strategy
-    // applies its bound to the default branch and to each live worktree apiece.
     let analysis = match analysis(root, configuration, &history) {
-        Ok(analysis) => {
-            analysis.with_selection_bound(usize::try_from(max_revisions).unwrap_or(usize::MAX))
-        }
+        Ok(analysis) => analysis,
         Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(0),
         Err(error) => return Err(error),
     };
@@ -73,7 +68,6 @@ pub(super) fn sync(
 
 pub(super) fn prune(
     root: &Path,
-    revisions: Option<u64>,
     progress: &dyn Fn(usize, usize),
 ) -> Result<super::Pruned, RiftError> {
     let repository = match Repository::open(root) {
@@ -129,17 +123,9 @@ pub(super) fn prune(
             continue;
         }
         let mut keep = checkouts.clone();
-        if let Some(revisions) = revisions {
-            // One plan covers the default branch and every live worktree, so it serves every
-            // worktree sharing this store. Its first `revisions` commits in selection order,
-            // the default branch's newest first and then each worktree's changes, stay.
-            let mut history = configuration.history_configuration();
-            history.max_revisions = revisions;
-            let plan = analysis(&worktree, &configuration, &history)?
-                .with_selection_bound(usize::try_from(revisions).unwrap_or(usize::MAX))
-                .plan(&HashMap::new())?;
-            keep.extend(plan.keep().iter().cloned());
-        }
+        let history = configuration.history_configuration();
+        let plan = analysis(&worktree, &configuration, &history)?.plan(&HashMap::new())?;
+        keep.extend(plan.keep().iter().cloned());
         let store = HistoryStore::open(&location)?;
         let mut writer = filler(&store, "prune index history")?;
         let before = store_bytes();
@@ -199,14 +185,14 @@ fn scoped_revision(root: &Path, configuration: &ConfigurationState) -> Result<St
     crate::history::owner_store_revision(
         root,
         &rift_protocol::identity::SymbolNamespace::Local,
-        &rift_analysis::analyzer_digest(),
+        &rift_analysis::analyzer_revision().0,
         configuration,
     )
 }
 
 #[cfg(test)]
 pub(super) fn store_revision(configuration: &ConfigurationState) -> String {
-    crate::history::store_revision(&rift_analysis::analyzer_digest(), configuration)
+    crate::history::store_revision(&rift_analysis::analyzer_revision().0, configuration)
 }
 
 fn analysis(
@@ -222,9 +208,7 @@ fn analysis(
             &configuration.text_inclusion(),
             &configuration.language_file_selections(),
         ),
-        configuration
-            .index_limits(WorkspaceIndexLimits::default())?
-            .syntax(),
+        configuration.index_limits(WorkspaceIndexLimits::default())?,
     )
 }
 

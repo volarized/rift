@@ -233,6 +233,19 @@ impl ElectionGuard {
         root: &Path,
         owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<(), RiftError> {
+        if let Some((held_root, held_owner)) = &self.workspace
+            && (held_owner != owner
+                || &crate::storage::owner::validated_root(root, owner)? != held_root)
+        {
+            return errors::mcp::election_storage_failed()
+                .operation("validate workspace election")
+                .path(root)
+                .source(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "election belongs to another workspace",
+                ))
+                .fail();
+        }
         let state = crate::storage::workspace_state_directory(root, owner)?;
         let requested = std::fs::canonicalize(&state).map_err(|source| {
             errors::mcp::election_storage_failed()
@@ -1386,7 +1399,6 @@ mod tests {
             pid: 4_242,
             identity: rift_protocol::lock::ProductIdentity {
                 version: "0.0.11".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,

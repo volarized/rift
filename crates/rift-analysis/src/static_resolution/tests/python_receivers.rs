@@ -1,23 +1,23 @@
 //! Python receivers whose class static resolution proves through joins, guards, slots,
 //! rebinding, mapping views and properties.
 
-use super::{WORK_MAX, calls, resolution, source_of, target};
+use super::{calls, resolution, source_of, target};
 
 const HEADER: &str = "from functools import cached_property\nfrom typing import Optional\nclass Item:\n    def read(self) -> int: return 1\n";
 
 /// The callers of each `.read()` call that resolves to `Item.read`.
 fn readers(body: &str) -> Vec<String> {
     let source = format!("{HEADER}{body}");
-    let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", &source)], &[]);
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, &source).ends_with(".read()")
-                && target(edge) == "rift://symbol/local/~/python/main#Item/read"
+                && target(edge) == "rift://symbol/python/main#Item/read"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
             from.as_str()
-                .strip_prefix("rift://symbol/local/~/python/main#")
+                .strip_prefix("rift://symbol/python/main#")
                 .expect("declaration in the main module")
                 .to_owned()
         })
@@ -45,13 +45,13 @@ fn test_python_member_writes_to_unrelated_classes_keep_an_inherited_slot() {
     let classes = "class Base:\n    def read(self) -> int: return 1\nclass Child(Base):\n    pass\nclass Other:\n    def read(self) -> int: return 2\n";
     let result = |writes: &str| {
         let source = format!("{classes}{writes}def use() -> None:\n    Child().read()\n");
-        let resolved = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+        let resolved = resolution("python", &[("main.py", &source)], &[]);
         calls(&resolved, "main.py")
             .filter(|edge| source_of(edge, &source) == "Child().read()")
             .map(|edge| target(edge).to_owned())
             .collect::<Vec<_>>()
     };
-    let base = "rift://symbol/local/~/python/main#Base/read";
+    let base = "rift://symbol/python/main#Base/read";
     assert_eq!(
         result(
             "def patch() -> None:\n    Other.read = len\n    other = Other()\n    other.read = len\n"
@@ -96,10 +96,10 @@ fn test_python_only_a_plain_property_types_its_member() {
 fn test_python_a_class_object_annotation_holds_the_class_itself() {
     let source =
         format!("{HEADER}maker: type[Item] = Item\ndef built() -> None:\n    maker.read(Item())\n");
-    let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
+    let result = resolution("python", &[("main.py", &source)], &[]);
     let targets = calls(&result, "main.py")
         .filter(|edge| source_of(edge, &source) == "maker.read(Item())")
         .map(|edge| target(edge).to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(targets, ["rift://symbol/local/~/python/main#Item/read"]);
+    assert_eq!(targets, ["rift://symbol/python/main#Item/read"]);
 }

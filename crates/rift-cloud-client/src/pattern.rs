@@ -6,16 +6,11 @@ use std::collections::HashSet;
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 
 use crate::{
-    ContextBounds, GlobalClient, HitLocation, PackagePatternHit, PackagePatternPage,
-    PackagePatternRequest, PageMetadata, active_response_body_bytes_max,
-    bounded_nonempty_characters, contract, failure, package_key, package_source_path, response,
-    serialize_body, smaller_bound, validate_body_for_capabilities, validate_canonical_hit,
-    validate_packages, validate_read_bounds,
+    Capabilities, GlobalClient, PackagePatternHit, PackagePatternPage, PackagePatternRequest,
+    PageMetadata, active_response_body_bytes_max, bounded_nonempty_characters, contract, failure,
+    package_key, package_source_path, response, serialize_body, smaller_bound,
+    validate_body_for_capabilities, validate_packages, validate_read_bounds,
 };
-
-/// Most distinct files one pattern page holds matches from. The server verifies candidate files
-/// in path order and refuses a page above this bound.
-pub const PATTERN_PAGE_FILES_MAX: usize = 500;
 
 impl PackagePatternPage {
     /// Returns the original captured view, checking its identity and expiry.
@@ -60,7 +55,7 @@ impl PackagePatternPage {
 impl GlobalClient {
     /// Reads one page of pattern matches over the selected exact package versions.
     /// The requested page and `max_results` are sent unchanged. A page above the advertised
-    /// count, file, or source byte bound is refused.
+    /// count or source byte bound is refused.
     ///
     /// # Errors
     ///
@@ -136,6 +131,9 @@ impl GlobalClient {
 }
 
 pub(crate) fn validate_pattern_request(request: &PackagePatternRequest) -> Result<(), RiftError> {
+    if let Some(context) = &request.context {
+        context.validate()?;
+    }
     bounded_nonempty_characters(&request.pattern, SEARCH_PATTERN_CHARS_MAX, "pattern")?;
     validate_packages(request.packages.as_deref().unwrap_or_default())
 }
@@ -144,8 +142,11 @@ pub(crate) fn validate_pattern_request_for_capabilities(
     request: &PackagePatternRequest,
     limit: i64,
     _page: u64,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
 ) -> Result<(), RiftError> {
+    if let Some(context) = &request.context {
+        context.validate_limit(capabilities.dependency_entries_max())?;
+    }
     crate::require_feature(capabilities, crate::Feature::Patterns)?;
     validate_read_bounds(
         request.packages.as_ref().map_or(0, Vec::len),
@@ -158,7 +159,7 @@ pub(crate) fn validate_pattern_request_for_capabilities(
 /// capabilities and page arguments it was asked with.
 pub(crate) struct PatternPageCheck<'a> {
     pub(crate) request: &'a PackagePatternRequest,
-    pub(crate) capabilities: &'a ContextBounds,
+    pub(crate) capabilities: &'a Capabilities,
     pub(crate) limit: i64,
     pub(crate) page: u64,
     pub(crate) source_bytes_max: usize,
@@ -200,7 +201,6 @@ impl PatternPageCheck<'_> {
             .map(package_key)
             .collect();
         let mut seen = HashSet::new();
-        let mut files = HashSet::new();
         for hit in &page.items {
             self.validate_hit(hit, &packages)?;
             if !seen.insert((hit.unit.as_str(), hit.range.start, hit.range.end)) {
@@ -211,15 +211,6 @@ impl PatternPageCheck<'_> {
                     None,
                 ));
             }
-            files.insert(hit.unit.as_str());
-        }
-        if files.len() > PATTERN_PAGE_FILES_MAX {
-            return Err(failure::response_invalid(
-                "validate",
-                "files",
-                "field failed validation",
-                None,
-            ));
         }
         let pagination = rift_protocol::read::Pagination::new(
             page.pagination.page,
@@ -323,21 +314,23 @@ impl PatternPageCheck<'_> {
                 None,
             ));
         }
-        let location = HitLocation {
-            unit: &hit.unit,
-            range: &declaration.range,
-            line: declaration.line,
-            source: declaration.source.as_deref(),
-        };
-        validate_canonical_hit(
-            &hit.package,
-            &declaration.symbol,
-            location,
-            (!packages.is_empty()).then_some(packages),
-            source_bytes_max,
-        )?;
-        let holds_the_match =
-            declaration.range.start <= hit.range.start && hit.range.end <= declaration.range.end;
+        if declaration
+            .source
+            .as_ref()
+            .is_some_and(|source| source.len() > source_bytes_max)
+        {
+            return Err(failure::response_invalid(
+                "validate_hit",
+                "source",
+                "field failed validation",
+                None,
+            ));
+        }
+        let declaration = crate::domain::declaration_hit(&hit.package, &hit.unit, declaration)?;
+        let holds_the_match = declaration
+            .range
+            .as_ref()
+            .is_some_and(|range| range.start <= hit.range.start && hit.range.end <= range.end);
         if !holds_the_match {
             return Err(failure::response_invalid(
                 "validate_hit",

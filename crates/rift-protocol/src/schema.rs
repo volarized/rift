@@ -178,7 +178,7 @@ pub fn declared_named_keys(schema: &Value, table: &str, names: &[&str]) -> Vec<D
     )
 }
 
-/// Every key below the `pending` starting facets, each paired with its path.
+/// Every key below the `pending` starting contributions, each paired with its path.
 fn walked_keys<'schema>(
     schema: &'schema Value,
     mut pending: Vec<(&'schema Value, Vec<String>)>,
@@ -897,13 +897,13 @@ fn otherwise(condition: Value, alternative: Value) -> Value {
     Value::Object(clause)
 }
 
-/// One clause carrying several keyword facets at once, shallow-merging
+/// One clause carrying several keyword contributions at once, shallow-merging
 /// single-keyword clauses such as [`properties`] with [`requires`].
 fn merged(clauses: Vec<Value>) -> Value {
     let mut map = Map::new();
     for clause in clauses {
-        if let Value::Object(facets) = clause {
-            map.extend(facets);
+        if let Value::Object(contributions) = clause {
+            map.extend(contributions);
         }
     }
     Value::Object(map)
@@ -1060,7 +1060,7 @@ pub fn declare_workspace_contract(schema: &mut Schema) {
         schema,
         property!(WorkspaceConfiguration, profiles),
         keyword::PROPERTY_NAMES,
-        json!({"pattern": "^[a-z][a-z0-9_-]*$", "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len(), "not": {"enum": ["local", "global", "all"]}}),
+        json!({"pattern": "^[a-z][a-z0-9_-]*$", "not": {"enum": ["local", "global", "all"]}}),
     );
 }
 
@@ -1245,8 +1245,7 @@ pub fn declare_search_ranges(schema: &mut Schema) {
     use crate::configuration::{
         ByteSize, Duration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_BUSY_TIMEOUT_MS_MIN,
         SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MAX, SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MIN,
-        SEARCH_PATTERN_COMPILED_BYTES_MAX, SEARCH_PATTERN_COMPILED_BYTES_MIN,
-        SEARCH_PATTERN_VERIFIED_BYTES_MAX, SEARCH_PATTERN_VERIFIED_BYTES_MIN, SearchConfiguration,
+        SEARCH_PATTERN_COMPILED_BYTES_MAX, SEARCH_PATTERN_COMPILED_BYTES_MIN, SearchConfiguration,
     };
     annotate_property(
         schema,
@@ -1273,15 +1272,6 @@ pub fn declare_search_ranges(schema: &mut Schema) {
         range(
             &ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_MIN),
             &ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_MAX),
-        ),
-    );
-    annotate_property(
-        schema,
-        property!(SearchConfiguration, pattern_verified_size),
-        RIFT_RANGE,
-        range(
-            &ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MIN),
-            &ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MAX),
         ),
     );
 }
@@ -1328,32 +1318,18 @@ pub fn declare_text_ranges(schema: &mut Schema) {
 /// schema carries them for readers.
 pub fn declare_lexical_ranges(schema: &mut Schema) {
     use crate::configuration::{
-        ByteSize, LEXICAL_CONTENT_BYTES_MAX, LEXICAL_CONTENT_BYTES_MIN,
-        LEXICAL_DOCUMENTATION_BYTES_MAX, LEXICAL_DOCUMENTATION_BYTES_MIN, LEXICAL_MMAP_BYTES_MAX,
+        ByteSize, LEXICAL_CONTENT_BYTES_MAX, LEXICAL_CONTENT_BYTES_MIN, LEXICAL_MMAP_BYTES_MAX,
         LEXICAL_TRANSACTION_BYTES_MAX, LEXICAL_TRANSACTION_BYTES_MIN, LexicalSearchConfiguration,
     };
-    for (property, minimum, maximum) in [
-        (
-            property!(LexicalSearchConfiguration, max_content),
-            LEXICAL_CONTENT_BYTES_MIN,
-            LEXICAL_CONTENT_BYTES_MAX,
+    annotate_property(
+        schema,
+        property!(LexicalSearchConfiguration, max_content),
+        RIFT_RANGE,
+        range(
+            &ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_MIN),
+            &ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_MAX),
         ),
-        (
-            property!(LexicalSearchConfiguration, max_documentation),
-            LEXICAL_DOCUMENTATION_BYTES_MIN,
-            LEXICAL_DOCUMENTATION_BYTES_MAX,
-        ),
-    ] {
-        annotate_property(
-            schema,
-            property,
-            RIFT_RANGE,
-            range(
-                &ByteSize::from_bytes(minimum),
-                &ByteSize::from_bytes(maximum),
-            ),
-        );
-    }
+    );
     annotate_property(
         schema,
         property!(LexicalSearchConfiguration, transaction_size),
@@ -1395,36 +1371,6 @@ pub fn declare_archive_ranges(schema: &mut Schema) {
         (
             property!(ArchiveConfiguration, extension_size),
             ARCHIVE_EXTENSION_BYTES_MAX,
-        ),
-    ] {
-        annotate_property(
-            schema,
-            property,
-            RIFT_RANGE,
-            range(&ByteSize::from_bytes(1), &ByteSize::from_bytes(maximum)),
-        );
-    }
-}
-
-/// Advertises the accepted documentation byte bounds on each quantity key.
-pub fn declare_documentation_ranges(schema: &mut Schema) {
-    use crate::configuration::ByteSize;
-    use crate::documentation::{
-        DOCUMENTATION_SOURCE_BYTES_CEILING, DOCUMENTATION_TEXT_BYTES_CEILING,
-        DOCUMENTATION_TOTAL_BYTES_CEILING, DocumentationConfiguration,
-    };
-    for (property, maximum) in [
-        (
-            property!(DocumentationConfiguration, max_file),
-            u64::from(DOCUMENTATION_SOURCE_BYTES_CEILING),
-        ),
-        (
-            property!(DocumentationConfiguration, max_total),
-            DOCUMENTATION_TOTAL_BYTES_CEILING,
-        ),
-        (
-            property!(DocumentationConfiguration, max_text),
-            u64::from(DOCUMENTATION_TEXT_BYTES_CEILING),
         ),
     ] {
         annotate_property(
@@ -1861,30 +1807,6 @@ pub fn pair_identity_unresolved_source(schema: &mut Schema) {
     }
 }
 
-/// A [`SymbolLookupHit`](crate::read::SymbolLookupHit) addresses its declaration through
-/// exactly one of `path` (a project declaration) or `unit` (a dependency or standard
-/// library declaration).
-pub fn symbol_lookup_hit_addresses_one_location(schema: &mut Schema) {
-    use crate::read::SymbolLookupHit;
-    let path = property!(SymbolLookupHit, path);
-    let unit = property!(SymbolLookupHit, unit);
-    append(schema, one_of(vec![requires(&[path]), requires(&[unit])]));
-}
-
-/// A [`SyntaxElement`](crate::read::SyntaxElement) states `default: []` on `kinds` and `regions`, and
-/// `default: {}` on `extensions`.
-pub fn declare_syntax_element_empty_defaults(schema: &mut Schema) {
-    use crate::read::SyntaxElement;
-    declare_empty_array_defaults(
-        schema,
-        &[
-            property!(SyntaxElement, kinds),
-            property!(SyntaxElement, regions),
-        ],
-    );
-    declare_empty_object_defaults(schema, &[property!(SyntaxElement, extensions)]);
-}
-
 /// A [`Symbol`](crate::read::Symbol) states `default: []` on its collection fields,
 /// `default: {}` on `extensions`, and `default: false` on `document_local`.
 pub fn declare_symbol_empty_defaults(schema: &mut Schema) {
@@ -1956,19 +1878,6 @@ pub fn declare_edge_empty_defaults(schema: &mut Schema) {
 pub fn declare_type_expression_empty_defaults(schema: &mut Schema) {
     use crate::read::TypeExpression;
     declare_empty_object_defaults(schema, &[property!(TypeExpression, extensions)]);
-}
-
-/// A [`SymbolLookupResult`](crate::read::SymbolLookupResult) states `default: []` on `warnings`.
-pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::SymbolLookupResult;
-    declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
-}
-
-/// A [`SymbolFacets`](crate::read::SymbolFacets) states `default: []` on `warnings`. `facets`
-/// and `source` are the tool's own answer and stay required.
-pub fn declare_facets_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::SymbolFacets;
-    declare_empty_array_defaults(schema, &[property!(SymbolFacets, warnings)]);
 }
 
 /// A [`SearchHit`] states `default: []` on `matched_by`.
@@ -2057,19 +1966,6 @@ pub fn declare_workspace_map_empty_defaults(schema: &mut Schema) {
 pub fn declare_map_module_empty_defaults(schema: &mut Schema) {
     use crate::map::MapModule;
     declare_empty_array_defaults(schema, &[property!(MapModule, children)]);
-}
-
-/// Carries the examples of one symbol's facets as the examples of a facets answer holding that
-/// one entry.
-pub fn wrap_symbol_facets_examples(schema: &mut Schema) {
-    let single = schemars::schema_for!(crate::read::SymbolFacets);
-    if let Some(examples) = single.get("examples").and_then(serde_json::Value::as_array) {
-        let wrapped = examples
-            .iter()
-            .map(|example| serde_json::json!({"symbols": [example]}))
-            .collect::<Vec<_>>();
-        schema.insert("examples".to_owned(), serde_json::Value::Array(wrapped));
-    }
 }
 
 #[cfg(test)]
@@ -2841,25 +2737,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn symbol_lookup_hit_addresses_one_location_states_exclusive_composition() {
-        let mut schema = schema_from(json!({}));
-        symbol_lookup_hit_addresses_one_location(&mut schema);
-        assert_eq!(
-            schema.as_value(),
-            &json!({
-                "allOf": [
-                    {
-                        "oneOf": [
-                            { "required": ["path"] },
-                            { "required": ["unit"] }
-                        ]
-                    }
-                ]
-            })
-        );
-    }
-
     /// Collects each variant's tag value from a tagged union's generated
     /// schema, wherever the generator placed it.
     fn tag_values(schema: &Value, tag: &str) -> Vec<String> {
@@ -2970,15 +2847,6 @@ mod tests {
         let object = json!({});
         assert_default_cases(vec![
             (
-                "SyntaxElement",
-                serde_json::to_value(schema_for!(crate::read::SyntaxElement)).expect("schema"),
-                vec![
-                    ("kinds", array.clone()),
-                    ("regions", array.clone()),
-                    ("extensions", object.clone()),
-                ],
-            ),
-            (
                 "Symbol",
                 serde_json::to_value(schema_for!(crate::read::Symbol)).expect("schema"),
                 vec![
@@ -3023,34 +2891,16 @@ mod tests {
                 serde_json::to_value(schema_for!(crate::read::TypeExpression)).expect("schema"),
                 vec![("extensions", object)],
             ),
-            (
-                "SymbolLookupResult",
-                serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
-                vec![("warnings", array.clone())],
-            ),
-            (
-                "SymbolFacets",
-                serde_json::to_value(schema_for!(crate::read::SymbolFacets)).expect("schema"),
-                vec![("warnings", array)],
-            ),
         ]);
     }
 
     #[test]
-    fn search_model_empty_defaults_are_declared() {
-        let array = json!([]);
-        assert_default_cases(vec![
-            (
-                "SearchHit",
-                serde_json::to_value(schema_for!(SearchHit)).expect("schema"),
-                vec![("matched_by", array.clone())],
-            ),
-            (
-                "SearchResult",
-                serde_json::to_value(schema_for!(crate::search::SearchResult)).expect("schema"),
-                vec![("warnings", array)],
-            ),
-        ]);
+    fn search_hit_empty_defaults_are_declared() {
+        assert_default_cases(vec![(
+            "SearchHit",
+            serde_json::to_value(schema_for!(SearchHit)).expect("schema"),
+            vec![("matched_by", json!([]))],
+        )]);
     }
 
     /// `SearchHitTarget`'s `file` arm states `default: []` on `languages` and leaves it out
@@ -3084,7 +2934,7 @@ mod tests {
 
     #[test]
     fn rule_properties_exist_in_model_schemas() {
-        let cases: [(&str, Value, &[&str]); 7] = [
+        let cases: [(&str, Value, &[&str]); 5] = [
             (
                 "PackageContextEntry",
                 serde_json::to_value(schema_for!(crate::dependencies::PackageContextEntry))
@@ -3102,16 +2952,6 @@ mod tests {
                 serde_json::to_value(schema_for!(crate::configuration::LspConfiguration))
                     .expect("schema"),
                 &["startup_timeout", "request_timeout", "output_limit"],
-            ),
-            (
-                "SymbolLookupParams",
-                serde_json::to_value(schema_for!(crate::read::SymbolLookupParams)).expect("schema"),
-                &["revision"],
-            ),
-            (
-                "FacetsParams",
-                serde_json::to_value(schema_for!(crate::read::FacetsParams)).expect("schema"),
-                &["revision"],
             ),
             (
                 "ExecutionConfiguration",

@@ -6,7 +6,6 @@
 use rift_protocol::error::ErrorData;
 use rift_protocol::read::{
     Diagnostic, DiagnosticReliability, ResultOrder, SearchParams, SearchParamsTarget, Severity,
-    SymbolFacets, SymbolInclude, SymbolLookupParams, SymbolLookupResult,
 };
 use rift_protocol::search::SearchResult;
 use schemars::schema_for;
@@ -60,37 +59,16 @@ fn assert_examples_carry_no_null_or_empty(schema: &Value, type_name: &str) {
 /// is absent in its example, never present with an empty value.
 #[test]
 fn response_model_examples_carry_no_null_or_empty_collection() {
-    let symbol_lookup_result =
-        serde_json::to_value(schema_for!(SymbolLookupResult)).expect("symbol_lookup_result schema");
-    assert_examples_carry_no_null_or_empty(&symbol_lookup_result, "SymbolLookupResult");
-
-    let facets_result =
-        serde_json::to_value(schema_for!(SymbolFacets)).expect("facets_result schema");
-    assert_examples_carry_no_null_or_empty(&facets_result, "SymbolFacets");
-
     let search_result =
         serde_json::to_value(schema_for!(SearchResult)).expect("search_result schema");
     assert_examples_carry_no_null_or_empty(&search_result, "SearchResult");
 }
 
-/// A `SymbolLookupResult`, `SymbolFacets`, and `SearchResult` each deserialize from a minimal
+/// A `SearchResult` deserializes from a minimal
 /// JSON that omits `warnings` entirely, filling the field with its empty default -
 /// proving the serde side of the schema's `default: []` for a reader who never sends it.
 #[test]
 fn paginated_read_results_deserialize_with_warnings_absent() -> TestResult {
-    let symbols: SymbolLookupResult = serde_json::from_value(json!({
-        "hits": [],
-        "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
-    }))?;
-    assert!(symbols.warnings.is_empty());
-
-    let facets: SymbolFacets = serde_json::from_value(json!({
-        "fqdn": "rift://symbol/local/~/rust/app/config/load_config",
-        "declarations": [], "pagination":{"page":1,"pages":0,"max_results":10,"total":0},
-        "revision": "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
-    }))?;
-    assert!(facets.warnings.is_empty());
-
     let search: SearchResult = serde_json::from_value(json!({
         "results": [],
         "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
@@ -111,30 +89,6 @@ fn error_data_deserializes_with_diagnostics_and_causes_absent() -> TestResult {
     }))?;
     assert!(data.diagnostics.is_empty());
     assert!(data.causes.is_empty());
-    Ok(())
-}
-
-#[test]
-fn symbol_lookup_params_fill_documented_defaults() -> TestResult {
-    let params: SymbolLookupParams = serde_json::from_value(json!({ "name": "ReadService" }))?;
-    assert_eq!(params.include, SymbolInclude::default());
-    assert_eq!(params.max_results, 10);
-    Ok(())
-}
-
-/// `include: {"history": true, "documentation": true}` decodes to both members.
-#[test]
-fn symbol_lookup_params_include_explicit_both_carries_both_members() -> TestResult {
-    let params: SymbolLookupParams = serde_json::from_value(
-        json!({ "name": "ReadService", "include": {"history": true, "documentation": true} }),
-    )?;
-    assert_eq!(
-        params.include,
-        SymbolInclude {
-            documentation: true,
-            history: true,
-        }
-    );
     Ok(())
 }
 
@@ -173,13 +127,6 @@ fn diagnostic_omits_absent_code_span_and_language() -> TestResult {
 
 #[test]
 fn schema_constraints_land_on_their_models() {
-    let symbol_lookup_hit = serde_json::to_value(schema_for!(rift_protocol::read::SymbolLookupHit))
-        .expect("hit schema");
-    assert_eq!(
-        symbol_lookup_hit["allOf"][0]["oneOf"],
-        json!([{ "required": ["path"] }, { "required": ["unit"] }])
-    );
-
     let hit =
         serde_json::to_value(schema_for!(rift_protocol::read::SearchHit)).expect("hit schema");
     assert_eq!(
@@ -218,9 +165,8 @@ fn paging_schemas_pin_defaults_and_maximums_to_the_model_constants() {
         );
     }
     check::<rift_protocol::query::QueryParams>(rift_protocol::query::QUERY_MAX_RESULTS);
-    check::<rift_protocol::symbol_read::ExactSymbolParams>(
+    check::<rift_protocol::symbol_read::SymbolCandidatesParams>(
         rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
     );
-    check::<rift_protocol::read::FacetsParams>(rift_protocol::read::FACETS_MAX_RESULTS);
     check::<rift_protocol::read::GlobalPageParams>(rift_protocol::read::GLOBAL_MAX_RESULTS);
 }

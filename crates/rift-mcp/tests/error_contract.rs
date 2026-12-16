@@ -27,6 +27,7 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
+    crate::global_api::configure_empty(directory.path())?;
     let server = RiftMcp::build(directory.path(), WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
     let server_task = tokio::spawn(async move {
@@ -50,7 +51,7 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
             }))?)?)?,
         ),
         ("symbols", json!({ "name": "beacon", "max_results": 0 })),
-        ("facets", json!({ "path": "missing.rs", "position": 0 })),
+        ("symbols", json!({ "path": "missing.rs", "position": 0 })),
         (
             "symbols",
             json!({ "name": "beacon", "include": {"history": true} }),
@@ -66,7 +67,7 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
             }))?)?)?,
         ),
         (
-            "facets",
+            "symbols",
             json!({ "path": "lib.rs", "position": 0, "revision": "rift://revision/git/HEAD~1" }),
         ),
     ];
@@ -99,6 +100,7 @@ async fn failing_tool_error(
     tool: &'static str,
     request: serde_json::Value,
 ) -> TestResult<ToolFailure> {
+    crate::global_api::configure_empty(root)?;
     let server = RiftMcp::build(root, WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
     let server_task = tokio::spawn(async move {
@@ -132,7 +134,11 @@ async fn observed_symbol_call(
     )?;
     let (client, server_task) = workspace_client::served_root(root).await?;
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
-    request["fqdn"] = id.into();
+    let internal = rift_protocol::identity::SymbolAddress::parse(&id)?;
+    request["fqdn"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
+        &internal.language(),
+        &internal.path(),
+    )?)?;
     let outcome = client
         .call_tool(workspace_client::tool_request("symbols", &request))
         .await;
@@ -149,14 +155,22 @@ async fn failing_observed_symbol_error(
     workspace_client::tool_failure(&result)
 }
 
-async fn assert_symbol_without_history(root: &std::path::Path) -> TestResult {
-    let result = observed_symbol_call(root, json!({"include": ["history"]})).await?;
+async fn assert_symbol_found(root: &std::path::Path) -> TestResult {
+    let result = observed_symbol_call(root, json!({})).await?;
     assert_eq!(result.is_error, Some(false), "{result:?}");
     let answer = result.structured_content.ok_or("found symbol absent")?;
     let answer = &answer["symbols"][0];
-    assert!(answer["symbol"]["fqdn"].is_string(), "{answer}");
-    assert!(answer.get("history").is_none(), "{answer}");
-    assert!(answer.get("warnings").is_none(), "{answer}");
+    assert!(
+        answer["candidates"][0]["symbol"]["fqdn"].is_string(),
+        "{answer}"
+    );
+    assert!(
+        !answer["candidates"][0]["sources"]
+            .as_array()
+            .ok_or("candidate sources")?
+            .is_empty(),
+        "{answer}"
+    );
     Ok(())
 }
 
@@ -184,14 +198,14 @@ async fn revision_read_without_a_repository_names_the_remedy() -> TestResult {
 }
 
 #[tokio::test]
-async fn symbol_without_a_repository_keeps_the_found_declarations() -> TestResult {
+async fn symbol_without_a_repository_keeps_the_found_candidates() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
-    assert_symbol_without_history(directory.path()).await
+    assert_symbol_found(directory.path()).await
 }
 
 /// The symbol request accepts typed section sets and refuses the former boolean map.
@@ -222,7 +236,7 @@ async fn symbol_include_refuses_the_former_boolean_map() -> TestResult {
 }
 
 #[tokio::test]
-async fn symbol_history_disabled_keeps_the_found_declarations() -> TestResult {
+async fn symbol_history_disabled_keeps_the_found_candidates() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
@@ -232,7 +246,7 @@ async fn symbol_history_disabled_keeps_the_found_declarations() -> TestResult {
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
-    assert_symbol_without_history(directory.path()).await
+    assert_symbol_found(directory.path()).await
 }
 
 #[tokio::test]

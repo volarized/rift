@@ -1,5 +1,6 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::context::PublicationAgreement;
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
@@ -13,18 +14,18 @@ use std::time::{Duration, SystemTime};
 
 use crate::global::candidates::{CANDIDATE_BYTES_MAX, SearchCandidatePool};
 use crate::server::candidates::{
-    RETRIEVAL_COVERAGE_KEY, SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
+    SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
 };
 
 use super::RiftProxy;
 
 mod read;
 #[cfg(test)]
-pub(in crate::proxy) use read::dispatch_facets_request;
+pub(in crate::proxy) use read::dispatch_symbols_request;
 
 #[derive(Debug)]
 pub(super) enum CandidateAnswer {
-    Captured(CapturedCandidates, Option<SymbolUnavailableReason>),
+    Captured(CapturedCandidates),
     Response(CallToolResult),
     /// The reason the selected project cannot answer the retrieval.
     Unavailable(SymbolUnavailableReason),
@@ -35,7 +36,6 @@ pub(super) enum CandidateAnswer {
 pub(super) struct CapturedCandidates {
     pub(super) pools: Vec<SearchCandidatePool>,
     pub(super) ranking: rift_protocol::configuration::RankingConfiguration,
-    pub(super) results_max: usize,
 }
 
 /// Captured combined searches in least-recent-use order, oldest first.
@@ -43,12 +43,12 @@ pub(super) struct CapturedCandidates {
 pub(super) struct CandidateViews {
     rows: Mutex<Vec<SavedCandidateBytes>>,
     /// Keys of rows released to admit newer ones; locked after `rows` only.
-    released: Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    released: Mutex<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug)]
 struct SavedCandidateBytes {
-    key: [u8; 32],
+    key: String,
     expires: SystemTime,
     bytes: Vec<u8>,
 }
@@ -59,6 +59,7 @@ struct SavedCandidateSearch {
     params: SearchParams,
     view: CapturedView,
     captured: CapturedCandidates,
+    revision: Option<rift_protocol::revision::Revision>,
 }
 use crate::global::candidates::SavedCandidateBackend;
 
@@ -90,6 +91,7 @@ impl CandidateViews {
         &self,
         params: &SearchParams,
         captured: &CapturedCandidates,
+        revision: Option<rift_protocol::revision::Revision>,
         limits: RetainedViewLimits,
         now: SystemTime,
     ) -> Result<CapturedView, RiftError> {
@@ -101,6 +103,7 @@ impl CandidateViews {
             params: normalized_params(params),
             view: view.clone(),
             captured: captured.clone(),
+            revision,
         };
         let bytes = super::encode_bounded(
             &SavedCandidateRead::Search(Box::new(saved)),
@@ -125,18 +128,19 @@ impl CandidateViews {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rows.retain(|row| row.expires > now);
-        if retained_row_bytes(&rows[..0], rows.capacity(), bytes.capacity())
+        let key = view.id.as_str().to_owned();
+        let incoming = bytes.capacity().saturating_add(key.capacity());
+        if retained_row_bytes(&rows[..0], rows.capacity(), incoming)
             .is_none_or(|size| size > limits.bytes_max())
         {
             return Err(invalid("view", "captured search exceeds the byte bound"));
         }
-        let key = view_key(view.id.as_str());
         if rows.iter().any(|row| row.key == key) {
             return Err(invalid("view", "captured search view is already retained"));
         }
         if rows.len() == rows.capacity() && rows.len() < limits.views_max() {
             let mut grown = Vec::with_capacity(limits.views_max());
-            if retained_row_bytes(&grown, grown.capacity(), bytes.capacity())
+            if retained_row_bytes(&grown, grown.capacity(), incoming)
                 .is_none_or(|size| size > limits.bytes_max())
             {
                 return Err(invalid("view", "captured search exceeds the byte bound"));
@@ -148,7 +152,7 @@ impl CandidateViews {
         let mut released = Vec::new();
         while !rows.is_empty()
             && (rows.len() >= limits.views_max()
-                || retained_row_bytes(&rows, rows.capacity(), bytes.capacity())
+                || retained_row_bytes(&rows, rows.capacity(), incoming)
                     .is_none_or(|size| size > limits.bytes_max()))
         {
             released.push(rows.remove(0).key);
@@ -164,7 +168,7 @@ impl CandidateViews {
     }
 
     /// Records released keys so a later continuation names its view expired.
-    fn release(&self, released: Vec<[u8; 32]>) {
+    fn release(&self, released: Vec<String>) {
         if released.is_empty() {
             return;
         }
@@ -180,7 +184,7 @@ impl CandidateViews {
         }
     }
 
-    fn is_released(&self, key: &[u8; 32]) -> bool {
+    fn is_released(&self, key: &str) -> bool {
         self.released
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -236,7 +240,7 @@ impl CandidateViews {
             .rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = view_key(id.as_str());
+        let key = id.as_str().to_owned();
         let Some(position) = rows.iter().position(|row| row.key == key) else {
             drop(rows);
             return Ok(Err(if self.is_released(&key) {
@@ -277,7 +281,10 @@ fn retained_row_bytes(
         capacity
             .checked_mul(std::mem::size_of::<SavedCandidateBytes>())
             .and_then(|size| size.checked_add(incoming)),
-        |sum, row| sum.and_then(|sum| sum.checked_add(row.bytes.capacity())),
+        |sum, row| {
+            sum.and_then(|sum| sum.checked_add(row.key.capacity()))
+                .and_then(|sum| sum.checked_add(row.bytes.capacity()))
+        },
     )
 }
 
@@ -304,11 +311,6 @@ pub(crate) fn normalized_params(params: &SearchParams) -> SearchParams {
     normalized.view = None;
     normalized.page = 1;
     normalized
-}
-
-fn view_key(id: &str) -> [u8; 32] {
-    use sha2::Digest;
-    sha2::Sha256::digest(id.as_bytes()).into()
 }
 
 pub(crate) fn captured_expiry(view: &CapturedView) -> Result<SystemTime, RiftError> {
@@ -377,7 +379,6 @@ impl RiftProxy {
     pub(super) async fn captured_search(
         &self,
         request: &CallToolRequestParams,
-        require_ready_ranking: bool,
     ) -> Result<Option<Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>, RiftError> {
         if request.name != "search" {
             return Ok(None);
@@ -415,16 +416,23 @@ impl RiftProxy {
                 SymbolUnavailableReason::ViewContext,
             )));
         }
-        let (captured, coverage) = match self
-            .captured_candidates(&params, pools, require_ready_ranking)
-            .await?
-        {
+        let captured = match self.captured_candidates(&params, pools).await? {
             Err(error) => return Ok(Some(Err(error))),
             Ok(CandidateAnswer::Response(result)) => return Ok(Some(Ok(result.into()))),
             Ok(CandidateAnswer::Unavailable(reason)) => {
                 return Ok(Some(unavailable_search(reason)));
             }
-            Ok(CandidateAnswer::Captured(captured, coverage)) => (captured, coverage),
+            Ok(CandidateAnswer::Captured(captured)) => captured,
+        };
+        let revision = match &previous {
+            Some(saved) => saved.revision.clone(),
+            None => self.query_routes.combined_revision(
+                captured
+                    .pools
+                    .iter()
+                    .filter(|pool| pool.backend != "global")
+                    .map(|pool| pool.revision.as_ref()),
+            )?,
         };
         let view = match previous {
             Some(saved) => {
@@ -440,6 +448,7 @@ impl RiftProxy {
             None => self.candidate_views.save(
                 &params,
                 &captured,
+                revision.clone(),
                 self.retention_limits().await?,
                 SystemTime::now(),
             )?,
@@ -450,30 +459,15 @@ impl RiftProxy {
             policy.lexical_weight,
             policy.history_weight,
         )?;
-        let mut merged = crate::global::candidates::merge_candidate_pools(
-            &params,
-            &captured.pools,
-            weights,
-            captured.results_max,
-        )?;
+        let mut merged =
+            crate::global::candidates::merge_candidate_pools(&params, &captured.pools, weights)?;
         merged.view = Some(view);
-        merged.revision = super::query::combined_revision(
-            captured
-                .pools
-                .iter()
-                .filter(|pool| pool.backend != "global")
-                .map(|pool| pool.revision.as_ref()),
-        )?;
-        let answer = match coverage {
-            Some(reason) => SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
-                reason,
-                view: merged.view,
-                warnings: merged.warnings,
-            }),
-            None => SearchReadResult::Results(Box::new(merged)),
-        };
-        Ok(Some(crate::output::Json(answer).into_call_tool_result()))
+        merged.revision = revision;
+        let answer = SearchReadResult::Results(Box::new(merged));
+        let publication = captured_publication(&captured.pools)?;
+        Ok(Some(retrieval_response(answer, &publication)))
     }
+
     fn candidate_context_matches(
         &self,
         params: &SearchParams,
@@ -526,12 +520,9 @@ impl RiftProxy {
         &self,
         params: &SearchParams,
         previous: &[SearchCandidatePool],
-        require_ready_ranking: bool,
     ) -> Result<Result<CandidateAnswer, rmcp::ErrorData>, RiftError> {
         let mut pools = Vec::new();
-        let mut coverage = None;
         let mut ranking = None;
-        let mut results_max = 0;
         for (name, backend) in self.candidate_backends(params)? {
             let root = backend
                 .accepted_root
@@ -539,56 +530,27 @@ impl RiftProxy {
                 .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?
                 .to_str()
                 .ok_or_else(|| invalid("root", "project root is not UTF-8"))?;
-            let request =
-                dispatch_candidate_request(params, name, root, previous, require_ready_ranking)?;
+            let request = dispatch_candidate_request(params, name, root, previous)?;
             let named = request.view.is_some();
             let result = backend.candidate_response(request).await?;
-            let mut response = match result {
+            let response = match result {
                 Err(error) => return Ok(Err(error)),
                 Ok(result) if result.is_error == Some(true) => {
                     return Ok(Ok(CandidateAnswer::Response(result)));
                 }
                 Ok(result) => match decode_response(&result)? {
-                    SearchCandidateResult::Captured(response) => {
-                        if require_ready_ranking {
-                            coverage = combine_retrieval_coverage(
-                                coverage,
-                                decode_retrieval_coverage(&result)?,
-                            );
-                        }
-                        *response
-                    }
+                    SearchCandidateResult::Captured(response) => *response,
                     SearchCandidateResult::Unavailable(answer) => {
                         if let Some(reason) = view_refusal(&answer, named) {
                             return Ok(Ok(CandidateAnswer::Unavailable(reason)));
                         }
-                        validate_preparing_response(&answer, require_ready_ranking)?;
-                        let rift_protocol::search_read::SearchUnavailable::Unavailable {
-                            warnings,
-                            ..
-                        } = answer;
-                        crate::output::log_warnings(&warnings);
-                        return Ok(Ok(CandidateAnswer::Unavailable(
-                            SymbolUnavailableReason::IndexPreparing,
-                        )));
+                        return Err(invalid("view", "captured search selector is unavailable"));
                     }
                 },
             };
             validate_project_response(root, &response)?;
-            for input in response
-                .inputs
-                .precise
-                .iter_mut()
-                .chain(&mut response.inputs.broad)
-            {
-                for item in &mut input.order {
-                    super::identity::qualify_hit(&mut item.hit, name)?;
-                }
-            }
-            super::identity::qualify_warnings(&mut response.inputs.warnings, name)?;
             if ranking.is_none() {
                 ranking = Some(response.ranking);
-                results_max = response.results_max;
                 if let Some(global) = response.global {
                     validate_global_pool(&global)?;
                     pools.push(global);
@@ -602,20 +564,17 @@ impl RiftProxy {
                 root: root.to_owned(),
                 view: response.view,
                 revision: response.revision,
+                publication: None,
                 inputs: response.inputs,
             });
             super::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         }
         let ranking = ranking.ok_or_else(|| invalid("scope", "primary project is unavailable"))?;
-        Ok(Ok(CandidateAnswer::Captured(
-            CapturedCandidates {
-                pools,
-                ranking,
-                results_max,
-            },
-            coverage,
-        )))
+        Ok(Ok(CandidateAnswer::Captured(CapturedCandidates {
+            pools,
+            ranking,
+        })))
     }
 
     async fn candidate_response(
@@ -647,7 +606,6 @@ fn dispatch_candidate_request(
     name: &str,
     root: &str,
     previous: &[SearchCandidatePool],
-    require_ready_ranking: bool,
 ) -> Result<SearchCandidateRequest, RiftError> {
     let view = previous
         .iter()
@@ -666,7 +624,6 @@ fn dispatch_candidate_request(
     Ok(SearchCandidateRequest {
         params: selected,
         view,
-        require_ready_ranking,
     })
 }
 
@@ -683,46 +640,6 @@ fn decode_response(result: &CallToolResult) -> Result<SearchCandidateResult, Rif
         .map_err(|source| errors::mcp::forward_failed().source(source).error())
 }
 
-pub(super) fn decode_retrieval_coverage(
-    result: &CallToolResult,
-) -> Result<Option<SymbolUnavailableReason>, RiftError> {
-    let coverage = result
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.0.get(RETRIEVAL_COVERAGE_KEY))
-        .ok_or_else(|| {
-            errors::mcp::forward_failed()
-                .source(rmcp::ServiceError::UnexpectedResponse)
-                .error()
-        })?;
-    let reason = serde_json::from_value::<Option<SymbolUnavailableReason>>(coverage.clone())
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    if !matches!(
-        reason,
-        None | Some(
-            SymbolUnavailableReason::ReadFailed
-                | SymbolUnavailableReason::InsufficientCoverage
-                | SymbolUnavailableReason::IndexPreparing
-        )
-    ) {
-        return Err(invalid("coverage", "unexpected retrieval coverage outcome"));
-    }
-    Ok(reason)
-}
-
-fn combine_retrieval_coverage(
-    left: Option<SymbolUnavailableReason>,
-    right: Option<SymbolUnavailableReason>,
-) -> Option<SymbolUnavailableReason> {
-    [
-        SymbolUnavailableReason::ReadFailed,
-        SymbolUnavailableReason::InsufficientCoverage,
-        SymbolUnavailableReason::IndexPreparing,
-    ]
-    .into_iter()
-    .find(|reason| Some(*reason) == left || Some(*reason) == right)
-}
-
 /// The reason a project refused the view a continued search named, as the combined
 /// search answers it.
 fn view_refusal(
@@ -736,35 +653,6 @@ fn view_refusal(
             SymbolUnavailableReason::ViewExpired | SymbolUnavailableReason::ViewContext
         ))
     .then_some(*reason)
-}
-
-fn validate_preparing_response(
-    answer: &rift_protocol::search_read::SearchUnavailable,
-    require_ready_ranking: bool,
-) -> Result<(), RiftError> {
-    let rift_protocol::search_read::SearchUnavailable::Unavailable {
-        reason,
-        view,
-        warnings,
-    } = answer;
-    if *reason != SymbolUnavailableReason::IndexPreparing
-        || view.is_some()
-        || !warnings.is_empty()
-            && !warnings.iter().any(|warning| {
-                matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::LocalIndexPreparing { prepared, total, .. }
-                        if total.is_none_or(|total| *prepared < total)
-                ) || require_ready_ranking
-                    && matches!(
-                        warning,
-                        rift_protocol::read::ReadWarning::LexicalRankingUnavailable { .. }
-                    )
-            })
-    {
-        return Err(invalid("view", "captured search selector is unavailable"));
-    }
-    Ok(())
 }
 
 fn validate_project_response(
@@ -797,8 +685,12 @@ fn validate_inputs(
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
                 if let Some(id) = &symbol.fqdn {
-                    let identity = SymbolFqdn::parse(id.as_str())?;
-                    if !identity.matches_namespace(namespace) {
+                    let identity = SymbolAddress::parse(id.as_str())?;
+                    if identity.language() != symbol.language
+                        || !namespace.is_local()
+                        || symbol.origin.package.is_some()
+                        || symbol.origin.runtime.is_some()
+                    {
                         return Err(invalid(
                             "symbol.fqdn",
                             "candidate namespace does not match accepted project",
@@ -822,11 +714,25 @@ fn validate_global_pool(pool: &SearchCandidatePool) -> Result<(), RiftError> {
     for input in pool.inputs.precise.iter().chain(&pool.inputs.broad) {
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
-                let id = symbol.fqdn.as_ref().ok_or_else(|| {
+                symbol.fqdn.as_ref().ok_or_else(|| {
                     invalid("symbol.fqdn", "global candidate has no canonical identity")
                 })?;
                 if !matches!(
-                    SymbolFqdn::parse(id.as_str())?.namespace(),
+                    symbol
+                        .origin
+                        .package
+                        .as_ref()
+                        .map(rift_core::PackageIdentity::namespace)
+                        .or_else(|| symbol
+                            .origin
+                            .runtime
+                            .as_ref()
+                            .map(rift_protocol::read::RuntimeIdentity::namespace))
+                        .transpose()?
+                        .ok_or_else(|| invalid(
+                            "symbol.origin",
+                            "global candidate has no source owner"
+                        ))?,
                     SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                 ) {
                     return Err(invalid(
@@ -847,19 +753,43 @@ fn invalid(field: &str, detail: &str) -> RiftError {
         .error()
 }
 
+fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgreement, RiftError> {
+    let mut publication = PublicationAgreement::default();
+    for pool in pools.iter().filter(|pool| pool.backend == "global") {
+        let evidence = pool.publication.as_ref().ok_or_else(|| {
+            crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::NoResultsFound,
+            )
+        })?;
+        publication
+            .observe(evidence)
+            .map_err(crate::global::publication_failure)?;
+    }
+    Ok(publication)
+}
+
+fn retrieval_response(
+    answer: SearchReadResult,
+    publication: &PublicationAgreement,
+) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+    let mut response = crate::output::Json(answer).into_call_tool_result()?;
+    if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
+        crate::server::candidates::set_retrieval_publication(result, publication);
+    }
+    Ok(response)
+}
+
 fn unavailable_search(
     reason: SymbolUnavailableReason,
 ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-    use rmcp::handler::server::tool::IntoCallToolResult as _;
-
-    crate::output::Json(rift_protocol::search_read::SearchReadResult::Unavailable(
-        rift_protocol::search_read::SearchUnavailable::Unavailable {
+    retrieval_response(
+        SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
             reason,
             view: None,
             warnings: Vec::new(),
-        },
-    ))
-    .into_call_tool_result()
+        }),
+        &PublicationAgreement::Unread,
+    )
 }
 
 #[cfg(test)]
@@ -878,114 +808,6 @@ mod tests {
             .expect("search")
     }
 
-    #[test]
-    fn retrieval_coverage_refuses_missing_metadata() {
-        for result in [
-            CallToolResult::structured(json!({})),
-            CallToolResult::structured(json!({})).with_meta(Some(rmcp::model::MetaObject(
-                serde_json::from_value(json!({"traceparent": "selected-search"}))
-                    .expect("unrelated metadata"),
-            ))),
-        ] {
-            let error = decode_retrieval_coverage(&result).expect_err("coverage is required");
-            assert_eq!(error.slug(), errors::mcp::forward_failed::SLUG);
-        }
-    }
-
-    #[test]
-    fn retrieval_coverage_accepts_explicit_complete_and_unavailable_outcomes() {
-        for reason in [
-            None,
-            Some(SymbolUnavailableReason::ReadFailed),
-            Some(SymbolUnavailableReason::InsufficientCoverage),
-            Some(SymbolUnavailableReason::IndexPreparing),
-        ] {
-            let mut meta = rmcp::model::MetaObject::new();
-            meta.insert(
-                RETRIEVAL_COVERAGE_KEY.to_owned(),
-                serde_json::to_value(reason).expect("typed coverage"),
-            );
-            let result = CallToolResult::structured(json!({})).with_meta(Some(meta));
-            assert_eq!(
-                decode_retrieval_coverage(&result).expect("coverage"),
-                reason
-            );
-        }
-    }
-
-    #[test]
-    fn combined_retrieval_coverage_keeps_the_strongest_unavailability() {
-        use SymbolUnavailableReason::{IndexPreparing, InsufficientCoverage, ReadFailed};
-
-        for (left, right, expected) in [
-            (None, None, None),
-            (None, Some(IndexPreparing), Some(IndexPreparing)),
-            (
-                Some(InsufficientCoverage),
-                Some(IndexPreparing),
-                Some(InsufficientCoverage),
-            ),
-            (
-                Some(ReadFailed),
-                Some(InsufficientCoverage),
-                Some(ReadFailed),
-            ),
-        ] {
-            assert_eq!(combine_retrieval_coverage(left, right), expected);
-            assert_eq!(combine_retrieval_coverage(right, left), expected);
-        }
-    }
-
-    #[test]
-    fn preparing_response_rejects_wrong_reason_view_warning_and_extra_fields() {
-        let valid = json!({
-            "outcome": "unavailable",
-            "reason": "index_preparing",
-            "warnings": [{
-                "code": "local_index_preparing", "prepared": 0,
-                "detail": "selected local files are still being prepared"
-            }]
-        });
-        let answer: rift_protocol::search_read::SearchUnavailable =
-            serde_json::from_value(valid.clone()).expect("existing preparing outcome");
-        validate_preparing_response(&answer, false).expect("warning matches preparing reason");
-        for field in ["results", "root", "unexpected"] {
-            let mut invalid = valid.clone();
-            invalid[field] = json!([]);
-            assert!(serde_json::from_value::<SearchCandidateResult>(invalid).is_err());
-        }
-        let mut wrong_reason = valid.clone();
-        wrong_reason["reason"] = json!("read_failed");
-        let wrong_reason =
-            &serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
-        assert!(validate_preparing_response(wrong_reason, false).is_err());
-        let mut no_warning = valid.clone();
-        no_warning["warnings"] = json!([]);
-        let no_warning = serde_json::from_value(no_warning).expect("existing empty warnings");
-        validate_preparing_response(&no_warning, false)
-            .expect("typed outcome needs no diagnostics");
-        let mut complete_warning = valid.clone();
-        complete_warning["warnings"][0]["total"] = json!(0);
-        let complete_warning =
-            &serde_json::from_value(complete_warning).expect("existing complete progress fields");
-        assert!(validate_preparing_response(complete_warning, false).is_err());
-        let mut other_warning = valid.clone();
-        other_warning["warnings"][0]["code"] = json!("lexical_ranking_unavailable");
-        other_warning["warnings"][0]
-            .as_object_mut()
-            .expect("existing warning object")
-            .remove("prepared");
-        let other_warning =
-            &serde_json::from_value(other_warning).expect("existing lexical warning");
-        assert!(validate_preparing_response(other_warning, false).is_err());
-        validate_preparing_response(other_warning, true).expect("strict ranked producer");
-        let mut with_view = valid;
-        with_view["view"] =
-            serde_json::to_value(captured().pools[0].view.clone()).expect("existing captured view");
-        let with_view = serde_json::from_value(with_view).expect("existing selected view");
-        assert!(validate_preparing_response(&with_view, false).is_err());
-    }
-
     fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SearchCandidatePool {
         SearchCandidatePool {
             backend: backend.to_owned(),
@@ -996,6 +818,7 @@ mod tests {
                 expires_at: expiry.to_owned(),
             },
             revision: None,
+            publication: None,
             inputs: serde_json::from_value(json!({"precise":[],"broad":[],"warnings":[]}))
                 .expect("empty captured inputs"),
         }
@@ -1013,7 +836,6 @@ mod tests {
                 pool("api", "/fixture/api", "claims.api", "2030-01-01T00:10:00Z"),
             ],
             ranking: rift_protocol::configuration::RankingConfiguration::default(),
-            results_max: 100,
         }
     }
 
@@ -1032,18 +854,13 @@ mod tests {
             assert_eq!(view_refusal(&answer(reason), true), Some(reason));
             assert_eq!(view_refusal(&answer(reason), false), None);
         }
-        assert_eq!(
-            view_refusal(&answer(SymbolUnavailableReason::IndexPreparing), true),
-            None
-        );
     }
 
     #[test]
     fn captured_search_project_owner_comes_from_same_root_and_view() {
         let captured = captured();
         let pool = &captured.pools[1];
-        let id = SymbolFqdn::new(
-            SymbolNamespace::Local,
+        let id = SymbolAddress::new(
             &serde_json::from_value(json!("rust")).expect("language"),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],
@@ -1077,7 +894,7 @@ mod tests {
             revision: None,
             inputs,
             ranking: captured.ranking,
-            results_max: captured.results_max,
+
             global: None,
         };
         validate_project_response("/fixture/api", &response)
@@ -1112,12 +929,12 @@ mod tests {
         first.pools[1].namespace = None;
         first.pools[1].root = first.pools[0].root.clone();
         store
-            .save(&params(), &first, limits(), now)
+            .save(&params(), &first, None, limits(), now)
             .expect("first capture");
         let mut second = first.clone();
         second.pools[0].view.id = CapturedViewId::parse("claims.second").expect("second view");
         store
-            .save(&params(), &second, limits(), now)
+            .save(&params(), &second, None, limits(), now)
             .expect("second capture");
         let selected = store
             .backend(&first.pools[1].view.id, now)
@@ -1136,7 +953,7 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH;
         let first = captured();
         store
-            .save(&params(), &first, limits(), now)
+            .save(&params(), &first, None, limits(), now)
             .expect("first capture");
         let mut second = first.clone();
         second.pools[0].view.id = CapturedViewId::parse("claims.second").expect("second view");
@@ -1144,7 +961,7 @@ mod tests {
             name: "api".to_owned(),
         });
         store
-            .save(&params(), &second, limits(), now)
+            .save(&params(), &second, None, limits(), now)
             .expect("second capture");
         assert!(matches!(
             store.backend(&first.pools[1].view.id, now),
@@ -1157,9 +974,30 @@ mod tests {
         let store = CandidateViews::default();
         let captured = captured();
         let now = SystemTime::UNIX_EPOCH;
+        let revision = super::super::query::QueryRoutes::default()
+            .combined_revision([
+                Some(
+                    &rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("first"),
+                ),
+                Some(
+                    &rift_protocol::revision::Revision::tree("bbbbbbbbbbbbbbbb.1").expect("second"),
+                ),
+            ])
+            .expect("combined revision");
         let view = store
-            .save(&params(), &captured, limits(), now)
+            .save(&params(), &captured, revision.clone(), limits(), now)
             .expect("capture");
+        let mut continued = params();
+        continued.view = Some(view.id.clone());
+        assert_eq!(
+            store
+                .selected(&continued, now)
+                .expect("saved read")
+                .expect("context")
+                .expect("capture")
+                .revision,
+            revision
+        );
         let selected = store
             .backend(&captured.pools[1].view.id, now)
             .expect("decode")
@@ -1193,13 +1031,13 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH;
         let first = captured();
         store
-            .save(&params(), &first, limits(), now)
+            .save(&params(), &first, None, limits(), now)
             .expect("first capture");
         let mut second = first.clone();
         second.pools[0].view.id = CapturedViewId::parse("claims.second").expect("second view");
         second.pools[1].root = "/fixture/replaced".to_owned();
         store
-            .save(&params(), &second, limits(), now)
+            .save(&params(), &second, None, limits(), now)
             .expect("second capture");
         assert!(matches!(
             store.backend(&first.pools[1].view.id, now),
@@ -1212,7 +1050,7 @@ mod tests {
         let captured = captured();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let view = store
-            .save(&params(), &captured, limits(), now)
+            .save(&params(), &captured, None, limits(), now)
             .expect("capture");
         assert_eq!(view.id, captured.pools[0].view.id);
         assert_eq!(view.expires_at, captured.pools[1].view.expires_at);
@@ -1248,7 +1086,7 @@ mod tests {
         let views: Vec<_> = (0..limits.views_max())
             .map(|serial| {
                 store
-                    .save(&params(), &numbered(serial), limits, now)
+                    .save(&params(), &numbered(serial), None, limits, now)
                     .expect("save")
             })
             .collect();
@@ -1262,7 +1100,7 @@ mod tests {
             "reading the oldest search makes it the most recently used"
         );
         let next = store
-            .save(&params(), &numbered(limits.views_max()), limits, now)
+            .save(&params(), &numbered(limits.views_max()), None, limits, now)
             .expect("a full store admits the next search");
         assert!(matches!(selected(&next), Ok(Some(_))));
         assert!(matches!(selected(&views[0]), Ok(Some(_))));
@@ -1278,7 +1116,7 @@ mod tests {
         // Encodes inside the message bound, but not beside the table's own charge.
         oversized.pools[0].root = "x".repeat(CANDIDATE_BYTES_MAX - 8192);
         let refused = store
-            .save(&params(), &oversized, limits, now)
+            .save(&params(), &oversized, None, limits, now)
             .expect_err("oversized search");
         assert!(
             refused.to_string().contains("exceeds the byte bound"),
@@ -1296,7 +1134,7 @@ mod tests {
         let store = CandidateViews::default();
         let now = SystemTime::UNIX_EPOCH;
         let view = store
-            .save(&params(), &captured(), limits(), now)
+            .save(&params(), &captured(), None, limits(), now)
             .expect("capture");
         for changed in [
             json!({"query":"other","scope":"all","max_results":2}),
@@ -1340,7 +1178,7 @@ mod tests {
         let store = CandidateViews::default();
         assert!(
             store
-                .save(&params(), &captured, limits(), SystemTime::UNIX_EPOCH)
+                .save(&params(), &captured, None, limits(), SystemTime::UNIX_EPOCH)
                 .is_err()
         );
         assert!(store.rows.lock().expect("rows").is_empty());
@@ -1360,14 +1198,14 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH;
         let limits = RetainedViewLimits::new(2, 1 << 20);
         let first = store
-            .save(&params(), &numbered(0), limits, now)
+            .save(&params(), &numbered(0), None, limits, now)
             .expect("first");
         let second = store
-            .save(&params(), &numbered(1), limits, now)
+            .save(&params(), &numbered(1), None, limits, now)
             .expect("second");
         assert!(selected_view(&store, &first));
         let third = store
-            .save(&params(), &numbered(2), limits, now)
+            .save(&params(), &numbered(2), None, limits, now)
             .expect("third");
         assert!(selected_view(&store, &first));
         assert!(!selected_view(&store, &second));
@@ -1381,7 +1219,13 @@ mod tests {
         let views: Vec<_> = (0..257)
             .map(|serial| {
                 store
-                    .save(&params(), &numbered(serial), limits, SystemTime::UNIX_EPOCH)
+                    .save(
+                        &params(),
+                        &numbered(serial),
+                        None,
+                        limits,
+                        SystemTime::UNIX_EPOCH,
+                    )
                     .expect("configured capture")
             })
             .collect();
@@ -1400,7 +1244,7 @@ mod tests {
             captured.pools[0].root = "x".repeat(100 << 10);
             views.push(
                 store
-                    .save(&params(), &captured, limits, SystemTime::UNIX_EPOCH)
+                    .save(&params(), &captured, None, limits, SystemTime::UNIX_EPOCH)
                     .expect("bounded capture"),
             );
         }
@@ -1411,13 +1255,13 @@ mod tests {
             assert!(
                 retained_row_bytes(&rows, rows.capacity(), 0).expect("bytes") <= limits.bytes_max()
             );
-            rows.iter().map(|row| row.key).collect::<Vec<_>>()
+            rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>()
         };
         let mut oversized = numbered(20);
         oversized.pools[0].root = "x".repeat(2 << 20);
         assert!(
             store
-                .save(&params(), &oversized, limits, SystemTime::UNIX_EPOCH)
+                .save(&params(), &oversized, None, limits, SystemTime::UNIX_EPOCH)
                 .is_err()
         );
         assert_eq!(
@@ -1426,7 +1270,7 @@ mod tests {
                 .lock()
                 .expect("rows")
                 .iter()
-                .map(|row| row.key)
+                .map(|row| row.key.clone())
                 .collect::<Vec<_>>(),
             before
         );
@@ -1442,7 +1286,7 @@ mod tests {
             captured.pools[0].root = "x".repeat(9 << 20);
             views.push(
                 store
-                    .save(&params(), &captured, limits, SystemTime::UNIX_EPOCH)
+                    .save(&params(), &captured, None, limits, SystemTime::UNIX_EPOCH)
                     .expect("capture below the message bound"),
             );
         }

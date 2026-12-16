@@ -2,6 +2,11 @@
 //! helper module compiled once. A test file is a module here; a file missing from this list
 //! is not compiled.
 
+use rift_index::WorkspaceIndex;
+
+#[path = "support/occurrences.rs"]
+mod occurrence_support;
+
 mod corpus_anyhow;
 mod corpus_bytes;
 mod corpus_express;

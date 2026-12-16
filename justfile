@@ -80,6 +80,9 @@ clean:
 test *args:
     {{ rift_dev }} test unit {{ args }}
 
+semantic-collector-test:
+    python3 tools/semantic-collectors/test.py
+
 live-test:
     {{ rift_dev }} test live
 

@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn all_leaves_a_listing_unchanged() {
-        let page = listing(vec![described_tool("search"), described_tool("facets")]);
+        let page = listing(vec![described_tool("search"), described_tool("symbols")]);
         assert_eq!(OutputPolicy::All.select_listing(page.clone()), page);
     }
 
@@ -144,12 +144,12 @@ mod tests {
     fn text_removes_output_schema_from_every_tool_and_keeps_the_rest() {
         let page = listing(vec![
             described_tool("search"),
-            described_tool("facets"),
+            described_tool("symbols"),
             bare_tool("symbols"),
         ]);
         let expected = listing(vec![
             bare_tool("search"),
-            bare_tool("facets"),
+            bare_tool("symbols"),
             bare_tool("symbols"),
         ]);
         let selected = OutputPolicy::Text.select_listing(page);

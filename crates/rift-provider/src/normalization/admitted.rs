@@ -107,7 +107,9 @@ impl Layout {
             if let (Some(a), Some(b)) = (prior, next)
                 && a.key().reference() == b.key().reference()
             {
-                if a.identity_anchor() != b.identity_anchor() {
+                if a.identity_anchor() != b.identity_anchor()
+                    || a.candidate_binding() != b.candidate_binding()
+                {
                     return None;
                 }
                 if a.source() != b.source() {
@@ -182,7 +184,7 @@ impl Layout {
                     && !self.moved_units.contains(shared.unit)
                     && shared.anchors.is_none_or(|(min, max)| {
                         changed_anchors
-                            .range::<&rift_protocol::identity::SymbolFqdn, _>(min..=max)
+                            .range::<&rift_protocol::identity::SymbolAddress, _>(min..=max)
                             .next()
                             .is_none()
                     })

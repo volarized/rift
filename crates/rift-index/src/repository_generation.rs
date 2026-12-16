@@ -5,20 +5,36 @@ mod read;
 mod schema;
 mod write;
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::{FileKey, ProjectPath};
 use rift_error::RiftError;
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use sha2::{Digest as _, Sha256};
 
 use crate::repository_content::{RepositoryContent, storage_error};
 pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
 pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
+
+fn stored_key(key: &FileKey) -> rusqlite::Result<String> {
+    serde_json::to_string(key)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn read_key(row: &Row<'_>, column: usize) -> rusqlite::Result<FileKey> {
+    let raw: String = row.get(column)?;
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
 
 /// An immutable inventory with its public revision and captured Git commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +51,7 @@ pub struct GenerationHead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationEntry {
     /// The key that names the source: the file identity its read or its commit recorded.
-    pub digest: FileDigest,
+    pub file_key: FileKey,
     /// Length of the original source, in bytes.
     pub bytes: usize,
     /// Executable state of the admitted path.
@@ -43,7 +59,7 @@ pub struct GenerationEntry {
     /// Whether the path carries a lexical projection.
     pub lexical: bool,
     /// File classification and framework inputs used to derive the lexical payload.
-    pub lexical_context: Option<FileDigest>,
+    pub lexical_context: Option<String>,
     /// Whether the path carries semantic replay facts.
     pub semantic: bool,
 }
@@ -53,34 +69,32 @@ pub struct GenerationEntry {
 pub struct RepositoryLexicalBounds {
     /// Content bytes one lexical unit may carry before it is left out.
     pub unit_bytes_max: usize,
-    /// Lexical units one generation may serve, `[search.lexical] units_max`.
-    pub units_max: u32,
 }
 
 /// Captured source and derived projections for one added or replaced path.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenerationFile<'a> {
     /// Original UTF-8 text.
     pub source: &'a str,
     /// The key that names `source`: the file identity its read or its commit recorded.
-    pub source_digest: FileDigest,
+    pub source_key: FileKey,
     /// Executable state at capture.
     pub executable: bool,
     /// Encoded lexical facts under this view's policy.
     pub lexical: Option<&'a [u8]>,
     /// File classification and framework inputs for these lexical facts.
-    pub lexical_context: Option<FileDigest>,
+    pub lexical_context: Option<String>,
     /// Encoded semantic facts under this view's policy.
-    pub semantic: Option<&'a [u8]>,
+    pub semantic: Option<(&'a rift_analysis::StaticReplayContext, &'a [u8])>,
 }
 
 impl<'a> GenerationFile<'a> {
     /// Source text under its key and executable state, with no derived facts.
     #[must_use]
-    pub const fn source(source: &'a str, source_digest: FileDigest, executable: bool) -> Self {
+    pub const fn source(source: &'a str, source_key: FileKey, executable: bool) -> Self {
         Self {
             source,
-            source_digest,
+            source_key,
             executable,
             lexical: None,
             lexical_context: None,
@@ -97,7 +111,7 @@ pub struct HistoryGap {
     /// Committed text.
     pub source: String,
     /// The key the commit recorded for `source`.
-    pub source_digest: FileDigest,
+    pub source_key: FileKey,
     /// Executable state in the commit.
     pub executable: bool,
 }
@@ -110,7 +124,7 @@ pub struct UnfilledVersion {
     /// Path of the version.
     pub path: String,
     /// The key the commit recorded for the version's text.
-    pub source: FileDigest,
+    pub source: FileKey,
     /// Byte length of the version's text.
     pub bytes: usize,
 }
@@ -129,7 +143,7 @@ pub struct StoredFile {
 }
 
 /// One path's full replacement or removal relative to a parent generation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenerationChange<'a> {
     /// Path within the served project.
     pub path: &'a ProjectPath,
@@ -172,12 +186,18 @@ impl Location {
 #[derive(Debug, Clone)]
 pub struct RepositoryView {
     store: Arc<RepositoryContent>,
-    units_max: Option<u32>,
     /// Counts each path a publication writes rows for under one step, when set.
     files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
     common: Arc<Path>,
-    scope: [u8; 32],
+    scope: Arc<[u8]>,
     registration: [u8; 16],
+    contexts: Arc<Mutex<BTreeMap<usize, ContextRow>>>,
+}
+
+#[derive(Debug)]
+struct ContextRow {
+    context: Weak<rift_analysis::StaticReplayContext>,
+    id: Option<i64>,
 }
 
 impl RepositoryView {
@@ -199,8 +219,7 @@ impl RepositoryView {
             .map_err(|error| storage_error(&store.path, "open generation", format!("{error:?}")))?;
         let owner = serde_json::to_vec(owner)
             .map_err(|error| storage_error(&store.path, "open generation", error))?;
-        let mut scope = Sha256::new();
-        field(&mut scope, b"rift-index-generation");
+        let mut scope = Vec::new();
         field(&mut scope, store.analyzer.as_str().as_bytes());
         field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
         field(&mut scope, &owner);
@@ -208,22 +227,12 @@ impl RepositoryView {
         let registration = registration(&location.directory, &store)?;
         Ok(Self {
             store,
-            units_max: None,
             files: None,
             common: Arc::clone(&location.common),
-            scope: scope.finalize().into(),
+            scope: scope.into(),
             registration,
+            contexts: Arc::default(),
         })
-    }
-
-    /// This view with publications refused once a generation serves more than `units_max`
-    /// lexical units.
-    #[must_use]
-    pub fn with_units_max(&self, units_max: u32) -> Self {
-        Self {
-            units_max: Some(units_max),
-            ..self.clone()
-        }
     }
 
     /// This view with each path a publication writes rows for counted in `files` under
@@ -252,7 +261,7 @@ impl RepositoryView {
 
         const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
         const POLL: Duration = Duration::from_millis(20);
-        let scope = data_encoding::HEXLOWER.encode(&self.scope);
+        let scope = self.seed_scope()?;
         let path = self
             .store
             .path
@@ -285,6 +294,29 @@ impl RepositoryView {
                 }
             }
         }
+    }
+
+    fn seed_scope(&self) -> Result<i64, RiftError> {
+        let _turn = self.store.writer.blocking_lock();
+        let mut connection = crate::repository_content::open_connection(&self.store.path, false)
+            .map_err(|error| storage_error(&self.store.path, "open commit seed scope", error))?;
+        let mut allocate = || -> rusqlite::Result<i64> {
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO repo_seed_scopes(inputs) VALUES(?1) ON CONFLICT(inputs) DO NOTHING",
+                [self.scope.as_ref()],
+            )?;
+            let id = tx.query_row(
+                "SELECT id FROM repo_seed_scopes WHERE inputs=?1",
+                [self.scope.as_ref()],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            Ok(id)
+        };
+        allocate()
+            .map_err(|error| storage_error(&self.store.path, "record commit seed scope", error))
     }
 
     /// Returns the current generation of this checkout.
@@ -382,7 +414,7 @@ impl RepositoryView {
         self.read("read commit position", |db| {
             db.query_row(
                 "SELECT position FROM repo_commits WHERE scope=?1 AND oid=?2",
-                params![self.scope, oid],
+                params![self.scope.as_ref(), oid],
                 |row| row.get(0),
             )
             .optional()
@@ -393,7 +425,7 @@ impl RepositoryView {
         db.query_row(
             "SELECT g.id,g.revision,g.git_commit FROM repo_views v
             JOIN repo_generations g ON g.id=v.generation WHERE v.scope=?1 AND v.registration=?2",
-            params![self.scope, self.registration],
+            params![self.scope.as_ref(), self.registration],
             head,
         )
         .optional()
@@ -403,7 +435,7 @@ impl RepositoryView {
         db.query_row(
             "SELECT g.id,g.revision,g.git_commit FROM repo_commits c
             JOIN repo_generations g ON g.id=c.generation WHERE c.scope=?1 AND c.oid=?2",
-            params![self.scope, oid],
+            params![self.scope.as_ref(), oid],
             head,
         )
         .optional()
@@ -433,13 +465,13 @@ fn head(row: &Row<'_>) -> rusqlite::Result<GenerationHead> {
     })
 }
 
-fn field(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update(
-        u64::try_from(bytes.len())
+fn field(key: &mut Vec<u8>, bytes: &[u8]) {
+    key.extend_from_slice(
+        &u64::try_from(bytes.len())
             .expect("byte length fits u64")
             .to_le_bytes(),
     );
-    hash.update(bytes);
+    key.extend_from_slice(bytes);
 }
 
 fn read_registration(path: &Path) -> io::Result<[u8; 16]> {

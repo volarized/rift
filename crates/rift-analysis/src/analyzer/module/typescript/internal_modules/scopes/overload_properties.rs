@@ -2,22 +2,24 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, Scope, ScopedIdentityAnchors, SelectedFile,
-    SymbolFqdn, SyntaxSymbol, conflicting_assignment_name, local_group_identity,
+    SymbolAddress, SyntaxSymbol, conflicting_assignment_name, local_group_identity,
 };
 use crate::analyzer::module::typescript::assignment_name_is_literal;
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 
 impl<'source> FileScopes<'source> {
     pub(in crate::analyzer::module::typescript::internal_modules) fn withheld_overload_properties(
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         earlier: &ScopedIdentityAnchors,
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !withheld.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
+                && ShippedLanguage::of(file.syntax.language())
+                    .is_some_and(ShippedLanguage::is_typescript)
                 && crate::static_resolution::is_declaration_file(file.path.as_str())
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0

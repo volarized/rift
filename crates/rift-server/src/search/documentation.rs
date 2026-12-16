@@ -203,7 +203,7 @@ fn captured_content<'a>(
     }
 }
 
-/// Copies excerpts only for the returned page, within one response byte bound.
+/// Copies each complete excerpt for the returned page.
 pub(super) fn populate_sources(
     results: &mut [SearchHit],
     index: &WorkspaceIndex,
@@ -219,7 +219,6 @@ fn populate_sources_from<'a>(
     mut content: impl FnMut(&DocumentationContentIdentity) -> Option<&'a str>,
 ) -> Vec<ReadWarning> {
     rift_tracing::traced!(component = "search", operation = "search.sources", {
-        let mut remaining = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
         let mut warnings = Vec::new();
         for hit in results {
             let SearchHitTarget::Documentation { documentation } = &hit.hit else {
@@ -242,25 +241,11 @@ fn populate_sources_from<'a>(
                 warn(
                     &mut warnings,
                     &documentation.block.source,
-                    DocumentationWarningKind::SourceTruncated,
+                    DocumentationWarningKind::SourceUnavailable,
                 );
                 continue;
             };
-            let mut end = exact.len().min(remaining);
-            while !exact.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end != 0 {
-                hit.source = Some(exact[..end].to_owned());
-            }
-            if end < exact.len() {
-                warn(
-                    &mut warnings,
-                    &documentation.block.source,
-                    DocumentationWarningKind::LimitExceeded,
-                );
-            }
-            remaining -= end;
+            hit.source = Some(exact.to_owned());
         }
         warnings
     })
@@ -280,7 +265,7 @@ fn warn(
         _ => None,
     }) {
         warning.count += 1;
-    } else if warnings.len() < rift_protocol::documentation::DOCUMENTATION_WARNINGS_MAX as usize {
+    } else {
         warnings.push(ReadWarning::Documentation {
             warning: DocumentationWarning {
                 source: source.clone(),

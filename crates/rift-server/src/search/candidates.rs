@@ -7,11 +7,9 @@ use rift_ranking::{QueryPhase, RankedCandidates, RankedIdentity, RankingInputKin
 use super::{
     BodyMatching, CandidateScreen, HitPayloads, IdentifierSources, ReadService, Resolution,
     SearchCriteria, SearchDocumentation, StoreAnswer, accepted_query, identifier_input,
-    parsed_query, populate_symbol_lines, resolve_candidate, retain_public_symbol_hits,
-    search_page_limit,
+    parsed_query, populate_symbol_lines, resolve_candidate, search_page_limit,
 };
 use crate::engine_read::EngineReferences;
-use crate::read::results_truncation_warning;
 
 /// One projected candidate and its original ranking evidence.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -23,7 +21,7 @@ pub struct SearchCandidateItem {
     pub hit: SearchHit,
 }
 
-/// One bounded input order before combined ranking.
+/// One input order before combined ranking.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchCandidateInput {
@@ -44,16 +42,16 @@ pub struct SearchCandidateInputs {
     /// Orders of rows only retained revisions hold. They rank after both current phases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<SearchCandidateInput>,
-    /// Refusals and cuts recorded by this publication.
+    /// Warnings recorded by this publication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
 }
 
 impl ReadService {
-    /// Collects bounded lexical candidate inputs without combining or paging them.
+    /// Collects lexical candidate inputs without combining or paging them.
     ///
-    /// Every input retains the index's result bound and the request's path and target
-    /// filters. The caller binds these inputs to this publication before final ranking.
+    /// Every input retains the request's path and target filters. The caller binds
+    /// these inputs to this publication before final ranking.
     ///
     /// # Errors
     ///
@@ -78,10 +76,9 @@ impl ReadService {
         params: &SearchParams,
         store: &StoreAnswer,
         references: &EngineReferences,
-        ready: bool,
     ) -> Result<(SearchCandidateInputs, crate::LocalSymbolViewInput), RiftError> {
         let (inputs, sources) = self.selected_candidate_inputs(params, store, references)?;
-        let material = self.local_search_view_input(ready)?;
+        let material = self.local_search_view_input()?;
         let material = match sources {
             Some(sources) if params.scope != SearchScope::Global => {
                 material.with_sources(&sources)?
@@ -100,7 +97,6 @@ impl ReadService {
         let query = self.candidate_query(params, store, references)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let index = self.index();
-        let fetch_limit = index.results_max();
         let sources = IdentifierSources {
             project: params.scope != SearchScope::Global,
             force_include: (params.scope != SearchScope::Global)
@@ -130,9 +126,6 @@ impl ReadService {
             warnings: self.initial_search_warnings(&selected, params.target, references),
             ..SearchCandidateInputs::default()
         };
-        if query.is_narrowed() {
-            answer.warnings.push(super::query_narrowing_warning());
-        }
         if let Some(documentation) = &documentation {
             answer
                 .warnings
@@ -144,7 +137,6 @@ impl ReadService {
             index.root(),
             &query,
             sources,
-            fetch_limit,
         )?];
         precise.extend(store.precise().iter().cloned());
         let criteria = SearchCriteria {
@@ -264,10 +256,7 @@ fn projected_inputs(
     let mut results = Vec::with_capacity(inputs.len());
     for input in inputs {
         let projected = RankedCandidates::input(&input, phase);
-        let projected = screen.with_body_matches(projected, screen.index.results_max());
-        if let Some(bound) = projected.truncated_at() {
-            warnings.push(results_truncation_warning(bound));
-        }
+        let projected = screen.with_body_matches(projected);
         let mut order = Vec::with_capacity(projected.len());
         for candidate in projected.candidates() {
             let hit = if let Some(hit) = screen
@@ -286,11 +275,6 @@ fn projected_inputs(
                 }
             };
             let mut hit = vec![hit];
-            retain_public_symbol_hits(
-                &mut hit,
-                warnings,
-                &[Some(screen.index), screen.resolution.force_include],
-            )?;
             populate_symbol_lines(&mut hit, screen.index, screen.resolution.force_include)?;
             if criteria.payloads.source {
                 warnings.extend(super::documentation::populate_sources(
@@ -363,20 +347,15 @@ mod tests {
         let mut unknown = valid.clone();
         unknown["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<SearchCandidateInputs>(unknown).is_err());
-        for identity in [
-            String::new(),
-            "x".repeat(rift_ranking::IDENTITY_BYTES_MAX + 1),
-        ] {
-            let mut invalid = valid.clone();
-            invalid["precise"] = serde_json::json!([{
-                "kind": "identifier", "order": [{
-                    "ranked": {"identity": identity, "fields": ["name"]},
-                    "hit": {"hit": {"target": "symbol", "symbol": {
-                        "language": "toml", "name": "lib", "kind": "table"
-                    }}, "path": "Cargo.toml", "range": {"start": 0, "end": 4}}
-                }]
-            }]);
-            assert!(serde_json::from_value::<SearchCandidateInputs>(invalid).is_err());
-        }
+        let mut invalid = valid;
+        invalid["precise"] = serde_json::json!([{
+            "kind": "identifier", "order": [{
+                "ranked": {"identity": "", "fields": ["name"]},
+                "hit": {"hit": {"target": "symbol", "symbol": {
+                    "language": "toml", "name": "lib", "kind": "table"
+                }}, "path": "Cargo.toml", "range": {"start": 0, "end": 4}}
+            }]
+        }]);
+        assert!(serde_json::from_value::<SearchCandidateInputs>(invalid).is_err());
     }
 }

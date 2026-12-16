@@ -1,14 +1,20 @@
 use super::*;
 use crate::{PackageImportRootOrigin, PackageSource};
 use rift_core::{ContributionOrigin, ProjectPath, SourcePath, SourceResolverId, SourceUnitId};
-use rift_protocol::identity::SourceDigest;
 use rift_protocol::read::{SourceKind, SourceLocation};
 use rift_syntax::{PythonSyntaxProvider, SyntaxProvider, SyntaxSource};
-use sha2::{Digest as _, Sha256};
 
-fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolFqdn> {
+fn anchors(
+    text: &'static str,
+    parsed: &'static str,
+    captured: bool,
+) -> BTreeMap<String, SymbolAddress> {
+    let fixture_file_key_1 = crate::test_capture::static_digest(text);
+    let fixture_file_key_2 = crate::test_capture::static_digest(parsed);
     let path = ProjectPath::new("main.py").expect("selected source");
-    let original = SourcePath::new("captured/main.py").expect("original member");
+    let original =
+        SourcePath::new("typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/main.pyi")
+            .expect("original member");
     let unit = SourceUnitId::new(
         SourceResolverId::new("external").expect("resolver"),
         original.clone(),
@@ -16,14 +22,11 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolF
     .expect("captured unit");
     let origin = ContributionOrigin::new(Some(SourceLocation::External {}), SourceKind::Authored)
         .expect("captured origin");
-    let digest =
-        SourceDigest::parse(&data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())))
-            .expect("complete digest");
-    let source = PackageSource::new(&path, text);
+    let source = PackageSource::new(&path, text).with_identity(&fixture_file_key_1);
     let source = if captured {
         source
-            .with_captured_source_unit(&unit, &origin, &original, &digest)
-            .expect("checked immutable bytes")
+            .with_captured_source_unit(&unit, &origin, &original)
+            .expect("captured source")
     } else {
         source
     };
@@ -41,6 +44,7 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolF
             SyntaxSource {
                 path: &path,
                 text: parsed,
+                identity: Some(&fixture_file_key_2),
             },
             limits,
         )
@@ -76,8 +80,7 @@ fn python_captured_and_uncaptured_digest_keep_identical_unique_identity() {
     let ordinary = anchors(text, text, false);
     assert_eq!(ordinary.len(), 2);
     assert_eq!(anchors(text, text, true), ordinary);
-    let identity = SymbolFqdn::parse(ordinary["beacon"].as_str()).expect("canonical identity");
-    assert_eq!(identity.namespace(), SymbolNamespace::Local);
+    SymbolAddress::parse(ordinary["beacon"].as_str()).expect("canonical identity");
 }
 
 #[test]
@@ -104,11 +107,11 @@ fn python_repeated_declarations_share_one_identity() {
     assert_eq!(
         identities
             .into_iter()
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<Vec<_>>(),
         [
-            "rift://symbol/local/~/python/main",
-            "rift://symbol/local/~/python/main#beacon"
+            "rift://symbol/python/main",
+            "rift://symbol/python/main#beacon"
         ]
     );
 }
@@ -122,7 +125,7 @@ fn python_captured_digest_keeps_module_for_malformed_source_facts() {
         ordinary.keys().map(String::as_str).collect::<Vec<_>>(),
         ["."]
     );
-    assert_eq!(ordinary["."].as_str(), "rift://symbol/local/~/python/main");
+    assert_eq!(ordinary["."].as_str(), "rift://symbol/python/main");
 }
 use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::SyntaxLimits;

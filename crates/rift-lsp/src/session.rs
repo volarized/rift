@@ -40,9 +40,7 @@ use lsp_types::{
     TextDocumentPositionParams, WatchKind, WorkDoneProgress, WorkDoneProgressCreateParams,
     WorkDoneProgressParams, WorkspaceFolder,
 };
-use rift_core::{
-    CapturedStream, FileDigest, ProjectPath, STREAM_READ_BYTES, STREAM_TOTAL_BYTES_MAX,
-};
+use rift_core::{CapturedStream, ProjectPath, STREAM_READ_BYTES, STREAM_TOTAL_BYTES_MAX};
 use rift_error::{RiftError, errors};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -63,24 +61,6 @@ pub use rust_macro_expansion::RustMacroExpansion;
 
 /// Wall-clock bound on the shutdown request and on the exit wait.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum documents with retained published diagnostics; later documents
-/// are dropped.
-const PUBLISHED_DOCUMENTS_MAX: usize = 64;
-
-/// Maximum diagnostics retained per document; later entries are dropped.
-const DOCUMENT_DIAGNOSTICS_MAX: usize = 256;
-
-/// Maximum documents the session records as opened and not yet closed.
-///
-/// A holder opens the documents one exchange asks about and closes them before the
-/// exchange returns, and it closes what a dropped exchange left open before the next
-/// one begins ([`EngineSession::close_open_documents`]), so a live session holds the
-/// documents of at most two exchanges: the running one and the one a drop left behind.
-/// The bound leaves room for exchanges that open several. A document opened past it
-/// goes unrecorded, and the session stops reading as intact
-/// ([`EngineSession::is_intact`]), since it can no longer close everything it opened.
-pub const OPEN_DOCUMENTS_MAX: usize = 64;
 
 /// Maximum `workspace/configuration` items answered with `null` each.
 const CONFIGURATION_ITEMS_MAX: usize = 256;
@@ -225,7 +205,7 @@ pub enum EngineReadiness {
     Ready,
 }
 
-/// One bounded document diagnostic report from a language engine.
+/// One document diagnostic report from a language engine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PulledDiagnostics {
     items: Vec<Diagnostic>,
@@ -532,8 +512,7 @@ pub struct EngineSession {
     empty_answers: EmptyAnswers,
     watched_file_watchers: Vec<FileSystemWatcher>,
     document_version: i32,
-    open_documents: BTreeMap<lsp_types::Uri, Option<FileDigest>>,
-    open_documents_unrecorded: bool,
+    open_documents: BTreeMap<lsp_types::Uri, i32>,
     frame_in_flight: bool,
     /// The instant the caller's read ends at: no request waits past it.
     deadline: Option<Instant>,
@@ -682,7 +661,6 @@ impl EngineSession {
             watched_file_watchers: Vec::new(),
             document_version: 0,
             open_documents: BTreeMap::new(),
-            open_documents_unrecorded: false,
             frame_in_flight: false,
             deadline: None,
             ended: false,
@@ -740,7 +718,7 @@ impl EngineSession {
     /// repair that.
     #[must_use]
     pub fn is_intact(&self) -> bool {
-        !self.ended && !self.frame_in_flight && !self.open_documents_unrecorded
+        !self.ended && !self.frame_in_flight
     }
 
     /// Whether the engine began work-done progress it has not ended.
@@ -866,7 +844,6 @@ impl EngineSession {
         text: String,
     ) -> Result<(), RiftError> {
         self.document_version += 1;
-        let digest = (language_id == "rust").then(|| FileDigest::of(text.as_bytes()));
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri: uri.clone(),
@@ -876,13 +853,7 @@ impl EngineSession {
             },
         };
         self.notify::<DidOpenTextDocument>(&params).await?;
-        if self.open_documents.len() >= OPEN_DOCUMENTS_MAX
-            && !self.open_documents.contains_key(&uri)
-        {
-            self.open_documents_unrecorded = true;
-        } else {
-            self.open_documents.insert(uri, digest);
-        }
+        self.open_documents.insert(uri, self.document_version);
         Ok(())
     }
 
@@ -930,7 +901,7 @@ impl EngineSession {
     /// dropped exchange opened and never closed stop holding the engine to the
     /// bytes that exchange sent: while a document is open, the engine takes its
     /// content from the session and not from disk. With nothing recorded, nothing
-    /// is sent. At most [`OPEN_DOCUMENTS_MAX`] notifications go out.
+    /// is sent. Every recorded document receives a close notification.
     ///
     /// # Errors
     ///
@@ -1232,7 +1203,6 @@ impl EngineSession {
             DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(report)) => {
                 let mut items = report.full_document_diagnostic_report.items;
                 items.sort_by_cached_key(|item| format!("{item:?}"));
-                items.truncate(DOCUMENT_DIAGNOSTICS_MAX);
                 PulledDiagnostics {
                     items,
                     result_id: report.full_document_diagnostic_report.result_id,
@@ -1826,23 +1796,14 @@ impl EngineSession {
     }
 }
 
-/// Retains one document's published diagnostics and named version under
-/// the record bounds.
-///
-/// A publish replaces the document's earlier entry, version included; a
-/// publish for a new document is dropped once [`PUBLISHED_DOCUMENTS_MAX`]
-/// documents are retained, and each entry keeps at most
-/// `DOCUMENT_DIAGNOSTICS_MAX` items.
+/// Retains every document's published diagnostics and named version.
+/// A publish replaces the document's earlier entry, version included.
 fn retain_published(
     record: &mut BTreeMap<ProjectPath, PublishedReport>,
     path: ProjectPath,
-    mut diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Diagnostic>,
     version: Option<i32>,
 ) {
-    if !record.contains_key(&path) && record.len() >= PUBLISHED_DOCUMENTS_MAX {
-        return;
-    }
-    diagnostics.truncate(DOCUMENT_DIAGNOSTICS_MAX);
     record.insert(
         path,
         PublishedReport {
@@ -2123,36 +2084,22 @@ mod tests {
     }
 
     #[test]
-    fn published_diagnostics_record_is_bounded_by_documents_and_items() {
+    fn published_diagnostics_record_keeps_every_document_and_item() {
         let mut record = BTreeMap::new();
         let path =
             |index: usize| ProjectPath::new(format!("src/file_{index}.rs")).expect("fixture path");
         let item = Diagnostic::default();
-        for index in 0..PUBLISHED_DOCUMENTS_MAX {
+        for index in 0..64 {
             retain_published(&mut record, path(index), vec![item.clone()], None);
         }
-        assert_eq!(record.len(), PUBLISHED_DOCUMENTS_MAX);
-        retain_published(
-            &mut record,
-            path(PUBLISHED_DOCUMENTS_MAX),
-            vec![item.clone()],
-            None,
-        );
-        assert_eq!(
-            record.len(),
-            PUBLISHED_DOCUMENTS_MAX,
-            "a new document is dropped at the bound"
-        );
-        retain_published(
-            &mut record,
-            path(0),
-            vec![item.clone(); DOCUMENT_DIAGNOSTICS_MAX + 10],
-            Some(3),
-        );
+        assert_eq!(record.len(), 64);
+        retain_published(&mut record, path(64), vec![item.clone()], None);
+        assert_eq!(record.len(), 65, "every new document is retained");
+        retain_published(&mut record, path(0), vec![item.clone(); 266], Some(3));
         assert_eq!(
             record.get(&path(0)).map(|report| report.diagnostics.len()),
-            Some(DOCUMENT_DIAGNOSTICS_MAX),
-            "a retained document is replaced and truncated at the bound"
+            Some(266),
+            "a retained document is replaced with every diagnostic"
         );
         assert_eq!(
             record.get(&path(0)).and_then(|report| report.version),

@@ -6,6 +6,7 @@ use crate::{
     PackageSource,
 };
 use rift_core::ProjectPath;
+use rift_syntax::ShippedLanguage;
 
 mod aliases;
 mod annotations;
@@ -61,16 +62,6 @@ fn publication_with_configuration(
     modules: &[&str],
     configuration: rift_protocol::configuration::PackageConfiguration,
 ) -> PackagePublication {
-    python_publication_with_limits(files, prefix, modules, configuration, None)
-}
-
-fn python_publication_with_limits(
-    files: &[(&str, &str)],
-    prefix: Option<&str>,
-    modules: &[&str],
-    configuration: rift_protocol::configuration::PackageConfiguration,
-    edges_max: Option<usize>,
-) -> PackagePublication {
     let package = rift_protocol::read::PackageIdentity {
         manager: "pypi".to_owned(),
         registry: "pypi.org".to_owned(),
@@ -87,10 +78,15 @@ fn python_publication_with_limits(
         .iter()
         .map(|(path, _)| ProjectPath::new((*path).to_owned()).expect("physical path"))
         .collect::<Vec<_>>();
+    let keys = files
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .zip(&keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let roots = if modules.is_empty() {
         Vec::new()
@@ -121,9 +117,6 @@ fn python_publication_with_limits(
     )
     .with_publication(configuration)
     .expect("validated publication bounds");
-    let limits = edges_max.map_or(limits, |edges| {
-        limits.with_edges(edges).expect("validated edge bound")
-    });
     let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
         .expect("bounded input")
         .with_import_roots(&roots)
@@ -132,72 +125,6 @@ fn python_publication_with_limits(
         .expect("normalized publication")
         .publication()
         .clone()
-}
-
-#[test]
-fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
-    let files = [
-        (
-            "src/click/core.py",
-            "def echo(value):\n    \"\"\"Return value.\"\"\"\n    return value\n",
-        ),
-        ("src/click/core.pyi", "def echo(value: int) -> int: ...\n"),
-    ];
-    let result = publication_with_configuration(
-        &files,
-        Some("src"),
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: 1,
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-    );
-    let id = "rift://symbol/pypi/click/~/python/click/core";
-    assert_eq!(result.objects.len(), 1);
-    assert_eq!(
-        result.objects[0].fqdn.as_ref().map(SymbolFqdn::as_str),
-        Some(id)
-    );
-    assert_eq!(result.declarations.len(), 1);
-    let binding = &result.declarations[0];
-    assert_eq!(binding.symbol.as_str(), id);
-    assert!(binding.unit.0.ends_with("/src/click/core.py"));
-    let start = usize::try_from(binding.range.start).expect("source start");
-    let end = usize::try_from(binding.range.end).expect("source end");
-    assert_eq!(binding.source, files[0].1[start..end]);
-    assert!(binding.source_complete);
-    assert!(!binding.digest.0.is_empty());
-    assert_eq!(
-        binding.origin.package,
-        Some(rift_protocol::read::PackageIdentity {
-            manager: "pypi".to_owned(),
-            registry: "pypi.org".to_owned(),
-            name: "click".to_owned(),
-            version: "8.3.3".to_owned(),
-        })
-    );
-    assert_eq!(result.units.len(), files.len());
-    for (path, source) in files {
-        let unit = result
-            .units
-            .iter()
-            .find(|unit| unit.path.0 == path)
-            .expect("original source unit");
-        assert_eq!(unit.source, source);
-        assert!(unit.source_complete);
-    }
-    assert_eq!(
-        result
-            .warnings
-            .iter()
-            .filter(|warning| matches!(warning,
-            PackageAnalysisWarning::PublicationTruncated { collection, bound }
-                if collection == "declarations" && *bound == 1))
-            .count(),
-        1
-    );
-    assert!(result.coverage[0].inventory_complete);
-    assert!(!result.coverage[0].identity_complete);
 }
 
 #[test]
@@ -213,7 +140,7 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
         Some("src"),
         &["click"],
     );
-    let id = "rift://symbol/pypi/click/~/python/click/core#echo";
+    let id = "rift://symbol/python/click/core#echo";
     let objects = result
         .objects
         .iter()
@@ -234,12 +161,12 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/src/click/core.py"))
+            .any(|binding| binding.unit.as_str().ends_with("src/click/core.py"))
     );
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/src/click/core.pyi"))
+            .any(|binding| binding.unit.as_str().ends_with("src/click/core.pyi"))
     );
     for binding in bindings {
         assert!(binding.signature_indices.iter().all(|index| {
@@ -258,7 +185,32 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
             })
         );
     }
-    assert!(!result.coverage[0].applicability_complete);
+}
+
+#[test]
+fn unproved_namespace_retains_every_declaration_warning() {
+    use std::fmt::Write as _;
+    let mut source = String::new();
+    for index in 0..300 {
+        writeln!(source, "def f{index}(): pass").expect("source");
+    }
+    let result = publication(&[("src/click/core.py", &source)], None, &[]);
+    let expected: std::collections::BTreeSet<_> = (0..300)
+        .map(|index| format!("f{index}"))
+        .chain(std::iter::once(".".to_owned()))
+        .collect();
+    let warnings: std::collections::BTreeSet<_> = result
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            if let PackageAnalysisWarning::IdentityUnresolved { qualified_name, .. } = warning {
+                Some(qualified_name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(warnings, expected);
 }
 
 #[test]
@@ -285,24 +237,21 @@ fn unproved_namespace_keeps_object_facts_and_refuses_directory_binding() {
             .any(|documentation| documentation.text.contains("Return value."))
     );
     assert!(result.declarations.is_empty());
-    assert!(!result.coverage[0].identity_complete);
+
     assert!(result.warnings.iter().any(|warning| matches!(warning, PackageAnalysisWarning::IdentityUnresolved { qualified_name, unit, .. }
-        if qualified_name == "echo" && unit.as_ref().is_some_and(|unit| unit.0.ends_with("/src/click/core.py")))));
+        if qualified_name == "echo" && unit.as_ref().is_some_and(|unit| unit.as_str().ends_with("src/click/core.py")))));
 }
 
 #[test]
 fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
-    let name = "x".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let name = "x".repeat(8_192 + 1);
     let refused = format!("def {name}(): pass\n");
     for source in ["def echo(".to_owned(), refused] {
         let result = publication(&[("click/core.py", &source)], None, &["click"]);
         assert_eq!(result.units.len(), 1);
         assert_eq!(result.units[0].source, source);
         assert!(result.units[0].source_complete);
-        let coverage = &result.coverage[0];
-        assert!(coverage.inventory_complete);
-        assert!(!coverage.identity_complete);
-        assert!(!coverage.applicability_complete);
+
         if source.contains(&name) {
             let objects = result
                 .objects
@@ -310,11 +259,11 @@ fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
                 .filter(|object| object.name == name)
                 .collect::<Vec<_>>();
             assert_eq!(objects.len(), 1);
-            assert!(objects[0].fqdn.is_none());
-            assert_eq!(result.declarations.len(), 1);
+            assert!(objects[0].fqdn.is_some());
+            assert_eq!(result.declarations.len(), 2);
             assert_eq!(
                 result.declarations[0].symbol.as_str(),
-                "rift://symbol/pypi/click/~/python/click/core"
+                "rift://symbol/python/click/core"
             );
             let range = result
                 .warnings
@@ -358,35 +307,17 @@ fn coverage_retains_each_actual_selected_language() {
         None,
         &["click"],
     );
-    let languages = result
-        .coverage
-        .iter()
-        .map(|coverage| coverage.language.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(languages, ["javascript", "python"]);
+
     assert!(
-        result
-            .objects
-            .iter()
-            .any(|object| object.language.name == "javascript")
+        result.objects.iter().any(
+            |object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::JavaScript)
+        )
     );
     assert!(
         result
             .objects
             .iter()
-            .any(|object| object.language.name == "python")
-    );
-    assert!(
-        result
-            .coverage
-            .iter()
-            .all(|coverage| coverage.inventory_complete)
-    );
-    assert!(
-        result
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.applicability_complete)
+            .any(|object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Python))
     );
 }
 #[test]
@@ -448,9 +379,8 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .find(|object| object.name == "open")
         .expect("logical object");
     let id = object.fqdn.as_ref().expect("established runtime identity");
-    let parsed =
-        rift_protocol::identity::SymbolFqdn::parse(id.as_str()).expect("canonical identity");
-    assert!(parsed.matches_namespace(&owner));
+
+    rift_protocol::identity::SymbolAddress::parse(id.as_str()).expect("canonical identity");
     assert_eq!(object.origin.runtime, Some(runtime));
     assert!(object.origin.package.is_none());
     assert_eq!(
@@ -462,11 +392,11 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .iter()
         .find(|declaration| &declaration.symbol == id)
         .expect("physical binding");
-    assert_eq!(declaration.unit.0, unit.to_string());
+    assert_eq!(declaration.unit.as_str(), unit.to_string());
     assert_eq!(declaration.origin.package.as_ref(), Some(&package));
     assert!(declaration.origin.runtime.is_none());
     assert_eq!(declaration.source, source.trim_end());
-    assert!(!declaration.digest.0.is_empty());
+    assert!(!declaration.symbol.as_str().is_empty());
     assert_eq!(publication.units[0].path.0, "src/lib.rs");
     assert_eq!(publication.units[0].source, source);
 }
@@ -555,7 +485,10 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .find(|record| record.path.0 == "bin/demo")
         .expect("original script source");
     assert_eq!(physical.source, text);
-    assert_eq!(physical.unit.as_str(), "rift://source/pypi/demo/~/bin/demo");
+    assert_eq!(
+        physical.unit.as_str(),
+        "rift://source?namespace=pypi&package=demo&path=bin/demo"
+    );
     let declarations = publication
         .declarations
         .iter()
@@ -566,10 +499,13 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#greet"))
         .expect("script declaration");
-    let identity = SymbolFqdn::parse(greet.symbol.as_str()).expect("file-based identity");
+    let identity = SymbolAddress::parse(greet.symbol.as_str()).expect("file-based identity");
     assert_eq!(
         identity.path(),
-        rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
+        rift_protocol::identity::SymbolPath::declaration(
+            vec!["bin".into(), "demo".into()],
+            vec!["greet".into()]
+        )
     );
     assert_eq!(
         greet.range.start,
@@ -580,7 +516,7 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .iter()
         .filter(|edge| edge.kinds == [EdgeKind::Calls] && edge.to == greet.symbol)
         .collect::<Vec<_>>();
-    assert_eq!(local_calls.len(), 1);
+    assert_eq!(local_calls.len(), 1, "{local_calls:?}");
     assert!(local_calls[0].from.as_str().ends_with("#invoke"));
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
@@ -626,12 +562,12 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
     for (path, owner) in [
         (
             "src/runner/hooks/hook-run.py",
-            "./src/runner/hooks/hook-run.py",
+            "src/runner/hooks/hook-run.py",
         ),
         ("src/runner/hooks/hook_run.py", "runner"),
         (
             "src/runner/hooks/hook-run.extra.py",
-            "./src/runner/hooks/hook-run.extra.py",
+            "src/runner/hooks/hook-run.extra.py",
         ),
     ] {
         let unit = publication
@@ -645,13 +581,13 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
                 .iter()
                 .find(|row| row.unit == unit.unit && row.symbol.as_str().ends_with(name))
                 .expect("written function declaration");
-            let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("function identity");
+            let identity = SymbolAddress::parse(row.symbol.as_str()).expect("function identity");
             assert_eq!(
                 identity.path().specifier(),
-                if owner.starts_with("./") {
-                    owner.to_owned()
-                } else {
+                if owner == "runner" {
                     "runner/hooks/hook_run".to_owned()
+                } else {
+                    owner.to_owned()
                 }
             );
             &row.symbol
@@ -771,12 +707,7 @@ fn python_qualified_member_calls_keep_class_and_runtime_reads() {
             "/demo/parents#Base/make",
             "Tone",
         ),
-        (
-            "time.time()",
-            "/cpython/~/python/time",
-            "/cpython/~/python/time#time",
-            "time",
-        ),
+        ("time.time()", "/python/time", "/python/time#time", "time"),
     ] {
         let start =
             u64::try_from(SOURCE.find(written).expect("written call")).expect("call offset");
@@ -876,8 +807,6 @@ fn python_property_accessors_retain_each_written_receiver() {
     reads.sort_unstable();
     assert!(reads.contains(&offsets("return self._amount")[0]));
 
-    assert_python_property_receiver_priority(&files, &result, property_receiver);
-
     for refused in [
         source.replace("@amount.setter", "@other.setter"),
         source.replace("@amount.setter", "@amount.setter()"),
@@ -903,47 +832,6 @@ fn python_property_accessors_retain_each_written_receiver() {
     }
 }
 
-fn assert_python_property_receiver_priority(
-    files: &[(&str, &str)],
-    result: &PackagePublication,
-    property_receiver: impl Fn(&str) -> bool,
-) {
-    use rift_protocol::configuration::PackageConfiguration;
-
-    let prior_declarations = result
-        .declarations
-        .iter()
-        .filter(|entry| !property_receiver(entry.symbol.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let prior_edges = result
-        .edges
-        .iter()
-        .filter(|edge| !property_receiver(edge.to.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior_edges.len()),
-    );
-    assert_eq!(limited.declarations, result.declarations);
-    assert_eq!(limited.edges, prior_edges);
-    let limited = publication_with_configuration(
-        files,
-        None,
-        &["demo"],
-        PackageConfiguration {
-            symbols: u32::try_from(prior_declarations.len()).expect("fixture count"),
-            ..PackageConfiguration::default()
-        },
-    );
-    assert_eq!(limited.declarations, prior_declarations);
-    assert_eq!(limited.edges, prior_edges);
-}
-
 #[test]
 fn python_annotations_keep_their_checked_root_module_tokens() {
     use rift_protocol::read::EdgeKind;
@@ -955,8 +843,8 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
         "    return demo.members.Item()\n",
         "def shadowed(demo):\n    item: demo.members.Item\n    return item\n",
     );
-    const ROOT: &str = "rift://symbol/pypi/click/~/python/demo";
-    const TYPE: &str = "rift://symbol/pypi/click/~/python/demo/members#Item";
+    const ROOT: &str = "rift://symbol/python/demo";
+    const TYPE: &str = "rift://symbol/python/demo/members#Item";
     let files = [
         ("demo/__init__.py", ""),
         ("demo/members.py", "class Item: pass\n"),
@@ -997,33 +885,10 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
                 .any(|edge| edge.to.as_str() == TYPE && edge.kinds == [kind])
         );
     }
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            edge.to.as_str() != ROOT
-                || edge.kinds != [EdgeKind::Reads]
-                || edge.occurrence.as_ref().is_none_or(|site| {
-                    &site.unit != unit || !sites[..3].contains(&site.range.start)
-                })
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(prior.len() + 2),
-    );
-    assert!(prior.iter().all(|edge| limited.edges.contains(edge)));
-    assert!(limited.edges.len() < complete.edges.len());
-    assert_eq!(limited.declarations, complete.declarations);
 }
 
 #[test]
 fn python_annotations_keep_checked_single_module_aliases() {
-    use rift_protocol::configuration::PackageConfiguration;
     use rift_protocol::read::EdgeKind;
 
     const SOURCE: &str = concat!(
@@ -1089,36 +954,10 @@ fn python_annotations_keep_checked_single_module_aliases() {
             edge.to.as_str().ends_with("/demo/helpers#Item") && edge.kinds == [kind]
         }));
     }
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            !module_read(edge)
-                || edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|site| !sites[..3].contains(&site.range.start))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    let incumbent = prior
-        .into_iter()
-        .filter(|edge| !module_read(edge))
-        .collect::<Vec<_>>();
-    assert_eq!(limited.declarations, complete.declarations);
-    assert_eq!(limited.edges, incumbent);
 }
 
 #[test]
 fn python_wildcard_imports_keep_the_written_module_and_star() {
-    use rift_protocol::configuration::PackageConfiguration;
     use rift_protocol::read::EdgeKind;
 
     let files = [
@@ -1136,7 +975,7 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
             && edge
                 .occurrence
                 .as_ref()
-                .is_some_and(|site| site.unit.0.ends_with(module))
+                .is_some_and(|site| site.unit.as_str().ends_with(module))
     };
     let module_ranges = |path| {
         let mut ranges = complete
@@ -1151,10 +990,10 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
         ranges.sort_unstable();
         ranges
     };
-    assert_eq!(module_ranges("/demo/wild.py"), [(5, 10), (18, 19)]);
-    assert_eq!(module_ranges("/demo/named.py"), [(5, 10)]);
+    assert_eq!(module_ranges("demo/wild.py"), [(5, 10), (18, 19)]);
+    assert_eq!(module_ranges("demo/named.py"), [(5, 10)]);
     assert!(complete.edges.iter().any(|edge| {
-        target(edge, "/demo/named.py", "/demo/leaf#Item")
+        target(edge, "demo/named.py", "/demo/leaf#Item")
             && edge
                 .occurrence
                 .as_ref()
@@ -1163,49 +1002,10 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
     assert!(complete.edges.iter().all(|edge| {
         edge.kinds != [EdgeKind::Imports]
             || edge.occurrence.as_ref().is_none_or(|site| {
-                !site.unit.0.ends_with("/demo/absent.py")
-                    && (!site.unit.0.ends_with("/demo/relative.py") || site.range.start != 5)
+                !site.unit.as_str().ends_with("demo/absent.py")
+                    && (!site.unit.as_str().ends_with("demo/relative.py") || site.range.start != 5)
             })
     }));
-
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| {
-            !target(edge, "/demo/wild.py", "/demo/leaf")
-                || edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|site| site.range.start != 5)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    let tight_incumbents = prior
-        .iter()
-        .filter(|edge| {
-            edge.kinds == [EdgeKind::Contains]
-                || target(edge, "/demo/named.py", "/demo/leaf#Item")
-                || target(edge, "/demo/relative.py", "/demo")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(limited.declarations, complete.declarations);
-    assert_eq!(limited.edges, tight_incumbents);
-    let limited = python_publication_with_limits(
-        &files,
-        None,
-        &["demo"],
-        PackageConfiguration::default(),
-        Some(prior.len() + 1),
-    );
-    assert!(prior.iter().all(|edge| limited.edges.contains(edge)));
 }
 
 const LOOP_READ_SOURCE: &str = concat!(
@@ -1315,4 +1115,37 @@ fn python_loop_bodies_read_their_written_targets() {
             "{suffix}"
         );
     }
+}
+
+fn static_edges<'a>(
+    semantics: &'a WorkspaceSemantics,
+    revision: &'a rift_protocol::revision::Revision,
+) -> impl Iterator<Item = rift_protocol::index::StoredEdge> + 'a {
+    super::file_modules::owned_uses(semantics).map(move |used| {
+        let selected = used
+            .1
+            .target_owner
+            .is_none_or(|owner| revision.answers_for(owner));
+        let mut edge = super::file_modules::protocol_use(used);
+        if edge.target_revision.is_none() && selected {
+            edge.target_revision = Some(revision.clone());
+        }
+        edge
+    })
+}
+
+fn before_release_binding(
+    edge: &rift_protocol::index::StoredEdge,
+) -> rift_protocol::index::StoredEdge {
+    let mut edge = edge.clone();
+    if edge.target_revision.as_ref().is_some_and(|revision| {
+        edge.occurrence
+            .as_ref()
+            .and_then(|occurrence| rift_core::SourceUnitId::parse(occurrence.unit.as_str()).ok())
+            .and_then(|unit| unit.source_owner().cloned())
+            == revision.owner()
+    }) {
+        edge.target_revision = None;
+    }
+    edge
 }

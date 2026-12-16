@@ -2,19 +2,12 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::{SymbolFqdn, SymbolInclude};
+use rift_protocol::mcp_edges::SymbolEdgesResult;
+use rift_protocol::read::SymbolAddress;
 use rift_protocol::revision::Revision;
+use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-/// An answer without the revision it names, which two services over one tree name apart.
-fn unrevised<T: serde::Serialize>(answer: &T) -> serde_json::Value {
-    let mut value = serde_json::to_value(answer).expect("answer serializes");
-    if let Some(object) = value.as_object_mut() {
-        object.remove("revision");
-    }
-    value
-}
 
 const OVERLOADS: &str = "/** First overload. */\nexport declare function open(path: string): void;\n/** Second overload. */\nexport declare function open(path: number): void;\n";
 
@@ -44,8 +37,8 @@ fn build(directory: &std::path::Path) -> TestResult<ReadService> {
     )?)
 }
 
-fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
-    let matched = service.index.symbols("open", 1)?[0];
+fn open_identity(service: &ReadService) -> TestResult<SymbolAddress> {
+    let matched = service.index.symbols("open")?[0];
     let identity = service
         .index
         .assembled_symbol(matched)?
@@ -53,72 +46,57 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
         .ok_or("canonical identity")?
         .as_str()
         .to_owned();
-    Ok(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN"))
+    Ok(SymbolAddress::parse(&(identity)).expect("canonical symbol FQDN"))
 }
 
-fn request(id: SymbolFqdn) -> ExactSymbolParams {
-    ExactSymbolParams {
-        fqdn: id,
-        registry: None,
-        include: SymbolInclude {
-            documentation: true,
-            ..SymbolInclude::default()
-        },
-        revision: None,
-        max_results: 1,
-        page: 1,
+fn presence(service: &ReadService, fqdn: &str) -> TestResult<SymbolPresence> {
+    Ok(service.symbol_presence(&SymbolAddress::parse(fqdn)?, None)?)
+}
+
+fn open_candidates(revision: Option<Revision>) -> TestResult<SymbolCandidatesParams> {
+    let mut request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/javascript/beacon#open",
+        "include": ["signatures", "documentation"],
+        "max_results": 1,
+    }))?;
+    request.revision = revision;
+    Ok(request)
+}
+
+fn source_pages(
+    reads: &ReadService,
+    id: &SymbolAddress,
+    page: u64,
+    max_results: u64,
+    revision: Option<Revision>,
+) -> TestResult<Vec<rift_protocol::source_bytes::SourceRead>> {
+    let request = SymbolCandidatesParams {
+        fqdn: id.clone(),
+        page,
+        max_results,
+        revision,
+        source: None,
+        binding: None,
+        include: std::collections::BTreeSet::default(),
+    };
+    let SymbolCandidatesResult { candidates, .. } =
+        reads.symbol_candidates(&request, &reads.local_context()?)?;
+    let mut sources = Vec::new();
+    for source in candidates
+        .into_iter()
+        .flat_map(|candidate| candidate.sources)
+    {
+        let path = crate::read::source_bytes::publication_path(&source.uri)?;
+        sources.extend(reads.publication_sources(
+            &path,
+            std::iter::once(source.uri.range().cloned().ok_or("candidate range")?),
+        )?);
     }
+    Ok(sources)
 }
 
 #[test]
-fn current_singleton_reads_its_revision_without_initializing_the_directory() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("index.ts");
-    std::fs::write(&path, "export function known(x: number) { return x; }\n")?;
-    let held = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-    let mut params = request(id);
-    params.include = SymbolInclude::default();
-
-    let first = held.exact_current_symbol(&params)?;
-    assert!(matches!(first, ExactSymbolResult::Found { .. }));
-    assert!(held.index.exact_relative_singleton(&key).is_some());
-    assert_eq!(first, held.exact_symbol(&params, true)?);
-    assert!(held.index.exact_relative_singleton(&key).is_none());
-    assert_eq!(first, held.exact_current_symbol(&params)?);
-
-    std::fs::write(&path, "\nexport function known(x: number) { return x; }\n")?;
-    let cold = build(directory.path())?;
-    let changes =
-        rift_index::PathChanges::between(&held.workspace_digests(), &cold.workspace_digests());
-    let current = held.rebuilt(&changes)?;
-    let fresh = current.exact_current_symbol(&params)?;
-    assert_ne!(first, fresh);
-    assert_eq!(
-        unrevised(&fresh),
-        unrevised(&cold.exact_symbol(&params, true)?)
-    );
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    assert_eq!(first, held.exact_current_symbol(&params)?);
-
-    params.revision = Some(held.served_revision()?);
-    assert_eq!(
-        current
-            .exact_current_symbol(&params)
-            .expect_err("the old tree is not served")
-            .slug(),
-        errors::server::read_revision_unserved::SLUG
-    );
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(current.served_revision()?);
-    assert_eq!(fresh, current.exact_current_symbol(&params)?);
-    assert!(current.index.exact_relative_singleton(&key).is_none());
-    Ok(())
-}
-
-#[test]
-fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
+fn file_declarations_match_the_full_declaration_directory() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("index.ts");
     let source = r#"
@@ -131,139 +109,50 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     "#;
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-    let property = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/local/~/typescript/@file/index.ts#recursive",
-    )?;
-    assert!(
-        reads
-            .index
-            .normalized_graph()
-            .records()
-            .iter()
-            .any(|record| {
-                record.identity() == Some(&property) && record.contributions().len() == 2
-            })
-    );
-    assert!(reads.index.exact_relative_singleton(&property).is_none());
-    let mut params = rift_protocol::read::FacetsParams {
-        fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id),
-        registry: None,
-        revision: None,
-        page: 1,
-        max_results: 1,
-    };
-    let direct = reads.facets(&params)?;
-    assert!(reads.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(reads.served_revision()?);
-    assert_eq!(direct, reads.facets(&params)?);
-    assert!(reads.index.exact_relative_singleton(&key).is_none());
+    let id = SymbolAddress::parse("rift://symbol/typescript/index#known")?;
+    let direct = source_pages(&reads, &id, 1, 1, None)?;
+    assert!(!direct.is_empty(), "known declaration has a source");
+    let pinned = source_pages(&reads, &id, 1, 1, Some(reads.served_revision()?))?;
+    assert_eq!(direct, pinned);
 
     std::fs::write(&path, source.replace("return 1", "return 2"))?;
     let cold = build(directory.path())?;
     let changes =
-        rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
+        rift_index::PathChanges::between(&reads.workspace_states(), &cold.workspace_states());
     let current = reads.rebuilt(&changes)?;
-    params.revision = None;
-    let fresh = current.facets(&params)?;
+    let fresh = source_pages(&current, &id, 1, 1, None)?;
     assert_ne!(fresh, direct);
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(cold.served_revision()?);
-    assert_eq!(unrevised(&fresh), unrevised(&cold.facets(&params)?));
-    assert!(cold.index.exact_relative_singleton(&key).is_none());
+    let rebuilt = source_pages(&cold, &id, 1, 1, Some(cold.served_revision()?))?;
+    assert_eq!(fresh, rebuilt);
     Ok(())
 }
 
 #[test]
-fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identity() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("index.ts"),
-        "export function known() { return 1; }\n",
-    )?;
-    std::fs::write(directory.path().join("unavailable.ts"), b"\0binary")?;
-    std::fs::write(
-        directory.path().join("guide.md"),
-        "Use [known](rift://symbol/local/~/typescript/@file/index.ts#known).\n",
-    )?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-
-    let with_docs = build(directory.path())?;
-    let mut params = request(id.clone());
-    let result = with_docs.exact_current_symbol(&params)?;
-    let ExactSymbolResult::Found {
-        documentation: Some(documentation),
-        ..
-    } = &result
-    else {
-        return Err("documentation must reach the ordinary owner".into());
-    };
-    assert_eq!(documentation.references.len(), 1);
-    assert_eq!(result, with_docs.exact_symbol(&params, true)?);
-    assert!(with_docs.index.exact_relative_singleton(&key).is_none());
-
-    let mcp = build(directory.path())?;
-    assert_eq!(
-        unrevised(&mcp.exact_symbol_in_publication(&params, true, true)?),
-        unrevised(&result)
-    );
-    assert!(mcp.index.exact_relative_singleton(&key).is_some());
-
-    let continued = build(directory.path())?;
-    params.include = SymbolInclude::default();
-    params.page = 2;
-    let result = continued.exact_current_symbol(&params)?;
-    let ExactSymbolResult::Found { declarations, .. } = &result else {
-        return Err("an established empty continuation is still found".into());
-    };
-    assert!(declarations.is_empty());
-    assert_eq!(result, continued.exact_symbol(&params, true)?);
-    assert!(continued.index.exact_relative_singleton(&key).is_none());
-
-    let unavailable = build(directory.path())?;
-    params.fqdn =
-        SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/unavailable.ts#unknown")?;
-    params.page = 1;
-    assert!(matches!(
-        unavailable.exact_current_symbol(&params)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            ..
-        }
-    ));
-    Ok(())
-}
-
-#[test]
-fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> TestResult {
+fn candidate_pages_after_edit_match_cold_pages_without_building_lexical_units() -> TestResult {
     let directory = tempfile::tempdir()?;
     let previous = service(directory.path(), true)?;
-    let mut params = request(open_identity(&previous)?);
     std::fs::write(
         directory.path().join("index.d.ts"),
         OVERLOADS.replace("First overload", "Edited overload"),
     )?;
     let cold = build(directory.path())?;
     let changes =
-        rift_index::PathChanges::between(&previous.workspace_digests(), &cold.workspace_digests());
+        rift_index::PathChanges::between(&previous.workspace_states(), &cold.workspace_states());
     assert_eq!(changes.len(), 1);
     let edited = previous.rebuilt(&changes)?;
-    let mut cold_params = params.clone();
-    params.revision = Some(edited.served_revision()?);
-    cold_params.revision = Some(cold.served_revision()?);
+    let mut params = open_candidates(Some(edited.served_revision()?))?;
+    let mut cold_params = open_candidates(Some(cold.served_revision()?))?;
     let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
         .capture("trace")
         .install()?;
-    for page in 1..=4 {
+    for page in 1..=2 {
         params.page = page;
         cold_params.page = page;
-        let answer = edited.exact_symbol(&params, true)?;
-        assert!(matches!(answer, ExactSymbolResult::Found { .. }));
+        let answer = edited.symbol_candidates(&params, &edited.local_context()?)?;
+        assert!(matches!(answer, SymbolCandidatesResult { .. }));
         assert_eq!(
-            unrevised(&answer),
-            unrevised(&cold.exact_symbol(&cold_params, true)?)
+            answer,
+            cold.symbol_candidates(&cold_params, &cold.local_context()?)?
         );
     }
     assert!(
@@ -284,69 +173,32 @@ fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> T
 }
 
 #[test]
-fn declaration_pages_continue_at_the_revision_they_were_read_at() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path(), true)?;
-    let id = open_identity(&service)?;
-    let served = service.served_revision()?;
-    let mut params = request(id.clone());
-    let mut starts = Vec::new();
-    for page in 1..=4 {
-        params.page = page;
-        params.revision = Some(served.clone());
-        let ExactSymbolResult::Found {
-            symbol,
-            revision,
-            declarations,
-            pagination,
-            documentation,
-            ..
-        } = service.exact_symbol(&params, true)?
-        else {
-            return Err("an established symbol is found".into());
-        };
-        assert_eq!(revision, served);
-        assert_eq!(symbol.signatures.len(), 3);
-        assert_eq!(pagination, rift_protocol::read::Pagination::new(page, 1, 3));
-        assert_eq!(declarations.len(), usize::from(page <= 3));
-        assert!(documentation.is_some());
-        starts.extend(
-            declarations
-                .iter()
-                .map(|declaration| (declaration.path.clone(), declaration.range.start)),
-        );
-    }
-    starts.sort();
-    starts.dedup();
-    assert_eq!(starts.len(), 3, "each page answers another declaration");
-
-    let mut first = request(id);
-    first.revision = Some(served);
-    std::fs::write(
-        directory.path().join("index.d.ts"),
-        OVERLOADS.replace("First", "1st"),
-    )?;
-    let moved = build(directory.path())?;
-    let refused = moved
-        .exact_symbol(&first, true)
-        .expect_err("another tree refuses");
-    assert_eq!(refused.slug(), errors::server::read_revision_unserved::SLUG);
-    Ok(())
-}
-
-#[test]
 fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
     let directory = tempfile::tempdir()?;
     let service = service(directory.path(), true)?;
-    let mut params = request(open_identity(&service)?);
-    params.revision = Some(service.served_revision()?);
+    let served = service.served_revision()?;
     assert!(matches!(
-        service.exact_symbol(&params, true)?,
-        ExactSymbolResult::Found { .. }
+        service.symbol_candidates(
+            &open_candidates(Some(served.clone()))?,
+            &service.local_context()?
+        )?,
+        SymbolCandidatesResult { .. }
     ));
-    params.revision = Some(Revision::tree("0000000000000000.1")?);
+    let id = open_identity(&service)?;
+    assert_eq!(
+        service.symbol_presence(&id, Some(&served))?,
+        SymbolPresence::Found(served)
+    );
+    let other = Revision::tree("0000000000000000.1")?;
     let refused = service
-        .exact_symbol(&params, true)
+        .symbol_candidates(
+            &open_candidates(Some(other.clone()))?,
+            &service.local_context()?,
+        )
+        .expect_err("another tree is not served");
+    assert_eq!(refused.slug(), errors::server::read_revision_unserved::SLUG);
+    let refused = service
+        .symbol_presence(&id, Some(&other))
         .expect_err("another tree is not served");
     assert_eq!(refused.slug(), errors::server::read_revision_unserved::SLUG);
     Ok(())
@@ -357,45 +209,24 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
     for metadata in [true, false] {
         let directory = tempfile::tempdir()?;
         let service = service(directory.path(), metadata)?;
-        let params = request(SymbolFqdn::parse(
-            "rift://symbol/local/~/javascript/beacon#missing",
-        )?);
-        let result = service.exact_symbol(&params, true)?;
+        let result = presence(&service, "rift://symbol/javascript/beacon#missing")?;
         if metadata {
-            assert!(matches!(result, ExactSymbolResult::Missing { .. }));
+            assert!(matches!(result, SymbolPresence::Missing(_)));
         } else {
-            assert!(matches!(
-                result,
-                ExactSymbolResult::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
-                    ..
-                }
-            ));
+            assert_eq!(result, insufficient());
         }
     }
     Ok(())
 }
 
-#[test]
-fn an_unready_publication_answers_index_preparing() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path(), true)?;
-    let params = request(open_identity(&service)?);
-    assert!(matches!(
-        service.exact_symbol(&params, false)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::IndexPreparing,
-            revision: None,
-            ..
-        }
-    ));
-    Ok(())
+fn insufficient() -> SymbolPresence {
+    SymbolPresence::Unavailable(SymbolUnavailableReason::NoResultsFound)
 }
 
 #[test]
-fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() -> TestResult {
+fn a_symbol_with_a_long_name_is_found() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let name = "x".repeat(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX + 1);
+    let name = "x".repeat(4097);
     std::fs::write(
         directory.path().join("package.json"),
         r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#,
@@ -405,30 +236,17 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
         format!("export function {name}() {{}}\n"),
     )?;
     let service = build(directory.path())?;
-    let matched = service.index.symbols(&name, 1)?[0];
+    let matched = service.index.symbols(&name)?[0];
     let assembled = service.index.assembled_symbol(matched)?;
     let identity = assembled
         .identity()
         .ok_or("the long declaration has an established identity")?
         .as_str()
         .to_owned();
-    let answer = service.exact_symbol(
-        &request(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN")),
-        true,
-    )?;
-    let ExactSymbolResult::Unavailable {
-        reason, warnings, ..
-    } = answer
-    else {
-        return Err(format!("a name past the bound is not served: {answer:?}").into());
-    };
-    assert_eq!(reason, SymbolUnavailableReason::InsufficientCoverage);
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| matches!(warning, ReadWarning::ObjectUnavailable { .. })),
-        "{warnings:?}"
-    );
+    assert!(matches!(
+        presence(&service, &identity)?,
+        SymbolPresence::Found(_)
+    ));
     Ok(())
 }
 
@@ -460,33 +278,21 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
     Ok(())
 }
 
-fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/beacon/config#load_confg",
-    )?);
-    Ok(service.exact_symbol(&params, true)?)
+fn rust_miss(service: &ReadService) -> TestResult<SymbolPresence> {
+    presence(service, "rift://symbol/rust/beacon/config#load_confg")
 }
 
-// Declarations in binary targets carry no identity; they used to mark Rust coverage
-// incomplete and turn every exact miss in such a package into `InsufficientCoverage`.
+// Declarations in binary targets carry no identity; an exact miss in such a package
+// still answers missing.
 #[test]
-fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> TestResult {
+fn a_rust_miss_beside_binary_targets_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\n")?;
     let service = build(directory.path())?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = rust_miss(&service)?
-    else {
-        return Err("an absent library identity is a definite miss".into());
-    };
+    let result = rust_miss(&service)?;
     assert!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
-        "{symbol_not_found:?}"
+        matches!(result, SymbolPresence::Missing(_)),
+        "an absent library identity is a definite miss: {result:?}"
     );
     Ok(())
 }
@@ -496,13 +302,7 @@ fn a_rust_miss_with_a_library_file_that_failed_analysis_stays_unavailable() -> T
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\npub fn broken( {}\n")?;
     let service = build(directory.path())?;
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            ..
-        }
-    ));
+    assert_eq!(rust_miss(&service)?, insufficient());
     Ok(())
 }
 
@@ -526,22 +326,9 @@ fn a_rust_miss_beside_a_broken_package_answers_missing() -> TestResult {
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
     let result = rust_miss(&service)?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = result
-    else {
-        return Err(format!("a miss in a whole package is definite: {result:?}").into());
-    };
-    assert_eq!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .map(|alternative| alternative.fqdn.as_str())
-            .collect::<Vec<_>>(),
-        vec![
-            "rift://symbol/local/~/rust/beacon/config#load_config",
-            "rift://symbol/local/~/rust/beacon/config",
-        ]
+    assert!(
+        matches!(result, SymbolPresence::Missing(_)),
+        "a miss in a whole package is definite: {result:?}"
     );
     Ok(())
 }
@@ -552,39 +339,9 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/other#missing",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
     assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
-    );
-    Ok(())
-}
-
-#[test]
-fn a_non_local_rust_miss_beside_a_broken_package_stays_unavailable() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    rust_package_beside_a_broken_package(directory.path())?;
-    let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
-    assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg")?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
+        presence(&service, "rift://symbol/rust/other#missing")?,
+        insufficient()
     );
     Ok(())
 }
@@ -601,16 +358,7 @@ fn a_broken_rust_file_under_no_manifest_keeps_every_rust_miss_unavailable() -> T
         "pub fn broken( {}\n",
     )?;
     let service = build(directory.path())?;
-    let result = rust_miss(&service)?;
-    assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/beacon/config#load_confg")?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
-    );
+    assert_eq!(rust_miss(&service)?, insufficient());
     Ok(())
 }
 
@@ -635,18 +383,12 @@ fn a_rust_miss_with_a_module_its_library_parent_hides_stays_unavailable() -> Tes
         "pub fn hidden() {}\n",
     )?;
     let service = build(directory.path())?;
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            ..
-        }
-    ));
+    assert_eq!(rust_miss(&service)?, insufficient());
     Ok(())
 }
 
 #[test]
-fn a_rust_file_no_target_reaches_leaves_a_definite_miss_with_alternatives() -> TestResult {
+fn a_rust_file_no_target_reaches_leaves_a_definite_miss() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\n")?;
     std::fs::write(
@@ -654,19 +396,10 @@ fn a_rust_file_no_target_reaches_leaves_a_definite_miss_with_alternatives() -> T
         "pub fn unreached() {}\n",
     )?;
     let service = build(directory.path())?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = rust_miss(&service)?
-    else {
-        return Err("an unreached Rust file leaves a definite library miss".into());
-    };
+    let result = rust_miss(&service)?;
     assert!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
-        "{symbol_not_found:?}"
+        matches!(result, SymbolPresence::Missing(_)),
+        "an unreached Rust file leaves a definite library miss: {result:?}"
     );
     Ok(())
 }
@@ -682,17 +415,11 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
         "mod cli;\nmod config;\n\nfn main() {}\n",
     )?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/beacon/config#load_config",
-    )?);
     assert!(matches!(
-        service.exact_symbol(&params, true)?,
-        ExactSymbolResult::Found { .. }
+        presence(&service, "rift://symbol/rust/beacon/config#load_config")?,
+        SymbolPresence::Found(_)
     ));
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Missing { .. }
-    ));
+    assert!(matches!(rust_miss(&service)?, SymbolPresence::Missing(_)));
     Ok(())
 }
 
@@ -725,21 +452,10 @@ fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
-    let result = service.exact_symbol(&params, true)?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = result
-    else {
-        return Err(format!("a miss in a closed package is definite: {result:?}").into());
-    };
+    let result = presence(&service, "rift://symbol/rust/beacon#main")?;
     assert!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
-        "{symbol_not_found:?}"
+        matches!(result, SymbolPresence::Missing(_)),
+        "a miss in a closed package is definite: {result:?}"
     );
     Ok(())
 }
@@ -750,17 +466,9 @@ fn a_rust_miss_inside_an_open_package_stays_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/other#missing",
-    )?);
     assert_eq!(
-        service.exact_symbol(&params, true)?,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
+        presence(&service, "rift://symbol/rust/other#missing")?,
+        insufficient()
     );
     Ok(())
 }
@@ -778,15 +486,9 @@ fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavai
         "pub fn answer() -> u8 { 42 }\n",
     )?;
     let service = build(directory.path())?;
-    let fqdn = "rift://symbol/local/~/rust/beacon#main";
     assert_eq!(
-        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse(fqdn)?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
+        presence(&service, "rift://symbol/rust/beacon#main")?,
+        insufficient()
     );
     Ok(())
 }
@@ -817,15 +519,7 @@ fn rust_package_beside_unwalked_libraries(directory: &std::path::Path) -> TestRe
 }
 
 fn assert_insufficient(service: &ReadService, fqdn: &str) -> TestResult {
-    assert_eq!(
-        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse(fqdn)?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
-    );
+    assert_eq!(presence(service, fqdn)?, insufficient());
     Ok(())
 }
 
@@ -836,11 +530,10 @@ fn a_rust_miss_in_a_library_name_two_packages_share_stays_unavailable() -> TestR
     let directory = tempfile::tempdir()?;
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/dup#present")?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
-    let result = service.exact_symbol(&params, true)?;
+    assert_insufficient(&service, "rift://symbol/rust/dup#present")?;
+    let result = presence(&service, "rift://symbol/rust/beacon#main")?;
     assert!(
-        matches!(result, ExactSymbolResult::Missing { .. }),
+        matches!(result, SymbolPresence::Missing(_)),
         "a miss in a walked closed package is definite: {result:?}"
     );
     Ok(())
@@ -853,7 +546,7 @@ fn a_rust_miss_in_a_package_whose_library_root_is_absent_stays_unavailable() -> 
     let directory = tempfile::tempdir()?;
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/ghost#present")
+    assert_insufficient(&service, "rift://symbol/rust/ghost#present")
 }
 
 // Cargo infers a library from a root that exists on disk, captured or not. A gitignored
@@ -884,15 +577,1470 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
     write("binary/src/main.rs", "fn main() {}\n")?;
     write("binary/src/extra.rs", "pub fn extra() {}\n")?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden/item#absent")?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden#absent")?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/binary#absent",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
+    assert_insufficient(&service, "rift://symbol/rust/hidden/item#absent")?;
+    assert_insufficient(&service, "rift://symbol/rust/hidden#absent")?;
+    let result = presence(&service, "rift://symbol/rust/binary#absent")?;
     assert!(
-        matches!(result, ExactSymbolResult::Missing { .. }),
+        matches!(result, SymbolPresence::Missing(_)),
         "a binary-only package stays closed: {result:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "/** Text. */\nexport function open(value: string): string;\n/** Number. */\nexport function open(value: number): string;\nexport function open(value: unknown): string { return String(value); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let mut request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn":"rift://symbol/typescript/index#open", "include":["signatures","documentation"]
+    }))?;
+    let SymbolCandidatesResult {
+        candidates,
+        pagination,
+        ..
+    } = service.symbol_candidates(&request, &service.local_context()?)?;
+    assert_eq!(pagination.total, 3, "the page counts sources");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sources.len(), 3);
+    assert!(
+        candidates[0]
+            .sources
+            .iter()
+            .all(|source| !source.signatures.is_empty())
+    );
+    assert_eq!(
+        candidates[0]
+            .sources
+            .iter()
+            .map(|source| source.documentation.len())
+            .sum::<usize>(),
+        2
+    );
+    request.source = Some(candidates[0].sources[0].uri.clone());
+    let SymbolCandidatesResult {
+        candidates: selected,
+        ..
+    } = service.symbol_candidates(&request, &service.local_context()?)?;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].sources, vec![candidates[0].sources[0].clone()]);
+    Ok(())
+}
+
+#[test]
+fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function open() {}\n",
+    )?;
+    std::fs::write(
+        directory.path().join("index.tsx"),
+        "export function open() { return <div/>; }\n",
+    )?;
+    let service = build(directory.path())?;
+    let mut request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
+    let SymbolCandidatesResult { candidates, .. } =
+        service.symbol_candidates(&request, &service.local_context()?)?;
+    assert_eq!(candidates.len(), 2);
+    assert_ne!(candidates[0].sources[0].uri, candidates[1].sources[0].uri);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.sources[0].language.identity_segment())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["typescript".to_owned(), "typescript:tsx".to_owned()])
+    );
+    request.fqdn =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/index#absent")?;
+    assert!(
+        matches!(service.symbol_candidates(&request, &service.local_context()?)?,SymbolCandidatesResult {candidates,..} if candidates.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export interface open { value: string }\nexport function open() {}\nexport type other = number;\nexport function other() {}\n",
+    )?;
+    let service = build(directory.path())?;
+    for (name, expected) in [("open", 1), ("other", 2)] {
+        let request: SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
+        )?;
+        let SymbolCandidatesResult { candidates, .. } =
+            service.symbol_candidates(&request, &service.local_context()?)?;
+        assert_eq!(candidates.len(), expected, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export class Parser {}\nexport namespace Parser { export const value = 1; }\nexport enum Mode { One }\nexport namespace Mode { export const value = 1; }\nexport type Same = number;\nexport const Same = 1;\n",
+    )?;
+    let service = build(directory.path())?;
+    for (name, expected) in [("Parser", 1), ("Mode", 1), ("Same", 2)] {
+        let request: SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
+        )?;
+        let SymbolCandidatesResult { candidates, .. } =
+            service.symbol_candidates(&request, &service.local_context()?)?;
+        assert_eq!(candidates.len(), expected, "{name}");
+    }
+    Ok(())
+}
+
+const OCCURRENCE_BODY: &str = "export function open() { open(); }\n";
+
+fn admitted_occurrence_fixture(
+    service: &ReadService,
+) -> TestResult<(
+    rift_provider::OccurrencePublication,
+    rift_provider::OccurrenceSelection,
+    rift_protocol::context::LocalContext,
+    rift_protocol::occurrence::StoredOccurrence,
+    rift_provider::SymbolCandidateIdentity,
+)> {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
+        read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use rift_provider::OccurrenceSelection;
+    let start = u64::try_from(OCCURRENCE_BODY.find("open();").ok_or("call bytes")?)?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
+    let catalog = service
+        .index
+        .symbol_candidates(&symbol)?
+        .in_local_context(&context)
+        .map_err(|error| format!("{error:?}"))?;
+    let selected = catalog
+        .selected_contributions(&symbol)
+        .map_err(|error| format!("{error:?}"))?;
+    let contribution = selected.first().ok_or("selected candidate")?;
+    let identity = contribution.identity().clone();
+    let record = StoredOccurrence {
+        source: contribution.source().uri.with_range(TextRange {
+            start,
+            end: start + 6,
+        })?,
+        key: "open:25".to_owned(),
+        owner: Some(OccurrenceOwner::from(*contribution)),
+        target: OccurrenceTarget {
+            revision: None,
+            candidate: OccurrenceCandidate::from(contribution.identity()),
+            symbol: contribution.address().clone(),
+            source: Some(contribution.source().uri.clone()),
+            scope: None,
+        },
+        kind: ExactKind("calls".to_owned()),
+        kinds: vec![EdgeKind::Calls],
+        provider: EdgeProvider::Static,
+        provider_revision: 7,
+        producer: None,
+        derivation: EdgeDerivation::Resolution,
+        confidence: None,
+    };
+    let publication = rift_provider::OccurrencePublication::new(
+        vec![record.clone()],
+        std::collections::BTreeMap::from([(EdgeProvider::Static, true)]),
+        context.clone(),
+        service
+            .index
+            .occurrence_evidence()
+            .map_err(|error| format!("{error:?}"))?,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let request = OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: std::collections::BTreeSet::default(),
+        kinds: std::collections::BTreeSet::default(),
+    };
+    Ok((publication, request, context, record, identity))
+}
+
+#[test]
+fn admitted_occurrences_read_original_records_through_selected_index_candidates() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("index.ts"), OCCURRENCE_BODY)?;
+    let service = build(directory.path())?;
+    let (publication, request, context, record, identity) = admitted_occurrence_fixture(&service)?;
+    let answer = service
+        .occurrence_read(&publication, &context, &request)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(answer.candidates.len(), 1);
+    assert_eq!(answer.candidates[0].identity, identity);
+    assert_eq!(answer.candidates[0].records, [record]);
+    assert_eq!(answer.candidates[0].portable.len(), 1);
+    std::fs::write(
+        directory.path().join("index.ts"),
+        OCCURRENCE_BODY.replace("open();", "null();"),
+    )?;
+    let changed = build(directory.path())?;
+    assert!(matches!(
+        changed.occurrence_read(&publication, &context, &request)?,
+        Err(SymbolUnavailableReason::CorruptPublication)
+    ));
+    assert!(
+        service
+            .occurrence_read(&publication, &context, &request)?
+            .is_ok()
+    );
+    Ok(())
+}
+
+fn assert_original_static_call(
+    service: &ReadService,
+    context: &rift_protocol::context::LocalContext,
+    before: &rift_provider::OccurrenceRead,
+    body: &str,
+) -> TestResult {
+    use rift_protocol::{
+        occurrence::OccurrenceCandidate, read::EdgeProvider, symbol_read::SymbolCandidatesParams,
+    };
+    let target: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#first"}))?;
+    let catalog = service
+        .index
+        .symbol_candidates(&target)?
+        .in_local_context(context)
+        .map_err(|error| format!("{error:?}"))?;
+    let members = catalog
+        .selected_contributions(&target)
+        .map_err(|error| format!("{error:?}"))?;
+    let provider = rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?;
+    let revision = service
+        .index
+        .normalized_graph()
+        .publications()
+        .provider(&provider)
+        .ok_or("syntax publication")?
+        .revision();
+    assert!(!before.candidates[0].records.is_empty());
+    for row in &before.candidates[0].records {
+        assert_eq!(
+            row.target.candidate,
+            OccurrenceCandidate::from(members[0].identity())
+        );
+        assert_eq!(row.target.source.as_ref(), Some(&members[0].source().uri));
+        assert_eq!(
+            row.owner.as_ref().map(|owner| &owner.candidate),
+            Some(&OccurrenceCandidate::from(&before.candidates[0].identity))
+        );
+        assert_eq!(row.provider, EdgeProvider::Static);
+        assert_eq!(row.provider_revision, revision.get());
+        assert!(row.producer.is_none());
+        assert!(row.confidence.is_none());
+        let range = row.source.range().ok_or("source range")?;
+        assert!(matches!(
+            &body[usize::try_from(range.start)?..usize::try_from(range.end)?],
+            "first" | "first()"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn normal_static_publication_follows_local_edits_without_graph_reconstruction() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+    let directory = tempfile::tempdir()?;
+    let body = "export function first() {}\nexport function other() {}\nexport function caller() { first(); }\n";
+    std::fs::write(directory.path().join("index.ts"), body)?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#caller",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let request = rift_provider::OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::from([EdgeProvider::Static]),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let prepare = || build(directory.path());
+    let read = |service: &ReadService| -> TestResult<
+        Result<rift_provider::OccurrenceRead, SymbolUnavailableReason>,
+    > {
+        let publication = match service
+            .index
+            .occurrence_publication(
+                &context,
+                &request.symbol,
+                &[request.direction],
+                &rift_index::ProviderClaims::default(),
+            )
+        {
+            Ok(publication) => publication,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(service.occurrence_read(&publication, &context, &request)?)
+    };
+    let service = prepare()?;
+    let before = read(&service)?.map_err(|error| format!("{error:?}"))?;
+    assert!(before.complete);
+    assert_eq!(before.candidates.len(), 1);
+    assert_eq!(before.candidates[0].portable.len(), 1);
+    assert_original_static_call(&service, &context, &before, body)?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        body.replace("first();", "other();"),
+    )?;
+    let cold_service = prepare()?;
+    let changes = rift_index::PathChanges::between(
+        &service.workspace_states(),
+        &cold_service.workspace_states(),
+    );
+    let rebuilt = service.rebuilt(&changes)?;
+    let after = read(&rebuilt)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(after.candidates[0].portable.len(), 1);
+    let cold = read(&cold_service)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        after.candidates[0].portable[0].target,
+        cold.candidates[0].portable[0].target
+    );
+    assert_ne!(
+        before.candidates[0].portable[0].target.candidate,
+        after.candidates[0].portable[0].target.candidate
+    );
+    assert_eq!(
+        read(&service)?
+            .map_err(|error| format!("{error:?}"))?
+            .candidates[0]
+            .records,
+        before.candidates[0].records
+    );
+    std::fs::write(
+        directory.path().join("index.ts"),
+        body.replace("first();", "missing();"),
+    )?;
+    let unresolved = read(&prepare()?)?;
+    assert!(
+        unresolved.as_ref().map_or(true, |read| !read.complete
+            && read.candidates[0].records.is_empty()),
+        "{unresolved:?}"
+    );
+    std::fs::write(
+        directory.path().join("index.ts"),
+        body.replace("first();", ""),
+    )?;
+    let empty = read(&prepare()?)?.map_err(|error| format!("{error:?}"))?;
+    assert!(empty.complete);
+    assert_eq!(empty.candidates.len(), 1);
+    assert!(empty.candidates[0].records.is_empty());
+    assert!(empty.candidates[0].portable.is_empty());
+    Ok(())
+}
+
+/// A selected candidate lists every call it owns, and a neighbour without calls keeps its
+/// empty adjacency in either direction.
+#[test]
+fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_edges::{EdgesInclude, SymbolEdgesResult},
+        read::TraversalDirection,
+        symbol_read::SymbolCandidatesParams,
+    };
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function lonely() {}\nexport function first() {}\n\
+         export function busy() { first(); first(); first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let read = |name: &str,
+                direction,
+                max_results,
+                cursor: Option<&str>|
+     -> TestResult<SymbolEdgesResult> {
+        let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/typescript/index#{name}"), "max_results": max_results
+        }))?;
+        let answer = service.symbol_edges_in_context(
+            &request,
+            &[direction],
+            EdgesInclude::default(),
+            cursor,
+            &context,
+            &rift_index::ProviderClaims::default(),
+        )?;
+        assert!(answer.is_valid_for_request(&request, &[direction]));
+        Ok(answer)
+    };
+    for direction in [TraversalDirection::In, TraversalDirection::Out] {
+        let SymbolEdgesResult { candidates, .. } = read("lonely", direction, 10, None)?;
+        let kinds = candidates
+            .iter()
+            .flat_map(|candidate| &candidate.edges)
+            .map(|edge| edge.kind.0.as_str())
+            .collect::<Vec<_>>();
+        let module: &[&str] = match direction {
+            TraversalDirection::In => &["contains"],
+            TraversalDirection::Out => &[],
+        };
+        assert_eq!(kinds, module, "only its module reaches an unused symbol");
+    }
+    let outgoing = TraversalDirection::Out;
+    let SymbolEdgesResult { candidates, .. } = read("busy", outgoing, 10, None)?;
+    let first_cursor = assert_ordered_edge_pages(&candidates, |limit, cursor| {
+        read("busy", outgoing, limit, cursor)
+    })?;
+    reject_edge_cursors(&first_cursor, |limit, cursor| {
+        read("busy", outgoing, limit, cursor)
+    })?;
+    Ok(())
+}
+
+fn assert_ordered_edge_pages(
+    candidates: &[rift_protocol::mcp_edges::CandidateEdges],
+    read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
+) -> TestResult<String> {
+    let flatten = |candidates: &[rift_protocol::mcp_edges::CandidateEdges]| {
+        candidates[0]
+            .edges
+            .iter()
+            .flat_map(|edge| {
+                edge.entries
+                    .iter()
+                    .map(|entry| (edge.kind.clone(), edge.kinds.clone(), entry.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let full = flatten(candidates);
+    let ranges = full
+        .iter()
+        .filter_map(|(_, _, entry)| entry.range.as_ref().map(|range| (range.start, range.end)))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ranges.len(), 3);
+    let mut cursor = None;
+    let mut first_cursor = None;
+    let mut entries = Vec::new();
+    for (index, range) in ranges.iter().enumerate() {
+        let SymbolEdgesResult {
+            candidates,
+            next_cursor,
+            ..
+        } = read(1, cursor.as_deref())?;
+        let page = flatten(&candidates);
+        let expected = full
+            .iter()
+            .filter(|(_, _, entry)| {
+                entry
+                    .range
+                    .as_ref()
+                    .map(|range| (range.start, range.end))
+                    .as_ref()
+                    == Some(range)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(page, expected);
+        assert!(page.iter().all(|entry| !entries.contains(entry)));
+        entries.extend(page);
+        assert_eq!(next_cursor.is_some(), index + 1 < ranges.len());
+        first_cursor.get_or_insert_with(|| next_cursor.clone());
+        cursor = next_cursor;
+    }
+    let key = |entry: &(
+        rift_protocol::read::ExactKind,
+        Vec<rift_protocol::read::EdgeKind>,
+        rift_protocol::mcp_edges::EdgeEntry,
+    )| serde_json::to_string(entry).expect("entry");
+    assert_eq!(
+        entries
+            .iter()
+            .map(key)
+            .collect::<std::collections::BTreeSet<_>>(),
+        full.iter().map(key).collect()
+    );
+    first_cursor.flatten().ok_or_else(|| "next cursor".into())
+}
+
+/// Invalid encodings, positions and changed selections cannot continue an edge page.
+fn reject_edge_cursors(
+    first_cursor: &str,
+    read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
+) -> TestResult {
+    let mut invalid = vec![
+        String::new(),
+        "not-a-cursor".to_owned(),
+        data_encoding::BASE64URL_NOPAD.encode(b"[]"),
+    ];
+    let bytes = data_encoding::BASE64URL_NOPAD.decode(first_cursor.as_bytes())?;
+    let mut invalid_offset: serde_json::Value = serde_json::from_slice(&bytes)?;
+    for offset in [3, 4] {
+        invalid_offset[3] = serde_json::json!(offset);
+        invalid.push(data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&invalid_offset)?));
+    }
+    let mut publication: serde_json::Value = serde_json::from_slice(&bytes)?;
+    publication[2]["analyzer_revision"] = serde_json::json!("another-analysis");
+    invalid.push(data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&publication)?));
+    for cursor in invalid {
+        let error = read(1, Some(&cursor))
+            .expect_err("invalid cursor")
+            .downcast::<rift_error::RiftError>()?;
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::server::read_unavailable::SLUG
+        );
+    }
+    let error = read(2, Some(first_cursor))
+        .expect_err("invalid cursor")
+        .downcast::<rift_error::RiftError>()?;
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::server::read_unavailable::SLUG
+    );
+    Ok(())
+}
+
+/// A language engine claim at the authored call site of a static use shares its physical key:
+/// an agreeing target counts one portable use with both original records, and a conflicting
+/// target stays a separate claim.
+#[test]
+fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#busy",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: symbol.clone(),
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let read = |claims: &rift_index::ProviderClaims| -> TestResult<rift_provider::OccurrenceRead> {
+        let publication = service
+            .index
+            .occurrence_publication(&context, &symbol, &[TraversalDirection::Out], claims)
+            .map_err(|reason| format!("{reason:?}"))?;
+        Ok(service
+            .occurrence_read(&publication, &context, &selection)?
+            .map_err(|reason| format!("{reason:?}"))?)
+    };
+    let alone = read(&rift_index::ProviderClaims::default())?;
+    let call = alone.candidates[0]
+        .records
+        .iter()
+        .find(|row| row.kinds.contains(&EdgeKind::Calls))
+        .ok_or("static call")?
+        .clone();
+    let owner = call
+        .owner
+        .as_ref()
+        .ok_or("call owner")?
+        .candidate
+        .owner
+        .clone();
+    let first = call.target.candidate.owner.clone();
+    let second = rift_protocol::identity::SymbolAddress::parse(
+        &first.as_str().replace("#first", "#second"),
+    )?;
+    let claim = |to| engine_call(&owner, to, &call.key);
+    let mut rows = vec![claim(first.clone())?, claim(second)?];
+    for kind in [EdgeKind::Reads, EdgeKind::Writes] {
+        let mut row = claim(first.clone())?;
+        row.kind = rift_protocol::read::ExactKind(kind.as_ref().to_owned());
+        row.kinds = vec![kind];
+        rows.push(row);
+    }
+    let claims = rift_index::ProviderClaims {
+        rows,
+        coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+    };
+    let both = read(&claims)?;
+    assert!(both.complete);
+    assert_competing_engine_claims(&both.candidates[0], &first, &call.key)?;
+    assert_engine_claim_projections(&service, &context, &symbol, &selection, &claims, &call)?;
+    Ok(())
+}
+
+fn assert_engine_claim_projections(
+    service: &ReadService,
+    context: &rift_protocol::context::LocalContext,
+    symbol: &rift_protocol::symbol_read::SymbolCandidatesParams,
+    selection: &rift_provider::OccurrenceSelection,
+    claims: &rift_index::ProviderClaims,
+    call: &rift_protocol::occurrence::StoredOccurrence,
+) -> TestResult {
+    use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
+    use std::collections::BTreeSet;
+    let publication = service
+        .index
+        .occurrence_publication(context, symbol, &[TraversalDirection::Out], claims)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let all = service
+        .occurrence_read(
+            &publication,
+            context,
+            &rift_provider::OccurrenceSelection {
+                kinds: BTreeSet::new(),
+                ..selection.clone()
+            },
+        )?
+        .map_err(|reason| format!("{reason:?}"))?;
+    for kind in [EdgeKind::Reads, EdgeKind::Writes, EdgeKind::Calls] {
+        assert!(
+            all.candidates[0]
+                .records
+                .iter()
+                .any(|row| row.provider == EdgeProvider::Engine && row.kinds.contains(&kind)),
+            "{kind:?}"
+        );
+    }
+    let edges = service.symbol_edges_in_context(
+        symbol,
+        &[TraversalDirection::Out],
+        rift_protocol::mcp_edges::EdgesInclude { providers: true },
+        None,
+        context,
+        claims,
+    )?;
+    let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = edges;
+    assert!(
+        candidates[0]
+            .edges
+            .iter()
+            .any(|edge| edge.to == call.target.symbol
+                && edge.kinds.contains(&EdgeKind::Calls)
+                && edge.providers == BTreeSet::from([EdgeProvider::Static, EdgeProvider::Engine])),
+        "{:?}",
+        candidates[0].edges
+    );
+    Ok(())
+}
+
+fn assert_competing_engine_claims(
+    candidate: &rift_provider::CandidateOccurrences,
+    first: &SymbolAddress,
+    key: &str,
+) -> TestResult {
+    use rift_protocol::read::{EdgeKind, EdgeProvider};
+    use std::collections::BTreeSet;
+    let engine = |row: &&rift_protocol::occurrence::StoredOccurrence| {
+        row.provider == EdgeProvider::Engine && row.key == key
+    };
+    assert_eq!(candidate.records.iter().filter(engine).count(), 2);
+    let calls = candidate
+        .portable
+        .iter()
+        .filter(|portable| portable.kind == Some(EdgeKind::Calls))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let agreeing = calls
+        .iter()
+        .find(|portable| portable.target.candidate.owner == *first)
+        .ok_or("agreeing use")?;
+    let providers = agreeing
+        .records
+        .iter()
+        .map(|index| candidate.records[*index].provider)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        providers,
+        BTreeSet::from([EdgeProvider::Static, EdgeProvider::Engine])
+    );
+    let disputed = calls
+        .iter()
+        .find(|portable| portable.target.candidate.owner != *first)
+        .ok_or("conflicting claim")?;
+    assert_eq!(disputed.records.len(), 1);
+    assert!(engine(&&candidate.records[disputed.records[0]]));
+    Ok(())
+}
+
+/// A compound assignment retains the read, write and call evidence.
+#[test]
+fn a_compound_assignment_keeps_reads_writes_and_calls() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export let count = 0;\nexport function parse() { return 1; }\nexport function busy() { count += parse(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#busy",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: symbol.clone(),
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::new(),
+    };
+    let publication = service
+        .index
+        .occurrence_publication(
+            &context,
+            &symbol,
+            &[TraversalDirection::Out],
+            &rift_index::ProviderClaims::default(),
+        )
+        .map_err(|reason| format!("{reason:?}"))?;
+    let read = service
+        .occurrence_read(&publication, &context, &selection)?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let candidate = &read.candidates[0];
+    let kinds = candidate
+        .records
+        .iter()
+        .filter(|row| row.provider == EdgeProvider::Static)
+        .flat_map(|row| row.kinds.iter().copied())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        kinds.is_superset(&BTreeSet::from([
+            EdgeKind::Reads,
+            EdgeKind::Writes,
+            EdgeKind::Calls
+        ])),
+        "{kinds:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_edges::{EdgesInclude, SymbolEdgesResult},
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let request: SymbolCandidatesParams = serde_json::from_value(
+        serde_json::json!({"fqdn": "rift://symbol/typescript/index#first", "max_results": 1}),
+    )?;
+    let incoming = [TraversalDirection::In];
+    let empty = rift_index::ProviderClaims::default();
+    let publication = service
+        .index
+        .occurrence_publication(&context, &request, &incoming, &empty)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: request.clone(),
+        direction: TraversalDirection::In,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let static_only = service
+        .occurrence_read(&publication, &context, &selection)?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let call = &static_only.candidates[0].records[0];
+    let owner = &call.owner.as_ref().ok_or("call owner")?.candidate.owner;
+    let first = call.target.candidate.owner.as_str();
+    let second = SymbolAddress::parse(&first.replace("#first", "#second"))?;
+    let claims = rift_index::ProviderClaims {
+        rows: vec![engine_call(owner, second, &call.key)?],
+        coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+    };
+    let read = |cursor: Option<&str>| -> TestResult<SymbolEdgesResult> {
+        let answer = service.symbol_edges_in_context(
+            &request,
+            &incoming,
+            EdgesInclude::default(),
+            cursor,
+            &context,
+            &claims,
+        )?;
+        assert!(answer.is_valid_for_request(&request, &incoming));
+        Ok(answer)
+    };
+    assert_dispute_pages(read)
+}
+
+fn assert_dispute_pages(
+    read: impl Fn(Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
+) -> TestResult {
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
+    // The module's `contains` edge pages before the calls.
+    let mut page = read(None)?;
+    while let SymbolEdgesResult {
+        candidates,
+        next_cursor: Some(next),
+        ..
+    } = &page
+        && candidates[0]
+            .edges
+            .iter()
+            .all(|edge| edge.kind.0 != "calls")
+    {
+        let next = next.clone();
+        page = read(Some(&next))?;
+    }
+    let SymbolEdgesResult {
+        candidates,
+        next_cursor,
+        ..
+    } = page;
+    let targets = candidates[0]
+        .edges
+        .iter()
+        .filter(|edge| edge.kind.0 == "calls")
+        .filter_map(|edge| edge.to.as_str().rsplit_once('#').map(|(_, name)| name))
+        .collect::<Vec<_>>();
+    assert_eq!(targets, ["first", "second"], "{candidates:#?}");
+    let entries = candidates[0]
+        .edges
+        .iter()
+        .filter(|edge| edge.kind.0 == "calls")
+        .flat_map(|edge| &edge.entries)
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].range, entries[1].range);
+    assert!(next_cursor.is_some());
+    let SymbolEdgesResult {
+        candidates,
+        next_cursor,
+        ..
+    } = read(next_cursor.as_deref())?;
+    assert!(next_cursor.is_none());
+    assert!(
+        candidates[0]
+            .edges
+            .iter()
+            .flat_map(|edge| &edge.entries)
+            .all(|entry| entry.range != entries[0].range)
+    );
+
+    Ok(())
+}
+
+/// An engine claim at a captured use becomes a record of that use, bound to the candidates
+/// the claim names. A static claim stays with the captured records.
+#[test]
+fn claim_records_bind_engine_claims_at_their_use() -> TestResult {
+    use rift_protocol::{identity::SymbolAddress, read::EdgeProvider};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let records = service
+        .occurrence_records()?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let call = records
+        .iter()
+        .find(|record| record.kind.0 == "calls")
+        .ok_or("the captured call")?;
+    let owner = &call.owner.as_ref().ok_or("call owner")?.candidate.owner;
+    let first = call.target.candidate.owner.as_str();
+    let second = SymbolAddress::parse(&first.replace("#first", "#second"))?;
+    let claim = engine_call(owner, second.clone(), &call.key)?;
+    let mut captured = claim.clone();
+    captured.provider = EdgeProvider::Static;
+    let settled = service
+        .claim_records(&[claim, captured])?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let [engine, unsettled] = settled.as_slice() else {
+        return Err(format!("one list per claim: {settled:#?}").into());
+    };
+    assert!(unsettled.is_empty(), "{unsettled:#?}");
+    let [record] = engine.as_slice() else {
+        return Err(format!("one engine record: {engine:#?}").into());
+    };
+    assert_eq!(record.provider, EdgeProvider::Engine);
+    assert_eq!(record.key, call.key);
+    assert_eq!(record.target.candidate.owner, second);
+    assert_eq!(
+        record.owner.as_ref().map(|owner| &owner.candidate.owner),
+        Some(owner)
+    );
+    Ok(())
+}
+
+/// A language engine call claim from `from` to `to` at the range `key` of `index.ts`.
+fn engine_call(
+    from: &SymbolAddress,
+    to: SymbolAddress,
+    key: &str,
+) -> TestResult<rift_protocol::index::StoredEdge> {
+    use rift_protocol::read::{
+        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, TextRange,
+    };
+    let (start, end) = key.split_once('-').ok_or("range key")?;
+    Ok(rift_protocol::index::StoredEdge {
+        from: from.clone(),
+        kind: ExactKind("calls".to_owned()),
+        kinds: vec![EdgeKind::Calls],
+        to,
+        occurrence: Some(SourceUnitSpan {
+            unit: rift_protocol::identity::SourceAddress::local_file("index.ts")?,
+            range: TextRange {
+                start: start.parse()?,
+                end: end.parse()?,
+            },
+        }),
+        target_source: None,
+        target_revision: None,
+        provider: EdgeProvider::Engine,
+        derivation: EdgeDerivation::Resolution,
+        confidence: None,
+        producer: None,
+        extensions: Extensions::default(),
+    })
+}
+
+/// A service over the Git state `selection` names in `root`.
+fn state_service(
+    root: &std::path::Path,
+    selection: &crate::SourceStateSelection,
+) -> TestResult<ReadService> {
+    Ok(ReadService::at_source_state(
+        (root, rift_protocol::identity::SymbolNamespace::Local),
+        selection,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        (
+            &TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        ),
+        HistoryConfiguration::default(),
+        rift_index::WorkspaceContentCache::default(),
+    )?)
+}
+
+/// The sources of every candidate `service` answers for `address` in its own context,
+/// read again with each source selected; empty when it answers none.
+fn state_sources(service: &ReadService, address: &str) -> TestResult<Vec<String>> {
+    let context = service.local_context()?;
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+    let SymbolCandidatesResult { candidates, .. } =
+        service.symbol_candidates(&request, &context)?;
+    let mut sources = Vec::new();
+    for source in candidates.iter().flat_map(|candidate| &candidate.sources) {
+        let mut selected = request.clone();
+        selected.source = Some(source.uri.clone());
+        let SymbolCandidatesResult { candidates, .. } =
+            service.symbol_candidates(&selected, &context)?;
+        assert_eq!(candidates.len(), 1, "{}", source.uri);
+        sources.push(source.uri.without_range().to_string());
+    }
+    Ok(sources)
+}
+
+fn selection(
+    revision: Option<&str>,
+    cached: bool,
+    submodule: Option<&str>,
+) -> crate::SourceStateSelection {
+    crate::SourceStateSelection {
+        revision: revision.map(|revision| rift_protocol::read::RevisionId(revision.to_owned())),
+        cached,
+        submodule: submodule.map(str::to_owned),
+    }
+}
+
+#[test]
+fn the_index_state_serves_staged_declarations_under_the_cached_selector() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    rust_package(root, "pub fn committed() {}\n")?;
+    commit_all(root, "committed");
+    let library = root.join("src/lib.rs");
+    std::fs::write(&library, "pub fn committed() {}\npub fn staged() {}\n")?;
+    git(root, &["add", "src/lib.rs"]);
+    std::fs::write(
+        &library,
+        "pub fn committed() {}\npub fn staged() {}\npub fn working() {}\n",
+    )?;
+    let cached = state_service(root, &selection(None, true, None))?;
+    assert_eq!(
+        state_sources(&cached, "rift://symbol/rust/beacon#staged")?,
+        ["rift://source?namespace=local&project=local&worktree=local&cached=true&path=src/lib.rs"]
+    );
+    assert_eq!(
+        state_sources(&cached, "rift://symbol/rust/beacon#working")?,
+        Vec::<String>::new()
+    );
+    let committed = state_service(root, &selection(Some("HEAD"), false, None))?;
+    assert_eq!(
+        state_sources(&committed, "rift://symbol/rust/beacon#staged")?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        state_sources(&committed, "rift://symbol/rust/beacon#committed")?.len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_submodule_serves_the_child_commit_its_state_records() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    let origin = tempfile::tempdir()?;
+    init(origin.path());
+    std::fs::create_dir_all(origin.path().join("src"))?;
+    std::fs::write(
+        origin.path().join("Cargo.toml"),
+        "[package]\nname = 'child'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    std::fs::write(origin.path().join("src/lib.rs"), "pub fn recorded() {}\n")?;
+    commit_all(origin.path(), "child initial");
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    let origin_path = origin.path().to_str().ok_or("fixture path")?;
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            origin_path,
+            "modules/child",
+        ],
+    );
+    commit_all(root, "parent initial");
+    let child = root.join("modules/child");
+    std::fs::write(
+        child.join("src/lib.rs"),
+        "pub fn recorded() {}\npub fn checked_out() {}\n",
+    )?;
+    commit_all(&child, "child next");
+    let submodule = Some("modules/child");
+    let checkout = state_service(root, &selection(None, false, submodule))?;
+    assert_eq!(
+        state_sources(&checkout, "rift://symbol/rust/child#checked_out")?,
+        [
+            "rift://source?namespace=local&project=local&worktree=local&submodule=modules/child&path=src/lib.rs"
+        ]
+    );
+    let recorded = state_service(root, &selection(Some("HEAD"), false, submodule))?;
+    assert_eq!(
+        state_sources(&recorded, "rift://symbol/rust/child#checked_out")?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        state_sources(&recorded, "rift://symbol/rust/child#recorded")?.len(),
+        1
+    );
+    assert!(
+        recorded
+            .local_context()?
+            .source()
+            .selector("revision")
+            .is_some(),
+        "the parent's commit names the recorded state"
+    );
+    for missing in ["modules", "absent"] {
+        assert!(state_service(root, &selection(None, false, Some(missing))).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_static_call_preserves_distinct_claim_kinds() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function parse() {}\nexport function busy() { parse(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#busy",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: symbol.clone(),
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::new(),
+    };
+    let publication = service
+        .index
+        .occurrence_publication(
+            &context,
+            &symbol,
+            &[TraversalDirection::Out],
+            &rift_index::ProviderClaims::default(),
+        )
+        .map_err(|reason| format!("{reason:?}"))?;
+    let read = service
+        .occurrence_read(&publication, &context, &selection)?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let candidate = &read.candidates[0];
+    let parse = candidate
+        .portable
+        .iter()
+        .filter(|portable| portable.target.candidate.owner.as_str().ends_with("#parse"))
+        .collect::<Vec<_>>();
+    let kinds = parse
+        .iter()
+        .map(|portable| portable.kind)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([Some(EdgeKind::Calls), Some(EdgeKind::Reads)])
+    );
+    let claims = parse
+        .iter()
+        .flat_map(|portable| &portable.records)
+        .map(|index| &candidate.records[*index])
+        .filter(|row| row.provider == EdgeProvider::Static)
+        .collect::<Vec<_>>();
+    assert!(claims.iter().all(|row| row.key == claims[0].key));
+    assert_eq!(
+        claims
+            .iter()
+            .map(|row| row.kind.0.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["calls", "reads"])
+    );
+    Ok(())
+}
+
+fn flow_request(name: &str) -> TestResult<rift_protocol::symbol_read::SymbolCandidatesParams> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "fqdn": format!("rift://symbol/typescript/index#{name}")
+    }))?)
+}
+
+fn flow_names(walk: &rift_provider::traversal::FlowWalk) -> Vec<Vec<String>> {
+    walk.flows
+        .iter()
+        .map(|flow| {
+            flow.iter()
+                .map(|step| {
+                    let member = &step.visit.candidate.member;
+                    member.rsplit('/').next().unwrap_or(member).to_owned()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn walk_between(
+    evidence: &mut rift_index::OccurrenceFlowEvidence<'_>,
+    (from, to): (&str, &str),
+    direction: rift_protocol::read::TraversalDirection,
+) -> TestResult<rift_provider::traversal::FlowWalk> {
+    use rift_provider::traversal::{self, FlowEnd, FlowFilter, FlowWalkLimits};
+    let starts = evidence
+        .symbol_visits(&flow_request(from)?)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let end = FlowEnd {
+        candidates: evidence
+            .symbol_visits(&flow_request(to)?)
+            .map_err(|reason| format!("{reason:?}"))?
+            .into_iter()
+            .map(|visit| visit.candidate)
+            .collect(),
+        source: None,
+    };
+    let limits = FlowWalkLimits {
+        flows_max: 4,
+        cursor: None,
+    };
+    let filter = FlowFilter {
+        direction,
+        kinds: std::collections::BTreeSet::from([rift_protocol::read::EdgeKind::Calls]),
+    };
+    Ok(traversal::walk(starts, &end, evidence, limits, &filter)
+        .map_err(|reason| format!("{reason:?}"))?)
+}
+
+#[test]
+fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
+    use rift_index::OccurrenceFlowEvidence;
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::TraversalDirection,
+    };
+    let directory = tempfile::tempdir()?;
+    let body = "export function leaf() { return 1; }\nexport function mid() { return leaf(); }\nexport function top() { return mid(); }\nexport function extra() { return 2; }\n";
+    std::fs::write(directory.path().join("index.ts"), body)?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let mut evidence = OccurrenceFlowEvidence::new(&service.index, &context)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let callers = walk_between(&mut evidence, ("leaf", "top"), TraversalDirection::In)?;
+    assert_eq!(
+        flow_names(&callers),
+        vec![vec!["leaf".to_owned(), "mid".to_owned(), "top".to_owned()]],
+        "{callers:#?}"
+    );
+    let call = body.find("return 2").ok_or("extra body")?;
+    let claims = rift_index::ProviderClaims {
+        rows: vec![engine_call(
+            &SymbolAddress::parse("rift://symbol/typescript/index#extra")?,
+            SymbolAddress::parse("rift://symbol/typescript/index#leaf")?,
+            &format!("{call}-{}", call + 8),
+        )?],
+        coverage: std::collections::BTreeMap::new(),
+    };
+    let mut resolved = OccurrenceFlowEvidence::new(&service.index, &context)
+        .and_then(|evidence| evidence.with_claims(&claims))
+        .map_err(|reason| format!("{reason:?}"))?;
+    let out = walk_between(&mut resolved, ("extra", "leaf"), TraversalDirection::Out)?;
+    assert_eq!(
+        flow_names(&out),
+        vec![vec!["extra".to_owned(), "leaf".to_owned()]],
+        "a language engine claim is walked like a static one: {out:#?}"
+    );
+    let back = walk_between(&mut resolved, ("leaf", "extra"), TraversalDirection::In)?;
+    assert_eq!(
+        flow_names(&back),
+        vec![vec!["leaf".to_owned(), "extra".to_owned()]],
+        "{back:#?}"
+    );
+    Ok(())
+}
+
+fn assert_captured_release_revision(
+    service: &ReadService,
+    records: &[rift_protocol::occurrence::StoredOccurrence],
+    release: &rift_protocol::occurrence::StoredOccurrence,
+) -> TestResult {
+    let version = service
+        .dependency_context()
+        .entries()
+        .iter()
+        .find(|entry| entry.manager == "stdlib" && entry.name == "rust")
+        .and_then(|entry| entry.version.as_deref())
+        .ok_or("selected Rust toolchain version")?;
+    assert_eq!(
+        release.target.revision.as_ref(),
+        Some(&Revision::release(
+            &rift_protocol::identity::SymbolNamespace::Runtime {
+                runtime: "rust".to_owned()
+            },
+            version
+        )?)
+    );
+    let captured = super::super::captured::CapturedEdges::new(records)?;
+    let captured_release = captured
+        .edges()
+        .find(|edge| edge.to() == &release.target.candidate.owner)
+        .ok_or("captured release target")?;
+    assert_eq!(
+        captured_release.to_protocol().target_revision,
+        release.target.revision
+    );
+    Ok(())
+}
+
+fn file_module_and_release_sources(directory: &std::path::Path) -> TestResult {
+    std::fs::write(
+        directory.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.1\"\n",
+    )?;
+    std::fs::write(
+        directory.join("entry.ts"),
+        "export * as tools from './tools.js';",
+    )?;
+    std::fs::write(directory.join("tools.ts"), "export const value = 1;")?;
+    std::fs::write(
+        directory.join("user.ts"),
+        "import * as bare from './bare.js';\nexport const held = bare;",
+    )?;
+    std::fs::write(directory.join("bare.ts"), "// Declares and uses nothing.\n")?;
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::create_dir(directory.join("src"))?;
+    std::fs::write(
+        directory.join("src/lib.rs"),
+        "pub fn encode() -> Result<(), ()> { Ok(()) }\n",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    file_module_and_release_sources(directory.path())?;
+    let service = build(directory.path())?;
+    let records = service
+        .occurrence_records()?
+        .map_err(|error| format!("{error:?}"))?;
+    let ends = records
+        .iter()
+        .map(|record| {
+            let owner = record
+                .owner
+                .as_ref()
+                .map(|owner| owner.candidate.owner.as_str());
+            (
+                record.kind.0.as_str(),
+                owner,
+                record.target.candidate.owner.as_str(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let entry = "rift://symbol/typescript/entry";
+    let tools = "rift://symbol/typescript/tools";
+    for expected in [
+        ("imports", Some(entry), tools),
+        (
+            "aliases",
+            Some("rift://symbol/typescript/entry#tools"),
+            tools,
+        ),
+        (
+            "contains",
+            Some(tools),
+            "rift://symbol/typescript/tools#value",
+        ),
+    ] {
+        assert!(ends.contains(&expected), "{expected:?} in {ends:#?}");
+    }
+    let module = records
+        .iter()
+        .filter_map(|record| record.owner.as_ref())
+        .find(|owner| owner.candidate.owner.as_str() == tools)
+        .ok_or("module owner")?;
+    assert_eq!(module.member, tools, "the module is its own member");
+    assert_eq!(
+        module.source.to_string(),
+        "rift://source?namespace=local&project=local&worktree=local&path=tools.ts#0-23",
+        "the file is the source of its module"
+    );
+    let bare = records
+        .iter()
+        .find(|record| record.target.candidate.owner.as_str().ends_with("/bare"))
+        .ok_or_else(|| format!("an import of a module that owns no use in {ends:#?}"))?;
+    assert_eq!(bare.kind.0, "imports");
+    assert!(bare.target.source.is_none(), "the module has no member");
+    let release = records
+        .iter()
+        .find(|record| record.target.candidate.provider == "global")
+        .ok_or_else(|| format!("a release target in {ends:#?}"))?;
+    assert!(
+        release.target.source.is_none(),
+        "no release publication is selected"
+    );
+    assert!(
+        release
+            .target
+            .candidate
+            .owner
+            .as_str()
+            .starts_with("rift://symbol/rust/")
+    );
+    assert_captured_release_revision(&service, &records, release)?;
     Ok(())
 }

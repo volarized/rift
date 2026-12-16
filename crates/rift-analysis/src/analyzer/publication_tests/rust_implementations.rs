@@ -2,8 +2,9 @@
 
 use super::*;
 use rift_provider::NormalizedTarget;
+use rift_syntax::ShippedLanguage;
 
-const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const ROOT: &str = "rift://symbol/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
 const DISPLAY: &str = "use crate::Version;\nuse core::fmt;\nimpl fmt::Display for Version { fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result { self.helper(); Ok(()) } }\n";
 const PARSE: &str = "use crate::{Parse, Version as Parsed};\nimpl Parse for Parsed { fn parse(_text: &str) -> Self { Parsed { major: 1 } } }\n";
@@ -65,7 +66,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
         assert!(
             publication.declarations.iter().any(|declaration| {
                 declaration.syntax_element_kind.as_deref() == Some(kind)
-                    && SymbolFqdn::parse(declaration.symbol.as_str())
+                    && SymbolAddress::parse(declaration.symbol.as_str())
                         .expect("published identity")
                         .path()
                         .declarations()
@@ -80,7 +81,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
             .declarations
             .iter()
             .find(|declaration| {
-                SymbolFqdn::parse(declaration.symbol.as_str())
+                SymbolAddress::parse(declaration.symbol.as_str())
                     .expect("published identity")
                     .path()
                     .declarations()
@@ -98,19 +99,10 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
         }),
         "{self_type}: Self::helper() must resolve to the structural member"
     );
-    let coverage = publication
-        .coverage
-        .iter()
-        .find(|coverage| coverage.language.name == "rust")
-        .expect("Rust coverage");
-    assert!(
-        coverage.identity_complete,
-        "{self_type}: Rust identity coverage must remain complete"
-    );
 }
 
 #[test]
-fn implementations_are_facets_of_the_imported_type() {
+fn implementations_are_contributions_of_the_imported_type() {
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::Rust,
         vec![
@@ -128,7 +120,7 @@ fn implementations_are_facets_of_the_imported_type() {
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .map(rift_protocol::read::SymbolFqdn::as_str)
+        .map(rift_protocol::read::SymbolAddress::as_str)
         .chain(
             publication
                 .edges
@@ -151,7 +143,7 @@ fn implementations_are_facets_of_the_imported_type() {
         .map(|declaration| {
             declaration
                 .unit
-                .0
+                .as_str()
                 .rsplit('/')
                 .next()
                 .expect("file")
@@ -163,7 +155,7 @@ fn implementations_are_facets_of_the_imported_type() {
         ["display.rs", "jobs.rs", "lib.rs", "parse.rs"]
             .map(str::to_owned)
             .into(),
-        "the type and its implementations are facets of one symbol"
+        "the type and its implementations are contributions of one symbol"
     );
     let edge = |kind: EdgeKind, from: &str, to: &str| {
         publication.edges.iter().any(|edge| {
@@ -204,7 +196,7 @@ fn implementations_are_facets_of_the_imported_type() {
 }
 
 /// A module that reexports a type and implements it publishes the alias beside the type's
-/// facets, and every declaration once.
+/// contributions, and every declaration once.
 #[test]
 fn a_reexporting_module_that_implements_the_type_publishes_both_symbols() {
     for facade in [
@@ -227,7 +219,7 @@ fn a_reexporting_module_that_implements_the_type_publishes_both_symbols() {
             .declarations
             .iter()
             .map(|declaration| {
-                let unit = declaration.unit.0.rsplit('/').next().expect("file");
+                let unit = declaration.unit.as_str().rsplit('/').next().expect("file");
                 let symbol = declaration.symbol.as_str();
                 (
                     symbol.strip_prefix(ROOT).unwrap_or(symbol).to_owned(),
@@ -433,7 +425,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
             object.kind.0.as_str(),
             object.name.as_str(),
             object.visibility.as_deref(),
-            object.container.as_ref().map(SymbolFqdn::as_str),
+            object.container.as_ref().map(SymbolAddress::as_str),
         ),
         (
             defined.kind,
@@ -451,7 +443,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
         .iter()
         .find(|document| document.identity == id)
         .map_or("", |document| {
-            document.unit.0.rsplit('/').next().expect("file")
+            document.unit.as_str().rsplit('/').next().expect("file")
         });
     assert_eq!(document, defined.document, "{modules:?}");
 }
@@ -555,7 +547,7 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         .filter(|item| item.symbol.as_str() == type_id)
         .map(|item| {
             (
-                item.unit.0.rsplit('/').next(),
+                item.unit.as_str().rsplit('/').next(),
                 item.syntax_element_kind.as_deref(),
             )
         })
@@ -568,15 +560,13 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         ]
         .into()
     );
-    assert!(
-        publication.documents.iter().any(|document| {
-            document.identity == type_id && document.unit.0.ends_with("/task.rs")
-        })
-    );
+    assert!(publication.documents.iter().any(|document| {
+        document.identity == type_id && document.unit.as_str().ends_with("task.rs")
+    }));
 }
 
 #[test]
-fn calls_on_disjoint_implementations_name_their_own_method_facet() {
+fn calls_on_disjoint_implementations_name_their_own_method_contribution() {
     use rift_core::{DeclarationBinding, ReferenceRole};
     let source = "pub struct Slot<T>(T);
 impl Slot<u8> { pub fn written(&self) -> u8 { 1 } pub fn preserved(&self) {} }
@@ -594,7 +584,7 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .chain(
             publication
                 .declarations
@@ -624,7 +614,7 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
             "{symbol}"
         );
     }
-    assert_selected_facets(publication, source);
+    assert_selected_contributions(publication, source);
     let (_, _, semantics, _) = analysis.into_parts();
     let written = |binding: &DeclarationBinding| {
         let range = binding.range();
@@ -670,8 +660,8 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
     }
 }
 
-/// Each published call names the facet of the implementation its receiver type selects.
-fn assert_selected_facets(publication: &PackagePublication, source: &str) {
+/// Each published call names the contribution of the implementation its receiver type selects.
+fn assert_selected_contributions(publication: &PackagePublication, source: &str) {
     for (site, member, declaration) in [
         (
             "left.written()",
@@ -727,7 +717,7 @@ fn assert_selected_facets(publication: &PackagePublication, source: &str) {
             panic!("one published call of {site}: {calls:?}")
         };
         assert_eq!(edge.to, declared.symbol, "{site}");
-        let target = edge.target_facet.as_ref().expect("selected facet");
+        let target = edge.target_source.as_ref().expect("selected contribution");
         assert_eq!(target.unit, declared.unit, "{site}");
         assert_eq!(target.range, declared.range, "{site}");
     }
@@ -819,7 +809,7 @@ fn disjoint_implementation_calls_with_unknown_or_overlapping_arguments_stay_unre
 }
 
 #[test]
-fn disjoint_implementation_facets_use_lifetimes_declarations_and_spaced_arguments() {
+fn disjoint_implementation_contributions_use_lifetimes_declarations_and_spaced_arguments() {
     use rift_core::ReferenceRole;
     for (source, site, declaration) in [
         (
@@ -905,7 +895,7 @@ fn disjoint_implementation_facets_use_lifetimes_declarations_and_spaced_argument
     }
 }
 
-fn assert_argument_facet(source: &str, site: &str, declaration: &str) {
+fn assert_argument_contribution(source: &str, site: &str, declaration: &str) {
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::Rust,
         vec![("src/lib.rs", source)],
@@ -942,7 +932,7 @@ fn assert_argument_facet(source: &str, site: &str, declaration: &str) {
         panic!("one published call of {site}: {calls:?}")
     };
     assert_eq!(edge.to, selected.symbol);
-    let target = edge.target_facet.as_ref().expect("selected facet");
+    let target = edge.target_source.as_ref().expect("selected contribution");
     assert_eq!(target.unit, selected.unit);
     assert_eq!(target.range, selected.range);
     for other in methods.iter().filter(|row| row.range != selected.range) {
@@ -951,17 +941,19 @@ fn assert_argument_facet(source: &str, site: &str, declaration: &str) {
                 .edges
                 .iter()
                 .any(|edge| edge.kinds == [EdgeKind::Calls]
-                    && edge.target_facet.as_ref().is_some_and(
-                        |facet| facet.unit == other.unit && facet.range == other.range
-                    )),
-            "non-matching facet receives no calls"
+                    && edge
+                        .target_source
+                        .as_ref()
+                        .is_some_and(|contribution| contribution.unit == other.unit
+                            && contribution.range == other.range)),
+            "non-matching contribution receives no calls"
         );
     }
 }
 
 #[test]
-fn argument_facet_nested_type_parameter() {
-    assert_argument_facet(
+fn argument_contribution_nested_type_parameter() {
+    assert_argument_contribution(
         "pub struct Slot<T>(T); impl<T> Slot<Vec<T>> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Vec<u8>>) { x.get(); }",
         "x.get()",
         "pub fn get(&self) -> u8 { 1 }",
@@ -969,8 +961,8 @@ fn argument_facet_nested_type_parameter() {
 }
 
 #[test]
-fn argument_facet_type_alias() {
-    assert_argument_facet(
+fn argument_contribution_type_alias() {
+    assert_argument_contribution(
         "pub struct Slot<T>(T); type Byte = u8; impl Slot<u8> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Byte>) { x.get(); }",
         "x.get()",
         "pub fn get(&self) -> u8 { 1 }",
@@ -978,8 +970,8 @@ fn argument_facet_type_alias() {
 }
 
 #[test]
-fn argument_facet_self_typed_receiver() {
-    assert_argument_facet(
+fn argument_contribution_self_typed_receiver() {
+    assert_argument_contribution(
         "pub struct Slot<T>(T); impl Slot<u8> { pub fn get(&self) -> u8 { 1 } pub fn read(x: &Self) { x.get(); } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } }",
         "x.get()",
         "pub fn get(&self) -> u8 { 1 }",
@@ -987,8 +979,8 @@ fn argument_facet_self_typed_receiver() {
 }
 
 #[test]
-fn argument_facet_extern_crate_turbofish() {
-    assert_argument_facet(
+fn argument_contribution_extern_crate_turbofish() {
+    assert_argument_contribution(
         "extern crate self as facade; pub struct Slot<T>(T); impl Slot<u8> { pub fn get() -> u8 { 1 } } impl Slot<u16> { pub fn get() -> u8 { 2 } } pub fn read() { facade::Slot::<u8>::get(); }",
         "facade::Slot::<u8>::get()",
         "pub fn get() -> u8 { 1 }",
@@ -996,7 +988,7 @@ fn argument_facet_extern_crate_turbofish() {
 }
 
 #[test]
-fn argument_facet_nested_bindings_are_consistent() {
+fn argument_contribution_nested_bindings_are_consistent() {
     for (argument, declaration) in [
         ("(Vec<u8>, Vec<u8>)", "pub fn get(&self) -> u8 { 1 }"),
         ("(u8, u16)", "pub fn get(&self) -> u8 { 2 }"),
@@ -1004,13 +996,13 @@ fn argument_facet_nested_bindings_are_consistent() {
         let source = format!(
             "pub struct Slot<T>(T); impl<T> Slot<(T, T)> {{ pub fn get(&self) -> u8 {{ 1 }} }} impl Slot<(u8, u16)> {{ pub fn get(&self) -> u8 {{ 2 }} }} pub fn read(x: Slot<{argument}>) {{ x.get(); }}"
         );
-        assert_argument_facet(&source, "x.get()", declaration);
+        assert_argument_contribution(&source, "x.get()", declaration);
     }
 }
 
 #[test]
-fn argument_facet_aliases_use_their_declaration_scope() {
-    assert_argument_facet(
+fn argument_contribution_aliases_use_their_declaration_scope() {
+    assert_argument_contribution(
         "pub struct Slot<T>(T); mod types { type Inner = u8; pub type Byte = Inner; } use types::Byte; type Inner = u16; impl Slot<u8> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Byte>) { x.get(); }",
         "x.get()",
         "pub fn get(&self) -> u8 { 1 }",
@@ -1018,7 +1010,7 @@ fn argument_facet_aliases_use_their_declaration_scope() {
 }
 
 #[test]
-fn argument_facet_generic_impl_alias_stays_unresolved() {
+fn argument_contribution_generic_impl_alias_stays_unresolved() {
     let source = "pub struct Slot<T>(T); type Pair<X> = (X, u8); impl Slot<Pair<u16>> { pub fn get(&self) -> u8 { 1 } } impl Slot<u32> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<(u8, u8)>) { x.get(); }";
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::Rust,
@@ -1041,6 +1033,6 @@ fn argument_facet_generic_impl_alias_stays_unresolved() {
             .edges
             .iter()
             .any(|edge| edge.kinds == [EdgeKind::Calls]),
-        "a generic impl alias must not select either facet"
+        "a generic impl alias must not select either contribution"
     );
 }

@@ -13,11 +13,33 @@ fn parsed(
     text: &str,
     limits: SyntaxLimits,
 ) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::parsed").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    parsed_with_key(shipped, path, text, limits, &fixture_file_key_1)
+}
+
+fn parsed_with_key(
+    shipped: ShippedLanguage,
+    path: &str,
+    text: &str,
+    limits: SyntaxLimits,
+    key: &rift_core::FileKey,
+) -> SyntaxDocument {
     let path = ProjectPath::new(path).expect("fixture path");
-    shipped
-        .definition()
+    rift_syntax::language::definition(shipped)
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, limits)
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(key),
+            },
+            limits,
+        )
         .expect("fixture parses within its bounds")
 }
 
@@ -29,7 +51,7 @@ fn assert_syntax_element_kinds(
 ) {
     let document = parsed(shipped, "source", text, SyntaxLimits::default());
     assert!(!document.has_errors());
-    let provider = shipped.definition().syntax_provider();
+    let provider = rift_syntax::language::definition(shipped).syntax_provider();
     for (kind, source) in expected {
         let syntax_element = document
             .syntax_elements()
@@ -153,7 +175,10 @@ fn native_declarations_keep_names_ranges_and_language_identity() {
                 macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                 scope: facts.scope().map(<[_]>::to_vec),
                 static_facts: facts.static_facts().cloned(),
-                source_digest: *document.source_digest().expect("captured source witness"),
+                source_identity: document
+                    .source_identity()
+                    .expect("captured source witness")
+                    .clone(),
             },
         )
         .expect("new grammar facts restore");
@@ -167,6 +192,16 @@ fn native_declarations_keep_names_ranges_and_language_identity() {
 
 #[test]
 fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::new_source_providers_refuse_byte_syntax_element_and_depth_bounds"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let cases = [
         (ShippedLanguage::C, "int open(void) { return 1; }"),
         (
@@ -183,7 +218,7 @@ fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
     ];
     let path = ProjectPath::new("source.fixture").expect("fixture path");
     for (shipped, text) in cases {
-        let provider = shipped.definition().syntax_provider();
+        let provider = rift_syntax::language::definition(shipped).syntax_provider();
         for limits in [
             SyntaxLimits::new(1, 1000, 100).expect("byte bound"),
             SyntaxLimits::new(10000, 1, 100).expect("syntax element bound"),
@@ -191,7 +226,14 @@ fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
         ] {
             assert!(
                 provider
-                    .analyze(SyntaxSource { path: &path, text }, limits)
+                    .analyze(
+                        SyntaxSource {
+                            path: &path,
+                            text,
+                            identity: Some(&fixture_file_key_1)
+                        },
+                        limits
+                    )
                     .is_err(),
                 "{shipped:?} bound must refuse"
             );
@@ -217,7 +259,7 @@ fn jsonc_and_json_keep_independent_registered_identities() {
     assert_ne!(json.language(), jsonc.language());
     assert!(!json.has_errors());
     assert!(!jsonc.has_errors());
-    assert_eq!(json.source_digest(), jsonc.source_digest());
+    assert_eq!(json.source_identity(), jsonc.source_identity());
 }
 
 #[test]
@@ -256,7 +298,7 @@ fn embedded_signatures_restore_only_registered_host_languages() {
                 macro_invocations: original.macro_invocations().map(<[_]>::to_vec),
                 scope: original.scope().map(<[_]>::to_vec),
                 static_facts: original.static_facts().cloned(),
-                source_digest: *original.source_digest().expect("captured digest"),
+                source_identity: original.source_identity().expect("captured digest").clone(),
             },
         );
         assert_eq!(
@@ -268,6 +310,16 @@ fn embedded_signatures_restore_only_registered_host_languages() {
 
 #[test]
 fn new_source_grammars_report_malformed_input_with_original_syntax_elements() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::new_source_grammars_report_malformed_input_with_original_syntax_elements"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     for (shipped, source) in [
         (ShippedLanguage::C, "int open( {"),
         (ShippedLanguage::Cpp, "class Client {"),
@@ -276,16 +328,19 @@ fn new_source_grammars_report_malformed_input_with_original_syntax_elements() {
         (ShippedLanguage::Html, "<div attr=\"unterminated"),
         (ShippedLanguage::Jsonc, "// settings\n{\"client\":"),
     ] {
-        let document = parsed(shipped, "source.fixture", source, SyntaxLimits::default());
+        let document = parsed_with_key(
+            shipped,
+            "source.fixture",
+            source,
+            SyntaxLimits::default(),
+            &fixture_file_key_1,
+        );
         assert!(
             document.has_errors(),
             "malformed fixture must report {shipped:?} errors"
         );
         assert!(!document.syntax_elements().is_empty());
-        assert_eq!(
-            document.source_digest(),
-            Some(&rift_core::FileDigest::of(source.as_bytes()))
-        );
+        assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
     }
 }
 

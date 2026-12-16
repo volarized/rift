@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    Edge, EdgeKind, Language, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange,
+    Edge, EdgeKind, Language, SourceAddress, SourceUnitSpan, SymbolAddress, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::Revision;
@@ -13,16 +13,26 @@ use super::{
     SymbolSelection, SyntaxAddress, SyntaxFact, SyntaxLocation,
 };
 
-const MAIN: &str = "rift://symbol/local/~/rust/app/main";
-const PARSE: &str = "rift://symbol/local/~/rust/app/parser/parse";
-const LOAD: &str = "rift://symbol/local/~/rust/app/config/load";
-const UNIT: &str = "rift://source/project/src/main.rs";
+const MAIN: &str = "rift://symbol/rust/app/main";
+const PARSE: &str = "rift://symbol/rust/app/parser/parse";
+const LOAD: &str = "rift://symbol/rust/app/config/load";
+const UNIT: &str = "rift://source?namespace=local&path=src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
 const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
-fn symbol(id: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(id).expect("canonical symbol FQDN")
+fn symbol(id: &str) -> SymbolAddress {
+    SymbolAddress::parse(id).expect("canonical symbol FQDN")
+}
+
+fn acquired_query(text: &str, limits: &GraphLimits) -> Result<GraphQuery, RiftError> {
+    GraphQuery::resolve_symbols(text, limits, |address| Ok(vec![address.clone()]))?
+        .pop()
+        .ok_or_else(|| {
+            errors::search::query_syntax_invalid()
+                .detail("fixture address has no candidate")
+                .error()
+        })
 }
 
 fn rust() -> Language {
@@ -39,7 +49,7 @@ fn revision(iri: &str) -> RevisionIri {
 /// A dataset holding every fact kind once.
 fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
     let (main, parse, load) = (symbol(MAIN), symbol(PARSE), symbol(LOAD));
-    let unit = SourceUnitId(UNIT.to_owned());
+    let unit = SourceAddress::parse(UNIT).expect("source address");
     let (commit, release, tree) = (revision(COMMIT), revision(RELEASE), revision(TREE));
     let language = rust();
     let facts = [
@@ -99,8 +109,8 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
 /// A file syntax element holding `main`'s declaration syntax element, which holds a call that uses `parse`.
 fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
-    main: &SymbolFqdn,
-    unit: &SourceUnitId,
+    main: &SymbolAddress,
+    unit: &SourceAddress,
     revision: &RevisionIri,
     language: &Language,
 ) -> Result<(), RiftError> {
@@ -110,7 +120,7 @@ fn insert_syntax_elements(
         TextRange { start: 16, end: 23 },
     );
     let file = SyntaxAddress::Unit { unit, index: 0 };
-    let facet_address = |index| SyntaxAddress::Facet {
+    let contribution_address = |index| SyntaxAddress::Contribution {
         symbol: main,
         span: SyntaxLocation {
             unit,
@@ -119,8 +129,8 @@ fn insert_syntax_elements(
         revision,
         index,
     };
-    let declaration = facet_address(0);
-    let call = facet_address(3);
+    let declaration = contribution_address(0);
+    let call = contribution_address(3);
     let syntax_element = |address, kind, parent, range, source| SyntaxFact {
         address,
         kind,
@@ -155,7 +165,7 @@ fn insert_syntax_elements(
     for fact in syntax_elements.into_iter().map(GraphFact::SyntaxElement) {
         graph.insert(fact)?;
     }
-    let parse = symbol(PARSE);
+    let parse = symbol("rift://symbol/rust/app/parser/parse");
     graph.insert(GraphFact::Usage {
         symbol: &parse,
         syntax_element: call,
@@ -164,7 +174,9 @@ fn insert_syntax_elements(
 
 fn answer(dataset: &GraphDataset, text: &str) -> Result<GraphAnswer, RiftError> {
     let query = GraphQuery::parse(text, dataset.limits())?;
-    dataset.evaluate(&query, &QueryCancellation::new())
+    Ok(dataset
+        .evaluate(&query, &QueryCancellation::new())?
+        .expect("one resolution"))
 }
 
 /// The rows of a `SELECT`, each value rendered as its IRI or lexical form.
@@ -194,7 +206,7 @@ fn refusal(result: Result<impl std::fmt::Debug, RiftError>) -> ErrorSlug {
 fn edge_use(from: &str, provider: &str, occurrence_start: u64) -> Edge {
     serde_json::from_value(serde_json::json!({
         "from": from,
-        "to": "rift://symbol/cargo/demo/~/rust/demo#parse",
+        "to": "rift://symbol/rust/demo#parse",
         "kind": "calls",
         "kinds": ["calls"],
         "occurrence": {"unit": UNIT, "range": {
@@ -210,7 +222,7 @@ fn edge_use(from: &str, provider: &str, occurrence_start: u64) -> Edge {
 #[test]
 fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     let text = "SELECT ?start ?end ?revision ?provider {\
-        ?caller :calls ?target {| :targetFacet [ :start ?start ; :end ?end ] ;\
+        ?caller :calls ?target {| :targetContribution [ :start ?start ; :end ?end ] ;\
             :targetRevision ?revision ; :provider ?provider |} .\
     }";
     let limits = GraphLimits::default();
@@ -218,7 +230,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     let selection = query.edge_reification();
     assert!(query.semantic_inventory().is_some());
     for property in [
-        super::VocabularyProperty::TargetFacet,
+        super::VocabularyProperty::TargetContribution,
         super::VocabularyProperty::TargetRevision,
         super::VocabularyProperty::Provider,
     ] {
@@ -230,8 +242,11 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     let mut graph = GraphDataset::builder(limits);
     for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
         let edge = edge_use(MAIN, provider, 0);
-        let facet = SourceUnitSpan {
-            unit: SourceUnitId("rift://source/cargo/demo/~/src/lib.rs".to_owned()),
+        let contribution = SourceUnitSpan {
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+            )
+            .expect("source address"),
             range: TextRange {
                 start,
                 end: start + 42,
@@ -242,7 +257,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
                 &edge,
                 SymbolRelation::Calls,
                 selection,
-                (Some(&facet), Some(&revision)),
+                (Some(&contribution), Some(&revision)),
             )
             .expect("the fact fits");
     }
@@ -276,13 +291,33 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
 }
 
 #[test]
+fn retrieval_graph_keeps_the_anchored_adjacency_selection() {
+    let limits = GraphLimits::default();
+    let plain = acquired_query(
+        &format!("SELECT ?target {{ <{MAIN}> :calls ?target }}"),
+        &limits,
+    )
+    .expect("anchored query");
+    let expected = plain.adjacency_selection().expect("anchored selection");
+    for input in ["query", "pattern"] {
+        let query = acquired_query(&format!("SELECT ?target {{ <{MAIN}> :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("connected retrieval");
+        assert_eq!(query.adjacency_selection(), Some(expected.clone()));
+        let query = acquired_query(&format!("SELECT ?target {{ ?caller :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("unanchored retrieval");
+        assert!(query.adjacency_selection().is_none());
+    }
+}
+
+#[test]
 fn one_anchored_reifier_selects_the_same_adjacency_as_its_call() {
     let source = format!(
-        "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetFacet [ :start ?start ] |}} . }}"
+        "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetContribution [ :start ?start ] |}} . }}"
     );
-    let query = GraphQuery::parse(&source, &GraphLimits::default()).expect("annotation query");
+    let query = acquired_query(&source, &GraphLimits::default()).expect("annotation query");
     let selection = query.adjacency_selection().expect("anchored call");
-    assert_eq!(selection.seed.as_str(), MAIN);
+    assert_eq!(
+        super::dataset::symbol_iri(&selection.seed).expect("address"),
+        MAIN
+    );
     assert_eq!(selection.step(0).kind, EdgeKind::Calls);
     assert_eq!(selection.step(0).direction, TraversalDirection::Out);
     assert_eq!(selection.depth, Some(1));
@@ -337,11 +372,8 @@ fn edge_records_alone_select_the_captured_edge_inventory() {
 }
 
 #[test]
-fn reified_edge_preserves_the_plain_triple_bound() {
-    let limits = GraphLimits::builder()
-        .triples_max(3)
-        .build()
-        .expect("valid triple bound");
+fn reified_edge_adds_annotations_only_when_the_query_asks() {
+    let limits = GraphLimits::default();
     let plain = "SELECT ?caller { ?caller :calls ?target }";
     let plain = GraphQuery::parse(plain, &limits).expect("plain call query parses");
     assert!(plain.edge_reification().is_empty());
@@ -353,16 +385,15 @@ fn reified_edge_preserves_the_plain_triple_bound() {
     let revision = Revision::parse(RELEASE).expect("valid release");
     let edge = edge_use(MAIN, "static", 0);
     let mut graph = GraphDataset::builder(limits);
-    assert_eq!(
-        refusal(graph.insert_reified_edge(
+    graph
+        .insert_reified_edge(
             &edge,
             SymbolRelation::Calls,
             metadata.edge_reification(),
-            (None, Some(&revision))
-        )),
-        errors::search::graph_dataset_limit::SLUG,
-    );
-    assert!(graph.build().triples().is_empty());
+            (None, Some(&revision)),
+        )
+        .expect("an annotated call is inserted");
+    assert!(graph.build().triples().len() > 3);
     let mut graph = GraphDataset::builder(limits);
     graph
         .insert_reified_edge(
@@ -376,26 +407,26 @@ fn reified_edge_preserves_the_plain_triple_bound() {
 }
 
 #[test]
-fn a_facet_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
+fn a_contribution_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
     let mut graph = GraphDataset::builder(GraphLimits::default());
     let symbol = symbol(MAIN);
-    let unit = SourceUnitId(UNIT.to_owned());
+    let unit = SourceAddress::parse(UNIT).expect("source address");
     let span = SyntaxLocation {
         unit: &unit,
         range: &TextRange { start: 4, end: 30 },
     };
     for selected in [revision(TREE), revision(COMMIT)] {
         graph
-            .insert_facet_excerpt(&symbol, &selected, span, None)
-            .expect("facet fits the dataset");
+            .insert_contribution_excerpt(&symbol, &selected, span, None)
+            .expect("contribution fits the dataset");
     }
     let dataset = graph.build();
     assert_eq!(
         rows(
             &dataset,
             "SELECT ?revision WHERE {
-                ?item :index 0 ; :facet ?facet .
-                ?facet :of <rift://symbol/local/~/rust/app/main> ; :revision ?revision
+                ?item :index 0 ; :contribution ?contribution .
+                ?contribution :of <rift://symbol/rust/app/main> ; :revision ?revision
             }"
         ),
         vec![vec![COMMIT.to_owned()], vec![TREE.to_owned()]]
@@ -416,14 +447,14 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?target { <rift://symbol/local/~/rust/app/main> (:calls/:references) ?target }"
+            "SELECT ?target { <rift://symbol/rust/app/main> (:calls/:references) ?target }"
         ),
         vec![vec![LOAD.to_owned()]]
     );
     let declared = "SELECT ?symbol ?unit ?start ?end ?revision ?index ?kind ?parent ?source {
-        ?n a :SyntaxElement ; :of ?symbol ; :facet ?facet ; :index ?index ; :kind ?kind ;
+        ?n a :SyntaxElement ; :of ?symbol ; :contribution ?contribution ; :index ?index ; :kind ?kind ;
            :source ?source ; :parent/:kind ?parent .
-        ?facet a :Occurrence ; :of ?symbol ; :kind \"definition\" ;
+        ?contribution a :Occurrence ; :of ?symbol ; :kind \"definition\" ;
                :unit ?unit ; :start ?start ; :end ?end ; :revision ?revision
     }";
     assert_eq!(
@@ -467,12 +498,12 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
             vec!["source_file", "0", "30"],
         ]
     );
-    let usages = "SELECT ?user ?start { <rift://symbol/local/~/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
+    let usages = "SELECT ?user ?start { <rift://symbol/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
     assert_eq!(rows(&dataset, usages), vec![vec![MAIN, "16"]]);
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?from { <rift://symbol/local/~/rust/app/config/load> :renamedFrom ?from }"
+            "SELECT ?from { <rift://symbol/rust/app/config/load> :renamedFrom ?from }"
         ),
         vec![vec![PARSE.to_owned()]]
     );
@@ -560,12 +591,11 @@ fn test_rdf12_triple_terms_preserve_nested_terms_and_literal_direction() {
 
 #[test]
 fn test_co_change_reifier_spends_one_triple_and_deduplicates() {
-    let limits = GraphLimits::builder()
-        .triples_max(5)
-        .build()
-        .expect("valid bound");
-    let mut dataset = GraphDataset::builder(limits);
-    let (main, parse) = (symbol(MAIN), symbol(PARSE));
+    let mut dataset = GraphDataset::builder(GraphLimits::default());
+    let (main, parse) = (
+        symbol("rift://symbol/rust/app/main"),
+        symbol("rift://symbol/rust/app/parser/parse"),
+    );
     let fact = GraphFact::CoChange {
         symbol: &main,
         other: &parse,
@@ -581,16 +611,9 @@ fn test_co_change_reifier_spends_one_triple_and_deduplicates() {
 }
 
 #[test]
-fn test_rdf12_triple_terms_spend_the_existing_answer_and_expression_bounds() {
+fn test_rdf12_triple_terms_spend_the_expression_bound() {
     let query =
         "SELECT ?term { BIND(TRIPLE(<urn:subject>, <urn:predicate>, <urn:object>) AS ?term) }";
-    let answer_bound = GraphLimits::builder()
-        .answer_bytes_max(25)
-        .build()
-        .expect("valid bound");
-    let dataset = GraphDataset::builder(answer_bound).build();
-    assert!(rows(&dataset, query).is_empty());
-
     let expression_bound = GraphLimits::builder()
         .expression_bytes_max(25)
         .build()
@@ -636,114 +659,8 @@ fn test_graph_dataset_construct_and_describe_preserve_rdf_terms() {
     }));
 }
 
-/// A numeric log field, which the record stores as its rendered text.
-fn number(field: &serde_json::Value) -> u64 {
-    field
-        .as_u64()
-        .or_else(|| field.as_str().and_then(|text| text.parse().ok()))
-        .unwrap_or_else(|| panic!("a numeric field: {field}"))
-}
-
-/// One in-memory count as the log record carries it.
-fn count_of(count: usize) -> u64 {
-    u64::try_from(count).expect("a count fits u64")
-}
-
-/// The answer-bound records one evaluation writes, as `(bound, limit, held)`.
-fn answer_cuts(drain: &mut rift_tracing::LogDrain) -> Vec<(String, u64, u64)> {
-    drain
-        .queued_records()
-        .into_iter()
-        .filter(|record| {
-            record
-                .message()
-                .starts_with("a SPARQL answer reached its bound")
-        })
-        .map(|record| {
-            assert_eq!(record.level(), "warn", "{record:?}");
-            let fields: serde_json::Value =
-                serde_json::from_str(record.fields()).expect("record fields");
-            (
-                fields["bound"].as_str().expect("bound").to_owned(),
-                number(&fields["limit"]),
-                number(&fields["held"]),
-            )
-        })
-        .collect()
-}
-
-/// D37 (#713): a graph answer past its triple or byte bound ends at the bound with the
-/// triples before it, and the log records the cut once; below and at the bound nothing is
-/// cut.
 #[test]
-fn test_graph_dataset_ends_graph_at_answer_bounds() {
-    let construct = "CONSTRUCT { ?s a r:Symbol } WHERE { ?s a :Symbol }";
-    for (solutions_max, held, cut) in [(4_usize, 3_usize, false), (3, 3, false), (1, 1, true)] {
-        let narrow = GraphLimits::builder()
-            .solutions_max(solutions_max)
-            .build()
-            .expect("nonzero");
-        let dataset = model(narrow).expect("model builds");
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("warn")
-            .install()
-            .expect("recorder");
-        let GraphAnswer::Graph(graph) = answer(&dataset, construct).expect("the graph answers")
-        else {
-            panic!("a CONSTRUCT answers a graph");
-        };
-        assert_eq!(graph.len(), held, "solutions_max={solutions_max}");
-        let expected: Vec<(String, u64, u64)> = cut
-            .then(|| {
-                (
-                    "triples".to_owned(),
-                    count_of(solutions_max),
-                    count_of(held),
-                )
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(answer_cuts(&mut drain), expected);
-    }
-
-    let narrow = GraphLimits::builder()
-        .answer_bytes_max(16)
-        .build()
-        .expect("nonzero");
-    let dataset = model(narrow).expect("model builds");
-    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-        .capture("warn")
-        .install()
-        .expect("recorder");
-    let GraphAnswer::Graph(graph) =
-        answer(&dataset, &format!("DESCRIBE <{MAIN}>")).expect("the graph answers")
-    else {
-        panic!("a DESCRIBE answers a graph");
-    };
-    let cuts = answer_cuts(&mut drain);
-    assert_eq!(cuts.len(), 1, "{cuts:?}");
-    assert_eq!(cuts[0].0, "answer bytes");
-    assert_eq!(cuts[0].2, count_of(graph.len()));
-}
-
-#[test]
-fn test_graph_dataset_repeated_fact_costs_no_triples() {
-    let dataset = model(GraphLimits::default()).expect("model builds");
-    let count = dataset.triple_count();
-    let limits = GraphLimits::builder()
-        .triples_max(count)
-        .build()
-        .expect("nonzero");
-    let exact = model(limits).expect("a model of exactly the bound builds");
-    assert_eq!(
-        exact.triple_count(),
-        count,
-        "repeated syntax elements and types add no triple"
-    );
-}
-
-#[test]
-fn package_namespace_link_has_one_edge_and_two_types_within_the_graph_bound() {
+fn package_namespace_link_has_one_edge_and_two_types() {
     use rift_protocol::identity::SymbolNamespace;
 
     let package = SymbolNamespace::Package {
@@ -752,74 +669,10 @@ fn package_namespace_link_has_one_edge_and_two_types_within_the_graph_bound() {
         name: "@types/node".into(),
     };
     let fact = GraphFact::PackageNamespace(&package);
-    let bounds = |triples| {
-        GraphLimits::builder()
-            .triples_max(triples)
-            .build()
-            .expect("bounds")
-    };
-    let mut limited = GraphDataset::builder(bounds(2));
-    assert!(limited.insert(fact).is_err());
-    assert_eq!(limited.build().triple_count(), 0);
-
-    let mut accepted = GraphDataset::builder(bounds(3));
+    let mut accepted = GraphDataset::builder(GraphLimits::default());
     accepted.insert(fact).expect("package namespace link");
     accepted.insert(fact).expect("duplicate costs no triples");
     assert_eq!(accepted.build().triple_count(), 3);
-}
-
-#[test]
-fn test_graph_dataset_refuses_fact_past_triple_bound_without_partial_insert() {
-    let limits = GraphLimits::builder()
-        .triples_max(4)
-        .build()
-        .expect("nonzero");
-    let (main, parse) = (symbol(MAIN), symbol(PARSE));
-    let mut graph: GraphDatasetBuilder = GraphDataset::builder(limits);
-    let language = rust();
-    graph
-        .insert(GraphFact::Symbol {
-            symbol: &main,
-            kind: "function",
-            language: &language,
-        })
-        .expect("three triples fit");
-    let relation = GraphFact::Relation {
-        source: &main,
-        relation: SymbolRelation::Calls,
-        target: &parse,
-    };
-    let error = graph
-        .insert(relation)
-        .expect_err("two new triples pass four");
-    assert_eq!(error.slug(), errors::search::graph_dataset_limit::SLUG);
-    assert!(error.to_string().contains("needs 5 triples"), "{error}");
-    assert_eq!(
-        graph.build().triple_count(),
-        3,
-        "a refused fact inserts nothing"
-    );
-}
-
-#[test]
-fn test_graph_dataset_refuses_fact_past_literal_byte_bound() {
-    let limits = GraphLimits::builder()
-        .literal_bytes_max(8)
-        .build()
-        .expect("nonzero");
-    let main = symbol(MAIN);
-    let language = rust();
-    let mut graph = GraphDataset::builder(limits);
-    let fact = GraphFact::Symbol {
-        symbol: &main,
-        kind: "function",
-        language: &language,
-    };
-    let error = graph
-        .insert(fact)
-        .expect_err("twelve literal bytes pass eight");
-    assert_eq!(error.slug(), errors::search::graph_dataset_limit::SLUG);
-    assert!(error.to_string().contains("literal bytes"), "{error}");
 }
 
 #[test]
@@ -830,11 +683,11 @@ fn test_graph_dataset_refuses_identity_outside_its_form() {
         "not an iri",
     ] {
         assert_eq!(
-            refusal(SymbolFqdn::parse(case)),
+            refusal(SymbolAddress::parse(case)),
             errors::core::symbol_fqdn_invalid::SLUG,
             "{case:?}"
         );
-        assert!(serde_json::from_value::<SymbolFqdn>(serde_json::json!(case)).is_err());
+        assert!(serde_json::from_value::<SymbolAddress>(serde_json::json!(case)).is_err());
     }
     assert_eq!(
         refusal(RevisionIri::parse(UNIT)),
@@ -842,62 +695,6 @@ fn test_graph_dataset_refuses_identity_outside_its_form() {
     );
     assert!(revision(COMMIT).is_commit() && !revision(RELEASE).is_commit());
     assert_eq!(revision(TREE).as_str(), TREE);
-}
-
-/// D37 (#713): a `SELECT` past its solution or byte bound answers the solutions before the
-/// bound, so the caller pages them, and the log records the cut once.
-#[test]
-fn test_graph_dataset_evaluate_ends_answer_at_solution_and_byte_bounds() {
-    let three = "SELECT ?s { ?s a :Symbol }";
-    for (solutions_max, held, cut) in [(4_usize, 3_usize, false), (3, 3, false), (2, 2, true)] {
-        let narrow = GraphLimits::builder()
-            .solutions_max(solutions_max)
-            .build()
-            .expect("nonzero");
-        let dataset = model(narrow).expect("model builds");
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("warn")
-            .install()
-            .expect("recorder");
-        assert_eq!(
-            rows(&dataset, three).len(),
-            held,
-            "solutions_max={solutions_max}"
-        );
-        let expected: Vec<(String, u64, u64)> = cut
-            .then(|| {
-                (
-                    "solutions".to_owned(),
-                    count_of(solutions_max),
-                    count_of(held),
-                )
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(answer_cuts(&mut drain), expected);
-        let limited = "SELECT ?s { ?s a :Symbol } LIMIT 2";
-        assert_eq!(rows(&dataset, limited).len(), 2, "two solutions fit");
-    }
-
-    let narrow = GraphDataset::builder(
-        GraphLimits::builder()
-            .answer_bytes_max(16)
-            .build()
-            .expect("nonzero"),
-    )
-    .build();
-    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-        .capture("warn")
-        .install()
-        .expect("recorder");
-    assert!(
-        rows(&narrow, "SELECT ?x { BIND(\"0123456789abcdef\" AS ?x) }").is_empty(),
-        "the one solution passes sixteen bytes, so the answer holds none"
-    );
-    assert_eq!(
-        answer_cuts(&mut drain),
-        [("answer bytes".to_owned(), 16, 0)]
-    );
 }
 
 #[test]
@@ -941,10 +738,10 @@ fn test_graph_dataset_evaluate_reports_evaluation_failure() {
 
 /// A dataset of `callers` symbols that all call one target.
 fn fan_in(callers: usize, limits: GraphLimits) -> GraphDataset {
-    let target = symbol(PARSE);
+    let target = symbol("rift://symbol/rust/app/parser/parse");
     let mut graph = GraphDataset::builder(limits);
     for caller in 0..callers {
-        let source = symbol(&format!("{MAIN}{caller}"));
+        let source = symbol(&format!("rift://symbol/rust/app/main{caller}"));
         let fact = GraphFact::Relation {
             source: &source,
             relation: SymbolRelation::Calls,
@@ -1017,9 +814,9 @@ fn structure_refusal(text: &str, limits: &GraphLimits) -> String {
 }
 
 #[test]
-fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
+fn anchored_usage_acquisition_selects_a_single_call_kind() {
     let limits = GraphLimits::default();
-    let package = "rift://symbol/cargo/demo/~/rust/demo#parse";
+    let package = "rift://symbol/rust/demo#parse";
     for (anchor, constraint, expected) in [
         (PARSE, r#"?usage :kind "calls" ."#, EdgeKind::Calls),
         (
@@ -1035,20 +832,22 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
             EdgeKind::References,
         ),
         (PARSE, "", EdgeKind::References),
-        (package, r#"?usage :kind "calls" ."#, EdgeKind::References),
+        (package, r#"?usage :kind "calls" ."#, EdgeKind::Calls),
     ] {
         let text = format!(
             "SELECT ?start {{ <{anchor}> :usages ?usage . \
              ?usage :range/:start ?start . {constraint} }} LIMIT 1"
         );
-        let query = GraphQuery::parse(&text, &limits).expect("usage query");
+        let query = acquired_query(&text, &limits).expect("usage query");
         let selection = query.adjacency_selection().expect("anchored usage plan");
         assert_eq!(selection.step(0).kind, expected, "{text}");
         assert_eq!(selection.step(0).direction, TraversalDirection::In);
         assert_eq!(selection.depth, Some(1));
-        assert_eq!(selection.seed.as_str(), anchor);
+        assert_eq!(
+            super::dataset::symbol_iri(&selection.seed).expect("public address"),
+            anchor
+        );
         assert!(selection.occurrences.is_some());
-        assert!(query.admits_partial_rows(), "{text}");
     }
     let patterns = format!(r#"<{PARSE}> :usages ?usage . ?usage :kind "calls" ."#);
     let tight = GraphLimits::builder()
@@ -1059,14 +858,14 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
     assert!(structure_refusal(&capped, &tight).contains("2 patterns"));
     let aggregate = format!("SELECT (COUNT(?usage) AS ?count) {{ {patterns} }}");
     let query = GraphQuery::parse(&aggregate, &limits).expect("aggregate usage query");
-    assert!(!query.admits_partial_rows(), "{aggregate}");
+    assert!(query.adjacency_selection().is_some(), "{aggregate}");
 }
 
 #[test]
 fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     let limits = GraphLimits::default();
-    let anchor = "<rift://symbol/local/~/python/fixture/beacon>";
-    let rows_only = GraphQuery::parse(
+    let anchor = "<rift://symbol/python/fixture/beacon>";
+    let rows_only = acquired_query(
         &format!(
             "SELECT (COUNT(?usage) AS ?n) {{ {anchor} :usages ?usage FILTER (ISBLANK(?usage)) }}"
         ),
@@ -1075,7 +874,7 @@ fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     .expect("anchored count");
     assert!(rows_only.adjacency_selection().is_some());
 
-    let reads_other_facts = GraphQuery::parse(
+    let reads_other_facts = acquired_query(
         &format!(
             "ASK {{ {anchor} :usages ?usage FILTER NOT EXISTS {{ ?caller :references {anchor} }} }}"
         ),
@@ -1204,15 +1003,12 @@ fn test_graph_dataset_evaluate_refuses_computed_strings_past_total_bound() {
 }
 
 #[test]
-fn test_graph_query_parse_refuses_inline_rows_joining_past_solution_bound() {
-    let limits = GraphLimits::builder()
-        .solutions_max(100)
-        .build()
-        .expect("nonzero");
+fn test_graph_query_parse_refuses_inline_rows_joining_past_input_bound() {
+    let limits = GraphLimits::default();
     let block = |name: &str| {
         format!(
             "VALUES (?{name} ?t) {{ {} }}",
-            (0..11)
+            (0..101)
                 .map(|row| format!("({row} 0)"))
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -1221,10 +1017,11 @@ fn test_graph_query_parse_refuses_inline_rows_joining_past_solution_bound() {
     let fits = format!("SELECT * {{ {} }}", block("a"));
     assert!(
         GraphQuery::parse(&fits, &limits).is_ok(),
-        "eleven inline rows fit"
+        "101 inline rows fit"
     );
     let joined = format!("SELECT * {{ {} {} }}", block("a"), block("b"));
-    let error = GraphQuery::parse(&joined, &limits).expect_err("121 joined inline rows pass 100");
+    let error =
+        GraphQuery::parse(&joined, &limits).expect_err("10201 joined inline rows pass 10000");
     assert_eq!(error.slug(), errors::search::query_answer_limit::SLUG);
     assert!(error.to_string().contains("joined VALUES rows"), "{error}");
 }
@@ -1279,7 +1076,7 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
 #[test]
 fn history_queries_select_their_symbols_and_revision_facts() {
     let limits = GraphLimits::default();
-    let id = "rift://symbol/local/~/rust/app/beacon";
+    let id = "rift://symbol/rust/app/beacon";
     for predicate in ["introducedIn", "changedIn", "removedIn"] {
         let text =
             format!("SELECT ?revision {{ <{id}> :{predicate} ?revision . ?revision a :Revision }}");
@@ -1314,12 +1111,24 @@ fn history_queries_select_their_symbols_and_revision_facts() {
     )
     .expect("mixed facts parse");
     assert_eq!(query.history_selection(), None);
+    let text = format!("SELECT ?other {{ <{id}> :coChanges ?other }}");
+    let query = GraphQuery::parse(&text, &limits).expect("co-change query parses");
+    assert_eq!(
+        query.history_selection(),
+        Some(SymbolSelection::Identified(id))
+    );
+    let query = GraphQuery::parse(
+        "SELECT ?other ?count { ?symbol :name 'beacon'; :coChanges ?other {| :commitCount ?count |} }",
+        &limits,
+    )
+    .expect("annotated co-change query parses");
+    assert_eq!(query.history_selection(), Some(SymbolSelection::All));
 }
 
 #[test]
 fn history_projection_preserves_commit_and_release_events() {
     use rift_protocol::read::{
-        CommitAuthor, HistoryChange, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
+        CommitAuthor, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
     };
     use rift_protocol::revision::Revision;
 
@@ -1335,34 +1144,32 @@ fn history_projection_preserves_commit_and_release_events() {
     };
     let release = Revision::parse(RELEASE).expect("release revision");
     let history = SymbolHistory {
-        symbol: symbol(MAIN),
+        symbol: symbol("rift://symbol/rust/app/main"),
         edges: vec![
             HistoryEdge::IntroducedIn {
                 commit: commit.clone(),
             },
             HistoryEdge::ChangedIn {
                 commit: commit.clone(),
-                change: HistoryChange::BodyChanged,
             },
             HistoryEdge::RemovedIn { commit },
+            HistoryEdge::CoChanges {
+                symbol: symbol(PARSE),
+                commits: 2,
+            },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let released = SymbolHistory {
-        symbol: symbol("rift://symbol/cargo/demo/~/rust/demo#main"),
+        symbol: symbol("rift://symbol/rust/demo#main"),
         edges: vec![
             HistoryEdge::IntroducedInRelease {
                 revision: release.clone(),
             },
             HistoryEdge::ChangedInRelease {
                 revision: release.clone(),
-                change: HistoryChange::BodyChanged,
             },
             HistoryEdge::RemovedInRelease { revision: release },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     dataset.insert_history(&history).expect("history projects");
@@ -1380,4 +1187,127 @@ fn history_projection_preserves_commit_and_release_events() {
         rows(&dataset, "SELECT ?revision { ?revision a :Commit }"),
         vec![vec![COMMIT]]
     );
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?symbol ?other ?count { ?symbol :coChanges ?other {| :commitCount ?count |} }"
+        ),
+        vec![vec![MAIN.to_owned(), PARSE.to_owned(), "2".to_owned()]]
+    );
+}
+
+#[test]
+fn syntax_selection_keeps_optional_parent_indexes_with_the_selected_owner() {
+    let id = "rift://symbol/rust/demo#beacon";
+    let base = format!("?element a :SyntaxElement; :of <{id}>; :index ?index; :source ?source .");
+    for optional in ["", "OPTIONAL { ?element :parent/:index ?parent }"] {
+        let query = GraphQuery::parse(
+            &format!("SELECT * {{ {base} {optional} }}"),
+            &GraphLimits::default(),
+        )
+        .expect("syntax query");
+        let selection = query.syntax_element_selection().expect("selected syntax");
+        assert_eq!(selection.symbols, SymbolSelection::Identified(id));
+        assert!(selection.source);
+    }
+    for optional in [
+        "OPTIONAL { ?other :parent/:index ?parent }",
+        "OPTIONAL { ?element :calls/:index ?parent }",
+        "OPTIONAL { ?element :parent/:name ?parent }",
+        "OPTIONAL { ?element :parent/:index ?parent FILTER(?parent = 0) }",
+        "OPTIONAL { ?element :name ?parent }",
+    ] {
+        match GraphQuery::parse(
+            &format!("SELECT * {{ {base} {optional} }}"),
+            &GraphLimits::default(),
+        ) {
+            Ok(query) => assert!(query.syntax_element_selection().is_none(), "{optional}"),
+            Err(error) => assert_eq!(
+                error.slug().as_str(),
+                "rift.search.query_feature_refused",
+                "{optional}"
+            ),
+        }
+    }
+}
+
+/// A source read for `lamp` at bytes 4..8 of a file: the declaration's item element and one
+/// nested element, numbered in the file's pre-order.
+fn lamp_read(text: &str) -> rift_protocol::source_bytes::SourceRead {
+    let element = |index: u64, parent: Option<u64>, kind: &str, start: u64, end: u64| {
+        serde_json::json!({
+            "unit": "rift://source?namespace=local&path=lib.rs",
+            "contribution": "rift://source?namespace=local&path=lib.rs#4-8",
+            "index": index, "parent": parent, "kind": kind, "language": "rust",
+            "range": {"start": start, "end": end},
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "contents": [{
+            "uri": "rift://source?namespace=local&path=lib.rs#4-8",
+            "mimeType": "text/plain",
+            "text": text,
+        }],
+        "syntax": [
+            element(12, None, "function_item", 4, 8),
+            element(15, Some(12), "identifier", 5, 7),
+        ],
+    }))
+    .expect("source read fixture")
+}
+
+#[test]
+fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
+-> Result<(), RiftError> {
+    let lamp = symbol(MAIN);
+    let unit = SourceAddress::local_file("lib.rs").expect("local file");
+    let span = TextRange { start: 4, end: 8 };
+    let location = SyntaxLocation {
+        unit: &unit,
+        range: &span,
+    };
+    let mut builder = GraphDataset::builder(GraphLimits::default());
+    builder.insert_contribution_syntax(
+        &lamp,
+        &revision(TREE),
+        location,
+        &lamp_read("lamp"),
+        true,
+    )?;
+    let dataset = builder.build();
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?index ?kind ?parent ?source { ?n a :SyntaxElement ; :index ?index ; :kind ?kind ; :source ?source OPTIONAL { ?n :parent/:index ?parent } } ORDER BY ?index"
+        ),
+        vec![
+            vec!["0", "function_item", "unbound", "lamp"],
+            vec!["1", "identifier", "0", "am"],
+        ]
+    );
+
+    for (text, nested) in [("灯a", 2_usize), ("lam", 2), ("lamp", 1)] {
+        let mut read = lamp_read(text);
+        if let Some(syntax) = read.syntax.as_mut() {
+            syntax.truncate(nested);
+            if nested == 1 {
+                syntax.remove(0);
+            }
+        }
+        let refused = GraphDataset::builder(GraphLimits::default())
+            .insert_contribution_syntax(&lamp, &revision(TREE), location, &read, true)
+            .expect_err("bytes or item the read does not hold");
+        assert_eq!(
+            refused.slug(),
+            errors::server::search_coverage_unavailable::SLUG
+        );
+    }
+    let mut unparsed = lamp_read("lamp");
+    unparsed.syntax = None;
+    assert!(
+        GraphDataset::builder(GraphLimits::default())
+            .insert_contribution_syntax(&lamp, &revision(TREE), location, &unparsed, false)
+            .is_err()
+    );
+    Ok(())
 }

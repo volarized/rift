@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from rift_dev.corpus_assertions import (
     CONTEXT_DEGRADED,
@@ -32,7 +32,6 @@ from rift_dev.corpus_assertions import (
     database_bytes,
     declaration_pool,
     exact_degradation,
-    facet_syntax,
     language_counts,
     last_line_pattern,
     lexical_breach,
@@ -48,6 +47,7 @@ from rift_dev.corpus_assertions import (
     startup_published,
     stop_sizes,
     symbol_pool,
+    syntax_elements,
     token_past_chunk,
     unit_path,
     warnings,
@@ -81,12 +81,15 @@ from rift_dev.rift_test_client import (
     Server,
     ToolFailure,
     array_value,
+    candidate_sources,
     collector_counts,
     gate_deadline,
     object_value,
     only_symbol,
     require,
+    source_range,
     string_value,
+    symbol_address,
     utc_now,
 )
 from rift_dev.trace import (
@@ -114,7 +117,7 @@ SDK_DISABLED = "OTEL_SDK_DISABLED"
 # plus room for that answer to arrive.
 READINESS_SECONDS = 30.0
 # Pages one sampled symbol read may follow before its declaration must have appeared.
-FACET_PAGES_MAX = 50
+CONTRIBUTION_PAGES_MAX = 50
 READ_SECONDS = READINESS_SECONDS + 10.0
 # A tool's first read over a large workspace under sustained edits waits for the first
 # index to land, so it gets the whole read budget. Every read after it answers from a
@@ -383,14 +386,14 @@ def churn_source(edit: int) -> str:
     return f"pub fn corpus_probe() {{ let value = {edit}; }}\n"
 
 
-CHURN_PROBE_ID = "rift://symbol/local/~/rust/rift_corpus_probe#corpus_probe"
+CHURN_PROBE_ID = "rift://symbol/rust/rift_corpus_probe#corpus_probe"
 CHURN_REQUESTS: dict[str, JsonObject] = {
     "search": {
         "query": f"SELECT (<{CHURN_PROBE_ID}> AS ?symbol) ?unit ?source ?start ?end "
         f"{{ ?element :of <{CHURN_PROBE_ID}>; :index 0; :source ?source; "
         ":range [ :unit ?unit; :start ?start; :end ?end ] }"
     },
-    "facets": {"fqdn": CHURN_PROBE_ID},
+    "symbols": {"fqdn": symbol_address(CHURN_PROBE_ID)},
 }
 CHURN_TOOLS: dict[str, str] = {}
 # The convergence loop resends every churn tool until the newest source lands, so it
@@ -722,7 +725,7 @@ class Corpus:
         >>> def answer(bindings, page):
         ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "rift://revision/tree/" + "0" * 64, "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
         >>> languages = [{"language": language, "enabled": True, "syntax": True, "include": ["**"]} for language in ("rust", "typescript", "typescript:tsx", "markdown")]
-        >>> orientation = {"configuration_revision": "0123abcd", "languages": languages}
+        >>> orientation = {"languages": languages}
         >>> client = SimpleNamespace(resource=AsyncMock(return_value=orientation), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))
         >>> sample = Corpus(cast(Pin, SimpleNamespace(name="nextjs")), Path("rift"), Path("report"))
         >>> with patch.object(sample, "visible_paths", return_value=["src/test.ts", "src/ztest.tsx"]):
@@ -755,9 +758,6 @@ class Corpus:
         pool: list[JsonObject] = []
         represented: set[str] = set()
         orientation = await client.resource("rift://map")
-        string_value(
-            orientation.get("configuration_revision"), "configuration revision"
-        )
         configured = objects(orientation, "languages")
         groups = sample_paths(
             self.visible_paths(
@@ -778,28 +778,21 @@ class Corpus:
             )
         anchor = (
             {
-                "bun": "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST",
-                "fastapi": "rift://symbol/local/~/python/fastapi/routing#APIRouter",
+                "bun": "rift://symbol/rust/bun_bundler/defines#const_default_define_value/TEST",
+                "fastapi": "rift://symbol/python/fastapi/routing#APIRouter",
             }.get(self.pin.name)
             if minimum == SYMBOL_COUNT
             else None
         )
         if anchor is not None:
-            detail = only_symbol(
-                await client.call(
-                    "symbols", {"fqdn": anchor, "exclude": ["documentation", "source"]}
-                )
-            )
-            require(
-                object_value(detail.get("symbol"), "anchor symbol").get("fqdn")
-                == anchor,
-                "canonical sample anchor was not found",
-            )
+            detail = await client.call("symbols", {"fqdn": symbol_address(anchor)})
+            sources = candidate_sources(detail, symbol_address(anchor))
+            require(bool(sources), "canonical sample anchor was not found")
             paths = {
                 path for language in languages for path in groups.get(language, [])
             }
-            for declaration in objects(detail, "declarations"):
-                path = string_value(declaration.get("path"), "anchor declaration path")
+            for source in sources:
+                path, _start, _end = source_range(source)
                 require(
                     path in paths, "anchor declaration is outside literal fixture paths"
                 )
@@ -1125,13 +1118,15 @@ class Corpus:
         require(bool(canonical), "symbol pool has no established canonical identities")
         anchor = min(canonical)
         if self.pin.name == "bun":
-            anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
+            anchor = (
+                "rift://symbol/rust/bun_bundler/defines#const_default_define_value/TEST"
+            )
             require(
                 anchor in canonical,
                 "Bun lost its established Rust TEST identity",
             )
         elif self.pin.name == "fastapi":
-            anchor = "rift://symbol/local/~/python/fastapi/routing#APIRouter"
+            anchor = "rift://symbol/python/fastapi/routing#APIRouter"
             require(
                 anchor in canonical, "FastAPI lost its established APIRouter identity"
             )
@@ -1185,7 +1180,7 @@ class Corpus:
             require(0 <= start < end <= len(content), "symbol range exceeds source")
             if identity is not None:
                 await self.require_symbol_item(
-                    client, identity, unit, end, content, path
+                    client, identity, unit, start, end, content, path
                 )
                 require(path.read_bytes() == content, f"read changed {path}")
                 return 0
@@ -1244,38 +1239,77 @@ class Corpus:
         client: Client,
         identity: str,
         unit: str,
+        start: int,
         end: int,
         content: bytes,
         path: Path,
     ) -> None:
-        """Require the symbol read of `identity` to list the sampled declaration's item."""
-        arguments: JsonObject = {"fqdn": identity}
-        for _ in range(FACET_PAGES_MAX):
-            answer = only_symbol(await client.call("facets", arguments))
+        """Require candidate metadata, resource bytes and every syntax page for the sampled source."""
+        address = symbol_address(identity)
+        uri = (
+            "rift://source?namespace=local&project=local&worktree=local&path="
+            + quote(unit, safe="/._-!$&'()*+,;=:@")
+            + f"#{start}-{end}"
+        )
+        exact = await client.call("symbols", {"fqdn": address, "source": uri})
+        warnings(exact)
+        sources = candidate_sources(exact, address)
+        require(bool(sources), "symbols omitted sampled declaration")
+        require(
+            all(source_range(source) == (unit, start, end) for source in sources),
+            "symbols changed sampled range",
+        )
+        for source in sources:
+            data = await client.source(string_value(source.get("uri"), "source URI"))
             require(
-                answer.get("fqdn") == identity,
-                f"a symbol read named another symbol: {identity}",
+                data == content[start:end],
+                f"symbol resource disagrees with captured bytes at {path}:{start}-{end}",
             )
-            elements = facet_syntax(answer)
+        selected_revision = string_value(exact.get("revision"), "symbol revision")
+        arguments: JsonObject = {
+            "revision": selected_revision,
+            "query": f"SELECT ?index ?unit ?start ?end ?source {{ ?element a :SyntaxElement; "
+            f":of <{identity}>; :index ?index; :source ?source; "
+            ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index",
+        }
+        found = False
+        selected_pages = None
+        for _ in range(CONTRIBUTION_PAGES_MAX):
+            answer = await client.call("search", arguments)
+            require(
+                not answer.get("warnings"), "sampled syntax requires complete coverage"
+            )
+            elements = syntax_elements(answer)
             self.require_syntax_sources(elements, unit, content, path)
-            if any(
+            found |= any(
                 element.get("index") == 0
                 and unit_path(element) == unit
                 and object_value(element.get("range"), "element range").get("end")
                 == end
                 for element in elements
-            ):
-                return
-            pagination = object_value(answer.get("pagination"), "facets pagination")
-            page = number(pagination.get("page"), "facets page")
-            pages = number(pagination.get("pages"), "facets pages")
+            )
+            pagination = object_value(answer.get("pagination"), "syntax pagination")
+            page = number(pagination.get("page"), "syntax page")
+            pages = number(pagination.get("pages"), "syntax pages")
+            require(page == arguments.get("page", 1), "syntax page changed selection")
+            revision = answer.get("revision")
+            require(isinstance(revision, str), "syntax page requires selected revision")
+            require(
+                selected_revision in (None, revision), "syntax pages changed revision"
+            )
+            require(selected_pages in (None, pages), "syntax pages changed page count")
+            selected_revision, selected_pages = revision, pages
             if page >= pages:
-                break
+                require(
+                    found,
+                    f"elements omitted sampled declaration: {identity} ending at {path}:{end}",
+                )
+                return
             arguments["page"] = page + 1
             arguments["revision"] = answer["revision"]
         require(
             False,
-            f"elements omitted sampled declaration: {identity} ending at {path}:{end}",
+            f"sampled syntax exceeds page bound: {identity} ending at {path}:{end}",
         )
 
     async def lexical_persistence(self, link: Path | None = None) -> None:
@@ -1475,9 +1509,19 @@ class Corpus:
                         poll_seconds=POLL_SECONDS,
                         selection="current",
                     )
+                    source_bytes = None
+                    if name == "symbols":
+                        selected_sources = candidate_sources(
+                            answer,
+                            symbol_address(string_value(identity, "probe owner")),
+                        )
+                        require(len(selected_sources) == 1, "symbols lost probe source")
+                        source_bytes = await client.source(
+                            string_value(selected_sources[0].get("uri"), "source URI")
+                        )
                 ended_at = datetime.now(UTC)
                 found, source = churn_answer(
-                    name, answer, sources, identity, probe_path
+                    name, answer, sources, identity, probe_path, source_bytes
                 )
                 revision = sources.index(source)
                 if revision < before - 1:
@@ -1506,7 +1550,7 @@ class Corpus:
 
         task: asyncio.Task[None] | None = None
         try:
-            identity, _revision = await read("facets", CHURN_PROBE_ID)
+            identity, _revision = await read("symbols", CHURN_PROBE_ID)
             task = asyncio.create_task(writer())
             reads = 0
             tools = tuple(CHURN_REQUESTS)
@@ -1531,7 +1575,7 @@ class Corpus:
                 # Give the final rebuild time inside the convergence budget before
                 # spending a public read's shorter bound on validating the source.
                 await await_filesystem_publication(server, last_write_at)
-                for name in ("facets", "search"):
+                for name in ("symbols", "search"):
                     while True:
                         _identity, revision = await read(name, identity)
                         if revision == len(sources) - 1:
@@ -1594,39 +1638,28 @@ class Corpus:
     async def require_linked_reads(self, client: Client) -> None:
         anchors = {
             "bun": (
-                "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST",
+                "rift://symbol/rust/bun_bundler/defines#const_default_define_value/TEST",
                 "src/bundler/defines.rs",
             ),
             "nextjs": (
-                "rift://symbol/local/~/rust/next_code_frame/tests#test_with_message",
+                "rift://symbol/rust/next_code_frame/tests#test_with_message",
                 "crates/next-code-frame/src/tests.rs",
             ),
         }
         if self.pin.name in anchors:
             anchor, path = anchors[self.pin.name]
-            exact = only_symbol(
-                await client.call(
-                    "symbols", {"fqdn": anchor, "exclude": ["documentation", "source"]}
-                )
-            )
-            require(
-                object_value(exact.get("symbol"), "linked symbol").get("fqdn")
-                == anchor,
-                "symlink root lost the canonical declaration",
-            )
+            exact = await client.call("symbols", {"fqdn": symbol_address(anchor)})
+            sources = candidate_sources(exact, symbol_address(anchor))
             declared = [
-                row for row in objects(exact, "declarations") if row.get("path") == path
+                source_range(source)
+                for source in sources
+                if source_range(source)[0] == path
             ]
             require(len(declared) == 1, "linked symbol lost its declaration path")
-            end = number(
-                object_value(declared[0].get("range"), "linked declaration range").get(
-                    "end"
-                ),
-                "linked declaration end",
-            )
+            _path, start, end = declared[0]
             source = self.root / path
             await self.require_symbol_item(
-                client, anchor, path, end, source.read_bytes(), source
+                client, anchor, path, start, end, source.read_bytes(), source
             )
         else:
             candidates = await self.symbol_candidates(client, minimum=1)
@@ -1667,7 +1700,7 @@ class Corpus:
                     ):
                         identity = iri(hit, "symbol")
                         require(
-                            identity.startswith("rift://symbol/local/~/python/"),
+                            identity.startswith("rift://symbol/python/"),
                             "shallow class lost its canonical Python identity",
                         )
                         require(
@@ -1710,12 +1743,20 @@ class Corpus:
                     "symbol history " + json.dumps(evidence, sort_keys=True)[:4096],
                 )
                 require(
-                    history.get("complete") is False,
-                    "shallow history must report complete=false",
+                    isinstance(history.get("edges"), list),
+                    "shallow history must retain its captured timeline",
+                )
+                await observed(
+                    server,
+                    "history",
+                    lambda rows: any(
+                        row.operation == "history.read" and row.level == "WARN"
+                        for row in rows
+                    ),
                 )
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
-        self.record("shallow_history", complete=False, depth=1)
+        self.record("shallow_history", depth=1)
 
     async def source_bound(self) -> None:
         # https://github.com/volarized/rift/issues/495
@@ -1764,12 +1805,9 @@ class Corpus:
                                 f"direct source bound has unexpected causes: {error.causes}",
                             )
                             break
-                        require(
-                            answer.get("outcome") == "unavailable"
-                            and answer.get("reason") == "index_preparing",
-                            f"source.files overflow returned an unexpected answer: {answer}",
+                        raise AssertionError(
+                            f"source.files overflow returned an answer: {answer}"
                         )
-                        await asyncio.sleep(POLL_SECONDS)
                     await observed(
                         server,
                         "index",
@@ -1804,39 +1842,29 @@ class Corpus:
                     ),
                 )
                 count = lexical_breach(failure_records, 20000)
-                answer = await client.call(
-                    "search", corpus_request({"query": "test", "max_results": 1})
-                )
-                require(
-                    answer.get("outcome") == "unavailable"
-                    and answer.get("reason") == "insufficient_coverage",
-                    "incomplete lexical ranking reported a complete answer",
-                )
-                anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
-                captured = await client.call(
-                    "search",
-                    {"query": f"SELECT ?name {{ <{anchor}> a :Symbol; :name ?name }}"},
-                )
-                require(
-                    [literal(row, "name") for row in bindings(captured)] == ["TEST"],
-                    "Bun lost its established Rust TEST identity",
-                )
-                exact = only_symbol(
+                try:
                     await client.call(
-                        "symbols",
-                        {"fqdn": anchor, "exclude": ["documentation", "source"]},
+                        "search", corpus_request({"query": "test", "max_results": 1})
                     )
-                )
-                require(
-                    object_value(exact.get("symbol"), "symbol").get("fqdn") == anchor
-                    and bool(objects(exact, "declarations")),
-                    "lexical overflow removed symbol reads",
-                )
+                except ToolFailure as failure:
+                    require(
+                        failure.code == "temporarily_unavailable",
+                        f"lexical bound failure: {failure}",
+                    )
+                    require(
+                        failure.retry == "same_request",
+                        f"lexical bound retry: {failure}",
+                    )
+                else:
+                    raise AssertionError(
+                        "a rejected lexical commit must fail at the readiness deadline"
+                    )
+
             self.stop(server)
         self.configure()
         self.record(
             "lexical_bound",
-            warning="lexical_ranking_unavailable",
+            failure="temporarily_unavailable",
             observed=count,
             maximum=20000,
         )
@@ -1925,7 +1953,7 @@ async def observed_state(
 
 
 async def settled_local(client: Client, name: str, request: JsonObject) -> JsonObject:
-    """Resend partial current reads until local index preparation completes.
+    """Retry typed current-read failures under the caller's existing deadline.
 
     The wait is bounded by `LOCAL_PREPARATION_SECONDS`. Captured selections use
     `read_settled_local` with its captured selection instead.

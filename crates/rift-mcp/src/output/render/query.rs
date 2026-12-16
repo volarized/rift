@@ -88,7 +88,7 @@ fn blank_prefix(answer: &QueryAnswer) -> usize {
 }
 
 // Keep the QueryReadResult schema and examples on the wire. Display data is used by text.
-#[derive(JsonSchema, Serialize)]
+#[derive(Clone, JsonSchema, Serialize)]
 #[serde(transparent)]
 #[schemars(with = "QueryReadResult")]
 pub(crate) struct QueryOutput {
@@ -243,50 +243,33 @@ fn render_table(
     }
     let columns = headers.len();
     let mut widths = vec![DIVIDER_WIDTH_MIN; columns];
-    // Each row has an opening pipe and line feed, and three delimiter bytes per cell.
-    let row_bytes = columns.saturating_mul(3).saturating_add(2);
-    let mut occupied_width = columns.saturating_mul(DIVIDER_WIDTH_MIN);
-    let mut compact_bytes = row_bytes.saturating_add(occupied_width);
     let mut table_rows = Vec::new();
     for row in std::iter::once(Ok(headers)).chain(rows) {
         let mut row = row?;
         if row.is_empty() {
             row.push(String::new());
         }
-        compact_bytes = compact_bytes.saturating_add(row_bytes);
-        out.check_capacity(compact_bytes)?;
         let mut cells = Vec::with_capacity(columns);
         for (value, column_width) in row.into_iter().zip(&mut widths) {
             let cell = table_cell(&value);
-            compact_bytes = compact_bytes.saturating_add(cell.text.len());
-            out.check_capacity(compact_bytes)?;
             *column_width = (*column_width).max(cell.width);
-            occupied_width = occupied_width.saturating_add(cell.width);
             cells.push(cell);
         }
         table_rows.push(cells);
     }
-    let aligned_width: usize = widths.iter().sum();
-    let padding = aligned_width
-        .saturating_mul(table_rows.len() + 1)
-        .saturating_sub(occupied_width);
-    let aligned = compact_bytes.saturating_add(padding) <= out.remaining_bytes();
-    let widths = if aligned { widths.as_slice() } else { &[] };
     let mut rows = table_rows.into_iter();
     let header = rows.next().expect("the table has a header");
-    table_row(out, &header, widths)?;
-    let divider = (0..columns)
-        .map(|column| {
-            let width = widths.get(column).copied().unwrap_or(DIVIDER_WIDTH_MIN);
-            TableCell {
-                text: "-".repeat(width),
-                width,
-            }
+    table_row(out, &header, &widths)?;
+    let divider = widths
+        .iter()
+        .map(|&width| TableCell {
+            text: "-".repeat(width),
+            width,
         })
         .collect::<Vec<_>>();
-    table_row(out, &divider, widths)?;
+    table_row(out, &divider, &widths)?;
     for row in rows {
-        table_row(out, &row, widths)?;
+        table_row(out, &row, &widths)?;
     }
     Ok(())
 }
@@ -304,10 +287,9 @@ fn table_cell(value: &str) -> TableCell {
 
 fn table_row(out: &mut TextWriter, cells: &[TableCell], widths: &[usize]) -> Result<(), TextError> {
     let mut line = String::from("|");
-    for (column, cell) in cells.iter().enumerate() {
+    for (cell, width) in cells.iter().zip(widths) {
         line.push(' ');
         line.push_str(&cell.text);
-        let width = widths.get(column).copied().unwrap_or(0);
         line.extend(std::iter::repeat_n(' ', width.saturating_sub(cell.width)));
         line.push_str(" |");
     }
@@ -502,7 +484,7 @@ mod tests {
                         "value": "1.0E0",
                         "datatype": "http://www.w3.org/2001/XMLSchema#double"
                     },
-                    "symbol": { "type": "iri", "value": "rift://symbol/local/~/rust/app/retry" }
+                    "symbol": { "type": "iri", "value": "rift://symbol/rust/app/retry" }
                 }]
             }
         }))?;
@@ -510,9 +492,9 @@ mod tests {
             text,
             concat!(
                 "row 1 | page 1/1\n\n",
-                "| ?source             | ?rank               | ?symbol                                |\n",
-                "| ------------------- | ------------------- | -------------------------------------- |\n",
-                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/local/~/rust/app/retry> |\n",
+                "| ?source             | ?rank               | ?symbol                        |\n",
+                "| ------------------- | ------------------- | ------------------------------ |\n",
+                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/rust/app/retry> |\n",
             )
         );
         Ok(())
@@ -622,28 +604,17 @@ mod tests {
     }
 
     #[test]
-    fn marks_table_columns_by_display_width_and_drops_padding_at_the_byte_limit()
-    -> Result<(), TextError> {
-        let table = |writer: &mut TextWriter| {
-            render_table(
-                writer,
-                ["name", "value"],
-                [Ok(vec!["界界界".to_owned(), "e\u{301}".to_owned()])],
-            )
-        };
-        let compact = "| name | value |\n| --- | --- |\n| 界界界 | e\u{301} |\n";
-        let mut padded = TextWriter::new(100);
-        table(&mut padded)?;
+    fn marks_table_columns_by_display_width() -> Result<(), TextError> {
+        let mut padded = TextWriter::new();
+        render_table(
+            &mut padded,
+            ["name", "value"],
+            [Ok(vec!["界界界".to_owned(), "e\u{301}".to_owned()])],
+        )?;
         assert_eq!(
-            padded.finish()?,
+            padded.finish(),
             "| name   | value |\n| ------ | ----- |\n| 界界界 | e\u{301}     |\n"
         );
-        let mut unpadded = TextWriter::new(compact.len());
-        table(&mut unpadded)?;
-        assert_eq!(unpadded.finish()?, compact);
-        let mut refuses = TextWriter::new(compact.len() - 1);
-        assert!(matches!(table(&mut refuses), Err(TextError::Overflow(_))));
-        assert!(matches!(refuses.finish(), Err(TextError::Overflow(_))));
         Ok(())
     }
 

@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "dependencies": {
+    "@jridgewell/trace-mapping": "0.3.31",
+    "@tailwindcss/node": "4.3.5",
+    "@vue/compiler-sfc": "3.5.47",
+    "postcss": "8.5.35",
+    "postcss-modules": "9.1.4",
+    "postcss-selector-parser": "7.2.1",
+    "svelte": "5.61.0",
+    "typescript": "5.9.3"
+  }
+}

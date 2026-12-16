@@ -18,8 +18,8 @@ pub enum SearchUnavailable {
         /// Selected view, when one could be captured.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<CapturedView>,
-        /// Details and partial-read warnings.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        /// Read conditions recorded in the server log.
+        #[serde(skip)]
         warnings: Vec<ReadWarning>,
     },
 }
@@ -30,7 +30,7 @@ pub enum SearchUnavailable {
 #[schemars(extend("examples" = [
     {
         "outcome": "unavailable",
-        "reason": "insufficient_coverage"
+        "reason": "no_results_found"
     }
 ]))]
 pub enum SearchReadResult {

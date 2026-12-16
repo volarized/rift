@@ -18,9 +18,7 @@ impl<'source> Index<'source> {
         // Each lexical access is already captured at its authored identifier span.
         // A receiver of a named or computed member can also be a namespace binding.
         for reference in file.facts.references() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let range = reference.target;
             if reference.role == ReferenceRole::Read
                 && file.text(range) == Some(EcmaScriptWellKnownName::Exports.as_str())
@@ -37,9 +35,7 @@ impl<'source> Index<'source> {
         }
         let mut receivers = std::collections::BTreeSet::new();
         for member in file.facts.members() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let range = member.receiver;
             if !receivers.insert(range) {
                 continue;
@@ -61,7 +57,7 @@ impl<'source> Index<'source> {
             return None;
         };
         if binding.available_from > range.start
-            || file.inactive(range, work)
+            || file.inactive(range)
             || file.javascript_binding_reassigned(binding)
         {
             return None;

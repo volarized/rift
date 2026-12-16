@@ -40,6 +40,10 @@ pub enum QueryLanguage {
     }
 ]))]
 pub struct QueryParams {
+    /// Source owner selected independently of the query's symbol addresses.
+    #[serde(default, deserialize_with = "crate::identity::deserialize_mcp_context")]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    pub context: crate::identity::SymbolNamespace,
     /// Optional sections to attach to the query result. Omitted adds none.
     #[serde(
         default,
@@ -140,6 +144,7 @@ fn default_max_results() -> u64 {
 impl Default for QueryParams {
     fn default() -> Self {
         Self {
+            context: crate::identity::SymbolNamespace::Local,
             query: String::new(),
             include: QueryInclude::default(),
             language: QueryLanguage::default(),
@@ -165,10 +170,7 @@ pub struct QueryResult {
     /// The indexed revision this answer read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<crate::revision::Revision>,
-    /// Coverage and discovery limits affecting the query result. An answer read from partly
-    /// covered facts carries the warnings that name what is missing, and every row it returns
-    /// stands. For `SERVICE :flows`, `traversal_truncated` reports the visited symbol count and
-    /// names the bound in `detail`.
+    /// Conditions affecting the query result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
 }
@@ -242,6 +244,11 @@ pub const QUERY_RETAINED_BYTES_MIN: u64 = 1 << 20;
 /// Most retained view material `[search.query] retained_size` accepts: 64 GiB.
 pub const QUERY_RETAINED_BYTES_MAX: u64 = 64 << 30;
 
+/// Candidate resolutions one graph query evaluates when `[search.query] resolutions` is omitted.
+pub const QUERY_RESOLUTIONS_DEFAULT: u64 = 64;
+/// Most candidate resolutions `[search.query] resolutions` accepts.
+pub const QUERY_RESOLUTIONS_MAX: u64 = 4096;
+
 /// Local symbol inventory selection and bounds on query results and retained views.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -260,6 +267,10 @@ pub struct QueryConfiguration {
     /// A capture or publication past the bound releases the least recently used views.
     /// A new view whose own charge exceeds the bound is refused.
     pub retained_size: crate::configuration::ByteSize,
+    /// Most candidate resolutions one graph query evaluates, 1 to 4096. A query whose symbols
+    /// have more is refused with `result_bound`; no answer comes from a subset of them.
+    #[schemars(range(min = 1, max = QUERY_RESOLUTIONS_MAX))]
+    pub resolutions: u64,
 }
 
 impl Default for QueryConfiguration {
@@ -269,6 +280,7 @@ impl Default for QueryConfiguration {
             page_limit: crate::configuration::ByteSize::from_bytes(4 * 1024 * 1024),
             retained_views: QUERY_RETAINED_VIEWS_DEFAULT,
             retained_size: crate::configuration::ByteSize::from_bytes(QUERY_RETAINED_BYTES_DEFAULT),
+            resolutions: QUERY_RESOLUTIONS_DEFAULT,
         }
     }
 }
@@ -293,6 +305,12 @@ impl QueryConfiguration {
                 self.retained_size.bytes(),
                 QUERY_RETAINED_BYTES_MIN,
                 QUERY_RETAINED_BYTES_MAX,
+            ),
+            (
+                "search.query.resolutions",
+                self.resolutions,
+                1,
+                QUERY_RESOLUTIONS_MAX,
             ),
         ])
     }

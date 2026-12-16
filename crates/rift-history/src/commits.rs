@@ -3,7 +3,7 @@
 //!
 //! Every read here is a plain object read: no checkout, no `git` subprocess,
 //! no filter driver. The walks follow first parents and stop at a shallow
-//! clone's boundary the way [`Repository::path_revisions`] does.
+//! clone's recorded boundary.
 
 use std::path::Path;
 
@@ -138,12 +138,10 @@ impl ChangedBlob {
     }
 }
 
-/// The blobs two trees hold differently, and whether the listing stopped at
-/// its bound.
+/// Every blob two trees hold differently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedBlobs {
     blobs: Vec<ChangedBlob>,
-    truncated: bool,
 }
 
 impl ChangedBlobs {
@@ -151,13 +149,6 @@ impl ChangedBlobs {
     #[must_use]
     pub fn blobs(&self) -> &[ChangedBlob] {
         &self.blobs
-    }
-
-    /// Whether the listing stopped at its path bound, so the trees differ in
-    /// paths it does not carry.
-    #[must_use]
-    pub const fn is_truncated(&self) -> bool {
-        self.truncated
     }
 }
 
@@ -352,7 +343,7 @@ impl Repository {
         Ok(roots.into_iter().collect())
     }
 
-    /// The newest `commits_max` first-parent commits from `start`, newest
+    /// All first-parent commits from `start`, newest
     /// first: one commit read per listed commit. A commit on a shallow clone's
     /// boundary has no parent the walk can follow, so it is the last listed.
     ///
@@ -363,7 +354,6 @@ impl Repository {
     pub fn first_parent_window(
         &self,
         start: &ResolvedRevision,
-        commits_max: usize,
     ) -> Result<Vec<WindowCommit>, RiftError> {
         let shallow = self.inner.shallow_commits().map_err(|error| {
             errors::history::storage()
@@ -373,7 +363,7 @@ impl Repository {
         })?;
         let mut window = Vec::new();
         let mut next = Some(start.commit);
-        while let Some(id) = next.filter(|_| window.len() < commits_max) {
+        while let Some(id) = next {
             let commit = self.inner.find_commit(id).map_err(|error| {
                 errors::history::storage()
                     .operation("read commit")
@@ -406,12 +396,11 @@ impl Repository {
         &self,
         head: &ResolvedRevision,
         default: &ResolvedRevision,
-        commits_max: usize,
     ) -> Result<Vec<WindowCommit>, RiftError> {
-        if head == default || commits_max == 0 {
+        if head == default {
             return Ok(Vec::new());
         }
-        let mut window = self.first_parent_window(head, commits_max)?;
+        let mut window = self.first_parent_window(head)?;
         if let Some(position) = window
             .iter()
             .position(|commit| commit.parent() == Some(default))
@@ -470,8 +459,8 @@ impl Repository {
     /// # Errors
     ///
     /// Returns [`RiftError`] when the reference store cannot be read, or
-    /// when it holds more than `tags_max` tags.
-    pub fn tagged_commits(&self, tags_max: usize) -> Result<Vec<TaggedCommit>, RiftError> {
+    /// when a tag cannot be decoded.
+    pub fn tagged_commits(&self) -> Result<Vec<TaggedCommit>, RiftError> {
         let references = self.inner.references().map_err(|error| {
             errors::history::storage()
                 .operation("read references")
@@ -485,13 +474,7 @@ impl Repository {
                 .error()
         })?;
         let mut tagged = Vec::new();
-        for (visited, reference) in tags.enumerate() {
-            if visited == tags_max {
-                return errors::history::too_many_tags()
-                    .limit("tags_max")
-                    .tags_max(tags_max)
-                    .fail();
-            }
+        for reference in tags {
             let mut reference = reference.map_err(|error| {
                 errors::history::storage()
                     .operation("read tag")
@@ -559,9 +542,7 @@ impl Repository {
     /// side holds. A `base` of `None` compares against the empty tree, so
     /// every file `head` holds is an addition.
     ///
-    /// The comparison is by blob object id alone and tracks no rename, as
-    /// [`Self::changed_files`] compares. The walk stops once `paths_max`
-    /// paths pass `includes` and reports itself truncated.
+    /// The comparison is by blob object id alone and tracks no rename.
     ///
     /// # Errors
     ///
@@ -572,11 +553,10 @@ impl Repository {
         base: Option<&ResolvedRevision>,
         head: &ResolvedRevision,
         includes: &dyn Fn(&str) -> bool,
-        paths_max: usize,
     ) -> Result<ChangedBlobs, RiftError> {
         let head_tree = self.commit_tree(head)?;
         let base_tree = base.map(|base| self.commit_tree(base)).transpose()?;
-        let mut recorder = ChangedPathRecorder::new(self.prefix.as_bytes(), includes, paths_max);
+        let mut recorder = ChangedPathRecorder::new(self.prefix.as_bytes(), includes);
         let base_entries = match &base_tree {
             Some(tree) => tree_entries(tree),
             None => gix::objs::TreeRefIter::from_bytes(&[], head_tree.id.kind()),
@@ -590,7 +570,6 @@ impl Repository {
         );
         match outcome {
             Ok(()) => {}
-            Err(gix::diff::tree::Error::Cancelled) if recorder.truncated => {}
             Err(error) => {
                 return errors::history::storage()
                     .operation("compare commit trees")
@@ -598,7 +577,6 @@ impl Repository {
                     .fail();
             }
         }
-        let truncated = recorder.truncated;
         let blobs = recorder
             .into_changes()
             .into_iter()
@@ -616,7 +594,7 @@ impl Repository {
                 path: change.path,
             })
             .collect();
-        Ok(ChangedBlobs { blobs, truncated })
+        Ok(ChangedBlobs { blobs })
     }
 }
 

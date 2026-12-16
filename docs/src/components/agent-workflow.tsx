@@ -48,9 +48,9 @@ const steps = [
     direction: "right",
   },
   {
-    title: "Facets",
-    address: "facets",
-    href: "#tool-facets",
+    title: "Syntax",
+    address: "search",
+    href: "#tool-search",
     description: "Inspect syntax and choose the range to edit.",
     owner: "Rift",
     icon: TreeStructureIcon,
@@ -116,7 +116,7 @@ export function AgentWorkflow() {
       aria-describedby="agent-workflow-description"
     >
       <p id="agent-workflow-description" className="sr-only">
-        Read the map, search, retrieve a symbol, inspect facets, read edges and flows, then edit
+        Read the map, search, retrieve a symbol, inspect syntax, read edges and flows, then edit
         with the agent's tools. Rift detects project file changes and updates the local index,
         closing the cycle back to the map and subsequent reads. Search and Symbols also draw
         dependency facts from the global index. Each card links to its documentation.

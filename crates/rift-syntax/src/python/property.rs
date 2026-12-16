@@ -83,8 +83,8 @@ pub(super) fn receivers(
             }
             match decorator(root, source, binding) {
                 Some(Decorator::Property) => index == 0,
-                Some(Decorator::Accessor { name, facet }) => {
-                    index > 0 && name == family_name && accessors.insert(facet)
+                Some(Decorator::Accessor { name, contribution }) => {
+                    index > 0 && name == family_name && accessors.insert(contribution)
                 }
                 None => false,
             }
@@ -172,7 +172,7 @@ enum Decorator<'source> {
     Property,
     Accessor {
         name: &'source str,
-        facet: &'source str,
+        contribution: &'source str,
     },
 }
 
@@ -214,14 +214,15 @@ fn decorator<'source>(
             let object = expression
                 .child_by_field_name("object")
                 .filter(|node| PythonNodeKind::Identifier.matches(node.kind()))?;
-            let facet = source.get(expression.child_by_field_name("attribute")?.byte_range())?;
+            let contribution =
+                source.get(expression.child_by_field_name("attribute")?.byte_range())?;
             matches!(
-                PythonName::parse(facet),
+                PythonName::parse(contribution),
                 Some(PythonName::Setter | PythonName::Deleter)
             )
             .then_some(Decorator::Accessor {
                 name: source.get(object.byte_range())?,
-                facet,
+                contribution,
             })
         }
         _ => None,

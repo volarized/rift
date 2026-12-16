@@ -5,9 +5,8 @@
 //! identity, assembles the declarations through [`WorkspaceSemantics`], and renders the
 //! result as a [`PackagePublication`], the shape global ingestion consumes.
 //!
-//! Every record carries the digest of its own canonical content, and the publication as a
-//! whole renders as RFC 8785 canonical JSON, so two runs over the same bytes under the
-//! same analyzer revision compare byte for byte.
+//! Package releases and source paths identify files; symbol addresses and source ranges
+//! identify declarations. The publication renders as RFC 8785 canonical JSON.
 
 use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +16,7 @@ use std::sync::Arc;
 
 use crate::documentation::{
     DocumentationDeclaration, DocumentationInput, DocumentationSourceSet, collect_documentation,
-    content_chunk_identity, content_digest,
+    content_chunk_identity,
 };
 use crate::input::{ExactPackageInput, ExactPackageLimits, RetainedSourceLimits};
 use crate::revision::analyzer_revision;
@@ -35,14 +34,13 @@ use rift_protocol::documentation::{
     DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
     DocumentationWarningKind, NotebookCellKind,
 };
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{
-    PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageCoverage, PackageDocument,
-    PackageDocumentKind, PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
+    PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageDocument, PackageDocumentKind,
+    PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
 };
-use rift_protocol::producer::{FactCoverage, FactKind};
 use rift_protocol::read::{
-    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceLocationKind, SourceUnitId, Symbol,
+    EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
@@ -51,7 +49,6 @@ use rift_syntax::{
     StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
 use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
-use serde::Serialize;
 
 use rift_ranking::split_identifier_words;
 
@@ -72,25 +69,9 @@ mod publication_tests;
 
 #[cfg(test)]
 mod retained_tests;
-mod rust_lsp_declarations;
-mod rust_lsp_macro_items;
-pub use rust_lsp_macro_items::{
-    RustLspForeignDeclarationFile, RustLspForeignDeclarationRole, RustLspMacroAdmission,
-    RustLspMacroConstantFile, RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile,
-    RustLspMacroItems, RustLspMacroSite, RustLspTraitMethodFile,
-};
-mod rust_lsp_macro_references;
-pub use rust_lsp_macro_references::{RustLspMacroReference, RustLspMacroReferenceEdges};
-mod rust_lsp_operators;
 
 use join::ModuleRole;
 pub use join::StubForm;
-pub use rust_lsp_declarations::{
-    RustLspDeclaration, RustLspDeclarationAdmission, RustLspDeclarationFile,
-};
-pub use rust_lsp_operators::{
-    RustLspOperatorDefinition, RustLspOperatorEdges, RustLspOperatorSite,
-};
 
 pub(super) fn package_label(owner: &SymbolNamespace) -> String {
     match owner {
@@ -128,13 +109,6 @@ impl AnalyzedFile {
             .as_deref()
             .unwrap_or_else(|| self.file.syntax())
     }
-    fn primary_declaration_count(&self) -> usize {
-        self.placed_syntax()
-            .primary_symbols_len()
-            .saturating_mul(self.shared_rust_placements.len().max(1))
-            .saturating_add(self.placement.aliases_count())
-    }
-
     fn static_source(&self) -> crate::static_resolution::StaticSource<'_> {
         crate::static_resolution::StaticSource {
             path: self.file.path(),
@@ -145,6 +119,8 @@ impl AnalyzedFile {
             replay_content: None,
             replay_placement: None,
             placement: &self.placement,
+            capture_identity: None,
+            identity: self.file.file_key().clone(),
         }
     }
 
@@ -166,7 +142,7 @@ impl AnalyzedFile {
     /// the syntax provider names none.
     fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
         if rift_syntax::RustSourceModule::parse(qualified_name).is_some()
-            && self.file.syntax().language().name == "rust"
+            && self.file.syntax().shipped_language() == Some(ShippedLanguage::Rust)
         {
             return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
         }
@@ -300,6 +276,7 @@ fn analyzed_file(
     let source = crate::PackageSyntaxSource::new(
         file,
         input.namespace(),
+        input.release_version(),
         input.language(),
         input.limits().syntax(),
     );
@@ -322,6 +299,7 @@ fn analyzed_file(
             rift_syntax::SyntaxSource {
                 path: file.path(),
                 text: file.text(),
+                identity: Some(&source.identity().source_identity),
             },
             input.limits().syntax(),
             document,
@@ -335,7 +313,7 @@ fn analyzed_file(
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source.identity().source_digest,
+        source.identity().source_identity.clone(),
         false,
         facts,
     );
@@ -375,19 +353,37 @@ fn item_kinds(symbols: &[rift_syntax::SyntaxSymbol]) -> BTreeMap<(u64, u64), &'s
         .collect()
 }
 
-fn external_work_limits(input: &ExactPackageInput<'_>) -> (std::cell::Cell<usize>, usize) {
-    (
-        std::cell::Cell::new(0),
-        input
-            .limits()
-            .syntax()
-            .syntax_elements_max()
-            .checked_mul(input.limits().syntax().syntax_depth_max())
-            .unwrap_or(0),
-    )
+/// The exported targets outside this package, keyed by their provider symbol identity.
+/// The first export naming a target wins, matching the export order the namespace holds.
+fn external_exports(
+    exports: &[module::ExportBinding],
+) -> BTreeMap<rift_core::ProviderSymbolId, SymbolAddress> {
+    let mut targets = BTreeMap::new();
+    for export in exports {
+        if let Ok(target) = rift_core::ProviderSymbolId::for_symbol(export.target.as_str()) {
+            targets
+                .entry(target)
+                .or_insert_with(|| export.target.clone());
+        }
+    }
+    targets
 }
 
 impl PackageAnalyzer {
+    /// Forms a public symbol address from established module and declaration paths.
+    /// Lookup owners remain separate. Python members use NFKC; JSX and TSX keep their
+    /// semantic language. Relative ECMAScript files use extensionless module paths.
+    ///
+    /// # Errors
+    /// Refuses an invalid owner, unresolved file-module language or noncanonical address.
+    pub fn symbol_address(
+        namespace: &SymbolNamespace,
+        language: &Language,
+        path: &rift_protocol::identity::SymbolPath,
+    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
+        module::symbol_address(namespace, language, path)
+    }
+
     /// Analyzes one exact package's selected files.
     ///
     /// Each file retains its original path under the exact package or runtime source
@@ -395,8 +391,7 @@ impl PackageAnalyzer {
     /// A stub and the module it declares (`mod.pyi` and `mod.py`, `index.d.ts` and
     /// `index.js`) join: each name both declare answers once, at the module, with the
     /// stub's signatures and types. Records are emitted in unit, symbol, and document
-    /// identity order, and a collection that reaches its bound stops there and reports the
-    /// stop as a warning.
+    /// identity order.
     ///
     /// The work is proportional to the selected bytes: raw parsing and framework
     /// context passes, one scan per file for its line starts, one assembly pass over the
@@ -434,11 +429,18 @@ impl PackageAnalyzer {
         revision: u64,
         mut supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
     ) -> Result<PackageAnalysis, RiftError> {
+        let identities = input
+            .files()
+            .iter()
+            .chain(input.context_sources())
+            .map(|source| input.source_identity(*source))
+            .collect::<Vec<_>>();
         let sources = input
             .files()
             .iter()
             .chain(input.context_sources())
-            .copied()
+            .zip(&identities)
+            .map(|(source, identity)| source.with_identity(identity))
             .collect::<Vec<_>>();
         let context = crate::FrameworkContext::resolve(
             &sources,
@@ -465,14 +467,12 @@ impl PackageAnalyzer {
         analyzed.sort_by(|left, right| left.file.path().cmp(right.file.path()));
         let namespace = place_namespace(&input, &mut analyzed)?;
         join::join_modules(&mut analyzed);
-        let (mut semantics, local_declaration_limit) =
-            assemble_package_graph(&input, &analyzed, &namespace, revision)?;
+        let mut semantics = assemble_package_graph(&input, &analyzed, &namespace, revision)?;
         let (mut publication, notebook_cells) = publish(
             &input,
             &analyzed,
             &mut semantics,
             namespace.unresolved_exports,
-            local_declaration_limit,
         )?;
         attach_rust_macro_expansions(&mut publication, &namespace.rust_macro_expansions);
         publication
@@ -492,7 +492,7 @@ impl PackageAnalyzer {
 /// Names the invocation and selected definition on each statically expanded Rust macro object.
 fn attach_rust_macro_expansions(
     publication: &mut PackagePublication,
-    expansions: &BTreeMap<SymbolFqdn, module::RustMacroExpansion>,
+    expansions: &BTreeMap<SymbolAddress, module::RustMacroExpansion>,
 ) {
     if expansions.is_empty() {
         return;
@@ -528,7 +528,7 @@ fn assemble_package_graph(
     analyzed: &[AnalyzedFile],
     namespace: &module::PreparedModule,
     revision: u64,
-) -> Result<(WorkspaceSemantics, Option<usize>), RiftError> {
+) -> Result<WorkspaceSemantics, RiftError> {
     let mut placed = analyzed
         .iter()
         .filter(|held| held.shared_rust_placements.is_empty())
@@ -536,7 +536,7 @@ fn assemble_package_graph(
         .collect::<Vec<_>>();
     placed.extend(analyzed.iter().filter_map(|held| {
         let facts = held.rust_module_source.as_deref()?;
-        let facet = facts.symbols().first()?;
+        let contribution = facts.symbols().first()?;
         let module = held.placement.module()?.clone();
         Some(PlacedFacts {
             facts,
@@ -546,7 +546,10 @@ fn assemble_package_graph(
                 held.placement.unit().clone(),
                 held.placement.identity_path(),
             )
-            .with_identity_anchors(BTreeMap::from([(facet.qualified_name.clone(), module)])),
+            .with_identity_anchors(BTreeMap::from([(
+                contribution.qualified_name.clone(),
+                module,
+            )])),
         })
     }));
     let shared = analyzed
@@ -566,50 +569,20 @@ fn assemble_package_graph(
         // The source unit has no single module owner; only its declarations do.
         placement: source.placement.clone().with_module(None),
     }));
-    let (bindings, mut binding_slots, scoped_alias_slots) = binding_capacity(
-        analyzed,
-        input.limits(),
-        usize::from(namespace.rust_package_root.is_some()),
-    );
-    if let Some(scoped_alias_slots) = scoped_alias_slots {
-        limit_python_scoped_aliases(&mut placed, scoped_alias_slots);
-    }
-    let binding_limit = binding_slots.remaining();
-    let (external_work, external_work_max) = external_work_limits(input);
+    let external = external_exports(&namespace.exports);
     let static_sources = analyzed
         .iter()
         .map(AnalyzedFile::static_source)
         .collect::<Vec<_>>();
     let built = WorkspaceSemantics::build_facts_placed_with_external(
         &placed,
-        input.limits().declarations_max(),
-        input.limits().edges_max(),
         revision,
         &|reference| {
-            if reference.provider().as_str() != rift_syntax::SYNTAX_PROVIDER_ID {
-                return None;
-            }
-            namespace.exports.iter().find_map(|export| {
-                let work = external_work
-                    .get()
-                    .checked_add(1)?
-                    .checked_add(export.target.as_str().len())?;
-                external_work.set(work);
-                if work > external_work_max {
-                    return None;
-                }
-                let parsed =
-                    rift_protocol::identity::SymbolFqdn::parse(export.target.as_str()).ok()?;
-                if parsed.matches_namespace(input.namespace()) {
-                    return None;
-                }
-                let target =
-                    rift_core::ProviderSymbolId::for_symbol(export.target.as_str()).ok()?;
-                (reference.symbol() == &target).then(|| export.target.clone())
-            })
+            (reference.provider().as_str() == rift_syntax::SYNTAX_PROVIDER_ID)
+                .then(|| external.get(reference.symbol()).cloned())
+                .flatten()
         },
         (&static_sources, &shared, &input.module_placement_input()),
-        &mut binding_slots,
     )
     .map_err(|error| {
         errors::analysis::package_provider_failed()
@@ -617,618 +590,7 @@ fn assemble_package_graph(
             .cause(error)
             .error()
     })?;
-    if let Some(path) = built.beyond_declaration_bound.first() {
-        return errors::analysis::package_declarations_exceeded()
-            .package(package_label(input.namespace()))
-            .path(path.as_str())
-            .fail();
-    }
-    let truncated = (bindings > binding_limit - binding_slots.remaining()).then_some(binding_limit);
-    Ok((built.semantics, truncated))
-}
-
-/// Applies the alias reservation before its declarations share the late binding slots.
-fn limit_python_scoped_aliases(placed: &mut [PlacedFacts<'_>], mut slots: usize) {
-    for file in placed
-        .iter_mut()
-        .filter(|file| file.facts.language().name == "python")
-    {
-        let Some(mut anchors) = file.placement.shared_identity_anchors().cloned() else {
-            continue;
-        };
-        let withheld = file
-            .facts
-            .symbols()
-            .iter()
-            .filter(|symbol| module::python::is_scoped_alias(symbol))
-            .filter(|symbol| anchors.contains_key(&symbol.qualified_name))
-            .filter(|_| {
-                let withheld = slots == 0;
-                slots = slots.saturating_sub(1);
-                withheld
-            })
-            .map(|symbol| symbol.qualified_name.as_str())
-            .collect::<BTreeSet<_>>();
-        if !withheld.is_empty() {
-            std::sync::Arc::make_mut(&mut anchors)
-                .retain(|name, _| !withheld.contains(name.as_str()));
-            file.placement = file
-                .placement
-                .clone()
-                .with_shared_identity_anchors(Some(anchors), None);
-        }
-    }
-}
-
-#[derive(Default)]
-struct BindingDemands {
-    rust_locals: BindingDemand,
-    rust_parameters: BindingDemand,
-    rust_receivers: BindingDemand,
-    rust_generics: BindingDemand,
-    rust_library: BindingDemand,
-    rust_explicit: BindingDemand,
-    rust_shorthand: BindingDemand,
-    rust_macro_methods: BindingDemand,
-    rust_disjoint: BindingDemand,
-    python_parameters: BindingDemand,
-    python_lambda_parameters: BindingDemand,
-    python_receivers: BindingDemand,
-    python_loop_bindings: BindingDemand,
-    python_assignment_expression_bindings: BindingDemand,
-    python_scoped_aliases: BindingDemand,
-    python_comprehension_bindings: BindingDemand,
-    python_variadic_parameters: BindingDemand,
-    python_overload_parameters: BindingDemand,
-    python_property_receivers: BindingDemand,
-    ecmascript: EcmaScriptBindingDemand,
-    primary: usize,
-    unnamed: usize,
-}
-
-impl BindingDemands {
-    fn collect(documents: &[AnalyzedFile]) -> Self {
-        let mut demands = Self::default();
-        for document in documents {
-            let facts = document.placed_syntax();
-            demands.primary = demands
-                .primary
-                .saturating_add(document.primary_declaration_count());
-            demands.unnamed = demands
-                .unnamed
-                .saturating_add(facts.left_out_symbols().len());
-            if !document.shared_rust_placements.is_empty() {
-                continue;
-            }
-            let receiver_names = facts.python_receiver_names();
-            let methods = facts.typescript_method_names();
-            for symbol in facts.symbols().iter().filter(|symbol| {
-                symbol.is_package_binding()
-                    && document
-                        .placement
-                        .logical_identity_for_symbol(symbol)
-                        .is_some()
-            }) {
-                let language = facts.language().name.as_str();
-                let demand = if matches!(language, "javascript" | "typescript")
-                    && symbol.is_ecmascript_package_binding()
-                {
-                    demands
-                        .ecmascript
-                        .classify(symbol, language == "javascript", &methods)
-                } else if symbol.is_python_variadic_parameter() {
-                    &mut demands.python_variadic_parameters
-                } else if symbol.is_python_overload_parameter() {
-                    &mut demands.python_overload_parameters
-                } else if symbol.is_python_property_receiver() {
-                    &mut demands.python_property_receivers
-                } else if symbol.is_python_lambda_parameter() {
-                    &mut demands.python_lambda_parameters
-                } else if symbol.is_python_parameter() {
-                    if symbol
-                        .name_range
-                        .is_some_and(|name| receiver_names.contains(&name))
-                    {
-                        &mut demands.python_receivers
-                    } else {
-                        &mut demands.python_parameters
-                    }
-                } else if symbol.is_rust_receiver_binding() {
-                    &mut demands.rust_receivers
-                } else if facts.is_disjoint_rust_binding(symbol) {
-                    &mut demands.rust_disjoint
-                } else if symbol.is_rust_shorthand_binding() {
-                    &mut demands.rust_shorthand
-                } else if language == "rust" && symbol.is_rust_macro_method() {
-                    &mut demands.rust_macro_methods
-                } else if symbol.is_rust_explicit_local_binding() {
-                    &mut demands.rust_explicit
-                } else if symbol.is_rust_library_root() {
-                    &mut demands.rust_library
-                } else if symbol.is_rust_generic_parameter() {
-                    &mut demands.rust_generics
-                } else if symbol.is_rust_parameter_binding() {
-                    &mut demands.rust_parameters
-                } else if symbol.is_python_loop_binding() {
-                    &mut demands.python_loop_bindings
-                } else if symbol.is_python_assignment_expression_binding() {
-                    &mut demands.python_assignment_expression_bindings
-                } else if module::python::is_scoped_alias(symbol) {
-                    &mut demands.python_scoped_aliases
-                } else if symbol.is_python_comprehension_binding() {
-                    &mut demands.python_comprehension_bindings
-                } else {
-                    &mut demands.rust_locals
-                };
-                demand.observe(symbol.item_range);
-            }
-        }
-        demands
-    }
-
-    fn count(&self) -> usize {
-        self.rust_locals.count
-            + self.rust_parameters.count
-            + self.python_parameters.count
-            + self.python_receivers.count
-            + self.python_loop_bindings.count
-            + self.python_assignment_expression_bindings.count
-            + self.python_scoped_aliases.count
-            + self.python_lambda_parameters.count
-            + self.python_comprehension_bindings.count
-            + self.python_variadic_parameters.count
-            + self.python_overload_parameters.count
-            + self.python_property_receivers.count
-            + self.rust_receivers.count
-            + self.rust_generics.count
-            + self.rust_library.count
-            + self.rust_explicit.count
-            + self.rust_shorthand.count
-            + self.rust_macro_methods.count
-            + self.rust_disjoint.count
-            + self.ecmascript.count()
-    }
-}
-
-fn binding_capacity(
-    documents: &[AnalyzedFile],
-    limits: ExactPackageLimits,
-    synthetic_objects: usize,
-) -> (usize, rift_syntax::PackageBindingSlots, Option<usize>) {
-    let demands = BindingDemands::collect(documents);
-    let rust_module_sources = BindingDemand::module_sources(documents);
-    let provider = limits.declarations_max().saturating_sub(demands.primary);
-    let publication = bound(limits.publication().symbols).saturating_sub(
-        demands
-            .primary
-            .saturating_add(demands.unnamed)
-            .saturating_add(synthetic_objects),
-    );
-    let count = demands.count() + rust_module_sources.count;
-    let (mut bytes, record) = binding_source_capacity(documents, limits, count);
-    let mut slots = provider.min(publication);
-    let local_slots = demands.rust_locals.reserve(&mut slots, &mut bytes, record);
-    let rust_parameter_slots = demands
-        .rust_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let python_parameter_slots = demands
-        .python_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let typescript_parameter_slots = demands
-        .ecmascript
-        .typescript_functions
-        .reserve(&mut slots, &mut bytes, record);
-    let python_receiver_slots = demands
-        .python_receivers
-        .reserve(&mut slots, &mut bytes, record);
-    let python_loop_binding_slots = demands
-        .python_loop_bindings
-        .reserve(&mut slots, &mut bytes, record);
-    let python_variadic_slots = demands
-        .python_variadic_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let python_overload_slots = demands
-        .python_overload_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let javascript_parameter_slots = demands
-        .ecmascript
-        .javascript_functions
-        .reserve(&mut slots, &mut bytes, record);
-    let typescript_method_slots = demands
-        .ecmascript
-        .typescript_methods
-        .reserve(&mut slots, &mut bytes, record);
-    let rust_receiver_slots = demands
-        .rust_receivers
-        .reserve(&mut slots, &mut bytes, record);
-    let rust_generic_slots = demands
-        .rust_generics
-        .reserve(&mut slots, &mut bytes, record);
-    let root_slot = demands.rust_library.reserve(&mut slots, &mut bytes, record);
-    let explicit_slots = demands
-        .rust_explicit
-        .reserve(&mut slots, &mut bytes, record);
-    let established = rift_syntax::PackageBindingSlots::new(
-        local_slots,
-        rust_parameter_slots,
-        python_parameter_slots,
-        typescript_parameter_slots,
-    )
-    .with_rust_receivers(rust_receiver_slots)
-    .with_rust_generics(rust_generic_slots)
-    .with_rust_library_root(root_slot)
-    .with_rust_explicit_locals(explicit_slots)
-    .with_python_receiver_slots(python_receiver_slots)
-    .with_python_loop_binding_slots(python_loop_binding_slots)
-    .with_python_variadic_parameter_slots(python_variadic_slots)
-    .with_python_overload_parameter_slots(python_overload_slots)
-    .with_javascript_parameters(javascript_parameter_slots)
-    .with_typescript_method_parameters(typescript_method_slots);
-    let (binding_slots, scoped_alias_slots) = demands.ecmascript.reserve_late_bindings(
-        documents,
-        [
-            &rust_module_sources,
-            &demands.rust_shorthand,
-            &demands.rust_macro_methods,
-            &demands.rust_disjoint,
-        ],
-        [
-            &demands.python_comprehension_bindings,
-            &demands.python_property_receivers,
-            &demands.python_assignment_expression_bindings,
-            &demands.python_lambda_parameters,
-            &demands.python_scoped_aliases,
-        ],
-        (slots, bytes),
-        record,
-        &established,
-    );
-    (
-        count,
-        binding_slots,
-        (demands.python_scoped_aliases.count != 0).then_some(scoped_alias_slots),
-    )
-}
-
-#[derive(Default)]
-struct EcmaScriptBindingDemand {
-    typescript_functions: BindingDemand,
-    javascript_functions: BindingDemand,
-    typescript_methods: BindingDemand,
-    javascript_callbacks: BindingDemand,
-    javascript_callback_patterns: BindingDemand,
-    typescript_overloads: BindingDemand,
-    javascript_methods: BindingDemand,
-    typescript_signatures: BindingDemand,
-    javascript_scoped_functions: BindingDemand,
-    typescript_types: BindingDemand,
-    javascript_shorthand: BindingDemand,
-    typescript_callable_types: BindingDemand,
-    typescript_index_signatures: BindingDemand,
-    javascript_wrapped: BindingDemand,
-    javascript_destructured: BindingDemand,
-    typescript_function_types: BindingDemand,
-    typescript_patterns: BindingDemand,
-    typescript_method_types: BindingDemand,
-    typescript_signature_types: BindingDemand,
-    typescript_declared_signature_types: BindingDemand,
-    typescript_inferred_types: BindingDemand,
-    typescript_mapped_types: BindingDemand,
-    javascript_arrow_wrapped: BindingDemand,
-    typescript_callable_rest: BindingDemand,
-    typescript_callable_pattern: BindingDemand,
-    typescript_argument_callbacks: BindingDemand,
-}
-
-impl EcmaScriptBindingDemand {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one ordered reservation table preserves declaration priority across languages"
-    )]
-    fn reserve_late_bindings(
-        &self,
-        documents: &[AnalyzedFile],
-        [
-            rust_modules,
-            rust_shorthand,
-            rust_macro_methods,
-            rust_disjoint,
-        ]: [&BindingDemand; 4],
-        [
-            python_comprehensions,
-            python_property_receivers,
-            python_assignment_expressions,
-            python_lambda_parameters,
-            python_scoped_aliases,
-        ]: [&BindingDemand; 5],
-        (mut slots, mut bytes): (usize, u64),
-        record: u64,
-        established: &rift_syntax::PackageBindingSlots,
-    ) -> (rift_syntax::PackageBindingSlots, usize) {
-        let [
-            callback_slots,
-            overload_slots,
-            rust_module_slots,
-            rust_shorthand_slots,
-            method_slots,
-            signature_slots,
-            scoped_slots,
-            type_slots,
-            shorthand_slots,
-            callable_type_slots,
-            index_signature_slots,
-            wrapped_slots,
-            destructured_slots,
-            method_type_slots,
-            function_type_slots,
-            typed_pattern_slots,
-            macro_method_slots,
-            disjoint_slots,
-            python_comprehension_slots,
-            callback_pattern_slots,
-            signature_type_slots,
-            declared_signature_type_slots,
-            inferred_type_slots,
-            property_receiver_slots,
-            mapped_type_slots,
-            arrow_wrapped_slots,
-            callable_rest_slots,
-            callable_pattern_slots,
-            typed_arrow_argument_slots,
-            assignment_expression_slots,
-            lambda_parameter_slots,
-            scoped_alias_slots,
-        ] = reserve_scoped_parameters(
-            documents,
-            [
-                &self.javascript_callbacks,
-                &self.typescript_overloads,
-                rust_modules,
-                rust_shorthand,
-                &self.javascript_methods,
-                &self.typescript_signatures,
-                &self.javascript_scoped_functions,
-                &self.typescript_types,
-                &self.javascript_shorthand,
-                &self.typescript_callable_types,
-                &self.typescript_index_signatures,
-                &self.javascript_wrapped,
-                &self.javascript_destructured,
-                &self.typescript_method_types,
-                &self.typescript_function_types,
-                &self.typescript_patterns,
-                rust_macro_methods,
-                rust_disjoint,
-                python_comprehensions,
-                &self.javascript_callback_patterns,
-                &self.typescript_signature_types,
-                &self.typescript_declared_signature_types,
-                &self.typescript_inferred_types,
-                python_property_receivers,
-                &self.typescript_mapped_types,
-                &self.javascript_arrow_wrapped,
-                &self.typescript_callable_rest,
-                &self.typescript_callable_pattern,
-                &self.typescript_argument_callbacks,
-                python_assignment_expressions,
-                python_lambda_parameters,
-                python_scoped_aliases,
-            ],
-            &mut slots,
-            &mut bytes,
-            record,
-        );
-        // The shared pool covers every incumbent assignment expression before admitting aliases.
-        let scoped_alias_slots =
-            if assignment_expression_slots == python_assignment_expressions.count {
-                scoped_alias_slots
-            } else {
-                0
-            };
-        let reserved = established
-            .with_javascript_callback_parameters(callback_slots)
-            .with_typescript_overload_parameters(overload_slots)
-            .with_rust_module_sources(rust_module_slots)
-            .with_rust_shorthand(rust_shorthand_slots)
-            .with_javascript_method_parameters(method_slots)
-            .with_typescript_signature_parameters(signature_slots)
-            .with_javascript_scoped_function_parameters(scoped_slots)
-            .with_typescript_type_parameters(type_slots)
-            .with_javascript_shorthand_parameters(shorthand_slots)
-            .with_typescript_callable_type_parameters(callable_type_slots)
-            .with_typescript_index_signature_parameters(index_signature_slots)
-            .with_javascript_wrapped_parameters(wrapped_slots)
-            .with_javascript_destructured_parameters(destructured_slots)
-            .with_typescript_method_type_parameters(method_type_slots)
-            .with_typescript_function_type_parameters(function_type_slots)
-            .with_typescript_destructured_parameters(typed_pattern_slots)
-            .with_rust_macro_methods(macro_method_slots)
-            .with_disjoint_rust_bindings(disjoint_slots)
-            .with_python_comprehension_bindings(python_comprehension_slots)
-            .with_javascript_callback_patterns(callback_pattern_slots)
-            .with_typescript_signature_type_parameters(signature_type_slots)
-            .with_typescript_declared_signature_type_parameters(declared_signature_type_slots)
-            .with_typescript_inference_parameters(inferred_type_slots)
-            .with_python_property_receivers(property_receiver_slots)
-            .with_typescript_mapped_type_parameters(mapped_type_slots)
-            .with_javascript_arrow_wrapped_parameters(arrow_wrapped_slots)
-            .with_typescript_callable_type_rest_parameters(callable_rest_slots)
-            .with_typescript_callable_type_pattern_parameters(callable_pattern_slots)
-            .with_typescript_argument_callback_parameters(typed_arrow_argument_slots)
-            .with_python_assignment_expression_binding_slots(
-                assignment_expression_slots.saturating_add(scoped_alias_slots),
-            )
-            .with_python_lambda_parameter_slots(lambda_parameter_slots);
-        (reserved, scoped_alias_slots)
-    }
-
-    fn classify(
-        &mut self,
-        symbol: &SyntaxSymbol,
-        javascript: bool,
-        methods: &BTreeSet<&str>,
-    ) -> &mut BindingDemand {
-        if symbol.is_typescript_argument_callback_parameter() {
-            &mut self.typescript_argument_callbacks
-        } else if symbol.is_ecmascript_callback_parameter() {
-            &mut self.javascript_callbacks
-        } else if symbol.is_javascript_callback_pattern_parameter() {
-            &mut self.javascript_callback_patterns
-        } else if symbol.is_ecmascript_overload_parameter() {
-            &mut self.typescript_overloads
-        } else if symbol.is_javascript_method_parameter() {
-            &mut self.javascript_methods
-        } else if symbol.is_typescript_signature_parameter() {
-            &mut self.typescript_signatures
-        } else if symbol.is_javascript_scoped_function_parameter() {
-            &mut self.javascript_scoped_functions
-        } else if symbol.is_typescript_type_parameter() {
-            &mut self.typescript_types
-        } else if symbol.is_javascript_shorthand_parameter() {
-            &mut self.javascript_shorthand
-        } else if symbol.is_typescript_callable_type_pattern_parameter() {
-            &mut self.typescript_callable_pattern
-        } else if symbol.is_typescript_callable_type_rest_parameter() {
-            &mut self.typescript_callable_rest
-        } else if symbol.is_typescript_callable_type_parameter() {
-            &mut self.typescript_callable_types
-        } else if symbol.is_typescript_index_signature_parameter() {
-            &mut self.typescript_index_signatures
-        } else if symbol.is_javascript_wrapped_parameter() {
-            &mut self.javascript_wrapped
-        } else if symbol.is_javascript_arrow_wrapped_parameter() {
-            &mut self.javascript_arrow_wrapped
-        } else if symbol.is_javascript_destructured_parameter() {
-            &mut self.javascript_destructured
-        } else if symbol.is_typescript_method_type_parameter() {
-            &mut self.typescript_method_types
-        } else if symbol.is_typescript_function_type_parameter() {
-            &mut self.typescript_function_types
-        } else if symbol.is_typescript_signature_type_parameter() {
-            &mut self.typescript_signature_types
-        } else if symbol.is_typescript_declared_signature_type_parameter() {
-            &mut self.typescript_declared_signature_types
-        } else if symbol.is_typescript_inference_parameter() {
-            &mut self.typescript_inferred_types
-        } else if symbol.is_typescript_mapped_type_parameter() {
-            &mut self.typescript_mapped_types
-        } else if symbol.is_typescript_destructured_parameter() {
-            &mut self.typescript_patterns
-        } else if javascript {
-            &mut self.javascript_functions
-        } else if symbol
-            .container
-            .as_deref()
-            .is_some_and(|owner| methods.contains(owner))
-        {
-            &mut self.typescript_methods
-        } else {
-            &mut self.typescript_functions
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.typescript_functions.count
-            + self.javascript_functions.count
-            + self.typescript_methods.count
-            + self.javascript_callbacks.count
-            + self.javascript_callback_patterns.count
-            + self.typescript_overloads.count
-            + self.javascript_methods.count
-            + self.typescript_signatures.count
-            + self.javascript_scoped_functions.count
-            + self.typescript_types.count
-            + self.javascript_shorthand.count
-            + self.typescript_callable_types.count
-            + self.typescript_callable_rest.count
-            + self.typescript_callable_pattern.count
-            + self.typescript_argument_callbacks.count
-            + self.typescript_index_signatures.count
-            + self.javascript_wrapped.count
-            + self.javascript_destructured.count
-            + self.typescript_method_types.count
-            + self.typescript_function_types.count
-            + self.typescript_patterns.count
-            + self.typescript_signature_types.count
-            + self.typescript_mapped_types.count
-            + self.javascript_arrow_wrapped.count
-    }
-}
-
-fn binding_source_capacity(
-    documents: &[AnalyzedFile],
-    limits: ExactPackageLimits,
-    count: usize,
-) -> (u64, u64) {
-    limits
-        .retained_source()
-        .filter(|limits| count != 0 && limits.total_bytes_max != u64::MAX)
-        .map_or((u64::MAX, u64::MAX), |limits| {
-            let existing = documents.iter().fold(0_u64, |total, file| {
-                total.saturating_add(primary_retained_source_max(file, limits.record_bytes_max))
-            });
-            (
-                limits.total_bytes_max.saturating_sub(existing),
-                u64::from(limits.record_bytes_max),
-            )
-        })
-}
-
-/// Leaves room for established ECMAScript file declarations before scoped parameters.
-fn reserve_scoped_parameters<const N: usize>(
-    documents: &[AnalyzedFile],
-    demands: [&BindingDemand; N],
-    slots: &mut usize,
-    bytes: &mut u64,
-    record: u64,
-) -> [usize; N] {
-    if demands.iter().all(|demand| demand.count == 0) {
-        return [0; N];
-    }
-    for file in documents {
-        if let Some(source) = complete_module_bytes(file, record) {
-            *slots = slots.saturating_sub(1);
-            *bytes = bytes.saturating_sub(source);
-        }
-    }
-    demands.map(|demand| demand.reserve(slots, bytes, record))
-}
-
-/// Candidate count and the longest retained name in one class of source-local binding.
-#[derive(Default)]
-struct BindingDemand {
-    count: usize,
-    largest: u64,
-}
-
-impl BindingDemand {
-    fn observe(&mut self, range: ByteRange) {
-        self.count += 1;
-        self.largest = self.largest.max(range.end.saturating_sub(range.start));
-    }
-
-    fn module_sources(documents: &[AnalyzedFile]) -> Self {
-        let mut demand = Self::default();
-        for facet in documents
-            .iter()
-            .filter_map(|file| file.rust_module_source.as_ref()?.symbols().first())
-        {
-            demand.count += 1;
-            demand.largest = demand.largest.max(facet.item_range.end);
-        }
-        demand
-    }
-
-    fn reserve(&self, slots: &mut usize, bytes: &mut u64, record: u64) -> usize {
-        let each = self.largest.min(record).max(1);
-        let fits = usize::try_from(*bytes / each).unwrap_or(usize::MAX);
-        let count = self.count.min(*slots).min(fits);
-        *slots -= count;
-        *bytes -= u64::try_from(count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(each);
-        count
-    }
+    Ok(built.semantics)
 }
 
 /// Upper bound on the original units, declarations and their search documents.
@@ -1255,15 +617,7 @@ fn primary_retained_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
     bytes
 }
 
-pub(crate) fn edge_kind(kind: rift_core::EdgeKind) -> rift_protocol::read::EdgeKind {
-    match kind {
-        rift_core::EdgeKind::Reference => rift_protocol::read::EdgeKind::References,
-        rift_core::EdgeKind::Definition => rift_protocol::read::EdgeKind::Declares,
-        rift_core::EdgeKind::Implementation => rift_protocol::read::EdgeKind::Implements,
-        rift_core::EdgeKind::TypeDefinition => rift_protocol::read::EdgeKind::HasType,
-        rift_core::EdgeKind::Alias => rift_protocol::read::EdgeKind::Aliases,
-    }
-}
+use crate::static_resolution::edge_kind;
 
 fn place_namespace(
     input: &ExactPackageInput<'_>,
@@ -1276,6 +630,7 @@ fn place_namespace(
             path: held.file.path(),
             source: held.file.source(),
             syntax: held.file.syntax(),
+            identity: held.file.file_key().clone(),
         })
         .collect::<Vec<_>>();
     let mut namespace = module::prepare(input, &selected);
@@ -1288,7 +643,6 @@ fn place_namespace(
         &mut namespace,
         &selected,
         &placements,
-        input.limits().declarations_max(),
         None,
         || {
             errors::analysis::package_provider_failed()
@@ -1438,7 +792,7 @@ fn scoped_anchor_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
 fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
     let syntax = file.file.syntax();
     let source = u64::try_from(file.file.source().len()).unwrap_or(u64::MAX);
-    (matches!(syntax.language().name.as_str(), "javascript" | "typescript")
+    (ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
         && file.placement.logical_identity(".").is_some()
         && !syntax.has_errors()
         && syntax.left_out_declaration_count() == 0
@@ -1447,38 +801,37 @@ fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
         .then_some(source)
 }
 
-fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolFqdn) {
-    let Ok(identity) = SymbolFqdn::parse(root.as_str()) else {
+fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolAddress) {
+    let Ok(identity) = SymbolAddress::parse(root.as_str()) else {
         return;
     };
     let qualified_path = identity.qualified_path();
     let [name] = qualified_path.as_slice() else {
         return;
     };
-    let source = held.file.source();
     let Some(syntax) = held
         .file
         .syntax()
         .clone()
-        .with_rust_library_root(name, source)
+        .with_rust_library_root(name, held.file.syntax_source())
     else {
         return;
     };
     held.placed_syntax = Some(Box::new(syntax));
 }
 
-fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolFqdn) {
-    let Ok(identity) = SymbolFqdn::parse(module.as_str()) else {
+fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolAddress) {
+    let Ok(identity) = SymbolAddress::parse(module.as_str()) else {
         return;
     };
     let qualified_path = identity.qualified_path();
     let Some(name) = qualified_path.last() else {
         return;
     };
-    held.rust_module_source =
-        held.file
-            .syntax()
-            .rust_module_source(name, held.file.path(), held.file.source());
+    held.rust_module_source = held
+        .file
+        .syntax()
+        .rust_module_source(name, held.file.syntax_source());
 }
 
 /// Renders the canonical publication over the analyzed files.
@@ -1492,7 +845,6 @@ fn publish(
     analyzed: &[AnalyzedFile],
     semantics: &mut WorkspaceSemantics,
     unresolved_exports: bool,
-    local_declaration_limit: Option<usize>,
 ) -> Result<
     (
         PackagePublication,
@@ -1505,22 +857,16 @@ fn publish(
     let origin = symbol_origin(package, input.origin())?;
     let mut records = Records {
         retained_source: limits.retained_source(),
-        publication: limits.publication(),
-        documentation: limits.documentation(),
         ..Records::default()
     };
     for held in analyzed {
-        if records.units.len() >= bound(records.publication.units) {
-            records.warn(truncation("units", u64::from(records.publication.units)));
-            break;
-        }
         records.file(package, held)?;
     }
     records.graph(package, &origin, semantics, analyzed)?;
     let retained_syntax_complete = records.retained_syntax(analyzed);
-    records.edges(package, semantics, analyzed, limits.edges_max())?;
+    records.edges(package, semantics, analyzed)?;
     let revision = input.release()?;
-    records.static_occurrences(semantics, analyzed, &revision, limits.edges_max());
+    records.static_occurrences(semantics, &revision);
     let (documentation, notebook_cells) = package_documentation(
         package,
         input.language(),
@@ -1535,24 +881,7 @@ fn publish(
         object.registry.clone_from(&registry);
     }
     records.sort_publication();
-    let source_digest = digest_of(
-        &SourceFingerprint {
-            units: records
-                .units
-                .iter()
-                .map(|unit| (unit.path.0.as_str(), unit.content_digest.0.as_str()))
-                .collect(),
-        },
-        package,
-    )?;
-    if let Some(limit) = local_declaration_limit {
-        records.symbols_truncated = true;
-        records.warn(truncation(
-            "local_declarations",
-            u64::try_from(limit).unwrap_or(u64::MAX),
-        ));
-    }
-    let coverage = publication_coverage(
+    log_publication_gaps(
         analyzed,
         &records,
         unresolved_exports,
@@ -1562,7 +891,7 @@ fn publish(
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .filter(|id| revision.answers_for_symbol(id))
+        .filter(|_| revision.answers_for(package))
         .collect::<BTreeSet<_>>();
     for edge in &mut records.edges {
         if edge.occurrence.is_some()
@@ -1572,16 +901,14 @@ fn publish(
             edge.target_revision = Some(revision.clone());
         }
     }
-    semantics.bind_package_release(&revision, &release_targets);
     Ok((
         PackagePublication {
             occurrences: records.occurrences,
             analyzer_revision: analyzer_revision(),
             namespace: package.clone(),
             revision,
-            source_digest,
+
             units: records.units,
-            coverage,
             objects: records.objects,
             declarations: records.declarations,
             edges: records.edges,
@@ -1639,12 +966,12 @@ fn retained_declaration_ranges(source: &str, symbol: &rift_syntax::SyntaxSymbol)
             })
 }
 
-fn publication_coverage(
+fn log_publication_gaps(
     analyzed: &[AnalyzedFile],
     records: &Records,
     unresolved_exports: bool,
     retained_syntax_complete: bool,
-) -> Vec<PackageCoverage> {
+) {
     let languages = analyzed
         .iter()
         .map(|held| {
@@ -1655,54 +982,40 @@ fn publication_coverage(
     let units = records
         .units
         .iter()
-        .map(|unit| (&unit.unit.0, unit.source_complete))
+        .map(|unit| (&unit.unit, unit.source_complete))
         .collect::<BTreeMap<_, _>>();
-    languages
-        .into_values()
-        .map(|language| {
-            let selected = analyzed
+    for language in languages.into_values() {
+        let selected = analyzed
+            .iter()
+            .filter(|held| held.file.syntax().language() == &language);
+        let mut inventory_complete = true;
+        let mut syntax_complete = true;
+        for held in selected {
+            inventory_complete &= units.get(&held.placement.unit().address()) == Some(&true);
+            inventory_complete &=
+                held.file.syntax().left_out_declaration_count() == 0 || retained_syntax_complete;
+            syntax_complete &= held.file.syntax().declaration_syntax_complete()
+                && held.file.syntax().left_out_declaration_count() == 0;
+        }
+        let identity_complete = !records.identity_incomplete
+            && records
+                .objects
                 .iter()
-                .filter(|held| held.file.syntax().language() == &language);
-            let mut inventory_complete = true;
-            let mut syntax_complete = true;
-            for held in selected {
-                inventory_complete &= units.get(&held.placement.unit().to_string()) == Some(&true);
-                inventory_complete &= held.file.syntax().left_out_declaration_count() == 0
-                    || retained_syntax_complete;
-                syntax_complete &= held.file.syntax().declaration_syntax_complete()
-                    && held.file.syntax().left_out_declaration_count() == 0;
-            }
-            let mut facts = vec![FactCoverage {
-                kind: FactKind::Edges,
-                producer: None,
-            }];
-            if records
-                .occurrence_languages
-                .contains(&language.identity_segment())
-            {
-                facts.push(FactCoverage {
-                    kind: FactKind::Occurrences,
-                    producer: None,
-                });
-            }
-            PackageCoverage {
-                facts,
+                .filter(|object| object.language == language)
+                .all(|object| object.fqdn.is_some())
+            && syntax_complete
+            && !unresolved_exports;
+        if !inventory_complete || !identity_complete {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "package.publish",
+                language = %language.name,
                 inventory_complete,
-                identity_complete: !records.symbols_truncated
-                    && !records.identity_incomplete
-                    && records
-                        .objects
-                        .iter()
-                        .filter(|object| object.language == language)
-                        .all(|object| object.fqdn.is_some())
-                    && syntax_complete
-                    && !unresolved_exports,
-                language,
-                applicability_complete: false,
-                edges: Vec::new(),
-            }
-        })
-        .collect::<Vec<_>>()
+                identity_complete,
+                "package analysis left source or identity facts unresolved"
+            );
+        }
+    }
 }
 
 fn package_documentation(
@@ -1722,17 +1035,10 @@ fn package_documentation(
     let DecodedPackageNotebooks {
         notebooks,
         omissions,
-    } = decode_package_notebooks(analyzed, &records.documentation).map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .cause(error)
-            .error()
-    })?;
+    } = decode_package_notebooks(analyzed);
     let mut inputs = PackageDocumentationInputs {
         inputs: Vec::new(),
         omissions,
-        input_bytes: 0,
-        limits: records.documentation,
         retained_bytes_max: u64::from(
             records
                 .retained_source
@@ -1748,15 +1054,14 @@ fn package_documentation(
         records,
         &mut inputs,
     )?;
-    append_regular_inputs(package, origin, analyzed, &mut inputs)?;
-    append_attached_comment_inputs(analyzed, origin, package, &mut inputs)?;
-    let sources =
-        DocumentationSourceSet::with_limits(inputs.inputs, &inputs.limits).map_err(|error| {
-            errors::analysis::package_provider_failed()
-                .package(package_label(package))
-                .cause(error)
-                .error()
-        })?;
+    append_regular_inputs(origin, analyzed, &mut inputs);
+    append_attached_comment_inputs(analyzed, origin, &mut inputs);
+    let sources = DocumentationSourceSet::new(inputs.inputs).map_err(|error| {
+        errors::analysis::package_provider_failed()
+            .package(package_label(package))
+            .cause(error)
+            .error()
+    })?;
     let declarations = package_declarations(package, semantics, records)?;
     let notebook_cells = package_notebook_cells(analyzed, &notebooks);
     let collection = collect_documentation(&sources, &declarations)
@@ -1779,29 +1084,12 @@ fn package_documentation(
 struct PackageDocumentationInputs<'source> {
     inputs: Vec<DocumentationInput<'source>>,
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
-    input_bytes: u64,
-    limits: crate::documentation::DocumentationLimits,
     retained_bytes_max: u64,
 }
 
 impl PackageDocumentationInputs<'_> {
-    fn ensure_next(&self) -> Result<(), RiftError> {
-        self.limits.check_source_count(
-            self.inputs
-                .len()
-                .saturating_add(self.omissions.len())
-                .saturating_add(1),
-        )
-    }
-
-    fn omit(
-        &mut self,
-        identity: DocumentationContentIdentity,
-        kind: DocumentationWarningKind,
-    ) -> Result<(), RiftError> {
-        self.ensure_next()?;
+    fn omit(&mut self, identity: DocumentationContentIdentity, kind: DocumentationWarningKind) {
         self.omissions.push((identity, kind));
-        Ok(())
     }
 }
 
@@ -1842,31 +1130,12 @@ fn append_notebook_cell<'source>(
     records: &mut Records,
     inputs: &mut PackageDocumentationInputs<'source>,
 ) -> Result<(), RiftError> {
-    inputs.ensure_next().map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .cause(error)
-            .error()
-    })?;
     let unit = wire_unit(held.placement.unit());
     let identity = DocumentationContentIdentity {
         source: DocumentationSourceIdentity::Package { unit: unit.clone() },
         cell: Some(cell.cell().clone()),
     };
     let source_bytes = u64::try_from(cell.text().len()).unwrap_or(u64::MAX);
-    if source_bytes > inputs.limits.source_bytes_max()
-        || inputs.input_bytes.saturating_add(source_bytes) > inputs.limits.total_bytes_max()
-    {
-        inputs
-            .omit(identity, DocumentationWarningKind::SourceUnavailable)
-            .map_err(|error| {
-                errors::analysis::package_provider_failed()
-                    .package(package_label(package))
-                    .cause(error)
-                    .error()
-            })?;
-        return Ok(());
-    }
     let source = documentation_source(
         identity.clone(),
         cell.text(),
@@ -1875,31 +1144,18 @@ fn append_notebook_cell<'source>(
         cell.declared_language().cloned(),
         cell.physical_ranges().to_vec(),
     );
-    let mut input = match DocumentationInput::with_limits(source, cell.text(), &inputs.limits) {
+    let mut input = match DocumentationInput::new(source, cell.text(), held.file.file_key().clone())
+    {
         Ok(input) => input,
         Err(error) => {
-            inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
+            inputs.omit(identity, documentation_warning_kind(&error));
             return Ok(());
         }
     };
     let document_id = match content_chunk_identity(&identity, 0) {
         Ok(document_id) => document_id,
         Err(error) => {
-            inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
+            inputs.omit(identity, documentation_warning_kind(&error));
             return Ok(());
         }
     };
@@ -1913,20 +1169,13 @@ fn append_notebook_cell<'source>(
         }]) {
             Ok(input) => input,
             Err(error) => {
-                inputs
-                    .omit(identity, documentation_warning_kind(&error))
-                    .map_err(|error| {
-                        errors::analysis::package_provider_failed()
-                            .package(package_label(package))
-                            .cause(error)
-                            .error()
-                    })?;
+                inputs.omit(identity, documentation_warning_kind(&error));
                 return Ok(());
             }
         };
     }
     inputs.inputs.push(input);
-    inputs.input_bytes = inputs.input_bytes.saturating_add(source_bytes);
+
     add_notebook_document(
         package,
         package_language,
@@ -1943,14 +1192,10 @@ fn add_notebook_document(
     package_language: &Language,
     held: &AnalyzedFile,
     cell: &crate::documentation::notebook::NotebookCellContent,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     document_id: String,
     records: &mut Records,
 ) -> Result<(), RiftError> {
-    if !records.document_capacity() {
-        records.warn_document_full();
-        return Ok(());
-    }
     let language = match cell.cell().kind {
         NotebookCellKind::Markdown => ShippedLanguage::Markdown.language(),
         NotebookCellKind::Code => cell
@@ -1961,33 +1206,29 @@ fn add_notebook_document(
     let path = wire_path(held.file.path());
     let retained = records.retained(cell.text(), &path, 1)?;
     let name = file_name(&path);
-    records.document(PackageDocument {
+    records.documents.push(PackageDocument {
         identity: document_id,
         kind: PackageDocumentKind::File,
         unit: unit.clone(),
         language,
         namespace: package.clone(),
-        content_digest: text_digest(&retained.text),
-        identifier_terms: identifier_terms_with_limit(
-            &[&name],
-            records.publication.identifier_terms,
-        ),
+
+        identifier_terms: identifier_terms(&[&name]),
         name,
         qualified_name: None,
         signature: None,
         documentation: None,
         declaration_source: None,
         file_content: Some(retained.text),
-        digest: Digest(String::new()),
-    })
+    });
+    Ok(())
 }
 
 fn append_regular_inputs<'source>(
-    package: &SymbolNamespace,
     origin: &SymbolOrigin,
     analyzed: &'source [AnalyzedFile],
     inputs: &mut PackageDocumentationInputs<'source>,
-) -> Result<(), RiftError> {
+) {
     for held in analyzed {
         let Some(format) = documentation_format(held.file.path().as_str()) else {
             continue;
@@ -1995,61 +1236,26 @@ fn append_regular_inputs<'source>(
         if format == DocumentationSourceFormat::Notebook {
             continue;
         }
-        inputs.ensure_next().map_err(|error| {
-            errors::analysis::package_provider_failed()
-                .package(package_label(package))
-                .cause(error)
-                .error()
-        })?;
+
         let identity = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
                 unit: wire_unit(held.placement.unit()),
             },
             cell: None,
         };
-        let source_bytes = u64::try_from(held.file.source().len()).unwrap_or(u64::MAX);
-        if source_bytes > inputs.limits.source_bytes_max()
-            || inputs.input_bytes.saturating_add(source_bytes) > inputs.limits.total_bytes_max()
-        {
-            inputs
-                .omit(identity, DocumentationWarningKind::SourceUnavailable)
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
-            continue;
-        }
-        match package_file_input(
-            origin,
-            held,
-            format,
-            &inputs.limits,
-            inputs.retained_bytes_max,
-        ) {
+        match package_file_input(origin, held, format, inputs.retained_bytes_max) {
             Ok(input) => {
                 inputs.inputs.push(input);
-                inputs.input_bytes = inputs.input_bytes.saturating_add(source_bytes);
             }
-            Err(error) => inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?,
+            Err(error) => inputs.omit(identity, documentation_warning_kind(&error)),
         }
     }
-    Ok(())
 }
 
 fn package_file_input<'source>(
     origin: &SymbolOrigin,
     held: &'source AnalyzedFile,
     format: DocumentationSourceFormat,
-    limits: &crate::documentation::DocumentationLimits,
     retained_bytes_max: u64,
 ) -> Result<DocumentationInput<'source>, RiftError> {
     let unit = wire_unit(held.placement.unit());
@@ -2059,7 +1265,7 @@ fn package_file_input<'source>(
     };
     let text = held.file.source();
     let source = documentation_source(identity, text, origin, format, None, Vec::new());
-    let mut input = DocumentationInput::with_limits(source, text, limits)?;
+    let mut input = DocumentationInput::new(source, text, held.file.file_key().clone())?;
     if matches!(
         format,
         DocumentationSourceFormat::Markdown | DocumentationSourceFormat::Mdx
@@ -2068,7 +1274,7 @@ fn package_file_input<'source>(
     }
     if u64::try_from(text.len()).unwrap_or(u64::MAX) <= retained_bytes_max && !text.is_empty() {
         input = input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(text.len()).unwrap_or(u64::MAX),
@@ -2083,13 +1289,9 @@ struct DecodedPackageNotebooks {
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
 }
 
-fn decode_package_notebooks(
-    analyzed: &[AnalyzedFile],
-    limits: &crate::documentation::DocumentationLimits,
-) -> Result<DecodedPackageNotebooks, RiftError> {
+fn decode_package_notebooks(analyzed: &[AnalyzedFile]) -> DecodedPackageNotebooks {
     let mut notebooks = Vec::with_capacity(analyzed.len());
     let mut omissions = Vec::new();
-    let mut selected = 0_usize;
     for held in analyzed {
         if documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook)
@@ -2103,36 +1305,27 @@ fn decode_package_notebooks(
             },
             cell: None,
         };
-        match crate::documentation::notebook::decode_notebook_with_limits(
-            held.file.source(),
-            &identity,
-            limits,
-        ) {
+        match crate::documentation::notebook::decode_notebook(held.file.source(), &identity) {
             Ok(notebook) => {
-                selected = selected.saturating_add(notebook.cells().len());
-                limits.check_source_count(selected)?;
                 notebooks.push(Some(notebook));
             }
             Err(error) => {
-                selected = selected.saturating_add(1);
-                limits.check_source_count(selected)?;
                 omissions.push((identity, documentation_warning_kind(&error)));
                 notebooks.push(None);
             }
         }
     }
-    Ok(DecodedPackageNotebooks {
+    DecodedPackageNotebooks {
         notebooks,
         omissions,
-    })
+    }
 }
 
 fn append_attached_comment_inputs<'source>(
     analyzed: &'source [AnalyzedFile],
     origin: &SymbolOrigin,
-    package: &SymbolNamespace,
     inputs: &mut PackageDocumentationInputs<'source>,
-) -> Result<(), RiftError> {
+) {
     for held in analyzed {
         if !held
             .file
@@ -2143,23 +1336,16 @@ fn append_attached_comment_inputs<'source>(
         {
             continue;
         }
-        inputs.ensure_next().map_err(|error| {
-            errors::analysis::package_provider_failed()
-                .package(package_label(package))
-                .cause(error)
-                .error()
-        })?;
-        append_attached_comment(held, origin, package, inputs)?;
+
+        append_attached_comment(held, origin, inputs);
     }
-    Ok(())
 }
 
 fn append_attached_comment<'source>(
     held: &'source AnalyzedFile,
     origin: &SymbolOrigin,
-    package: &SymbolNamespace,
     inputs: &mut PackageDocumentationInputs<'source>,
-) -> Result<(), RiftError> {
+) {
     let source_text = held.file.source();
     let unit = wire_unit(held.placement.unit());
     let identity = DocumentationContentIdentity {
@@ -2167,19 +1353,6 @@ fn append_attached_comment<'source>(
         cell: None,
     };
     let source_bytes = u64::try_from(source_text.len()).unwrap_or(u64::MAX);
-    if source_bytes > inputs.limits.source_bytes_max()
-        || inputs.input_bytes.saturating_add(source_bytes) > inputs.limits.total_bytes_max()
-    {
-        inputs
-            .omit(identity, DocumentationWarningKind::SourceUnavailable)
-            .map_err(|error| {
-                errors::analysis::package_provider_failed()
-                    .package(package_label(package))
-                    .cause(error)
-                    .error()
-            })?;
-        return Ok(());
-    }
     let source = documentation_source(
         identity.clone(),
         source_text,
@@ -2188,25 +1361,18 @@ fn append_attached_comment<'source>(
         Some(held.file.syntax().language().clone()),
         Vec::new(),
     );
-    let mut input = match DocumentationInput::with_limits(source, source_text, &inputs.limits)
+    let mut input = match DocumentationInput::new(source, source_text, held.file.file_key().clone())
         .and_then(|input| input.with_indexed_syntax(held.file.path(), held.file.syntax_facts()))
     {
         Ok(input) => input,
         Err(error) => {
-            inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
-            return Ok(());
+            inputs.omit(identity, documentation_warning_kind(&error));
+            return;
         }
     };
     if source_bytes <= inputs.retained_bytes_max && !source_text.is_empty() {
         input = match input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(source_text.len()).unwrap_or(u64::MAX),
@@ -2214,21 +1380,12 @@ fn append_attached_comment<'source>(
         }]) {
             Ok(input) => input,
             Err(error) => {
-                inputs
-                    .omit(identity, documentation_warning_kind(&error))
-                    .map_err(|error| {
-                        errors::analysis::package_provider_failed()
-                            .package(package_label(package))
-                            .cause(error)
-                            .error()
-                    })?;
-                return Ok(());
+                inputs.omit(identity, documentation_warning_kind(&error));
+                return;
             }
         };
     }
     inputs.inputs.push(input);
-    inputs.input_bytes = inputs.input_bytes.saturating_add(source_bytes);
-    Ok(())
 }
 
 fn package_declarations<'declaration>(
@@ -2264,7 +1421,7 @@ fn package_declarations<'declaration>(
         let facts = bindings
             .get(&(
                 declaration.symbol.as_str(),
-                declaration.unit.0.clone(),
+                declaration.unit.to_string(),
                 declaration.range.start,
                 declaration.range.end,
             ))
@@ -2341,11 +1498,8 @@ fn documentation_source(
         DocumentationSourceFormat::Text => "text/plain",
         DocumentationSourceFormat::Notebook => "application/x-ipynb+json",
     };
-    let digest = content_digest(text.as_bytes());
     DocumentationSource {
         identity,
-        revision: digest.clone(),
-        content_digest: digest,
         origin: origin.clone(),
         format,
         media_type: media_type.to_owned(),
@@ -2369,18 +1523,7 @@ fn documentation_warning_kind(error: &RiftError) -> DocumentationWarningKind {
     }
 }
 
-/// The bytes a publication's `source_digest` covers: every unit's path and content digest,
-/// in unit order.
-#[derive(Serialize)]
-struct SourceFingerprint<'analysis> {
-    units: Vec<(&'analysis str, &'analysis str)>,
-}
-
 /// The records one publication is assembled from, and what the assembly could not do.
-///
-/// A collection that reaches its bound reports the cut once. Every record past the bound
-/// meets the same full collection, so warning per record would fill the warning list with
-/// one repeated entry and drop everything else the analysis met.
 #[derive(Default)]
 struct Records {
     units: Vec<PackageSourceUnit>,
@@ -2388,17 +1531,12 @@ struct Records {
     declarations: Vec<PackageSymbol>,
     edges: Vec<rift_protocol::index::StoredEdge>,
     occurrences: Vec<PackageOccurrence>,
-    occurrence_languages: BTreeSet<String>,
     documents: Vec<PackageDocument>,
     warnings: Vec<PackageAnalysisWarning>,
-    symbols_truncated: bool,
     identity_incomplete: bool,
     symbol_documents: BTreeSet<String>,
-    documents_truncated: bool,
     retained_source: Option<RetainedSourceLimits>,
     retained_source_bytes: u64,
-    publication: rift_protocol::configuration::PackageConfiguration,
-    documentation: crate::documentation::DocumentationLimits,
 }
 
 fn javascript_module_source(owner: &SymbolNamespace, held: &AnalyzedFile) -> bool {
@@ -2421,7 +1559,7 @@ fn file_module_declarations_retained(file: &AnalyzedFile) -> bool {
     let syntax = file.file.syntax();
     let omitted = syntax.left_out_symbols();
     syntax.left_out_declaration_count() == 0
-        || (syntax.language().name == "javascript"
+        || (syntax.shipped_language() == Some(ShippedLanguage::JavaScript)
             && syntax.left_out_declaration_count() == omitted.len()
             && omitted.iter().all(|symbol| {
                 symbol.syntax_element_kind == Some("pair")
@@ -2456,18 +1594,17 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 
 impl Records {
     fn sort_publication(&mut self) {
-        self.units
-            .sort_by(|left, right| left.unit.0.cmp(&right.unit.0));
+        self.units.sort_by(|left, right| left.unit.cmp(&right.unit));
         self.declarations.sort_by(|left, right| {
             (
                 &left.symbol.as_str().to_owned(),
-                &left.unit.0,
+                left.unit.as_str(),
                 left.range.start,
                 left.range.end,
             )
                 .cmp(&(
                     &right.symbol.as_str().to_owned(),
-                    &right.unit.0,
+                    right.unit.as_str(),
                     right.range.start,
                     right.range.end,
                 ))
@@ -2481,30 +1618,21 @@ impl Records {
     fn static_occurrences(
         &mut self,
         semantics: &WorkspaceSemantics,
-        analyzed: &[AnalyzedFile],
         revision: &rift_protocol::revision::Revision,
-        limit: usize,
     ) {
         let sources = self
             .units
             .iter()
-            .map(|unit| (unit.unit.as_str(), (unit.source.as_str(), &unit.language)))
-            .collect::<BTreeMap<_, _>>();
-        let digests = analyzed
-            .iter()
-            .map(|held| (held.placement.unit(), held.file.digest()))
+            .map(|unit| (unit.unit.as_str(), unit.source.as_str()))
             .collect::<BTreeMap<_, _>>();
         let mut occurrences = BTreeMap::new();
         for occurrence in semantics.static_occurrences() {
             let rift_provider::NormalizedTarget::Symbol(target) = &occurrence.target else {
                 continue;
             };
-            let unit = occurrence.binding.unit().to_string();
-            if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
-                continue;
-            }
+            let unit = occurrence.binding.unit().address();
             let range = occurrence.callee_range;
-            let Some((source, language)) = sources.get(unit.as_str()) else {
+            let Some(source) = sources.get(unit.as_str()) else {
                 continue;
             };
             let bytes = usize::try_from(range.start)
@@ -2515,38 +1643,33 @@ impl Records {
                 continue;
             }
             let key = (unit, range.start, range.end, target);
-            if occurrences.len() == limit && !occurrences.contains_key(&key) {
-                break;
-            }
-            self.occurrence_languages
-                .insert(language.identity_segment());
-            let facet = occurrence.target_binding.as_ref();
-            let held = occurrences.entry(key).or_insert(facet);
+
+            let contribution = occurrence.target_binding.as_ref();
+            let held = occurrences.entry(key).or_insert(contribution);
             if held.is_none() {
-                *held = facet;
+                *held = contribution;
             }
         }
         self.occurrences = occurrences
             .into_iter()
-            .map(|((unit, start, end, symbol), facet)| PackageOccurrence {
-                target_facet: facet.map(Into::into),
-                target_revision: revision
-                    .answers_for_symbol(symbol)
-                    .then(|| revision.clone()),
-                symbol: symbol.clone(),
-                unit: SourceUnitId(unit),
-                range: TextRange { start, end },
-                producer: None,
-            })
+            .map(
+                |((unit, start, end, symbol), contribution)| PackageOccurrence {
+                    target_source: contribution.map(Into::into),
+                    target_revision: contribution
+                        .and_then(|binding| binding.unit().source_owner())
+                        .is_some_and(|owner| revision.answers_for(owner))
+                        .then(|| revision.clone()),
+                    symbol: symbol.clone(),
+                    unit,
+                    range: TextRange { start, end },
+                    producer: None,
+                },
+            )
             .collect();
     }
 
-    /// Records one warning, dropping it once the publication's warning bound is reached:
-    /// the bound is what a reader can act on, and the log carries the rest.
     fn warn(&mut self, warning: PackageAnalysisWarning) {
-        if self.warnings.len() < bound(self.publication.warnings) {
-            self.warnings.push(warning);
-        }
+        self.warnings.push(warning);
     }
 
     /// Emits one file's unit record, its declarations, and the documents they rank under.
@@ -2557,33 +1680,24 @@ impl Records {
         let source = held.file.source();
         let needs_document = documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook);
-        let publishes_document = needs_document && self.document_capacity();
-        let mut retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
-        let content_digest = file_digest(held.file.digest());
-        let mut record = PackageSourceUnit {
+        let mut retained = self.retained(source, &path, if needs_document { 2 } else { 1 })?;
+
+        let record = PackageSourceUnit {
             unit: unit.clone(),
             path: path.clone(),
             language: language.clone(),
-            content_digest: content_digest.clone(),
-            source: if publishes_document {
+
+            source: if needs_document {
                 retained.text.clone()
             } else {
                 std::mem::take(&mut retained.text)
             },
             source_complete: retained.complete,
-            digest: Digest(String::new()),
         };
-        record.digest = digest_of(&record, package)?;
+
         self.units.push(record);
-        if publishes_document {
-            let document_digest = if retained.complete {
-                content_digest
-            } else {
-                text_digest(&retained.text)
-            };
-            self.file_document(package, &language, &unit, &path, retained, document_digest)?;
-        } else if needs_document {
-            self.warn_document_full();
+        if needs_document {
+            self.file_document(package, &language, &unit, &path, retained);
         }
         Ok(())
     }
@@ -2593,42 +1707,37 @@ impl Records {
         &mut self,
         package: &SymbolNamespace,
         language: &Language,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         path: &ProjectPath,
         retained: RetainedSource,
-        content_digest: Digest,
-    ) -> Result<(), RiftError> {
+    ) {
         let name = file_name(path);
         let document = PackageDocument {
-            identity: unit.0.clone(),
+            identity: unit.to_string(),
             kind: PackageDocumentKind::File,
             unit: unit.clone(),
             language: language.clone(),
             namespace: package.clone(),
-            content_digest,
-            identifier_terms: identifier_terms_with_limit(
-                &[&name],
-                self.publication.identifier_terms,
-            ),
+
+            identifier_terms: identifier_terms(&[&name]),
             name,
             qualified_name: None,
             signature: None,
             documentation: None,
             declaration_source: None,
             file_content: Some(retained.text),
-            digest: Digest(String::new()),
         };
-        self.document(document)
+        self.documents.push(document);
     }
 
-    /// Retains separate reference occurrences from the captured adjacency.
+    /// Retains separate reference occurrences from the captured static uses.
     fn edges(
         &mut self,
         owner: &SymbolNamespace,
         semantics: &WorkspaceSemantics,
         analyzed: &[AnalyzedFile],
-        limit: usize,
     ) -> Result<(), RiftError> {
+        let uses = file_modules::uses_by_owner(semantics);
         let objects = self
             .objects
             .iter()
@@ -2638,7 +1747,7 @@ impl Records {
         let units = self
             .units
             .iter()
-            .map(|unit| (unit.unit.0.clone(), unit.source_complete))
+            .map(|unit| (unit.unit.to_string(), unit.source_complete))
             .collect::<BTreeMap<_, _>>();
         let mut modules = BTreeMap::new();
         let sources = analyzed
@@ -2646,23 +1755,22 @@ impl Records {
             .map(|held| {
                 let unit = held.placement.unit().to_string();
                 let syntax = held.file.syntax();
-                let language = syntax.language().name.as_str();
-                if !self.symbols_truncated
-                    && matches!(language, "javascript" | "typescript" | "rust")
+                let language = ShippedLanguage::of(syntax.language());
+                if language.is_some_and(|it| it.is_ecmascript() || it == ShippedLanguage::Rust)
                     && let Some(module) = held.placement.logical_identity(".")
                     && !objects.contains(module.as_str())
-                    && semantics
-                        .edges()
-                        .outgoing(module)
-                        .iter()
+                    && uses
+                        .get(module)
+                        .into_iter()
+                        .flatten()
                         .any(|edge| !edge.is_file_module_reference())
                 {
-                    let proven = (language != "javascript"
+                    let proven = (language != Some(ShippedLanguage::JavaScript)
                         || javascript_module_source(owner, held))
                         && units.get(&unit) == Some(&true)
                         && !syntax.has_errors()
                         && file_module_declarations_retained(held)
-                        && semantics.edges().edge_module(held.placement.unit()) == Some(module);
+                        && semantics.unit_module(held.placement.unit()) == Some(module);
                     modules
                         .entry(module)
                         .and_modify(|held| *held = None)
@@ -2680,34 +1788,21 @@ impl Records {
             if !objects.contains(id.as_str()) {
                 continue;
             }
-            for edge in semantics
-                .edges()
-                .outgoing(id)
-                .iter()
-                .filter(|edge| !edge.is_graph_edge() && !edge.is_file_module_reference())
+            for edge in uses
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|edge| !edge.is_file_module_reference())
             {
-                if self.edges.len() >= limit {
-                    self.warn(truncation(
-                        "edges",
-                        u64::try_from(limit).unwrap_or(u64::MAX),
-                    ));
-                    return Ok(());
-                }
-                if SymbolFqdn::parse(edge.from().as_str()).is_err()
-                    || SymbolFqdn::parse(edge.to().as_str()).is_err()
-                {
-                    self.identity_incomplete = true;
-                    continue;
-                }
-                let edge = edge.to_protocol();
+                let edge = file_modules::protocol_use((id, edge.clone()));
                 if let Some(span) = edge.occurrence.as_ref() {
                     let valid = usize::try_from(span.range.start)
                         .ok()
                         .zip(usize::try_from(span.range.end).ok())
                         .filter(|(start, end)| start <= end)
-                        .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                        .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                         .is_some();
-                    if !units.contains_key(&span.unit.0) {
+                    if !units.contains_key(span.unit.as_str()) {
                         self.identity_incomplete = true;
                         continue;
                     }
@@ -2720,15 +1815,9 @@ impl Records {
                 self.edges.push(edge);
             }
         }
-        self.graph_edges(owner, semantics, &objects, &units, &sources, limit)?;
-        self.module_edges(owner, semantics, &objects, &modules, limit);
-        self.publish_empty_file_modules(owner, semantics, analyzed, &objects, &units);
-        if semantics.edges().dropped_edges() > 0 {
-            self.warn(truncation(
-                "edges",
-                u64::try_from(limit).unwrap_or(u64::MAX),
-            ));
-        }
+        self.graph_edges(owner, semantics, &objects, &units, &sources)?;
+        self.module_edges(owner, &uses, &objects, &modules);
+        self.publish_empty_file_modules(owner, semantics, &uses, analyzed, &objects, &units);
         Ok(())
     }
 
@@ -2738,16 +1827,15 @@ impl Records {
     fn module_edges(
         &mut self,
         owner: &SymbolNamespace,
-        semantics: &WorkspaceSemantics,
+        uses: &file_modules::UsesByOwner<'_>,
         objects: &BTreeSet<String>,
-        modules: &BTreeMap<&SymbolFqdn, Option<&AnalyzedFile>>,
-        limit: usize,
+        modules: &BTreeMap<&SymbolAddress, Option<&AnalyzedFile>>,
     ) {
         let checked = modules
             .iter()
             .filter_map(|(&module, &held)| Some((module, held?)));
-        let javascript = |(_, held): &(&SymbolFqdn, &AnalyzedFile)| {
-            held.file.syntax().language().name == "javascript"
+        let javascript = |(_, held): &(&SymbolAddress, &AnalyzedFile)| {
+            ShippedLanguage::of(held.file.syntax().language()) == Some(ShippedLanguage::JavaScript)
         };
         // Existing TypeScript and Rust imports retain their place under the package caps.
         let existing = checked
@@ -2755,8 +1843,8 @@ impl Records {
             .filter(|entry| !javascript(entry))
             .chain(checked.clone().filter(javascript));
         let runtime = checked.filter(|(_, held)| {
-            let site = held.file.syntax().language().name.as_str();
-            matches!(site, "javascript" | "typescript")
+            ShippedLanguage::of(held.file.syntax().language())
+                .is_some_and(ShippedLanguage::is_ecmascript)
                 && !crate::static_resolution::is_declaration_file(held.file.path().as_str())
                 && javascript_module_source(owner, held)
         });
@@ -2766,35 +1854,38 @@ impl Records {
         let mut published = BTreeSet::new();
         for ((module, held), supplemental) in passes {
             let language = held.file.syntax().language();
-            let Ok(identity) = SymbolFqdn::parse(module.as_str()) else {
+            let Ok(identity) = SymbolAddress::parse(module.as_str()) else {
                 continue;
             };
             if !identity.path().declarations().is_empty() {
                 continue;
             }
             let name = identity.path().specifier();
-            if !identity.matches_namespace(owner) || identity.language() != *language {
+            if !unit_has_owner(held.placement.unit(), owner)
+                || identity.language().name != language.name
+            {
                 continue;
             }
-            let direct_roles: &[EdgeKind] = match (language.name.as_str(), supplemental) {
-                ("javascript", false) => &[EdgeKind::Calls],
-                ("javascript", true) => &[EdgeKind::Reads, EdgeKind::Writes],
-                ("typescript", true) => &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes],
+            let direct_roles: &[EdgeKind] = match (ShippedLanguage::of(language), supplemental) {
+                (Some(ShippedLanguage::JavaScript), false) => &[EdgeKind::Calls],
+                (Some(ShippedLanguage::JavaScript), true) => &[EdgeKind::Reads, EdgeKind::Writes],
+                (Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx), true) => {
+                    &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes]
+                }
                 _ => &[],
             };
             let declarations = (!direct_roles.is_empty())
                 .then(|| javascript_declaration_scopes(held.file.syntax()))
                 .flatten();
-            for edge in semantics.edges().outgoing(module) {
-                let occurrence = edge.occurrence();
+            for edge in uses.get(module).into_iter().flatten() {
+                let occurrence = edge.source;
                 let range = occurrence.range();
-                let import = !supplemental && edge.kind() == EdgeKind::Imports;
-                let direct = direct_roles.contains(&edge.kind())
+                let import = !supplemental && edge.kind == EdgeKind::Imports;
+                let direct = direct_roles.contains(&edge.kind)
                     && declarations
                         .as_ref()
                         .is_some_and(|scopes| scopes.resolve(range.start(), range.end()).is_none());
-                if edge.is_graph_edge()
-                    || edge.is_file_module_reference()
+                if edge.is_file_module_reference()
                     || !(import || direct)
                     || occurrence.unit() != held.placement.unit()
                     || held
@@ -2805,40 +1896,31 @@ impl Records {
                 {
                     continue;
                 }
-                let local = objects.contains(edge.to().as_str());
+                let local = objects.contains(file_modules::target(edge).as_str());
                 if !local && !import {
                     continue;
                 }
                 let external = !local
-                    && SymbolFqdn::parse(edge.to().as_str()).is_ok_and(|target| {
-                        !target.matches_namespace(owner)
+                    && edge.target_owner.is_some_and(|target| {
+                        target.address_namespace() != owner.address_namespace()
                             && matches!(
-                                target.namespace(),
+                                target,
                                 SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                             )
                     });
                 // The crate-root projection is limited to imports owned outside this package.
-                if language.name == "rust" && !external {
+                if ShippedLanguage::of(language) == Some(ShippedLanguage::Rust) && !external {
                     continue;
                 }
                 if !local && !external {
                     self.identity_incomplete = true;
                     continue;
                 }
-                if self.edges.len() >= limit {
-                    self.warn(truncation(
-                        "edges",
-                        u64::try_from(limit).unwrap_or(u64::MAX),
-                    ));
-                    return;
+                if published.insert(module) {
+                    self.publish_file_module(owner, language, &name, module);
                 }
-                if !published.contains(module) {
-                    if !self.publish_file_module(owner, language, &name, module) {
-                        return;
-                    }
-                    published.insert(module);
-                }
-                self.edges.push(edge.to_protocol());
+                self.edges
+                    .push(file_modules::protocol_use((module, edge.clone())));
             }
         }
     }
@@ -2849,13 +1931,12 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         semantics: &WorkspaceSemantics,
+        uses: &file_modules::UsesByOwner<'_>,
         analyzed: &[AnalyzedFile],
         objects: &BTreeSet<String>,
         units: &BTreeMap<String, bool>,
     ) {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return;
         }
         let mut candidates = BTreeMap::new();
@@ -2864,10 +1945,10 @@ impl Records {
                 continue;
             };
             if objects.contains(module.as_str())
-                || semantics
-                    .edges()
-                    .outgoing(module)
-                    .iter()
+                || uses
+                    .get(module)
+                    .into_iter()
+                    .flatten()
                     .any(|edge| !edge.is_file_module_reference())
             {
                 continue;
@@ -2877,19 +1958,19 @@ impl Records {
             let path = held.file.path().as_str();
             let module_extension = matches!(
                 (
-                    language.name.as_str(),
+                    ShippedLanguage::of(language),
                     path.rfind('.')
                         .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
                 ),
                 (
-                    "javascript",
+                    Some(ShippedLanguage::JavaScript),
                     Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
                 ) | (
-                    "typescript",
+                    Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx),
                     Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
                 )
             );
-            let proven = matches!(language.name.as_str(), "javascript" | "typescript")
+            let proven = ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
                 && (module_extension || javascript_module_source(owner, held))
                 && !crate::static_resolution::is_declaration_file(path)
                 && units.get(&held.placement.unit().to_string()) == Some(&true)
@@ -2914,7 +1995,7 @@ impl Records {
             candidates.remove(identity);
         }
         for (module, language) in candidates {
-            let (Some(language), Ok(identity)) = (language, SymbolFqdn::parse(module.as_str()))
+            let (Some(language), Ok(identity)) = (language, SymbolAddress::parse(module.as_str()))
             else {
                 continue;
             };
@@ -2922,11 +2003,8 @@ impl Records {
                 continue;
             }
             let name = identity.path().specifier();
-            if identity.matches_namespace(owner)
-                && identity.language() == *language
-                && !self.publish_file_module(owner, language, &name, module)
-            {
-                return;
+            if identity.language() == *language {
+                self.publish_file_module(owner, language, &name, module);
             }
         }
     }
@@ -2936,24 +2014,18 @@ impl Records {
         owner: &SymbolNamespace,
         language: &Language,
         name: &str,
-        module: &SymbolFqdn,
-    ) -> bool {
-        if self.objects.len() >= bound(self.publication.symbols) {
-            self.symbols_truncated = true;
-            self.warn(truncation("objects", u64::from(self.publication.symbols)));
-            return false;
-        }
+        module: &SymbolAddress,
+    ) {
         let facts =
             PortableSymbolFacts::new(language.clone(), name, name, ExactKind("module".to_owned()))
                 .kinds(vec![SymbolKind::Module]);
         let origin = ContributionOrigin::new(None, SourceKind::Synthetic)
             .expect("source-less module origin");
         let mut object = rift_provider::AssembledSymbol::wire_facts(&facts, &origin);
-        object.fqdn = Some(SymbolFqdn::parse(module.as_str()).expect("canonical symbol FQDN"));
+        object.fqdn = Some(SymbolAddress::parse(module.as_str()).expect("canonical symbol FQDN"));
         object.registry = owner.registry();
         self.object_unavailable(&object, name, None);
         self.objects.push(object);
-        true
     }
 
     fn graph_edges(
@@ -2963,7 +2035,6 @@ impl Records {
         objects: &BTreeSet<String>,
         units: &BTreeMap<String, bool>,
         sources: &BTreeMap<String, &str>,
-        limit: usize,
     ) -> Result<(), RiftError> {
         for edge in semantics.graph().edges() {
             let Some(from) = semantics
@@ -2985,13 +2056,7 @@ impl Records {
             else {
                 continue;
             };
-            if self.edges.len() >= limit {
-                self.warn(truncation(
-                    "edges",
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                ));
-                break;
-            }
+
             let occurrence = edge
                 .occurrence()
                 .map(|binding| rift_protocol::read::SourceUnitSpan {
@@ -3006,9 +2071,9 @@ impl Records {
                     .ok()
                     .zip(usize::try_from(span.range.end).ok())
                     .filter(|(start, end)| start < end)
-                    .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                    .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                     .is_some();
-                if !units.contains_key(&span.unit.0) {
+                if !units.contains_key(span.unit.as_str()) {
                     self.identity_incomplete = true;
                     continue;
                 }
@@ -3020,15 +2085,15 @@ impl Records {
             }
             let kind = edge_kind(edge.kind());
             self.edges.push(rift_protocol::index::StoredEdge {
-                target_facet: edge.target_facet().map(Into::into),
+                target_source: edge.target_source().map(Into::into),
                 target_revision: None,
                 producer: None,
-                from: SymbolFqdn::parse(from.as_str()).map_err(|_| {
+                from: SymbolAddress::parse(from.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()
                         .package(package_label(owner))
                         .error()
                 })?,
-                to: SymbolFqdn::parse(to.as_str()).map_err(|_| {
+                to: SymbolAddress::parse(to.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()
                         .package(package_label(owner))
                         .error()
@@ -3065,7 +2130,7 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for record in semantics.graph().records() {
             if record
@@ -3073,11 +2138,6 @@ impl Records {
                 .is_some_and(|identity| semantics.rust_pattern_local(identity))
             {
                 continue;
-            }
-            if self.objects.len() >= bound(self.publication.symbols) {
-                self.symbols_truncated = true;
-                self.warn(truncation("objects", u64::from(self.publication.symbols)));
-                break;
             }
             let assembled = semantics.assembled_record(record).ok_or_else(|| {
                 errors::analysis::package_provider_failed()
@@ -3090,10 +2150,9 @@ impl Records {
                     .error()
             })?;
             let mut object = assembled.to_protocol_symbol(facts);
-            self.object_identity(owner, origin, &mut object);
+            let (mut has_source, mut identity_validated) = (false, false);
             let document_signature =
                 stub_document_signature(semantics, assembled.contributions(), &files, &admitted);
-            let mut has_source = false;
             for key in assembled.contributions() {
                 let contribution = semantics.graph().contribution(key).ok_or_else(|| {
                     errors::analysis::package_provider_failed()
@@ -3110,11 +2169,15 @@ impl Records {
                     self.identity_incomplete = true;
                     continue;
                 };
+                if !identity_validated {
+                    self.object_identity(owner, origin, &mut object, true);
+                    identity_validated = true;
+                }
                 self.object_unavailable(&object, facts.qualified_name(), Some(contribution));
                 let Some(_) = object
                     .fqdn
                     .as_ref()
-                    .filter(|id| SymbolFqdn::parse(id.as_str()).is_ok())
+                    .filter(|id| SymbolAddress::parse(id.as_str()).is_ok())
                 else {
                     self.identity_incomplete = true;
                     self.warn(PackageAnalysisWarning::IdentityUnresolved {
@@ -3138,6 +2201,9 @@ impl Records {
                     starts,
                 )?;
             }
+            if !identity_validated {
+                self.object_identity(owner, origin, &mut object, false);
+            }
             if object.fqdn.is_none() && !has_source {
                 self.unresolved_object(facts.qualified_name());
             }
@@ -3154,23 +2220,18 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for held in analyzed {
             let unit = wire_unit(held.placement.unit());
             complete &= held.file.syntax().left_out_declaration_count()
                 == held.file.syntax().left_out_symbols().len();
-            if !admitted.contains(&unit.0) {
+            if !admitted.contains(unit.as_str()) {
                 complete = false;
                 continue;
             }
             for symbol in held.file.syntax().left_out_symbols() {
                 complete &= retained_declaration_ranges(held.file.source(), symbol);
-                if self.objects.len() >= bound(self.publication.symbols) {
-                    self.symbols_truncated = true;
-                    self.warn(truncation("objects", u64::from(self.publication.symbols)));
-                    return false;
-                }
                 let facts = symbol.facts(held.file.syntax().language());
                 let object =
                     rift_provider::AssembledSymbol::wire_facts(&facts, held.placement.origin());
@@ -3205,6 +2266,7 @@ impl Records {
         owner: &SymbolNamespace,
         origin: &SymbolOrigin,
         object: &mut Symbol,
+        admitted_source: bool,
     ) {
         let registry = owner.registry();
         let foreign_registry = object
@@ -3212,11 +2274,13 @@ impl Records {
             .as_ref()
             .zip(registry.as_ref())
             .is_some_and(|(actual, expected)| actual != expected);
-        let valid_identity = |id: &rift_protocol::read::SymbolFqdn| {
+        let valid_owner = admitted_source || object_has_owner(object, owner);
+        let object_language = object.language.name.clone();
+        let valid_identity = |id: &rift_protocol::read::SymbolAddress| {
             !foreign_registry
-                && rift_protocol::identity::SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
-                    identity.matches_namespace(owner) && identity.language() == object.language
-                })
+                && rift_protocol::identity::SymbolAddress::parse(id.as_str()).is_ok_and(
+                    |identity| valid_owner && identity.language().name == object_language,
+                )
         };
         if object.fqdn.as_ref().is_some_and(|id| !valid_identity(id)) {
             object.fqdn = None;
@@ -3295,14 +2359,6 @@ impl Records {
             .fqdn
             .as_ref()
             .expect("established declaration identity");
-        if self.declarations.len() >= bound(self.publication.symbols) {
-            self.symbols_truncated = true;
-            self.warn(truncation(
-                "declarations",
-                u64::from(self.publication.symbols),
-            ));
-            return Ok(());
-        }
         let binding = contribution.source().expect("captured source binding");
         let facts = contribution.facts().ok_or_else(|| {
             errors::analysis::package_provider_failed()
@@ -3329,10 +2385,9 @@ impl Records {
                     .contains(&rift_protocol::read::SymbolKind::Public));
         let publishes_document = public
             && object.name_is_public()
-            && self.document_capacity()
             && self.symbol_documents.insert(id.as_str().to_owned());
         let retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
-        let mut record = PackageSymbol {
+        let record = PackageSymbol {
             symbol: id.clone(),
             origin: rift_provider::AssembledSymbol::wire_origin(contribution.origin()),
             unit: unit.clone(),
@@ -3352,9 +2407,8 @@ impl Records {
             source: retained.text,
             source_complete: retained.complete,
             public,
-            digest: Digest(String::new()),
         };
-        record.digest = digest_of(&record, owner)?;
+
         if publishes_document {
             let document = PackageDocument {
                 identity: id.as_str().to_owned(),
@@ -3362,11 +2416,8 @@ impl Records {
                 unit,
                 language: facts.language().clone(),
                 namespace: owner.clone(),
-                content_digest: text_digest(&record.source),
-                identifier_terms: identifier_terms_with_limit(
-                    &[facts.name(), facts.qualified_name()],
-                    self.publication.identifier_terms,
-                ),
+
+                identifier_terms: identifier_terms(&[facts.name(), facts.qualified_name()]),
                 name: facts.name().to_owned(),
                 qualified_name: Some(facts.qualified_name().to_owned()),
                 signature: document_signature
@@ -3383,39 +2434,11 @@ impl Records {
                     .map(|documentation| documentation.text.clone()),
                 declaration_source: Some(record.source.clone()),
                 file_content: None,
-                digest: Digest(String::new()),
             };
-            self.document(document)?;
-        } else if public && object.name_is_public() && !self.document_capacity() {
-            self.warn_document_full();
+            self.documents.push(document);
         }
         self.declarations.push(record);
         Ok(())
-    }
-
-    /// Takes one document, or reports the bound once the collection reaches it.
-    fn document(&mut self, mut document: PackageDocument) -> Result<(), RiftError> {
-        if !self.document_capacity() {
-            self.warn_document_full();
-            return Ok(());
-        }
-        document.digest = digest_of(&document, &document.namespace.clone())?;
-        self.documents.push(document);
-        Ok(())
-    }
-
-    fn document_capacity(&self) -> bool {
-        self.documents.len() < bound(self.publication.documents)
-    }
-
-    fn warn_document_full(&mut self) {
-        if !self.documents_truncated {
-            self.documents_truncated = true;
-            self.warn(truncation(
-                "documents",
-                u64::from(self.publication.documents),
-            ));
-        }
     }
 
     /// The bytes one record retains, reporting a cut once for the record that made it.
@@ -3501,36 +2524,52 @@ fn file_name(path: &ProjectPath) -> String {
 }
 
 /// The words a ranking splits identifiers into: each name split on case and separator
-/// boundaries, lowercased, deduplicated, in first-seen order, at most
-/// `PACKAGE_IDENTIFIER_TERMS_MAX` of them by default.
-///
-/// The cut is a work bound, not a decision: the terms a ranking reads come from a
-/// declaration's own name, and a name splitting into more than a thousand words ranks on
-/// the first thousand.
-#[cfg(test)]
+/// boundaries, lowercased, deduplicated, in first-seen order.
 fn identifier_terms(names: &[&str]) -> Vec<String> {
-    identifier_terms_with_limit(names, rift_protocol::index::PACKAGE_IDENTIFIER_TERMS_MAX)
-}
-
-/// Splits identifier words under the accepted publication bound.
-fn identifier_terms_with_limit(names: &[&str], maximum: u32) -> Vec<String> {
-    let terms_max = bound(maximum);
     let mut terms: Vec<String> = Vec::new();
-    for name in names {
-        for word in split_identifier_words(name) {
-            if terms.len() >= terms_max {
-                return terms;
-            }
-            let word = word.to_lowercase();
-            if !terms.contains(&word) {
-                terms.push(word);
-            }
+    for word in names.iter().flat_map(|name| split_identifier_words(name)) {
+        let word = word.to_lowercase();
+        if !terms.contains(&word) {
+            terms.push(word);
         }
     }
     terms
 }
 
 /// The origin every declaration of one analyzed package carries.
+pub(crate) fn unit_has_owner(unit: &rift_core::SourceUnitId, owner: &SymbolNamespace) -> bool {
+    match unit.source_owner() {
+        Some(selected) => selected == &owner.address_namespace(),
+        None => owner.is_local(),
+    }
+}
+
+pub(crate) fn object_has_owner(object: &Symbol, owner: &SymbolNamespace) -> bool {
+    origin_has_owner(&object.origin, owner)
+}
+
+fn origin_has_owner(origin: &SymbolOrigin, owner: &SymbolNamespace) -> bool {
+    match owner {
+        SymbolNamespace::Package { .. } => {
+            origin
+                .package
+                .as_ref()
+                .and_then(|package| package.namespace().ok())
+                .as_ref()
+                == Some(owner)
+        }
+        SymbolNamespace::Runtime { .. } => {
+            origin
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.namespace().ok())
+                .as_ref()
+                == Some(owner)
+        }
+        _ => owner.is_local() && origin.package.is_none() && origin.runtime.is_none(),
+    }
+}
+
 fn symbol_origin(
     owner: &SymbolNamespace,
     origin: &ContributionOrigin,
@@ -3563,24 +2602,6 @@ fn symbol_origin(
     Ok(result)
 }
 
-/// The warning a collection that reached its bound reports.
-fn truncation(collection: &str, bound: u64) -> PackageAnalysisWarning {
-    PackageAnalysisWarning::PublicationTruncated {
-        collection: collection.to_owned(),
-        bound,
-    }
-}
-
-/// The digest of one record, as [`rift_core::package_records::record_digest`] computes it.
-fn digest_of<T: Serialize>(record: &T, package: &SymbolNamespace) -> Result<Digest, RiftError> {
-    rift_core::package_records::record_digest(record).map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .source(error)
-            .error()
-    })
-}
-
 /// One publication bound as the in-memory count a collection compares against.
 ///
 /// Every bound this module reads is a `u32` the protocol states, and `u32` always fits
@@ -3589,17 +2610,8 @@ const fn bound(value: u32) -> usize {
     value as usize
 }
 
-/// The wire digest of one text, in the eight-character form every wire digest takes.
-fn text_digest(text: &str) -> Digest {
-    file_digest(crate::FileDigest::of(text.as_bytes()))
-}
-
-fn file_digest(digest: crate::FileDigest) -> Digest {
-    digest.wire()
-}
-
-fn wire_unit(unit: &CoreSourceUnitId) -> SourceUnitId {
-    SourceUnitId(unit.to_string())
+fn wire_unit(unit: &CoreSourceUnitId) -> SourceAddress {
+    unit.address()
 }
 
 fn wire_path(path: &CoreProjectPath) -> ProjectPath {
@@ -3614,16 +2626,14 @@ fn parsed_file(
     package_language: &Language,
     syntax_limits: rift_syntax::SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
+    let source =
+        crate::PackageSyntaxSource::new(file, package, "", package_language, syntax_limits);
     Ok(IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        crate::FileDigest::of(file.text().as_bytes()),
+        source.identity().source_identity.clone(),
         false,
-        std::sync::Arc::clone(
-            crate::PackageSyntaxSource::new(file, package, package_language, syntax_limits)
-                .parse()?
-                .facts(),
-        ),
+        std::sync::Arc::clone(source.parse()?.facts()),
     ))
 }
 
@@ -3663,16 +2673,7 @@ fn placement_of(
                 .error()
         })?,
     };
-    let address = unit.to_string();
-    let identity_path = address
-        .strip_prefix("rift://source/")
-        .ok_or_else(|| {
-            errors::analysis::package_identity_invalid()
-                .package(package_label(package))
-                .path(Path::new(path.as_str()))
-                .error()
-        })?
-        .to_owned();
+    let identity_path = unit.identity_path();
     Ok(DocumentPlacement::new(
         file.origin().unwrap_or(origin).clone(),
         unit,
@@ -3701,9 +2702,9 @@ pub enum PackageLanguage {
     HtmlAngular,
     /// CSS selectors and properties are public declarations.
     Css,
-    /// Vue elements and script declarations are public unless marked private or protected.
+    /// Vue component sources with separate module and instance script scopes.
     Vue,
-    /// Svelte elements and script declarations are public unless marked private or protected.
+    /// Svelte component sources with separate module and instance script scopes.
     Svelte,
     /// C declarations are public.
     C,
@@ -3719,23 +2720,15 @@ pub enum PackageLanguage {
 /// class reaches.
 const PRIVATE_ELEMENT_PREFIX: char = '#';
 
-/// The shipped language a definition serves `language` under.
-fn shipped_language(language: &Language) -> Option<ShippedLanguage> {
-    rift_syntax::definitions()
-        .iter()
-        .map(|definition| definition.shipped())
-        .find(|shipped| &shipped.language() == language)
-}
-
 impl PackageLanguage {
     /// Rules for one language, when a shipped definition serves it.
     #[must_use]
     pub fn for_language(language: &Language) -> Option<Self> {
-        match shipped_language(language)? {
+        match ShippedLanguage::of(language)? {
             ShippedLanguage::Rust => Some(Self::Rust),
             ShippedLanguage::Python => Some(Self::Python),
             ShippedLanguage::Java => Some(Self::Java),
-            ShippedLanguage::Kotlin => Some(Self::Kotlin),
+            ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => Some(Self::Kotlin),
             ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => Some(Self::TypeScript),
             ShippedLanguage::Html => Some(Self::Html),
             ShippedLanguage::HtmlAngular => Some(Self::HtmlAngular),
@@ -3759,7 +2752,11 @@ impl PackageLanguage {
         match self {
             Self::Rust => &[ShippedLanguage::Rust],
             Self::Python => &[ShippedLanguage::Python, ShippedLanguage::Cython],
-            Self::Java | Self::Kotlin => &[ShippedLanguage::Java, ShippedLanguage::Kotlin],
+            Self::Java | Self::Kotlin => &[
+                ShippedLanguage::Java,
+                ShippedLanguage::Kotlin,
+                ShippedLanguage::KotlinScript,
+            ],
             Self::TypeScript => &[
                 ShippedLanguage::JavaScript,
                 ShippedLanguage::TypeScript,
@@ -3796,16 +2793,14 @@ impl PackageLanguage {
     fn is_public(self, symbol: &SyntaxSymbol, python: Option<&PythonExports<'_>>) -> bool {
         match self {
             Self::Rust => symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str()),
-            Self::Java | Self::Kotlin => is_exported(symbol),
+            Self::Java | Self::Kotlin | Self::Vue | Self::Svelte => is_exported(symbol),
             Self::Python | Self::Cython => python.is_some_and(|exports| exports.is_public(symbol)),
-            Self::TypeScript | Self::Vue | Self::Svelte => {
-                !symbol.visibility.as_deref().is_some_and(|visibility| {
-                    matches!(
-                        EcmaScriptKeyword::parse(visibility),
-                        Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
-                    )
-                })
-            }
+            Self::TypeScript => !symbol.visibility.as_deref().is_some_and(|visibility| {
+                matches!(
+                    EcmaScriptKeyword::parse(visibility),
+                    Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
+                )
+            }),
             Self::Html | Self::HtmlAngular | Self::Css | Self::C | Self::Cpp | Self::Jsonc => true,
         }
     }
@@ -3827,7 +2822,10 @@ impl ExportRule {
     /// The rule for files in `language`. Absent for a language with no export rule, whose
     /// every declaration is public.
     fn for_language(language: &Language) -> Option<Self> {
-        if shipped_language(language)? == ShippedLanguage::JavaScript {
+        if matches!(
+            ShippedLanguage::of(language)?,
+            ShippedLanguage::JavaScript | ShippedLanguage::Vue | ShippedLanguage::Svelte
+        ) {
             return Some(Self::JavaScriptModule);
         }
         PackageLanguage::for_language(language).map(Self::Language)
@@ -4535,8 +3533,7 @@ mod tests {
         DocumentationWarningKind,
     };
     use rift_protocol::index::{
-        PACKAGE_IDENTIFIER_TERMS_MAX, PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning,
-        PackageDocumentKind,
+        PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageDocumentKind,
     };
     use rift_protocol::schema::package_index_schema_document;
     use rift_syntax::{ShippedLanguage, SyntaxLimits};
@@ -4597,7 +3594,7 @@ mod tests {
                     .expect("release analysis");
                 assert!(publication.publication().declarations.iter().any(|row| {
                     row.symbol.as_str().ends_with("/chosen#serve")
-                        && row.unit.as_str().ends_with("/src/chosen.rs")
+                        && row.unit.as_str().ends_with("src/chosen.rs")
                 }));
             } else {
                 assert!(selected.is_err(), "manifest release differs from the owner");
@@ -4624,8 +3621,9 @@ mod tests {
         let readme_path = ProjectPath::new("README.md").expect("runtime documentation");
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
+        let source_key = crate::test_capture::digest(source);
         let files = [
-            PackageSource::new(&path, source),
+            PackageSource::new(&path, source).with_identity(&source_key),
             PackageSource::new(&readme_path, readme),
         ];
         let input = ExactPackageInput::new(
@@ -4644,7 +3642,8 @@ mod tests {
         assert_eq!(publication.namespace, owner);
         assert_eq!(publication.units.len(), 2);
         assert!(publication.units.iter().any(|unit| {
-            unit.unit.as_str() == "rift://source/stdlib/cpython/~/sys/__init__.pyi"
+            unit.unit.as_str()
+                == "rift://source?namespace=stdlib&runtime=cpython&path=sys/__init__.pyi"
         }));
         assert!(!publication.objects.is_empty());
         assert!(publication.objects.iter().all(|object| {
@@ -4662,7 +3661,7 @@ mod tests {
                 && source.origin.runtime.as_ref() == Some(&runtime)
                 && matches!(&source.identity.source,
                     DocumentationSourceIdentity::Package { unit }
-                    if unit.as_str() == "rift://source/stdlib/cpython/~/README.md")
+                    if unit.as_str() == "rift://source?namespace=stdlib&runtime=cpython&path=README.md")
         }));
     }
 
@@ -4735,54 +3734,6 @@ mod tests {
     }
 
     #[test]
-    fn a_package_past_the_declaration_bound_names_the_limit() {
-        use std::fmt::Write as _;
-
-        let per_file = rift_provider::CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT / 2 + 1;
-        let source = (0..per_file).fold(String::new(), |mut source, index| {
-            writeln!(source, "def f{index}():\n    pass").expect("a string write succeeds");
-            source
-        });
-        let files = vec![("pkg/a.py", source.as_str()), ("pkg/b.py", source.as_str())];
-        let raised = rift_syntax::SyntaxLimits::new(8 << 20, 4_000_000, 512).expect("bounds");
-        let mut parsed: Option<crate::PackageSyntax> = None;
-        let mut provider_calls = 0;
-        let mut reused_files = 0;
-        let result = super::fixture::package_result_with_syntax(
-            ShippedLanguage::Python,
-            files,
-            Some(raised),
-            None,
-            |source| {
-                if let Some(syntax) = &parsed {
-                    assert!(source.accepts(syntax));
-                    reused_files += 1;
-                    return Some(syntax.clone());
-                }
-                let syntax = source.parse().expect("fixture syntax");
-                assert_eq!(syntax.facts().symbols().len(), per_file + 1);
-                provider_calls += 1;
-                parsed = Some(syntax.clone());
-                Some(syntax)
-            },
-        );
-        assert_eq!(provider_calls, 1);
-        assert_eq!(reused_files, 1);
-        let Err(error) = result else {
-            panic!("a package past the declaration bound must be refused");
-        };
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.package_declarations_exceeded"
-        );
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "path" && value == "pkg/b.py")
-        );
-    }
-
-    #[test]
     fn caller_syntax_limits_replace_each_provider_declared_bounds() {
         let generated = format!("values = [{}]\n", "1, ".repeat(300_000));
         let files = vec![("pkg/generated.py", generated.as_str())];
@@ -4833,7 +3784,7 @@ mod tests {
     #[test]
     fn test_a_publication_that_does_not_decode_is_analyzed_again() {
         let files = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let publication = analyzed(ShippedLanguage::Rust, files.clone());
+        let publication = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
         let stored = rift_core::package_records::encode_package_publication(&publication)
             .expect("publication encodes");
         let mut frame: serde_json::Value =
@@ -4845,7 +3796,7 @@ mod tests {
         let stale = canonical_json(&frame).expect("stale record file");
         assert!(rift_core::package_records::decode_package_publication(stale.as_bytes()).is_err());
 
-        let again = analyzed(ShippedLanguage::Rust, files);
+        let again = super::fixture::captured_analyzed(ShippedLanguage::Rust, files);
         assert_eq!(again, publication);
         let restored = rift_core::package_records::decode_package_publication(
             rift_core::package_records::encode_package_publication(&again)
@@ -4881,12 +3832,12 @@ mod tests {
         assert_eq!(public, ["spawn"], "the export rule keeps `pub` alone");
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::Symbol),
-            ["rift://symbol/cargo/beacon/~/rust/beacon#spawn"],
+            ["rift://symbol/rust/beacon#spawn"],
             "a document stands for every public declaration and no other"
         );
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::File),
-            ["rift://source/cargo/beacon/~/src/lib.rs"]
+            ["rift://source?namespace=cargo&package=beacon&path=src/lib.rs"]
         );
         assert_eq!(
             publication.revision.to_string(),
@@ -4925,7 +3876,7 @@ mod tests {
                 ("Task/Ready", true),
                 ("Run/execute", true),
             ] {
-                let symbol = format!("rift://symbol/cargo/beacon/~/rust/beacon#{name}");
+                let symbol = format!("rift://symbol/rust/beacon#{name}");
                 let declaration = publication
                     .declarations
                     .iter()
@@ -4991,10 +3942,10 @@ mod tests {
         let index = &analysis.publication().documentation;
         let block = index.blocks.first().expect("attached comment block");
         let expected_end = u64::try_from("/// Spawns a task.\n".len()).expect("fixture length");
-        let expected_symbol = rift_protocol::identity::SymbolFqdn::new(
-            super::fixture::identity()
+        let expected_symbol = crate::PackageAnalyzer::symbol_address(
+            &(super::fixture::identity()
                 .namespace()
-                .expect("fixture owner"),
+                .expect("fixture owner")),
             &ShippedLanguage::Rust.language(),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],
@@ -5025,12 +3976,12 @@ mod tests {
             block
                 .symbol
                 .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(expected_symbol.as_str())
         );
         assert_eq!(
             block.chunks[0].identity,
-            "rift://source/cargo/beacon/~/src/lib.rs"
+            "rift://source?namespace=cargo&package=beacon&path=src/lib.rs"
         );
     }
 
@@ -5211,6 +4162,44 @@ class Service {
                     .map(|symbol| symbol.qualified_name.clone())
             })
             .collect()
+    }
+
+    #[test]
+    fn component_exports_keep_public_props_and_module_bindings() {
+        for (shipped, path, source, expected) in [
+            (
+                ShippedLanguage::Vue,
+                "Panel.vue",
+                "<script>export function label() {} const hidden = 1;</script><script setup>function label() {} const local = 2;</script>",
+                vec!["label"],
+            ),
+            (
+                ShippedLanguage::Svelte,
+                "Panel.svelte",
+                "<script module>export function label() {} const hidden = 1;</script><script>export function label() {} export let title = '灯'; const local = 2;</script>",
+                vec!["label", "<instance>.label", "<instance>.title"],
+            ),
+        ] {
+            let path = rift_core::ProjectPath::new(path).expect("component path");
+            let document = rift_syntax::language::definition(shipped)
+                .syntax_provider()
+                .analyze(
+                    rift_syntax::SyntaxSource {
+                        path: &path,
+                        text: source,
+                        identity: None,
+                    },
+                    SyntaxLimits::default(),
+                )
+                .expect("component syntax");
+            let names = super::public_qualified_names(
+                document.language(),
+                path.as_str(),
+                source,
+                document.facts(),
+            );
+            assert_eq!(names, expected.into_iter().map(str::to_owned).collect());
+        }
     }
 
     #[test]
@@ -5503,8 +4492,8 @@ class _Hidden(_Alone):
     #[test]
     fn test_equal_package_bytes_produce_an_equal_publication() {
         let source = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let first = analyzed(ShippedLanguage::Rust, source.clone());
-        let second = analyzed(ShippedLanguage::Rust, source);
+        let first = super::fixture::captured_analyzed(ShippedLanguage::Rust, source.clone());
+        let second = super::fixture::captured_analyzed(ShippedLanguage::Rust, source);
 
         assert_eq!(first, second);
         assert_eq!(
@@ -5515,21 +4504,15 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_input_file_order_does_not_change_the_publication() {
-        let forward = analyzed(
+        let files = vec![
+            ("src/a.rs", "pub fn alpha() {}\n"),
+            ("src/b.rs", "pub fn beta() {}\n"),
+        ];
+        let forward = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
+        let reversed = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
-            vec![
-                ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
-            ],
+            files.into_iter().rev().collect(),
         );
-        let reversed = analyzed(
-            ShippedLanguage::Rust,
-            vec![
-                ("src/b.rs", "pub fn beta() {}\n"),
-                ("src/a.rs", "pub fn alpha() {}\n"),
-            ],
-        );
-
         assert_eq!(
             canonical_json(&forward).expect("canonical"),
             canonical_json(&reversed).expect("canonical")
@@ -5538,20 +4521,21 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_changing_one_declaration_changes_only_its_own_records() {
-        let before = analyzed(
+        let (root, unchanged) = ("mod a; mod b;\n", "pub fn beta() {}\n");
+        let before = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
-        let after = analyzed(
+        let after = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha(count: u8) {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
 
@@ -5559,7 +4543,7 @@ class _Hidden(_Alone):
             .units
             .iter()
             .zip(&after.units)
-            .filter(|(before, after)| before.digest != after.digest)
+            .filter(|(before, after)| before != after)
             .map(|(before, _)| before.path.0.as_str())
             .collect();
         assert_eq!(changed_units, ["src/a.rs"]);
@@ -5572,16 +4556,15 @@ class _Hidden(_Alone):
                     .iter()
                     .find(|record| original.symbol == record.symbol && original.unit == record.unit)
                     .expect("retained original declaration")
-                    .digest
-                    != original.digest
+                    != *original
             })
             .map(|original| original.symbol.as_str())
             .collect();
         assert_eq!(
             changed_symbols,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a#alpha",
             ]
         );
         let added = after
@@ -5597,7 +4580,7 @@ class _Hidden(_Alone):
         let [parameter] = added.as_slice() else {
             panic!("the new formal parameter is the sole addition: {added:?}");
         };
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(parameter.symbol.as_str())
+        let parsed = rift_protocol::identity::SymbolAddress::parse(parameter.symbol.as_str())
             .expect("parameter identity");
         assert_eq!(
             parsed.qualified_path(),
@@ -5616,16 +4599,15 @@ class _Hidden(_Alone):
                         original.identity == record.identity && original.kind == record.kind
                     })
                     .expect("retained original search document")
-                    .digest
-                    != original.digest
+                    != *original
             })
             .map(|original| original.identity.as_str())
             .collect();
         assert_eq!(
             changed_documents,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
-                "rift://source/cargo/beacon/~/src/a.rs",
+                "rift://symbol/rust/beacon/a#alpha",
+                "rift://source?namespace=cargo&package=beacon&path=src/a.rs",
             ],
             "the changed declaration's own document and its file's document move"
         );
@@ -5638,14 +4620,14 @@ class _Hidden(_Alone):
                 assert_eq!(document.identity.as_str(), parameter.symbol.as_str());
             }
         }
-        assert_ne!(before.source_digest, after.source_digest);
+        assert_ne!(before.units, after.units);
     }
 
     /// Two publications compare record by record through their stable identities and
-    /// digests, which is what an adapter computing added, replaced, and removed records
+    /// records, which is what an adapter computing added, replaced, and removed records
     /// reads.
     #[test]
-    fn test_publications_compare_by_stable_identity_and_digest() {
+    fn test_publications_compare_by_stable_identity_and_records() {
         let before = analyzed(
             ShippedLanguage::Rust,
             vec![
@@ -5662,15 +4644,15 @@ class _Hidden(_Alone):
             ],
         );
 
-        let held: Vec<(&str, &str)> = before
+        let held: Vec<(&str, &rift_protocol::index::PackageSymbol)> = before
             .declarations
             .iter()
-            .map(|symbol| (symbol.symbol.as_str(), symbol.digest.0.as_str()))
+            .map(|symbol| (symbol.symbol.as_str(), symbol))
             .collect();
-        let arrived: Vec<(&str, &str)> = after
+        let arrived: Vec<(&str, &rift_protocol::index::PackageSymbol)> = after
             .declarations
             .iter()
-            .map(|symbol| (symbol.symbol.as_str(), symbol.digest.0.as_str()))
+            .map(|symbol| (symbol.symbol.as_str(), symbol))
             .collect();
         let added: Vec<&str> = arrived
             .iter()
@@ -5680,9 +4662,9 @@ class _Hidden(_Alone):
         assert_eq!(
             added,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/b",
-                "rift://symbol/cargo/beacon/~/rust/beacon/b",
-                "rift://symbol/cargo/beacon/~/rust/beacon/b#beta"
+                "rift://symbol/rust/beacon/b",
+                "rift://symbol/rust/beacon/b",
+                "rift://symbol/rust/beacon/b#beta"
             ]
         );
         let unchanged: Vec<&str> = arrived
@@ -5693,11 +4675,11 @@ class _Hidden(_Alone):
         assert_eq!(
             unchanged,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha"
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a#alpha"
             ],
-            "an untouched declaration and source facet keep their digests"
+            "an untouched declaration and source contribution retain their records"
         );
     }
 
@@ -5769,7 +4751,7 @@ class _Hidden(_Alone):
         assert_eq!(cells.len(), 2, "{cells:?}");
         assert_eq!(cells[0].unit, cells[1].unit);
         assert_ne!(cells[0].identity, cells[1].identity);
-        assert!(cells.iter().all(|cell| cell.identity != cell.unit.0));
+        assert!(cells.iter().all(|cell| cell.identity != cell.unit.as_str()));
 
         let artifact = rift_core::package_records::encode_package_publication(&publication)
             .expect("notebook cells encode");
@@ -5799,23 +4781,22 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| !document.unit.0.ends_with("/notebooks/broken.ipynb"))
+                .all(|document| !document.unit.as_str().ends_with("notebooks/broken.ipynb"))
         );
-        assert!(documentation.coverage.selected >= 3);
-        assert_eq!(documentation.coverage.omitted, 1);
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             block.source.source
                 == DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/beacon/~/README.md".to_owned(),
-                    ),
+                    unit: rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=cargo&package=beacon&path=README.md",
+                    )
+                    .expect("source address"),
                 }
         }));
         assert!(
@@ -5831,13 +4812,13 @@ class _Hidden(_Alone):
                 && matches!(
                     &warning.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/notebooks/broken.ipynb")
+                        if unit.as_str().ends_with("notebooks/broken.ipynb")
                 )
         }));
     }
 
     #[test]
-    fn long_package_identity_omits_notebook_cell_and_keeps_readme() {
+    fn long_package_identity_keeps_notebook_cell_and_readme() {
         let mut package = identity();
         package.name = "p".repeat(4_040);
         package.registry = format!("r.example/{}", "a".repeat(4_086));
@@ -5860,16 +4841,17 @@ class _Hidden(_Alone):
         .expect("notebook path");
         let readme = "# Package guide\n\nValid package documentation.\n";
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
+        let notebook_key = crate::test_capture::digest(notebook);
         let files = [
             PackageSource::new(&readme_path, readme),
-            PackageSource::new(&notebook_path, notebook),
+            PackageSource::new(&notebook_path, notebook).with_identity(&notebook_key),
         ];
         let unit = rift_core::SourceUnitId::for_package(&package, &notebook_path)
             .expect("package source unit accepts exact package name and path");
         assert_eq!(
             unit.to_string(),
             format!(
-                "rift://source/cargo/{}/~/notebooks/{}guide.ipynb",
+                "rift://source?namespace=cargo&package={}&path=notebooks/{}guide.ipynb",
                 package.name,
                 "%25".repeat(percent_bytes)
             )
@@ -5887,7 +4869,7 @@ class _Hidden(_Alone):
         let publication = analysis.publication();
         let notebook_source = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: rift_protocol::read::SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             },
             cell: Some(rift_protocol::documentation::NotebookCell {
                 identity: rift_protocol::documentation::NotebookCellIdentity::Authored {
@@ -5897,18 +4879,15 @@ class _Hidden(_Alone):
             }),
         };
 
-        assert_eq!(publication.documentation.coverage.selected, 2);
-        assert_eq!(publication.documentation.coverage.parsed, 1);
-        assert_eq!(publication.documentation.coverage.omitted, 1);
         assert!(publication.documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(
-            !publication
+            publication
                 .documentation
                 .sources
                 .iter()
@@ -5918,20 +4897,13 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| document.unit.0 != unit.to_string())
+                .any(|document| document.unit.as_str() == unit.to_string())
         );
-        assert!(publication.documentation.warnings.iter().any(|warning| {
-            warning.source == notebook_source
-                && warning.stage == DocumentationStage::Source
-                && warning.kind == DocumentationWarningKind::SourceUnavailable
-                && warning.count == 1
-        }));
     }
 
     #[test]
-    fn oversized_selected_text_source_is_omitted_with_other_docs_retained() {
-        let oversized =
-            "x".repeat(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize + 1);
+    fn large_selected_text_source_is_collected_with_other_docs() {
+        let oversized = "x".repeat((4 << 20) + 1);
         let publication = analyzed(
             ShippedLanguage::Rust,
             vec![
@@ -5944,23 +4916,17 @@ class _Hidden(_Alone):
         );
         let documentation = &publication.documentation;
 
-        assert_eq!(documentation.coverage.omitted, 1);
-        assert!(documentation.sources.iter().any(|source| {
-            matches!(
-                &source.identity.source,
-                DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
-            )
-        }));
-        assert!(documentation.warnings.iter().any(|warning| {
-            warning.stage == DocumentationStage::Source
-                && warning.kind == DocumentationWarningKind::SourceUnavailable
-                && matches!(
-                    &warning.source.source,
-                    DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/docs/large.txt")
-                )
-        }));
+        let units: Vec<_> = documentation
+            .sources
+            .iter()
+            .map(|source| match &source.identity.source {
+                DocumentationSourceIdentity::Package { unit } => unit.as_str(),
+                DocumentationSourceIdentity::Project { .. } => panic!("package source"),
+            })
+            .collect();
+        assert_eq!(units.len(), 2);
+        assert!(units.iter().any(|unit| unit.ends_with("README.md")));
+        assert!(units.iter().any(|unit| unit.ends_with("docs/large.txt")));
     }
 
     #[test]
@@ -5990,46 +4956,45 @@ class _Hidden(_Alone):
         .expect("captured bounded library root");
         let publication = analysis.publication();
         let documentation = &publication.documentation;
-        let markdown_unit = format!("rift://source/cargo/beacon/~/{markdown_path}");
-        let rst_unit = format!("rift://source/cargo/beacon/~/{rst_path}");
-        let attached_unit = format!("rift://source/cargo/beacon/~/{attached_path}");
+        let markdown_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={markdown_path}");
+        let rst_unit = format!("rift://source?namespace=cargo&package=beacon&path={rst_path}");
+        let attached_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={attached_path}");
 
-        assert_eq!(documentation.coverage.selected, 3);
-        assert_eq!(documentation.coverage.parsed, 3);
-        assert_eq!(documentation.coverage.omitted, 0);
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == markdown_unit
+                    if unit.as_str() == markdown_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == rst_unit
+                    if unit.as_str() == rst_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == attached_unit
+                    if unit.as_str() == attached_unit
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("guide.rst")
+                    if unit.as_str().ends_with("guide.rst")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
@@ -6037,7 +5002,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &block.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0 == attached_unit
+                        if unit.as_str() == attached_unit
                 )
         }));
     }
@@ -6088,21 +5053,5 @@ class _Hidden(_Alone):
             .filter(|warning| matches!(warning, PackageAnalysisWarning::SourceTruncated { .. }))
             .collect();
         assert!(!dropped.is_empty(), "{:?}", publication.warnings);
-    }
-
-    /// The ranking terms stop at their bound: a name splitting into more words than a
-    /// document may carry ranks on the ones that fit.
-    #[test]
-    fn test_identifier_terms_stop_at_their_bound() {
-        let terms_max = bound(PACKAGE_IDENTIFIER_TERMS_MAX);
-        let name: String = (0..=terms_max)
-            .map(|index| format!("w{index}"))
-            .collect::<Vec<String>>()
-            .join("_");
-
-        let terms = super::identifier_terms(&[&name]);
-
-        assert_eq!(terms.len(), terms_max);
-        assert_eq!(terms[0], "w0");
     }
 }

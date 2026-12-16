@@ -73,7 +73,7 @@ fn pool() -> DatabasePool {
 }
 
 /// One row of the typed table as the oracle compares it: every column a write sets.
-const DUMP_SQL: &str = "SELECT identity, path, kind, digest, byte_length, byte_offset, name, \
+const DUMP_SQL: &str = "SELECT identity, path, kind, byte_length, byte_offset, name, \
     qualified_name, identifier_terms, signature, documentation, file_content \
     FROM lexical_documents ORDER BY identity";
 
@@ -87,7 +87,6 @@ async fn dump(path: &Path) -> TestResult<Vec<Value>> {
     let mut connection = database.connection().await?;
     let rows = toasty::sql::query(DUMP_SQL)
         .column_types([
-            Type::String,
             Type::String,
             Type::String,
             Type::String,
@@ -201,7 +200,7 @@ impl Kept {
         let replaced: Vec<ProjectPath> = changes.paths().cloned().collect();
         let recorded = replaced
             .iter()
-            .filter_map(|path| Some((path.clone(), next.digest(path)?)))
+            .filter_map(|path| Some((path.clone(), next.file_key(path)?.clone())))
             .collect();
         let change = LexicalChange::new(replaced.clone(), next.index_documents_for(&replaced))
             .with_recorded(recorded);

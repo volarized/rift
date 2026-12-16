@@ -60,9 +60,8 @@ async fn phase(
     query: &ParsedQuery,
     phase: QueryPhase,
 ) -> TestResult<Vec<RankingInput>> {
-    let RevisionScoped::Matched(ranking) = store
-        .rank(service.tree_revision(), query, phase, 1_000)
-        .await?
+    let RevisionScoped::Matched(ranking) =
+        store.rank(service.tree_revision(), query, phase).await?
     else {
         return Err("the store holds the published revision".into());
     };
@@ -317,7 +316,12 @@ async fn an_excluded_lockfile_answers_no_search_and_its_selection_warns() -> Tes
         .find_map(|warning| match warning {
             ReadWarning::LockfileExcluded { files, detail } => {
                 assert!(detail.contains("excluded_lockfiles"), "{detail}");
-                Some(files.iter().map(|file| file.0.as_str()).collect::<Vec<_>>())
+                Some(
+                    files
+                        .iter()
+                        .map(rift_protocol::identity::SourceAddress::as_str)
+                        .collect::<Vec<_>>(),
+                )
             }
             _ => None,
         })
@@ -325,8 +329,8 @@ async fn an_excluded_lockfile_answers_no_search_and_its_selection_warns() -> Tes
     assert_eq!(
         files,
         [
-            "rift://source/project/Cargo.lock",
-            "rift://source/project/web/deno.lock"
+            "rift://source?namespace=local&path=Cargo.lock",
+            "rift://source?namespace=local&path=web/deno.lock"
         ]
     );
 

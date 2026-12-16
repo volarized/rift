@@ -5,26 +5,25 @@ use std::sync::{Arc, OnceLock};
 
 use rift_analysis::DocumentationSelection;
 use rift_analysis::documentation::notebook::{
-    NotebookCellContent, NotebookContent, decode_notebook_with_limits,
+    NotebookCellContent, NotebookContent, decode_notebook,
 };
 use rift_analysis::documentation::{
     DocumentationCollection, DocumentationDeclaration, DocumentationDeclarationDependencies,
-    DocumentationInput, DocumentationLimits, DocumentationSourceSet, DocumentationSymbol,
-    collect_documentation_incremental, content_chunk_identity, content_digest,
+    DocumentationInput, DocumentationSourceSet, DocumentationSymbol,
+    collect_documentation_incremental, content_chunk_identity,
 };
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::documentation::{
-    DocumentationChunk, DocumentationContentIdentity, DocumentationDigest,
-    DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
-    DocumentationSourceIdentity, DocumentationWarningKind,
+    DocumentationChunk, DocumentationContentIdentity, DocumentationSelectionReason,
+    DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
+    DocumentationWarningKind,
 };
 use rift_protocol::read::{
-    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
 };
 use rift_ranking::{
-    DocumentFields, DocumentKind, IDENTIFIER_TERMS_BYTES_MAX, IndexDocument,
-    SearchableField as RankingField, identifier_terms,
+    DocumentFields, DocumentKind, IndexDocument, SearchableField as RankingField, identifier_terms,
 };
 
 use crate::chunk::text_chunks;
@@ -36,8 +35,7 @@ pub(crate) type NotebookFiles = BTreeMap<CoreProjectPath, HeldNotebook>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct HeldNotebook {
-    digest: DocumentationDigest,
-    limits: DocumentationLimits,
+    file_key: rift_core::FileKey,
     outcome: Arc<NotebookOutcome>,
 }
 
@@ -102,7 +100,7 @@ struct FileDeclarations {
     source: Arc<DocumentationContentIdentity>,
     rows: Vec<Option<Arc<ReadableIdentity>>>,
     count: usize,
-    examples: Vec<rift_protocol::identity::SymbolFqdn>,
+    examples: Vec<rift_protocol::identity::SymbolAddress>,
     attaches: bool,
     attachment_candidate_rows: usize,
 }
@@ -195,7 +193,7 @@ pub(crate) fn declarations<'source>(
     previous: Option<&DeclarationFiles>,
 ) -> (
     AcceptedDeclarations<'source>,
-    Vec<rift_protocol::identity::SymbolFqdn>,
+    Vec<rift_protocol::identity::SymbolAddress>,
 ) {
     let mut count = 0usize;
     let mut examples = Vec::new();
@@ -362,7 +360,7 @@ fn physical_symbol(symbol: &rift_syntax::SyntaxSymbol) -> PhysicalDeclaration<'_
 /// One record's established identity, parsed once for every declaration the record holds.
 #[derive(Debug)]
 struct ReadableIdentity {
-    canonical: rift_protocol::identity::SymbolFqdn,
+    canonical: rift_protocol::identity::SymbolAddress,
     symbol: Arc<DocumentationSymbol>,
     language: Arc<Language>,
     /// Whether the identity's owner is the workspace owner.
@@ -376,8 +374,23 @@ impl ReadableIdentity {
         owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Option<Self> {
         let canonical = semantics.readable_identity_at(position)?;
+        let mut owners =
+            semantics
+                .graph()
+                .record_member_facts(position)
+                .filter_map(|(binding, _)| {
+                    binding.map(|binding| match binding.unit().source_owner() {
+                        Some(owner) => owner.clone(),
+                        None => owner.address_namespace(),
+                    })
+                });
+        let identity_owner = owners.next()?;
+        if owners.any(|other| other != identity_owner) {
+            return None;
+        }
         let symbol = DocumentationSymbol::new(
-            SymbolFqdn::parse(canonical.as_str()).expect("canonical symbol FQDN"),
+            SymbolAddress::parse(canonical.as_str()).expect("canonical symbol address"),
+            identity_owner,
         );
         let (identity_owner, language) = symbol.scope();
         Some(Self {
@@ -537,7 +550,6 @@ pub(crate) fn build<'source>(
     declarations: DeclarationInputs<'_, 'source>,
     selection: &DocumentationSelection,
     chunk_bytes_max: usize,
-    limits: &DocumentationLimits,
     previous: Option<(&DocumentationCollection, &NotebookFiles)>,
 ) -> Result<(DocumentationCollection, NotebookFiles), RiftError> {
     rift_tracing::traced!(
@@ -545,18 +557,14 @@ pub(crate) fn build<'source>(
         operation = "documentation.collect",
         sources = text_files.len(),
         {
-            check_regular_source_count(text_files, selection, limits)?;
             let mut omissions = Vec::new();
             let notebooks = decode_notebooks(
                 text_files,
                 selection,
                 previous.map(|(_, notebooks)| notebooks),
                 &mut omissions,
-                limits,
-            )?;
+            );
             let mut collected = CollectedInputs {
-                limits: *limits,
-                input_bytes: 0,
                 inputs: Vec::new(),
                 omissions,
                 previous: previous.map(|(documentation, _)| documentation),
@@ -587,10 +595,10 @@ pub(crate) fn build<'source>(
                     files.get(path).map(Arc::as_ref),
                     source_format,
                     &mut collected,
-                )?;
+                );
             }
 
-            append_attached_inputs(files, &declarations, &mut collected)?;
+            append_attached_inputs(files, &declarations, &mut collected);
 
             rift_tracing::debug!(
                 component = "documentation",
@@ -603,7 +611,6 @@ pub(crate) fn build<'source>(
                 declarations,
                 collected.omissions,
                 previous.map(|(documentation, _)| documentation),
-                limits,
             )?;
             Ok((collection, notebooks))
         }
@@ -612,8 +619,6 @@ pub(crate) fn build<'source>(
 
 #[derive(Default)]
 struct CollectedInputs<'source, 'previous> {
-    limits: DocumentationLimits,
-    input_bytes: u64,
     inputs: Vec<DocumentationInput<'source>>,
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
     previous: Option<&'previous DocumentationCollection>,
@@ -628,21 +633,13 @@ impl<'source> CollectedInputs<'source, '_> {
         text: &'source Arc<String>,
         syntax: Option<&Arc<rift_syntax::SyntaxFacts>>,
         format: DocumentationSourceFormat,
-        source_bytes: u64,
     ) -> bool {
         let Some(input) = self.previous.and_then(|previous| {
-            previous.reuse_source_input(
-                identity,
-                text,
-                syntax,
-                format,
-                self.chunk_bytes_max,
-                self.limits,
-            )
+            previous.reuse_source_input(identity, text, syntax, format, self.chunk_bytes_max)
         }) else {
             return false;
         };
-        self.input_bytes = self.input_bytes.saturating_add(source_bytes);
+
         self.inputs.push(input);
         self.reused_inputs += 1;
         true
@@ -659,29 +656,13 @@ fn append_notebook_inputs<'source>(
 ) -> Result<(), RiftError> {
     for cell in notebook.cells() {
         let identity = project_namespace(path, Some(cell.cell().clone()));
-        let source = source(&identity, cell, source_format, file.content());
-        check_next_source_count(
-            path,
-            collected.inputs.len(),
-            collected.omissions.len(),
-            &collected.limits,
-        )?;
-        let source_bytes = u64::try_from(cell.text().len()).unwrap_or(u64::MAX);
-        if source_bytes > collected.limits.source_bytes_max()
-            || collected.input_bytes.saturating_add(source_bytes)
-                > collected.limits.total_bytes_max()
-        {
-            collected
-                .omissions
-                .push((identity, DocumentationWarningKind::SourceUnavailable));
-            continue;
-        }
+        let source = source(&identity, cell, source_format);
+
         let chunks = content_chunks(&identity, cell.text(), chunk_bytes_max)?;
-        match DocumentationInput::with_limits(source, cell.text(), &collected.limits)
+        match DocumentationInput::new(source, cell.text(), file.file_key().clone())
             .and_then(|input| input.with_chunks(chunks))
         {
             Ok(input) => {
-                collected.input_bytes = collected.input_bytes.saturating_add(source_bytes);
                 collected.inputs.push(input);
             }
             Err(error) => collected.omissions.push((identity, warning_kind(&error))),
@@ -696,24 +677,10 @@ fn append_regular_input<'source>(
     indexed: Option<&'source IndexedFile>,
     source_format: DocumentationSourceFormat,
     collected: &mut CollectedInputs<'source, '_>,
-) -> Result<(), RiftError> {
+) {
     let identity = project_namespace(path, None);
     let text = file.content();
-    check_next_source_count(
-        path,
-        collected.inputs.len(),
-        collected.omissions.len(),
-        &collected.limits,
-    )?;
-    let source_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    if source_bytes > collected.limits.source_bytes_max()
-        || collected.input_bytes.saturating_add(source_bytes) > collected.limits.total_bytes_max()
-    {
-        collected
-            .omissions
-            .push((identity, DocumentationWarningKind::SourceUnavailable));
-        return Ok(());
-    }
+
     let indexed = indexed.filter(|_| {
         matches!(
             source_format,
@@ -725,19 +692,18 @@ fn append_regular_input<'source>(
         file.shared_content(),
         indexed.map(IndexedFile::syntax_facts),
         source_format,
-        source_bytes,
     ) {
-        return Ok(());
+        return;
     }
     let source = source_text(&identity, text, source_format);
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
-    let mut input = match DocumentationInput::with_limits(source, text, &collected.limits)
+    let mut input = match DocumentationInput::new(source, text, file.file_key().clone())
         .and_then(|input| input.with_chunks(chunks))
     {
         Ok(input) => input,
         Err(error) => {
             collected.omissions.push((identity, warning_kind(&error)));
-            return Ok(());
+            return;
         }
     };
     if let Some(indexed) = indexed {
@@ -745,15 +711,14 @@ fn append_regular_input<'source>(
             Ok(validated) => input = validated,
             Err(error) => {
                 collected.omissions.push((identity, warning_kind(&error)));
-                return Ok(());
+                return;
             }
         }
     }
-    collected.input_bytes = collected.input_bytes.saturating_add(source_bytes);
+
     collected
         .inputs
         .push(input.with_shared_text(file.shared_content(), collected.chunk_bytes_max));
-    Ok(())
 }
 
 fn finish_collection(
@@ -761,9 +726,8 @@ fn finish_collection(
     declarations: DeclarationInputs<'_, '_>,
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
     previous: Option<&DocumentationCollection>,
-    limits: &DocumentationLimits,
 ) -> Result<DocumentationCollection, RiftError> {
-    let sources = DocumentationSourceSet::with_limits(inputs, limits)?;
+    let sources = DocumentationSourceSet::new(inputs)?;
     let declarations = rift_tracing::traced!(
         component = "documentation",
         operation = "documentation.checked_declarations",
@@ -795,67 +759,63 @@ fn decode_notebooks(
     selection: &DocumentationSelection,
     previous: Option<&NotebookFiles>,
     omissions: &mut Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
-    limits: &DocumentationLimits,
-) -> Result<NotebookFiles, RiftError> {
+) -> NotebookFiles {
     let mut notebooks = NotebookFiles::new();
     for (path, file) in text_files.iter().filter(|(path, _)| {
         selection.format(path.as_str()) == Some(DocumentationSourceFormat::Notebook)
     }) {
         let identity = project_namespace(path, None);
-        let digest = content_digest(file.content().as_bytes());
+        let digest = file.file_key();
         if let Some(previous) = previous
             .and_then(|notebooks| notebooks.get(path))
-            .filter(|notebook| notebook.digest == digest && notebook.limits == *limits)
+            .filter(|notebook| &notebook.file_key == digest)
         {
             notebooks.insert(path.clone(), previous.clone());
             if let NotebookOutcome::Omitted(kind) = previous.outcome.as_ref() {
-                check_next_source_count(path, 0, omissions.len(), limits)?;
                 omissions.push((identity, *kind));
             }
             continue;
         }
-        match decode_notebook_with_limits(file.content(), &identity, limits) {
+        match decode_notebook(file.content(), &identity) {
             Ok(notebook) => {
                 notebooks.insert(
                     path.clone(),
                     HeldNotebook {
-                        digest,
-                        limits: *limits,
+                        file_key: digest.clone(),
                         outcome: Arc::new(NotebookOutcome::Decoded(notebook)),
                     },
                 );
             }
             Err(error) => {
                 let kind = warning_kind(&error);
-                check_next_source_count(path, 0, omissions.len(), limits)?;
+
                 omissions.push((identity, kind));
                 notebooks.insert(
                     path.clone(),
                     HeldNotebook {
-                        digest,
-                        limits: *limits,
+                        file_key: digest.clone(),
                         outcome: Arc::new(NotebookOutcome::Omitted(kind)),
                     },
                 );
             }
         }
     }
-    Ok(notebooks)
+    notebooks
 }
 
 fn append_attached_inputs<'source>(
     files: &'source BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
     declarations: &DeclarationInputs<'_, 'source>,
     collected: &mut CollectedInputs<'source, '_>,
-) -> Result<(), RiftError> {
+) {
     let facts = match declarations {
         DeclarationInputs::Accepted {
             attachment_sources, ..
         } => {
             for &(path, file) in *attachment_sources {
-                append_attached_input(path, file, project_namespace(path, None), collected)?;
+                append_attached_input(path, file, project_namespace(path, None), collected);
             }
-            return Ok(());
+            return;
         }
         DeclarationInputs::Scanned(facts) => facts,
     };
@@ -863,10 +823,9 @@ fn append_attached_inputs<'source>(
     for (path, file) in files {
         let identity = project_namespace(path, None);
         if has_attached_declaration(file, path, &identity, &attached_symbols) {
-            append_attached_input(path, file, identity, collected)?;
+            append_attached_input(path, file, identity, collected);
         }
     }
-    Ok(())
 }
 
 fn append_attached_input<'source>(
@@ -874,49 +833,32 @@ fn append_attached_input<'source>(
     file: &'source IndexedFile,
     identity: DocumentationContentIdentity,
     collected: &mut CollectedInputs<'source, '_>,
-) -> Result<(), RiftError> {
-    check_next_source_count(
-        path,
-        collected.inputs.len(),
-        collected.omissions.len(),
-        &collected.limits,
-    )?;
+) {
     let text = file.source();
-    let source_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    if source_bytes > collected.limits.source_bytes_max()
-        || collected.input_bytes.saturating_add(source_bytes) > collected.limits.total_bytes_max()
-    {
-        collected
-            .omissions
-            .push((identity, DocumentationWarningKind::SourceUnavailable));
-        return Ok(());
-    }
+
     let format = DocumentationSourceFormat::AttachedComment;
     if collected.reuse_input(
         &identity,
         file.source_content(),
         Some(file.syntax_facts()),
         format,
-        source_bytes,
     ) {
-        return Ok(());
+        return;
     }
     let mut source = source_text(&identity, text, format);
     source.language = Some(file.syntax().language().clone());
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
-    let input = DocumentationInput::with_limits(source, text, &collected.limits)
+    let input = DocumentationInput::new(source, text, file.file_key().clone())
         .and_then(|input| input.with_chunks(chunks))
         .and_then(|input| input.with_indexed_syntax(file.path(), file.syntax_facts()));
     match input {
         Ok(input) => {
-            collected.input_bytes = collected.input_bytes.saturating_add(source_bytes);
             collected
                 .inputs
                 .push(input.with_shared_text(file.source_content(), collected.chunk_bytes_max));
         }
         Err(error) => collected.omissions.push((identity, warning_kind(&error))),
     }
-    Ok(())
 }
 
 type AttachedSymbols<'declarations> =
@@ -945,47 +887,6 @@ fn has_attached_declaration(
     file.syntax().symbols().iter().any(|symbol| {
         !symbol.documentation_ranges.is_empty()
             && accepted_symbols.contains(&physical_symbol(symbol))
-    })
-}
-
-fn check_regular_source_count(
-    text_files: &BTreeMap<CoreProjectPath, Arc<TextSourceFile>>,
-    selection: &DocumentationSelection,
-    limits: &DocumentationLimits,
-) -> Result<(), RiftError> {
-    let mut count = 0_usize;
-    for path in text_files.keys().filter(|path| {
-        selection
-            .format(path.as_str())
-            .is_some_and(|source_format| source_format != DocumentationSourceFormat::Notebook)
-    }) {
-        count = count.saturating_add(1);
-        limits.check_source_count(count).map_err(|_| {
-            errors::index::workspace_documentation_limit()
-                .path(path)
-                .field("sources")
-                .observed(count)
-                .maximum(limits.sources_max() as usize)
-                .error()
-        })?;
-    }
-    Ok(())
-}
-
-fn check_next_source_count(
-    path: &CoreProjectPath,
-    inputs: usize,
-    omissions: usize,
-    limits: &DocumentationLimits,
-) -> Result<(), RiftError> {
-    let count = inputs.saturating_add(omissions).saturating_add(1);
-    limits.check_source_count(count).map_err(|_| {
-        errors::index::workspace_documentation_limit()
-            .path(path)
-            .field("sources")
-            .observed(count)
-            .maximum(limits.sources_max() as usize)
-            .error()
     })
 }
 
@@ -1037,9 +938,9 @@ fn cell_documents_from<'notebooks>(
                         "validated notebook cell must have a ranking identity: error={error}"
                     )
                 });
-                let terms = name.as_deref().map_or_else(String::new, |name| {
-                    identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX)
-                });
+                let terms = name
+                    .as_deref()
+                    .map_or_else(String::new, |name| identifier_terms([name]));
                 let fields = DocumentFields::empty()
                     .with_optional(RankingField::Name, name.as_deref())
                     .with(RankingField::IdentifierTerms, terms)
@@ -1090,12 +991,15 @@ impl<'source> DeclarationFacts<'source> {
     fn new(
         file: &'source IndexedFile,
         symbol: &'source rift_syntax::SyntaxSymbol,
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
     ) -> Self {
         Self::from_source(
             file.path(),
             symbol,
-            Arc::new(DocumentationSymbol::new(identity)),
+            Arc::new(DocumentationSymbol::new(
+                identity,
+                rift_protocol::identity::SymbolNamespace::Local,
+            )),
             Arc::new(project_namespace(file.path(), None)),
             Arc::new(file.syntax().language().clone()),
         )
@@ -1157,16 +1061,14 @@ fn checked_declaration<'a>(
     )
 }
 
+/// One whole workspace file as a documentation source, keyed by the file's identity.
 fn source_text(
     identity: &DocumentationContentIdentity,
     text: &str,
     format: DocumentationSourceFormat,
 ) -> DocumentationSource {
-    let digest = content_digest(text.as_bytes());
     DocumentationSource {
         identity: identity.clone(),
-        revision: digest.clone(),
-        content_digest: digest,
         origin: project_origin(),
         format,
         media_type: media_type(format).to_owned(),
@@ -1186,13 +1088,9 @@ fn source(
     identity: &DocumentationContentIdentity,
     cell: &NotebookCellContent,
     format: DocumentationSourceFormat,
-    notebook_text: &str,
 ) -> DocumentationSource {
-    let digest = content_digest(cell.text().as_bytes());
     DocumentationSource {
         identity: identity.clone(),
-        revision: content_digest(notebook_text.as_bytes()),
-        content_digest: digest,
         origin: project_origin(),
         format,
         media_type: media_type(format).to_owned(),
@@ -1297,9 +1195,9 @@ fn warning_kind(error: &RiftError) -> DocumentationWarningKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotebookFiles, cell_documents, cell_documents_for, decode_notebooks, errors};
+    use super::{NotebookFiles, cell_documents, cell_documents_for, decode_notebooks};
     use crate::workspace::TextSourceFile;
-    use crate::{FileDigest, FileRecord, PathChanges, WorkspaceIndex, WorkspaceIndexLimits};
+    use crate::{FileRecord, PathChanges, WorkspaceIndex, WorkspaceIndexLimits};
     use rift_core::{SourceVisibility, TextFileInclusion};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -1324,24 +1222,10 @@ mod tests {
 
         let selection = default_selection();
         let mut first_omissions = Vec::new();
-        let first = decode_notebooks(
-            &files,
-            &selection,
-            None,
-            &mut first_omissions,
-            &rift_analysis::documentation::DocumentationLimits::default(),
-        )
-        .expect("first decode");
+        let first = decode_notebooks(&files, &selection, None, &mut first_omissions);
         assert_eq!(first_omissions.len(), 1);
         let mut next_omissions = Vec::new();
-        let next = decode_notebooks(
-            &files,
-            &selection,
-            Some(&first),
-            &mut next_omissions,
-            &rift_analysis::documentation::DocumentationLimits::default(),
-        )
-        .expect("cached decode");
+        let next = decode_notebooks(&files, &selection, Some(&first), &mut next_omissions);
 
         assert_eq!(next_omissions, first_omissions);
         for path in files.keys() {
@@ -1362,24 +1246,6 @@ mod tests {
         let _: NotebookFiles = next;
     }
 
-    #[test]
-    fn documentation_source_count_helper_accepts_exact_bound_and_refuses_one_over() {
-        let maximum = rift_protocol::documentation::DOCUMENTATION_SOURCES_MAX as usize;
-
-        assert!(rift_analysis::documentation::check_documentation_source_count(maximum).is_ok());
-        let error = rift_analysis::documentation::check_documentation_source_count(maximum + 1)
-            .expect_err("one source past the bound refuses");
-        assert_eq!(
-            error.slug(),
-            errors::analysis::documentation_limit_exceeded::SLUG
-        );
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "field" && value == "sources")
-        );
-    }
-
     fn scanned_declarations<'facts, 'source>(
         facts: &'facts [super::DeclarationFacts<'source>],
     ) -> super::DeclarationInputs<'facts, 'source> {
@@ -1394,222 +1260,6 @@ mod tests {
     }
 
     #[test]
-    fn documentation_build_uses_accepted_file_and_notebook_bounds() {
-        use rift_analysis::documentation::DocumentationLimits;
-        use rift_protocol::configuration::ByteSize;
-        use rift_protocol::documentation::DocumentationConfiguration;
-        let path = rift_core::ProjectPath::new("guide.md").expect("path");
-        let text_files = BTreeMap::from([(
-            path.clone(),
-            Arc::new(TextSourceFile::from_content(path, "body!".into())),
-        )]);
-        let lowered = DocumentationConfiguration {
-            max_file: ByteSize::from_bytes(4),
-            ..Default::default()
-        };
-        let limits = DocumentationLimits::from_configuration(&lowered).expect("bounds");
-        let (collection, _) = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            1_024,
-            &limits,
-            None,
-        )
-        .expect("bounded omission");
-        assert_eq!(collection.index().coverage.omitted, 1);
-        let raised = DocumentationConfiguration {
-            max_file: ByteSize::from_bytes(5),
-            ..lowered
-        };
-        let limits = DocumentationLimits::from_configuration(&raised).expect("bounds");
-        let (collection, _) = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            1_024,
-            &limits,
-            None,
-        )
-        .expect("exact byte bound");
-        assert_eq!(collection.index().coverage.omitted, 0);
-
-        let path = rift_core::ProjectPath::new("guide.ipynb").expect("path");
-        let files = BTreeMap::from([(
-            path.clone(),
-            Arc::new(TextSourceFile::from_content(
-                path.clone(),
-                r#"{"cells":[],"metadata":{}}"#.into(),
-            )),
-        )]);
-        let mut omissions = Vec::new();
-        let first = decode_notebooks(
-            &files,
-            &default_selection(),
-            None,
-            &mut omissions,
-            &DocumentationLimits::default(),
-        )
-        .expect("notebook");
-        let lowered = DocumentationConfiguration {
-            max_syntax_elements: 1,
-            ..Default::default()
-        };
-        let limits = DocumentationLimits::from_configuration(&lowered).expect("bounds");
-        let next = decode_notebooks(
-            &files,
-            &default_selection(),
-            Some(&first),
-            &mut omissions,
-            &limits,
-        )
-        .expect("bounded notebook omission");
-        assert_eq!(omissions.len(), 1);
-        assert!(!Arc::ptr_eq(&first[&path].outcome, &next[&path].outcome));
-        assert!(matches!(
-            next[&path].outcome.as_ref(),
-            super::NotebookOutcome::Omitted(_)
-        ));
-    }
-
-    #[test]
-    fn documentation_build_omits_regular_source_past_chunk_bound() {
-        use rift_analysis::documentation::DocumentationLimits;
-        use rift_protocol::documentation::DocumentationConfiguration;
-
-        let path = rift_core::ProjectPath::new("guide.txt").expect("path");
-        let text = "body\nnext\n";
-        assert_eq!(super::regular_chunks(&path, text, 5).len(), 2);
-        let text_files = BTreeMap::from([(
-            path.clone(),
-            Arc::new(TextSourceFile::from_content(path, text.into())),
-        )]);
-        let exact = DocumentationConfiguration {
-            max_blocks: 2,
-            ..Default::default()
-        };
-        let limits = DocumentationLimits::from_configuration(&exact).expect("bounds");
-        let (collection, _) = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            5,
-            &limits,
-            None,
-        )
-        .expect("exact chunk bound");
-        assert_eq!(collection.index().coverage.parsed, 1);
-        assert_eq!(collection.index().coverage.omitted, 0);
-        assert_eq!(collection.index().blocks.len(), 1);
-
-        let lowered = DocumentationConfiguration {
-            max_blocks: 1,
-            ..exact
-        };
-        let limits = DocumentationLimits::from_configuration(&lowered).expect("bounds");
-        let (collection, _) = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            5,
-            &limits,
-            None,
-        )
-        .expect("bounded chunk omission");
-        assert_eq!(collection.index().coverage.selected, 1);
-        assert_eq!(collection.index().coverage.parsed, 0);
-        assert_eq!(collection.index().coverage.omitted, 1);
-        assert!(collection.index().blocks.is_empty());
-        assert_eq!(
-            warning_kind(collection.index(), "guide.txt"),
-            Some((
-                rift_protocol::documentation::DocumentationStage::Source,
-                rift_protocol::documentation::DocumentationWarningKind::SourceUnavailable,
-            ))
-        );
-    }
-
-    #[test]
-    fn documentation_build_counts_regular_sources_and_notebook_cells_together() {
-        use rift_analysis::documentation::DocumentationLimits;
-        use rift_protocol::documentation::DocumentationConfiguration;
-
-        let text_files = [
-            ("guide.md", "body"),
-            (
-                "notebook.ipynb",
-                r#"{"cells":[{"cell_type":"markdown","source":"cell"}],"metadata":{}}"#,
-            ),
-        ]
-        .into_iter()
-        .map(|(path, content)| {
-            let path = rift_core::ProjectPath::new(path).expect("path");
-            (
-                path.clone(),
-                Arc::new(TextSourceFile::from_content(path, content.into())),
-            )
-        })
-        .collect();
-        let exact = DocumentationConfiguration {
-            max_sources: 2,
-            ..Default::default()
-        };
-        let limits = DocumentationLimits::from_configuration(&exact).expect("bounds");
-        let (collection, notebooks) = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            1_024,
-            &limits,
-            None,
-        )
-        .expect("exact combined source bound");
-        assert_eq!(collection.index().coverage.selected, 2);
-        assert_eq!(collection.index().coverage.parsed, 2);
-        assert_eq!(collection.index().coverage.omitted, 0);
-        assert_eq!(notebooks.len(), 1);
-
-        let lowered = DocumentationConfiguration {
-            max_sources: 1,
-            ..exact
-        };
-        let limits = DocumentationLimits::from_configuration(&lowered).expect("bounds");
-        let error = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            1_024,
-            &limits,
-            None,
-        )
-        .expect_err("combined source count past bound refuses");
-        assert_eq!(
-            error.slug(),
-            errors::index::workspace_documentation_limit::SLUG
-        );
-        let context = error.context().collect::<Vec<_>>();
-        for (key, expected) in [
-            ("field", "sources"),
-            ("path", "notebook.ipynb"),
-            ("observed", "2"),
-            ("maximum", "1"),
-        ] {
-            assert!(
-                context
-                    .iter()
-                    .any(|(actual, value)| *actual == key && value == expected),
-                "{key}={expected}"
-            );
-        }
-    }
-
-    #[test]
     fn malformed_notebook_build_keeps_omission_and_emits_no_cell_documents() {
         let path = rift_core::ProjectPath::new("broken.ipynb").expect("valid path");
         let text_file = Arc::new(TextSourceFile::from_content(path.clone(), "{".into()));
@@ -1620,12 +1270,10 @@ mod tests {
             scanned_declarations(&[]),
             &default_selection(),
             1_024,
-            &rift_analysis::documentation::DocumentationLimits::default(),
             None,
         )
         .expect("malformed notebook remains a bounded omission");
 
-        assert_eq!(collection.index().coverage.omitted, 1);
         assert_eq!(
             warning_kind(collection.index(), "broken.ipynb"),
             Some((
@@ -1645,53 +1293,6 @@ mod tests {
             )
             .is_empty()
         );
-    }
-
-    #[test]
-    fn workspace_documentation_build_refuses_past_source_count() {
-        let mut text_files = BTreeMap::new();
-        for index in 0..=rift_protocol::documentation::DOCUMENTATION_SOURCES_MAX {
-            let path =
-                rift_core::ProjectPath::new(format!("docs/{index:06}.txt")).expect("valid path");
-            text_files.insert(
-                path.clone(),
-                Arc::new(TextSourceFile::from_content(path, String::new())),
-            );
-        }
-
-        let error = super::build(
-            &BTreeMap::new(),
-            &text_files,
-            scanned_declarations(&[]),
-            &default_selection(),
-            1_024,
-            &rift_analysis::documentation::DocumentationLimits::default(),
-            None,
-        )
-        .expect_err("source count over bound refuses collection");
-
-        assert_eq!(
-            error.slug(),
-            errors::index::workspace_documentation_limit::SLUG
-        );
-        let context = error.context().collect::<Vec<_>>();
-        assert!(
-            context
-                .iter()
-                .any(|(key, value)| *key == "field" && value == "sources")
-        );
-        assert!(context.iter().any(|(key, value)| {
-            *key == "observed"
-                && value
-                    == &(u64::from(rift_protocol::documentation::DOCUMENTATION_SOURCES_MAX) + 1)
-                        .to_string()
-        }));
-        assert!(context.iter().any(|(key, value)| {
-            *key == "maximum"
-                && value
-                    == &u64::from(rift_protocol::documentation::DOCUMENTATION_SOURCES_MAX)
-                        .to_string()
-        }));
     }
 
     #[test]
@@ -1728,9 +1329,8 @@ mod tests {
     fn documentation_symbol(
         language: &rift_protocol::read::Language,
         name: &str,
-    ) -> rift_protocol::read::SymbolFqdn {
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+    ) -> rift_protocol::read::SymbolAddress {
+        rift_protocol::identity::SymbolAddress::new(
             language,
             &rift_protocol::identity::SymbolPath::from_module(vec![name.to_owned()]),
         )
@@ -1785,7 +1385,6 @@ mod tests {
             scanned_declarations(std::slice::from_ref(&accepted_facts)),
             &default_selection(),
             1_024,
-            &rift_analysis::documentation::DocumentationLimits::default(),
             None,
         )
         .expect("canonical attached documentation");
@@ -1822,7 +1421,7 @@ mod tests {
         ));
 
         assert!(
-            serde_json::from_value::<rift_protocol::read::SymbolFqdn>(serde_json::json!(
+            serde_json::from_value::<rift_protocol::read::SymbolAddress>(serde_json::json!(
                 "other-symbol"
             ))
             .is_err(),
@@ -1907,9 +1506,15 @@ mod tests {
         name: &str,
         content: &str,
     ) -> PathChanges {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::save_for_attachment_rebuild").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         std::fs::write(root.join(name), content).expect("save source");
         let path = rift_core::ProjectPath::new(name).expect("source path");
-        let current = FileRecord::Identity(FileDigest::of(content.as_bytes()));
+        let current = FileRecord::Identity((fixture_file_key_1.clone()).file_state(false));
         let changes = PathChanges::resolve([(path, Some(current))], |path| index.record(path));
         assert_eq!(changes.len(), 1);
         changes
@@ -1924,8 +1529,7 @@ mod tests {
         use rift_protocol::documentation::DocumentationSourceFormat;
         let path = rift_core::ProjectPath::new(name).expect("source path");
         let file = index.file(&path).expect("retained source");
-        let limits = super::DocumentationLimits::from_configuration(inclusion.documentation())
-            .expect("current documentation bounds");
+
         let reopened = held
             .reuse_source_input(
                 &super::project_namespace(&path, None),
@@ -1933,7 +1537,6 @@ mod tests {
                 Some(file.syntax_facts()),
                 DocumentationSourceFormat::AttachedComment,
                 usize::try_from(inclusion.chunk_bytes_max()).expect("chunk bound"),
-                limits,
             )
             .expect("shared input despite independent source edit");
         assert_eq!(reopened.text(), file.source());
@@ -2068,16 +1671,16 @@ mod tests {
                 .iter()
                 .any(|row| row.authored == "newly_visible")
         );
-        assert_ne!(
-            current.documentation().index().selection_digest,
-            initial_rows.selection_digest
-        );
+        assert_ne!(current.documentation().index().blocks, initial_rows.blocks);
 
         let input = save_for_attachment_rebuild(&current, root, "src/a.rs", original);
         let restored = current
             .rebuilt(&input)
             .expect("named documentation restore");
-        assert_eq!(restored.documentation().index(), &initial_rows);
+        // Restored bytes publish the original blocks and references.
+        let restored_rows = restored.documentation().index();
+        assert_eq!(restored_rows.blocks, initial_rows.blocks);
+        assert_eq!(restored_rows.references, initial_rows.references);
         assert_eq!(held.index(), &initial_rows);
         assert_eq!(
             restored.documentation().index(),
@@ -2088,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn named_attachments_preserve_the_first_source_over_the_cap() {
+    fn named_attachments_preserve_every_source_after_insertion() {
         use rift_protocol::documentation::DocumentationConfiguration;
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
@@ -2100,7 +1703,6 @@ mod tests {
         let inclusion =
             TextFileInclusion::default().with_documentation(DocumentationConfiguration {
                 enabled: false,
-                max_sources: 2,
                 ..Default::default()
             });
         let initial = attachment_workspace(root, &inclusion);
@@ -2113,38 +1715,134 @@ mod tests {
             "src/b.rs",
             "/// Middle.\npub fn middle() {}\n",
         );
-        let Err(named) = initial.rebuilt(&input) else {
-            panic!("named cap refusal");
-        };
-        let Err(cold) = WorkspaceIndex::build(
-            root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &inclusion,
-        ) else {
-            panic!("cold cap refusal");
-        };
-        assert_eq!(
-            named.slug(),
-            errors::index::workspace_documentation_limit::SLUG
-        );
-        assert_eq!(named.slug(), cold.slug());
-        assert_eq!(
-            named.context().collect::<Vec<_>>(),
-            cold.context().collect::<Vec<_>>()
-        );
-        assert!(
-            named
-                .context()
-                .any(|(key, value)| key == "path" && value == "src/z.rs")
-        );
+        let named = initial.rebuilt(&input).expect("named rebuild");
+        let cold = attachment_workspace(root, &inclusion);
+        assert_eq!(named.documentation().index(), cold.documentation().index());
+        let paths: std::collections::BTreeSet<_> = named
+            .documentation()
+            .index()
+            .sources
+            .iter()
+            .map(|source| match &source.identity.source {
+                rift_protocol::documentation::DocumentationSourceIdentity::Project { path } => {
+                    path.0.as_str()
+                }
+                rift_protocol::documentation::DocumentationSourceIdentity::Package { .. } => {
+                    panic!("workspace source")
+                }
+            })
+            .collect();
+        assert_eq!(paths, ["src/a.rs", "src/b.rs", "src/z.rs"].into());
         assert_eq!(held.index(), initial.documentation().index());
     }
 
     #[test]
-    fn workspace_build_reports_malformed_and_oversized_documentation_sources() {
+    fn named_attachment_changes_keep_complete_output_and_held_content() {
+        use rift_protocol::documentation::{
+            DocumentationLinkResolution, DocumentationUnresolvedReason,
+        };
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        write_attachment_library(root, "pub mod a;\n");
+        let original = "/// Original comment.\npub fn beacon() {}\n";
+        std::fs::write(root.join("src/a.rs"), original).expect("attached source");
+        std::fs::write(root.join("guide.md"), "[Beacon](src/a.rs#beacon)\n").expect("guide");
+        let inclusion = TextFileInclusion::default();
+        let initial = Arc::new(attachment_workspace(root, &inclusion));
+        let held = initial.documentation_snapshot();
+        let before = held.index().clone();
+        let path = rift_core::ProjectPath::new("src/a.rs").expect("source path");
+        let owner = super::project_namespace(&path, None);
+        let mut current = Arc::clone(&initial);
+        for content in [
+            "/// Modified comment.\npub fn beacon() {}\n",
+            "\n\n/// Modified comment.\npub fn beacon() {}\n",
+            "\n\n/// Modified comment.\npub struct beacon;\n",
+        ] {
+            let changes = save_for_attachment_rebuild(&current, root, "src/a.rs", content);
+            current = Arc::new(
+                current
+                    .rebuilt(&changes)
+                    .expect("attached source publication"),
+            );
+            let cold = attachment_workspace(root, &inclusion);
+            assert_eq!(
+                current.documentation().index(),
+                cold.documentation().index()
+            );
+            assert_eq!(current.documentation_content(&owner), Some(content));
+            assert_eq!(initial.documentation_content(&owner), Some(original));
+            assert_eq!(held.index(), &before);
+            assert_changed_attachment_read(&current, &owner, content);
+        }
+        std::fs::remove_file(root.join("src/a.rs")).expect("remove attached source");
+        let changes = PathChanges::resolve([(path, None)], |path| current.record(path));
+        let removed = current.rebuilt(&changes).expect("source removal");
+        assert_eq!(
+            removed.documentation().index(),
+            attachment_workspace(root, &inclusion)
+                .documentation()
+                .index()
+        );
+        assert!(removed.documentation().source(&owner).is_none());
+        assert!(
+            removed
+                .documentation()
+                .index()
+                .links
+                .iter()
+                .any(|link| matches!(
+                    link.resolution,
+                    DocumentationLinkResolution::Unresolved {
+                        reason: DocumentationUnresolvedReason::Missing
+                    }
+                ))
+        );
+        assert_eq!(held.index(), &before);
+        assert_eq!(initial.documentation_content(&owner), Some(original));
+    }
+
+    fn assert_changed_attachment_read(
+        current: &WorkspaceIndex,
+        owner: &super::DocumentationContentIdentity,
+        content: &str,
+    ) {
+        let block = current
+            .documentation()
+            .index()
+            .blocks
+            .iter()
+            .find(|block| &block.source == owner)
+            .expect("current attachment");
+        let start = usize::try_from(block.range.start).expect("comment start");
+        let end = usize::try_from(block.range.end).expect("comment end");
+        assert_eq!(&content[start..end], "/// Modified comment.\n");
+        let reference = current
+            .documentation()
+            .index()
+            .references
+            .first()
+            .expect("authored reference");
+        let answer = rift_analysis::documentation::documentation_context(
+            current.documentation(),
+            &reference.target,
+            |identity| current.documentation_content(identity),
+        );
+        assert!(
+            answer.references[0]
+                .excerpt
+                .as_deref()
+                .expect("captured guide excerpt")
+                .contains("[Beacon](src/a.rs#beacon)")
+        );
+        assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
+    fn workspace_build_collects_large_sources_and_reports_malformed_notebooks() {
         let directory = tempfile::tempdir().expect("temporary workspace");
-        let source_max = rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize;
+        let source_max = 4 << 20;
         let oversized = "x".repeat(source_max + 1);
         std::fs::write(directory.path().join("broken.ipynb"), "{").expect("malformed notebook");
         std::fs::write(directory.path().join("oversized.rst"), &oversized)
@@ -2153,7 +1851,7 @@ mod tests {
             .expect("oversized notebook source");
 
         let capture_file_max = source_max + 2;
-        let limits = WorkspaceIndexLimits::new(8, capture_file_max, capture_file_max * 3, 8, 32)
+        let limits = WorkspaceIndexLimits::new(8, capture_file_max, capture_file_max * 3, 8)
             .expect("capture limits above documentation source bound");
         let inclusion = TextFileInclusion::new(vec!["**".to_owned()], 1_024);
         let workspace = WorkspaceIndex::build(
@@ -2166,9 +1864,6 @@ mod tests {
 
         assert_eq!(workspace.text_file_count(), 3);
         let index = workspace.documentation().index();
-        assert_eq!(index.coverage.selected, 3);
-        assert_eq!(index.coverage.parsed, 0);
-        assert_eq!(index.coverage.omitted, 3);
         assert_eq!(
             warning_kind(index, "broken.ipynb"),
             Some((
@@ -2176,18 +1871,14 @@ mod tests {
                 rift_protocol::documentation::DocumentationWarningKind::MalformedSource,
             ))
         );
-        assert_eq!(
-            warning_kind(index, "oversized.rst"),
-            Some((
-                rift_protocol::documentation::DocumentationStage::Source,
-                rift_protocol::documentation::DocumentationWarningKind::SourceUnavailable,
-            ))
-        );
+        assert_eq!(index.sources.len(), 1);
+        assert_eq!(index.blocks.len(), 1);
+        assert_eq!(index.sources[0].byte_length, oversized.len() as u64);
         assert_eq!(
             warning_kind(index, "oversized.ipynb"),
             Some((
                 rift_protocol::documentation::DocumentationStage::Source,
-                rift_protocol::documentation::DocumentationWarningKind::SourceUnavailable,
+                rift_protocol::documentation::DocumentationWarningKind::MalformedSource,
             ))
         );
     }

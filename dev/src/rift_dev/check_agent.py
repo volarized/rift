@@ -29,20 +29,22 @@ from rift_dev.rift_test_client import (
     Client,
     Server,
     array_value,
+    candidate_sources,
     collector_line,
     gate_deadline,
     object_value,
-    only_symbol,
     require,
     retain_collector,
     retained_directory,
+    source_range,
     string_value,
+    symbol_address,
     verify_version,
 )
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
 
 AGENT_SECONDS = 300.0
-READ_TOOLS = {"search", "symbols", "facets"}
+READ_TOOLS = {"search", "symbols"}
 RESOURCE_URIS = {"rift://map"}
 
 
@@ -53,7 +55,7 @@ build-backend='setuptools.build_meta'
 [tool.setuptools]
 py-modules=['service']
 """
-STANDARD_INT = "rift://symbol/stdlib/cpython/~/python/builtins#int"
+STANDARD_INT = "rift://symbol/python/builtins#int"
 # Resolve runtime declarations from the embedded engine's stubs in this fixture.
 PYTHON_CONFIGURATION = """
 [global]
@@ -74,7 +76,7 @@ async def check_embedded_references(client: Client, root: Path) -> None:
     callers = bindings(answer)
     require(
         [iri(row, "caller") for row in callers]
-        == ["rift://symbol/local/~/python/service#caller"],
+        == ["rift://symbol/python/service#caller"],
         f"callers: {answer}",
     )
     answer = await client.call("search", usage_request(seed))
@@ -85,7 +87,14 @@ async def check_embedded_references(client: Client, root: Path) -> None:
         for row in bindings(answer)
     ]
     require(
-        ranges == [("rift://source/project/service.py", call, call + len(b"serve"))],
+        ranges
+        == [
+            (
+                "rift://source?namespace=local&project=local&worktree=local&path=service.py",
+                call,
+                call + len(b"serve"),
+            )
+        ],
         f"usage differs from authored range: {answer}",
     )
     require(original == PYTHON_SOURCE.encode(), "reference read changed source bytes")
@@ -185,74 +194,66 @@ async def check_resources(client: Client) -> None:
     require(
         type(files) is int and files > 0, "map did not count the fixture's Rust files"
     )
-    string_value(
-        orientation.get("configuration_revision"), "map.configuration_revision"
-    )
     string_value(orientation.get("revision"), "map.revision")
 
 
-async def declaration_facet(client: Client, name: str) -> str:
-    """Prove symbols and facets answer the searched declaration at one revision."""
+async def declaration_contribution(client: Client, name: str) -> str:
+    """Prove symbol and syntax reads answer the searched declaration at one revision."""
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
-    answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
-    require(
-        object_value(answer.get("symbol"), "symbol").get("fqdn") == identity,
-        f"symbol FQDN changed: {answer}",
-    )
-    declarations = array_value(answer.get("declarations"), "symbol declarations")
-    require(len(declarations) == 1, f"expected one declaration: {answer}")
-    declaration = object_value(declarations[0], "declaration")
-    path = string_value(declaration.get("path"), "declaration.path")
+    address = symbol_address(identity)
+    answer = await client.call("symbols", {"fqdn": address})
+    sources = candidate_sources(answer, address)
+    require(len(sources) == 1, f"expected one candidate source: {answer}")
+    source = sources[0]
+    path, start, end = source_range(source)
     require(project_source_unit(path) == iri(hit, "unit"), f"changed unit: {answer}")
     require(
-        declaration.get("range")
-        == {"start": int(literal(hit, "start")), "end": int(literal(hit, "end"))},
+        start == int(literal(hit, "start")) and end == int(literal(hit, "end")),
         f"changed range: {answer}",
     )
-    span = object_value(declaration.get("range"), "declaration.range")
-    start, end = span.get("start"), span.get("end")
+    contribution_span = {
+        "unit": iri(hit, "unit"),
+        "range": {"start": start, "end": end},
+    }
     require(
-        type(start) is int and type(end) is int and 0 <= start < end,
-        f"declaration range is invalid: {span}",
+        await client.source(string_value(source.get("uri"), "source URI"))
+        == literal(hit, "source").encode(),
+        f"symbol source disagrees with selected declaration: {answer}",
     )
-    facet_span = {"unit": iri(hit, "unit"), "range": span}
-    source = object_value(declaration.get("source"), "declaration source")
-    require(
-        source.get("span") == facet_span
-        and source.get("text") == literal(hit, "source"),
-        f"symbol source disagrees with the selected declaration: {answer}",
-    )
-    revision = string_value(answer.get("revision"), "symbol.revision")
-    listing = only_symbol(
-        await client.call("facets", {"fqdn": identity, "revision": revision})
+    revision = string_value(answer.get("revision"), "symbol revision")
+    listing = await client.call(
+        "search",
+        {
+            "query": f"SELECT (<{identity}> AS ?symbol) ?index ?unit ?start ?end ?source {{ "
+            f"?element a :SyntaxElement; :of <{identity}>; :index ?index; :source ?source; "
+            ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?index",
+            "revision": revision,
+        },
     )
     require(
         listing.get("revision") == revision,
-        f"facets answered another revision: {listing}",
+        f"syntax answered another revision: {listing}",
     )
-    require(
-        listing.get("fqdn") == identity,
-        f"facets changed the declaration's symbol FQDN: {listing}",
-    )
-    facets = array_value(listing.get("declarations"), "facets.declarations")
-    require(len(facets) == 1, f"expected one facet: {listing}")
-    facet = object_value(facets[0], "facet")
-    require(
-        facet.get("span") == facet_span, f"facets changed declaration span: {listing}"
-    )
-    elements = array_value(facet.get("syntax"), "facet syntax")
-    require(bool(elements), f"facet listed no syntax: {listing}")
+    elements = bindings(listing)
+    require(bool(elements), f"source listed no syntax: {listing}")
     element = object_value(elements[0], "item element")
     require(
-        element.get("range") == span
-        and element.get("facet") == facet_span
-        and element.get("index") == 0,
-        f"expected item element at index 0 of the selected facet: {listing}",
+        iri(element, "symbol") == identity, f"syntax changed the symbol FQDN: {listing}"
     )
     require(
-        element.get("source") == literal(hit, "source"),
-        f"facet syntax changed source: {listing}",
+        iri(element, "unit") == contribution_span["unit"],
+        f"syntax changed declaration unit: {listing}",
+    )
+    require(
+        int(literal(element, "start")) == start
+        and int(literal(element, "end")) == end
+        and int(literal(element, "index")) == 0,
+        f"expected item element at index 0 of the selected source: {listing}",
+    )
+    require(
+        literal(element, "source") == literal(hit, "source"),
+        f"syntax changed source: {listing}",
     )
     return identity
 
@@ -297,7 +298,7 @@ async def check_agent(binary: Path, version: str | None = None) -> None:
                     await check_resources(client)
                     await check_external_change(client, root)
                     await check_mixed_references(client)
-                    await declaration_facet(client, "beacon_one")
+                    await declaration_contribution(client, "beacon_one")
                     client.require_complete(READ_TOOLS)
                 server.stop()
                 logs = await asyncio.to_thread(server.read_records)

@@ -10,8 +10,8 @@ use rift_protocol::documentation::{
     DocumentationSourceIdentity,
 };
 use rift_protocol::read::{
-    CommitAuthor, Documentation, PackageIdentity, ProjectPath, Signature, SourceKind,
-    SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
+    CommitAuthor, PackageIdentity, ProjectPath, Signature, SourceAddress, SourceKind,
+    SourceLocationKind, Symbol, SymbolAddress, SymbolKind, SymbolOrigin,
 };
 use serde::Serialize;
 
@@ -172,15 +172,6 @@ fn is_offset(text: &str) -> bool {
     }
 }
 
-/// The date of an RFC 3339 timestamp, or the whole text when it has another shape.
-pub(super) fn date_of(timestamp: &str) -> &str {
-    if is_timestamp(timestamp) {
-        timestamp.get(..TIMESTAMP_DATE_CHARS).unwrap_or(timestamp)
-    } else {
-        timestamp
-    }
-}
-
 /// An RFC 3339 timestamp as `YYYY-MM-DD HH:MM offset`, or the whole text when it has another
 /// shape.
 pub(super) fn moment_of(timestamp: &str) -> String {
@@ -206,12 +197,12 @@ pub(super) fn author_of(author: &CommitAuthor) -> String {
 /// Empty when the hit has neither a path nor a unit. A path wins over a unit.
 pub(super) fn location(
     path: Option<&ProjectPath>,
-    unit: Option<&SourceUnitId>,
+    unit: Option<&SourceAddress>,
     line: Option<u64>,
 ) -> String {
     let place = path
         .map(|path| path.0.as_str())
-        .or_else(|| unit.map(|unit| unit.0.as_str()));
+        .or_else(|| unit.map(rift_protocol::identity::SourceAddress::as_str));
     match (place, line) {
         (Some(place), Some(line)) => format!("{place}:{line}"),
         (Some(place), None) => place.to_owned(),
@@ -226,7 +217,7 @@ pub(super) struct Block<'a> {
     /// The headings of the block joined by a greater-than sign, empty without headings.
     pub(super) headings: String,
     /// The symbol an attached comment documents.
-    pub(super) symbol: Option<&'a SymbolFqdn>,
+    pub(super) symbol: Option<&'a SymbolAddress>,
 }
 
 /// The place, headings, and symbol of `block`.
@@ -234,7 +225,6 @@ pub(super) fn block_of(block: &DocumentationBlock) -> Block<'_> {
     let DocumentationBlock {
         identity: _,
         source,
-        content_digest: _,
         heading_path,
         range: _,
         line,
@@ -246,7 +236,7 @@ pub(super) fn block_of(block: &DocumentationBlock) -> Block<'_> {
     let DocumentationContentIdentity { source, cell: _ } = source;
     let place = match source {
         DocumentationSourceIdentity::Project { path } => path.0.as_str(),
-        DocumentationSourceIdentity::Package { unit } => unit.0.as_str(),
+        DocumentationSourceIdentity::Package { unit } => unit.as_str(),
     };
     Block {
         place: format!("{place}:{line}"),
@@ -272,11 +262,9 @@ pub(super) struct Described<'a> {
     /// The signature display with visibility, or the visibility, kind, and name.
     pub(super) declaration: String,
     /// The symbol FQDN, when the symbol has one.
-    pub(super) id: Option<&'a SymbolFqdn>,
+    pub(super) id: Option<&'a SymbolAddress>,
     /// The first non-empty line of the first documentation text.
     pub(super) summary: Option<&'a str>,
-    /// Every documentation text, in order.
-    pub(super) documentation: &'a [Documentation],
     /// Origin, generation, deprecation, test, and document-local facts that hold.
     pub(super) facts: Facts,
 }
@@ -327,7 +315,6 @@ pub(super) fn describe(symbol: &Symbol) -> Result<Described<'_>, TextError> {
         summary: documentation
             .first()
             .and_then(|first| summary_of(&first.text)),
-        documentation,
         facts,
     })
 }

@@ -8,15 +8,14 @@ use super::text_of;
 #[test]
 fn workspace_map_renders_indexed_totals_and_language_settings_together() {
     let map: WorkspaceMap = serde_json::from_value(json!({
-        "configuration_revision": "3f9a1c2e", "revision": "8a4d20bc",
+        "revision": "8a4d20bc",
         "languages": [{
             "language": "typescript:tsx", "files": 4, "symbols": 12, "enabled": true,
             "include": ["src/**/*.tsx", "examples/**/*.tsx"], "exclude": ["src/generated/**"],
             "execution": false, "syntax": true,
             "lsp": {"process": "typescript:tsx", "state": "ready"}
         }],
-        "warnings": [{"code": "local_index_preparing", "prepared": 1,
-                      "detail": "selected local files are still being prepared"}],
+        "warnings": [{"code": "dependency_context_pending"}],
     }))
     .expect("the map fixture deserializes");
     assert_eq!(

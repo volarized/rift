@@ -10,6 +10,7 @@
 //! stub, `vendored://stdlib/<path>`, which the global index holds as `stdlib/python` at
 //! `<path>`.
 
+use rift_protocol::language::ShippedLanguage;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use rift_error::{RiftError, errors};
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::uri::{EngineAddress, EngineRoots, PackageRoot, TreeRoot};
 use rift_protocol::read::{
-    ExactKind, SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
+    ExactKind, SourceAddress, SourceKind, SourceLocationKind, Symbol, SymbolAddress, SymbolOrigin,
 };
 
 use crate::engine::EnginePool;
@@ -33,13 +34,6 @@ use crate::read::ReadService;
 /// The scheme and authority the embedded ty engine names a typeshed stub by, before the
 /// stub's path below typeshed's `stdlib` folder.
 const VENDORED_STDLIB_PREFIX: &str = "vendored://stdlib/";
-
-/// Most registry source folders below `$CARGO_HOME/registry/src` the roots read. Cargo
-/// keeps one per registry the machine fetched from, so a machine holds a handful.
-const REGISTRY_SOURCES_MAX: usize = 64;
-
-/// Bytes one `typescript` `package.json` may hold before the roots leave it unread.
-const PACKAGE_MANIFEST_BYTES_MAX: u64 = 1 << 20;
 
 /// The npm package whose `lib.*.d.ts` files declare the ECMAScript built-ins.
 const TYPESCRIPT_PACKAGE: &str = "typescript";
@@ -182,7 +176,7 @@ impl CalleeRoots {
             Some(capture_admitted_text(
                 &root,
                 PACKAGE_MANIFEST_FILE_NAME,
-                PACKAGE_MANIFEST_BYTES_MAX,
+                bytes_max,
             )?)
         } else {
             None
@@ -373,10 +367,9 @@ fn crates_io_source(root: &Path) -> bool {
 /// Rust engines may select a different Cargo cache in their accepted environment.
 fn engine_registry_sources(engines: &EnginePool) -> Vec<PathBuf> {
     let mut sources = registry_sources(cargo_home().as_deref());
-    for (_, slot) in engines
-        .served_slots()
-        .filter(|(language, _)| *language == "rust")
-    {
+    for (_, slot) in engines.served_slots().filter(|(language, _)| {
+        ShippedLanguage::from_identity_segment(language) == Some(ShippedLanguage::Rust)
+    }) {
         if let Some(home) = slot.configuration().environment.get("CARGO_HOME") {
             let home = Path::new(home);
             let home = if home.is_absolute() {
@@ -389,19 +382,10 @@ fn engine_registry_sources(engines: &EnginePool) -> Vec<PathBuf> {
     }
     sources.sort();
     sources.dedup();
-    if sources.len() > REGISTRY_SOURCES_MAX {
-        rift_tracing::warn!(
-            component = "engine",
-            folders = sources.len(),
-            bound = REGISTRY_SOURCES_MAX,
-            "Cargo registry source folders past the bound address no target"
-        );
-        sources.truncate(REGISTRY_SOURCES_MAX);
-    }
     registry_spellings(sources)
 }
 
-/// Retains the configured and canonical spelling of each bounded registry root.
+/// Retains the configured and canonical spelling of each registry root.
 fn registry_spellings(sources: Vec<PathBuf>) -> Vec<PathBuf> {
     let canonical = sources
         .iter()
@@ -422,8 +406,7 @@ fn cargo_home() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
 }
 
-/// The registry source folders below `cargo_home`, in name order, at most
-/// `REGISTRY_SOURCES_MAX`. Cargo unpacks a registry package below one per registry,
+/// The registry source folders below `cargo_home`, in name order. Cargo unpacks a registry package below one per registry,
 /// `registry/src/index.crates.io-<hash>` for crates.io.
 fn registry_sources(cargo_home: Option<&Path>) -> Vec<PathBuf> {
     let Some(sources) = cargo_home.map(|home| home.join("registry").join("src")) else {
@@ -438,16 +421,6 @@ fn registry_sources(cargo_home: Option<&Path>) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .collect();
     folders.sort();
-    let listed = folders.len();
-    if listed > REGISTRY_SOURCES_MAX {
-        rift_tracing::warn!(
-            component = "engine",
-            folders = listed,
-            bound = REGISTRY_SOURCES_MAX,
-            "Cargo registry source folders past the bound address no callee"
-        );
-        folders.truncate(REGISTRY_SOURCES_MAX);
-    }
     folders
 }
 
@@ -494,17 +467,9 @@ fn node_package_root(module: &Path, name: &str, known: &[PackageRoot]) -> Option
     })
 }
 
-/// The `version` one `package.json` names, when it is a file of at most
-/// `PACKAGE_MANIFEST_BYTES_MAX` bytes naming one.
+/// The `version` one `package.json` names, when it is a file naming one.
 fn package_version(manifest: &Path) -> Option<String> {
-    let file = fs::File::open(manifest).ok()?;
-    let mut bytes = Vec::new();
-    file.take(PACKAGE_MANIFEST_BYTES_MAX + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > PACKAGE_MANIFEST_BYTES_MAX {
-        return None;
-    }
+    let bytes = fs::read(manifest).ok()?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let version = manifest.get("version")?.as_str()?;
     (!version.is_empty()).then(|| version.to_owned())
@@ -562,7 +527,7 @@ impl CalleePackage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackageCallee {
     provider: rift_protocol::read::EdgeProvider,
-    caller: SymbolFqdn,
+    caller: SymbolAddress,
     package: CalleePackage,
     path: ProjectPath,
     position: Position,
@@ -576,7 +541,7 @@ pub struct PackageCallee {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalleeDeclaration {
     /// The declaration's identity, the one `symbols` reads under `scope: "global"`.
-    pub id: SymbolFqdn,
+    pub id: SymbolAddress,
     /// What the declaration is in its provider's vocabulary, as package analysis stored
     /// it, such as `function`.
     pub kind: ExactKind,
@@ -585,7 +550,7 @@ pub struct CalleeDeclaration {
     /// The release of the declaration's own owner that `fqdn` answers in.
     pub revision: rift_protocol::revision::Revision,
     /// Exact declaration span when the position read established one.
-    pub target_facet: Option<rift_protocol::read::SourceUnitSpan>,
+    pub target_source: Option<rift_protocol::read::SourceUnitSpan>,
     /// Origin selected for the logical declaration's package release.
     pub target_origin: Option<rift_protocol::identity::ReleaseOrigin>,
 }
@@ -641,7 +606,7 @@ impl PackageCallee {
     }
 
     /// The declaration whose call the engine named.
-    pub(crate) const fn caller(&self) -> &SymbolFqdn {
+    pub(crate) const fn caller(&self) -> &SymbolAddress {
         &self.caller
     }
 
@@ -660,15 +625,12 @@ impl PackageCallee {
             target_origin,
             ..
         } = declaration;
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str()).ok()?;
+        let parsed = rift_protocol::identity::SymbolAddress::parse(id.as_str()).ok()?;
         let language = parsed.language().clone();
         let rift_protocol::revision::RevisionPoint::Release(owner, version) = revision.point()
         else {
             return None;
         };
-        if parsed.namespace() != *owner {
-            return None;
-        }
         let version = version.to_owned();
         let origin = match owner {
             rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } => {
@@ -718,10 +680,10 @@ impl PackageCallee {
     }
 
     /// The source unit of the callee's file in its defining origin.
-    pub(crate) fn unit(&self, origin: &rift_core::SourceLocation) -> Option<SourceUnitId> {
+    pub(crate) fn unit(&self, origin: &rift_core::SourceLocation) -> Option<SourceAddress> {
         rift_core::SourceUnitId::for_origin(origin, &self.path)
             .ok()
-            .map(|unit| SourceUnitId(unit.to_string()))
+            .map(|unit| unit.address())
     }
 }
 
@@ -755,7 +717,7 @@ pub(crate) enum CalleeFile {
 pub(crate) fn callee_file(
     roots: &CalleeRoots,
     trees: &[&Path],
-    caller: &SymbolFqdn,
+    caller: &SymbolAddress,
     call: NamedCallee<'_>,
 ) -> Result<CalleeFile, RiftError> {
     let held = |package: CalleePackage, path: ProjectPath| {
@@ -831,14 +793,16 @@ mod tests {
     use rift_dependency::{InstallFolder, InstallLocation, StandardLibrary};
     use rift_lsp::capabilities::PositionEncoding;
     use rift_lsp::uri::{EngineAddress, PackageRoot, TreeRoot};
-    use rift_protocol::read::{ExactKind, SymbolFqdn};
+    use rift_protocol::read::{ExactKind, SymbolAddress};
 
     use super::{
         CalleeDeclaration, CalleeFile, CalleePackage, CalleeRoots, NamedCallee, PackageCallee,
         RootSpellings, callee_file, folder_roots, node_package_root, package_version,
         registry_sources,
     };
-    use crate::{EnginePool, LspProcessKey};
+    use crate::EnginePool;
+    #[cfg(unix)]
+    use crate::LspProcessKey;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1108,15 +1072,15 @@ mod tests {
     }
 
     #[test]
-    fn registry_sources_stop_at_their_bound() -> TestResult {
+    fn registry_sources_list_every_folder() -> TestResult {
         let home = tempfile::tempdir()?;
         let sources = home.path().join("registry").join("src");
-        for index in 0..=super::REGISTRY_SOURCES_MAX {
+        for index in 0..100 {
             std::fs::create_dir_all(sources.join(format!("registry-{index:03}")))?;
         }
         let listed = registry_sources(Some(home.path()));
-        assert_eq!(listed.len(), super::REGISTRY_SOURCES_MAX);
-        assert_eq!(listed[0], sources.join("registry-000"));
+        assert_eq!(listed.len(), 100);
+        assert_eq!(listed[99], sources.join("registry-099"));
         Ok(())
     }
 
@@ -1148,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn a_package_version_is_read_from_a_bounded_manifest_naming_one() -> TestResult {
+    fn a_package_version_is_read_from_a_complete_manifest_naming_one() -> TestResult {
         let directory = tempfile::tempdir()?;
         let manifest = directory.path().join("package.json");
         std::fs::write(&manifest, r#"{"name": "typescript", "version": "5.9.3"}"#)?;
@@ -1157,9 +1121,9 @@ mod tests {
             std::fs::write(&manifest, text)?;
             assert_eq!(package_version(&manifest), None, "{text}");
         }
-        let padding = " ".repeat(usize::try_from(super::PACKAGE_MANIFEST_BYTES_MAX)?);
+        let padding = " ".repeat(2 << 20);
         std::fs::write(&manifest, format!(r#"{{"version": "1.0.0"}}{padding}"#))?;
-        assert_eq!(package_version(&manifest), None, "past the bound");
+        assert_eq!(package_version(&manifest), Some("1.0.0".to_owned()));
         assert_eq!(package_version(&directory.path().join("absent.json")), None);
         Ok(())
     }
@@ -1221,7 +1185,7 @@ mod tests {
     fn callee(package: CalleePackage, path: &str) -> PackageCallee {
         PackageCallee {
             provider: rift_protocol::read::EdgeProvider::Engine,
-            caller: SymbolFqdn::parse("rift://symbol/local/~/python/app#hello").expect("caller id"),
+            caller: SymbolAddress::parse("rift://symbol/python/app#hello").expect("caller id"),
             package,
             path: ProjectPath::new(path).expect("callee path"),
             position: Position {
@@ -1235,7 +1199,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn installed_capture_refuses_a_manifest_outside_the_admitted_root() -> TestResult {
         use std::fs;
@@ -1271,7 +1234,10 @@ mod tests {
         fs::remove_file(&manifest)?;
         let outside = tree.join("other.json");
         fs::write(&outside, metadata)?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, &manifest)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, &manifest)?;
         assert!(roots.capture_package_call(&target, &[&tree], 1024).is_err());
         Ok(())
     }
@@ -1392,8 +1358,8 @@ mod tests {
 
     fn declaration(id: &str, kind: &str, package: &PackageIdentity) -> CalleeDeclaration {
         CalleeDeclaration {
-            target_facet: None,
-            id: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
+            target_source: None,
+            id: SymbolAddress::parse(id).expect("canonical symbol FQDN"),
             kind: ExactKind(kind.to_owned()),
             origin: rift_core::SourceLocation::Dependency {
                 package: package.clone(),
@@ -1419,7 +1385,7 @@ mod tests {
             CalleePackage::Installed(greeting.clone()),
             "greeting/core.py",
         );
-        let id = "rift://symbol/pypi/greeting/~/python/greeting/core#greet";
+        let id = "rift://symbol/python/greeting/core#greet";
         let symbol = held
             .symbol(&declaration(id, "function", &greeting))
             .ok_or("the id names a language")?;
@@ -1443,8 +1409,8 @@ mod tests {
             held.unit(&rift_core::SourceLocation::Dependency {
                 package: greeting.clone()
             })
-            .map(|unit| unit.0),
-            Some("rift://source/pypi/greeting/~/greeting/core.py".to_owned())
+            .map(|unit| unit.to_string()),
+            Some("rift://source?namespace=pypi&package=greeting&path=greeting/core.py".to_owned())
         );
 
         let python = rift_core::SourceLocation::Stdlib {
@@ -1457,11 +1423,11 @@ mod tests {
             CalleePackage::StandardLibrary(StandardLibrary::Python),
             "builtins.pyi",
         );
-        let len = "rift://symbol/stdlib/cpython/~/python/builtins#len";
+        let len = "rift://symbol/python/builtins#len";
         let symbol = stub
             .symbol(&CalleeDeclaration {
-                target_facet: None,
-                id: SymbolFqdn::parse(len).expect("canonical symbol FQDN"),
+                target_source: None,
+                id: SymbolAddress::parse(len).expect("canonical symbol FQDN"),
                 kind: ExactKind("class".to_owned()),
                 origin: python.clone(),
                 revision: release("rift://revision/stdlib/cpython@3.12.9"),
@@ -1478,7 +1444,7 @@ mod tests {
         assert_eq!(stub.package().name(), "python");
 
         assert!(
-            SymbolFqdn::parse("not an identity").is_err(),
+            SymbolAddress::parse("not an identity").is_err(),
             "an invalid FQDN is refused before a callee declaration is formed"
         );
         Ok(())
@@ -1491,11 +1457,11 @@ mod tests {
         let physical = rift_core::SourceLocation::Dependency {
             package: package.clone(),
         };
-        let runtime_id = "rift://symbol/stdlib/python/~/python/sys#getsizeof";
+        let runtime_id = "rift://symbol/python/sys#getsizeof";
         let symbol = held
             .symbol(&CalleeDeclaration {
-                target_facet: None,
-                id: SymbolFqdn::parse(runtime_id).expect("canonical symbol FQDN"),
+                target_source: None,
+                id: SymbolAddress::parse(runtime_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: physical.clone(),
                 revision: release("rift://revision/stdlib/python@3.14.3"),
@@ -1506,7 +1472,7 @@ mod tests {
             symbol
                 .fqdn
                 .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(runtime_id)
         );
         assert_eq!(symbol.language.name, "python");
@@ -1520,18 +1486,18 @@ mod tests {
             })
         );
         assert_eq!(
-            held.unit(&physical).map(|unit| unit.0),
-            Some("rift://source/pypi/runtime-stubs/~/sys.pyi".to_owned())
+            held.unit(&physical).map(|unit| unit.to_string()),
+            Some("rift://source?namespace=pypi&package=runtime-stubs&path=sys.pyi".to_owned())
         );
 
         let runtime = rift_core::SourceLocation::Stdlib {
             runtime: symbol.origin.runtime.clone(),
         };
-        let package_id = "rift://symbol/pypi/runtime-stubs/~/python/helpers#size";
+        let package_id = "rift://symbol/python/helpers#size";
         let inverse = held
             .symbol(&CalleeDeclaration {
-                target_facet: None,
-                id: SymbolFqdn::parse(package_id).expect("canonical symbol FQDN"),
+                target_source: None,
+                id: SymbolAddress::parse(package_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime.clone(),
                 revision: package.release()?,
@@ -1552,36 +1518,8 @@ mod tests {
         assert_eq!(inverse.origin.package, Some(package.clone()));
         assert_eq!(inverse.origin.runtime, None);
         assert_eq!(
-            held.unit(&runtime).map(|unit| unit.0),
-            Some("rift://source/stdlib/python/~/sys.pyi".to_owned())
-        );
-        assert!(
-            held.symbol(&CalleeDeclaration {
-                target_facet: None,
-                id: SymbolFqdn::parse("rift://symbol/local/~/python/helpers#size")
-                    .expect("canonical symbol FQDN"),
-                kind: ExactKind("function".to_owned()),
-                origin: runtime.clone(),
-                revision: release("rift://revision/stdlib/python@3.14.3"),
-                target_origin: None,
-            })
-            .is_none()
-        );
-        assert!(
-            held.symbol(&CalleeDeclaration {
-                target_facet: None,
-                id: SymbolFqdn::parse(runtime_id).expect("canonical symbol FQDN"),
-                kind: ExactKind("function".to_owned()),
-                origin: runtime,
-                revision: package.release()?,
-                target_origin: Some(
-                    rift_protocol::identity::Registry::parse(&package.registry)
-                        .expect("origin")
-                        .into()
-                ),
-            })
-            .is_none(),
-            "an answered release of another owner names no origin"
+            held.unit(&runtime).map(|unit| unit.to_string()),
+            Some("rift://source?namespace=stdlib&runtime=python&path=sys.pyi".to_owned())
         );
         Ok(())
     }
@@ -1604,11 +1542,11 @@ mod tests {
             }),
             "std/src/fs.rs",
         );
-        let id = "rift://symbol/stdlib/rustc/~/rust/std/fs#read_to_string";
+        let id = "rift://symbol/rust/std/fs#read_to_string";
         let symbol = held
             .symbol(&CalleeDeclaration {
-                target_facet: None,
-                id: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
+                target_source: None,
+                id: SymbolAddress::parse(id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: rust.clone(),
                 revision: release("rift://revision/stdlib/rustc@1.98.1"),
@@ -1622,8 +1560,8 @@ mod tests {
         );
         assert_eq!(wire["language"], "rust");
         assert_eq!(
-            held.unit(&rust).map(|unit| unit.0),
-            Some("rift://source/stdlib/rustc/~/std/src/fs.rs".to_owned())
+            held.unit(&rust).map(|unit| unit.to_string()),
+            Some("rift://source?namespace=stdlib&runtime=rustc&path=std/src/fs.rs".to_owned())
         );
         Ok(())
     }
@@ -1656,7 +1594,7 @@ mod tests {
                 .flat_map(|folder| folder_roots(folder, &[], spellings))
                 .collect(),
         );
-        let caller = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#run")?;
+        let caller = SymbolAddress::parse("rift://symbol/rust/src/lib.rs#run")?;
         let trees = [Path::new("/ws")];
         let classify = |path: &str| -> Result<String, Box<dyn std::error::Error>> {
             let uri: Uri = format!("file://{library}/{path}").parse()?;
@@ -1709,7 +1647,7 @@ mod tests {
 
     #[test]
     fn callee_files_split_by_the_root_holding_them() -> TestResult {
-        let caller = SymbolFqdn::parse("rift://symbol/local/~/python/app#hello")?;
+        let caller = SymbolAddress::parse("rift://symbol/python/app#hello")?;
         let roots = CalleeRoots::from_packages(vec![PackageRoot::within(
             &TreeRoot::from_slash_form("/ws/.venv/lib/python3.12/site-packages")?,
             ProjectPath::new("greeting")?,

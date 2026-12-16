@@ -156,7 +156,7 @@ async fn reader_input(
     query: &ParsedQuery,
     phase: QueryPhase,
 ) -> TestResult<RankingInput> {
-    let request = RankRequest::new(query, RankingInputKind::Lexical, phase, KEEP_MAX);
+    let request = RankRequest::new(query, RankingInputKind::Lexical, phase);
     Ok(reader.rank(request).await?)
 }
 
@@ -165,8 +165,7 @@ fn weights() -> RankingWeights {
     RankingWeights::new(0.5, 0.5, 0.0).expect("the shipped shares must fuse")
 }
 
-/// Fuses one query's identifier and full-text inputs, widening when the precise phase
-/// left the pool short, exactly as the read path does.
+/// Fuses every precise and broad input in the same order as the read path.
 async fn ranked<Lexical, Run>(
     index: &WorkspaceIndex,
     query: &ParsedQuery,
@@ -176,21 +175,16 @@ where
     Run: FnMut(QueryPhase) -> Lexical,
     Lexical: Future<Output = TestResult<RankingInput>>,
 {
-    let identifier = index.identifier_input(query, KEEP_MAX)?;
+    let identifier = index.identifier_input(query)?;
     let precise_input = lexical(QueryPhase::Precise).await?;
     let precise_count = precise_input.order().len();
-    let mut fused = fuse(
-        &[identifier, precise_input],
-        weights(),
-        QueryPhase::Precise,
-        KEEP_MAX,
-    );
+    let mut fused = fuse(&[identifier, precise_input], weights(), QueryPhase::Precise);
     let mut broad_count = 0;
-    if fused.len() < KEEP_MAX && query.has_broad_phase() {
+    if query.has_broad_phase() {
         let widened = lexical(QueryPhase::Broad).await?;
         broad_count = widened.order().len();
-        let widened = fuse(&[widened], weights(), QueryPhase::Broad, KEEP_MAX);
-        fused.append_phase(widened, KEEP_MAX);
+        let widened = fuse(&[widened], weights(), QueryPhase::Broad);
+        fused.append_phase(widened);
     }
     Ok((fused, precise_count, broad_count))
 }
@@ -461,11 +455,6 @@ async fn one_tree_below_two_host_roots_publishes_one_corpus_and_one_order() -> T
             other.identity(),
             "a host root must not reach an identity"
         );
-        assert_eq!(
-            held.digest(),
-            other.digest(),
-            "a host root must not reach a document digest"
-        );
         assert_eq!(held.fields(), other.fields());
     }
 
@@ -494,7 +483,7 @@ async fn one_tree_below_two_host_roots_publishes_one_corpus_and_one_order() -> T
     Ok(())
 }
 
-/// The stored corpus reads back every document it published, digest and fields intact, and
+/// The stored corpus reads back every document it published with its fields intact, and
 /// answers nothing for an identity it never held.
 #[tokio::test]
 async fn the_stored_corpus_reads_back_every_document_it_published() -> TestResult {
@@ -510,11 +499,6 @@ async fn the_stored_corpus_reads_back_every_document_it_published() -> TestResul
             .document(document.identity())
             .await?
             .ok_or("the stored corpus must read every document it published back")?;
-        assert_eq!(
-            read.digest(),
-            document.digest(),
-            "a document read back is the document that was published"
-        );
         assert_eq!(read.fields(), document.fields());
         assert_eq!(read.kind(), document.kind());
     }
@@ -598,14 +582,12 @@ fn column_carriers() -> TestResult<Vec<IndexDocument>> {
                  value: &str|
      -> TestResult<IndexDocument> {
         let fields = DocumentFields::empty().with(field, value);
-        let digest = fields.digest();
         Ok(IndexDocument::new(
             DocumentIdentity::new(identity)?,
             DocumentLocation::Project(ProjectPath::new(path)?),
             DocumentKind::Symbol,
-            digest,
             fields,
-        )?)
+        ))
     };
     let mut documents = Vec::new();
     for (index, field) in SearchableField::ALL.into_iter().enumerate() {
@@ -640,10 +622,7 @@ async fn the_stored_corpus_ranks_a_term_by_the_weight_of_its_column() -> TestRes
     let directory = TempDir::new()?;
     let store = stored(&column_carriers()?, directory.path()).await?;
     let parsed = ParsedQuery::parse("beacon")?;
-    let ranking = match store
-        .search("corpus", &parsed, QueryPhase::Precise, 20)
-        .await?
-    {
+    let ranking = match store.search("corpus", &parsed, QueryPhase::Precise).await? {
         RevisionScoped::Matched(ranking) => ranking,
         other => return Err(format!("the store must hold the corpus: {other:?}").into()),
     };

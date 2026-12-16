@@ -1,23 +1,14 @@
-//! Bounded reStructuredText facts from the pinned Tree-sitter grammar.
+//! reStructuredText facts from the pinned Tree-sitter grammar.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
 use rift_core::{ProjectPath, line::line_of, line::line_starts};
 use rift_protocol::read::TextRange;
-use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Point, Tree};
+use tree_sitter::{Language, Node, Parser, Tree};
 use url::Url;
 
 use rift_error::{RiftError, errors};
-
-#[cfg(test)]
-const SOURCE_BYTES_MAX: usize = 4 * 1_024 * 1_024;
-#[cfg(test)]
-const SYNTAX_ELEMENTS_MAX: usize = 250_000;
-#[cfg(test)]
-const SYNTAX_DEPTH_MAX: usize = 512;
-#[cfg(test)]
-const PROGRESS_CALLBACKS_MAX: usize = 131_072;
 
 /// Prose or code range carried by one reStructuredText block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,68 +96,15 @@ pub(crate) struct RstFacts {
 }
 
 /// Extracts supported reStructuredText facts without executing directives.
-#[cfg(test)]
-pub(super) fn extract_rst_facts(text: &str, path: &ProjectPath) -> Result<RstFacts, RiftError> {
-    extract_rst_facts_with_bounds(text, path, RstParseBounds::default())
-}
-
-pub(super) fn extract_rst_facts_with_limits(
-    text: &str,
-    path: &ProjectPath,
-    limits: super::DocumentationLimits,
-) -> Result<RstFacts, RiftError> {
-    let source_bytes = usize::try_from(limits.source_bytes_max).map_err(|_| {
-        errors::analysis::documentation_limit_exceeded()
-            .field("source_bytes")
-            .error()
-    })?;
-    let bounds = RstParseBounds {
-        source_bytes,
-        syntax_element_count: limits.syntax_elements_max as usize,
-        depth: limits.depth_max as usize,
-        progress_callbacks: limits.progress_callbacks_max as usize,
-    };
-    extract_rst_facts_with_bounds(text, path, bounds)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RstParseBounds {
-    source_bytes: usize,
-    syntax_element_count: usize,
-    depth: usize,
-    progress_callbacks: usize,
-}
-
-#[cfg(test)]
-impl RstParseBounds {
-    const fn default() -> Self {
-        Self {
-            source_bytes: SOURCE_BYTES_MAX,
-            syntax_element_count: SYNTAX_ELEMENTS_MAX,
-            depth: SYNTAX_DEPTH_MAX,
-            progress_callbacks: PROGRESS_CALLBACKS_MAX,
-        }
-    }
-}
-
-fn extract_rst_facts_with_bounds(
-    text: &str,
-    _path: &ProjectPath,
-    bounds: RstParseBounds,
-) -> Result<RstFacts, RiftError> {
-    if text.len() > bounds.source_bytes {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("source_bytes")
-            .fail();
-    }
-    let tree = parse(text, bounds)?;
+pub(super) fn extract_rst_facts(text: &str, _path: &ProjectPath) -> Result<RstFacts, RiftError> {
+    let tree = parse(text)?;
     let language: Language = tree_sitter_rst::LANGUAGE.into();
     let kinds = rst_kinds(&language);
-    let entries = bounded_syntax_elements(tree.root_node(), bounds)?;
+    let entries = syntax_elements(tree.root_node());
     build_facts(text, &tree, &entries, kinds)
 }
 
-fn parse(text: &str, bounds: RstParseBounds) -> Result<Tree, RiftError> {
+fn parse(text: &str) -> Result<Tree, RiftError> {
     let language: Language = tree_sitter_rst::LANGUAGE.into();
     let mut parser = Parser::new();
     parser.set_language(&language).map_err(|_| {
@@ -174,37 +112,10 @@ fn parse(text: &str, bounds: RstParseBounds) -> Result<Tree, RiftError> {
             .field("rst_grammar")
             .error()
     })?;
-    let (tree, exhausted) = {
-        let mut calls = 0_usize;
-        let mut exhausted = false;
-        let mut progress = |_: &ParseState| {
-            if calls == bounds.progress_callbacks {
-                exhausted = true;
-                ControlFlow::Break(())
-            } else {
-                calls += 1;
-                ControlFlow::Continue(())
-            }
-        };
-        let mut input =
-            |byte: usize, _point: Point| text.as_bytes().get(byte..).unwrap_or_default();
-        let tree = parser.parse_with_options(
-            &mut input,
-            None,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
-        );
-        (tree, exhausted)
-    };
-    tree.ok_or_else(|| {
-        if exhausted {
-            errors::analysis::documentation_limit_exceeded()
-                .field("rst_progress")
-                .error()
-        } else {
-            errors::analysis::documentation_format_invalid()
-                .field("rst_parse")
-                .error()
-        }
+    parser.parse(text, None).ok_or_else(|| {
+        errors::analysis::documentation_format_invalid()
+            .field("rst_parse")
+            .error()
     })
 }
 
@@ -214,36 +125,16 @@ struct RstElement<'tree> {
     parent: Option<usize>,
 }
 
-fn bounded_syntax_elements(
-    root: Node<'_>,
-    bounds: RstParseBounds,
-) -> Result<Vec<RstElement<'_>>, RiftError> {
+fn syntax_elements(root: Node<'_>) -> Vec<RstElement<'_>> {
     let mut syntax_elements = Vec::new();
-    let mut pending = vec![(root, 0_usize, None)];
+    let mut pending = vec![(root, None)];
     let mut cursor = root.walk();
-    while let Some((syntax_element, depth, parent)) = pending.pop() {
-        if depth > bounds.depth {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("rst_depth")
-                .fail();
-        }
-        if syntax_elements.len() >= bounds.syntax_element_count {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("rst_syntax_elements")
-                .fail();
-        }
+    while let Some((syntax_element, parent)) = pending.pop() {
         let syntax_element_id = syntax_element.id();
         syntax_elements.push(RstElement {
             syntax_element,
             parent,
         });
-        if syntax_elements.len() + pending.len() + syntax_element.named_child_count()
-            > bounds.syntax_element_count
-        {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("rst_syntax_elements")
-                .fail();
-        }
         // The cursor steps sibling to sibling; `Node::child` restarts from the
         // first child on every call, which makes a wide syntax element quadratic. The
         // children go on reversed so the worklist pops them in source order.
@@ -251,11 +142,11 @@ fn bounded_syntax_elements(
         pending.extend(
             syntax_element
                 .named_children(&mut cursor)
-                .map(|child| (child, depth + 1, Some(syntax_element_id))),
+                .map(|child| (child, Some(syntax_element_id))),
         );
         pending[first_child..].reverse();
     }
-    Ok(syntax_elements)
+    syntax_elements
 }
 
 #[derive(Debug)]
@@ -988,7 +879,6 @@ fn overlaps_any(range: &TextRange, errors: &[TextRange]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::documentation::DocumentationViolation;
 
     fn path() -> ProjectPath {
         ProjectPath::new("docs/guide.rst").expect("valid source path")
@@ -1107,82 +997,5 @@ mod tests {
         for range in facts.omitted_ranges {
             assert!(range_slice(text, &range).is_some());
         }
-    }
-
-    #[test]
-    fn exact_source_bound_accepts_and_one_byte_over_refuses() {
-        let path = path();
-        let text = "Title\n=====\n";
-        let exact = RstParseBounds {
-            source_bytes: text.len(),
-            ..RstParseBounds::default()
-        };
-        assert!(extract_rst_facts_with_bounds(text, &path, exact).is_ok());
-        let over = RstParseBounds {
-            source_bytes: text.len() - 1,
-            ..RstParseBounds::default()
-        };
-        let error = extract_rst_facts_with_bounds(text, &path, over).expect_err("source too large");
-        assert_eq!(
-            crate::documentation::failure::violation(&error),
-            DocumentationViolation::LimitExceeded
-        );
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("source_bytes")
-        );
-    }
-
-    #[test]
-    fn zero_progress_callbacks_refuse_parse() {
-        let path = path();
-        let text = "Word ".repeat(20_000);
-        let bounds = RstParseBounds {
-            progress_callbacks: 0,
-            ..RstParseBounds::default()
-        };
-        let error =
-            extract_rst_facts_with_bounds(&text, &path, bounds).expect_err("callback bound");
-        assert_eq!(
-            crate::documentation::failure::violation(&error),
-            DocumentationViolation::LimitExceeded
-        );
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("rst_progress")
-        );
-    }
-
-    #[test]
-    fn syntax_element_and_depth_bounds_refuse_supported_source() {
-        let path = path();
-        let text = "Title\n=====\n\nParagraph.\n";
-        let syntax_element_error = extract_rst_facts_with_bounds(
-            text,
-            &path,
-            RstParseBounds {
-                syntax_element_count: 1,
-                ..RstParseBounds::default()
-            },
-        )
-        .expect_err("syntax element bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&syntax_element_error, "field").as_deref(),
-            Some("rst_syntax_elements")
-        );
-
-        let depth_error = extract_rst_facts_with_bounds(
-            text,
-            &path,
-            RstParseBounds {
-                depth: 0,
-                ..RstParseBounds::default()
-            },
-        )
-        .expect_err("depth bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&depth_error, "field").as_deref(),
-            Some("rst_depth")
-        );
     }
 }

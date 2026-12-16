@@ -5,7 +5,7 @@ use rift_error::{RiftError, errors};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use rift_core::FileDigest;
+use rift_core::FileKey;
 use rift_protocol::read::Language;
 
 use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
@@ -28,7 +28,7 @@ pub struct SyntaxFactsParts {
     pub language: Language,
     /// Normalized declarations in source order.
     pub symbols: Vec<SyntaxSymbol>,
-    /// Full declarations omitted by the portable name bounds, in source order.
+    /// Full declarations with nonportable names, in source order.
     pub left_out_symbols: Vec<SyntaxSymbol>,
     /// Recorded export bindings. Missing facts remain unknown.
     pub export_bindings: Option<Vec<crate::SyntaxExportBinding>>,
@@ -48,8 +48,8 @@ pub struct SyntaxFactsParts {
     pub left_out_declarations: usize,
     /// Complete Markdown structure, when present.
     pub markdown_facts: Option<crate::MarkdownFacts>,
-    /// Digest recorded for the original source bytes.
-    pub source_digest: FileDigest,
+    /// Identity key recorded for the original source.
+    pub source_identity: FileKey,
 }
 
 /// All Markdown fields needed for checked construction.
@@ -138,7 +138,9 @@ fn grammar(shipped: ShippedLanguage) -> &'static tree_sitter::Language {
     match shipped {
         ShippedLanguage::Rust => RUST.get_or_init(crate::rust::rust_grammar),
         ShippedLanguage::Java => crate::jvm::JvmLanguage::Java.grammar(),
-        ShippedLanguage::Kotlin => crate::jvm::JvmLanguage::Kotlin.grammar(),
+        ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => {
+            crate::jvm::JvmLanguage::Kotlin.grammar()
+        }
         ShippedLanguage::JavaScript => {
             JAVASCRIPT.get_or_init(crate::javascript::javascript_grammar)
         }
@@ -170,9 +172,7 @@ impl SyntaxNames {
     /// Selects the shipped grammar for an exact language and dialect.
     #[must_use]
     pub fn new(language: &Language) -> Option<Self> {
-        let shipped = crate::registry::shipped_languages()
-            .find(|(_, provider)| provider.language() == language)
-            .map(|(definition, _)| definition.shipped())?;
+        let shipped = ShippedLanguage::of(language)?;
         let grammar = grammar(shipped);
         Some(Self { shipped, grammar })
     }
@@ -182,7 +182,7 @@ impl SyntaxNames {
     pub fn symbol_kind(&self, name: &str) -> Option<&'static str> {
         let base = match self.shipped {
             ShippedLanguage::Rust => crate::rust::restored_symbol_kind(name),
-            ShippedLanguage::Java | ShippedLanguage::Kotlin => {
+            ShippedLanguage::Java | ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => {
                 crate::jvm::restored_symbol_kind(name)
             }
             ShippedLanguage::JavaScript => {
@@ -214,21 +214,10 @@ impl SyntaxNames {
             ShippedLanguage::Toml => crate::toml::restored_symbol_kind(name),
             ShippedLanguage::Python => crate::python::restored_symbol_kind(name),
         };
-        let base = base.or_else(|| match self.shipped {
+        base.or_else(|| match self.shipped {
             ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
                 embedded_symbol_kind(name)
             }
-            _ => None,
-        });
-        base.or_else(|| match self.shipped {
-            ShippedLanguage::Html
-            | ShippedLanguage::HtmlAngular
-            | ShippedLanguage::Css
-            | ShippedLanguage::Vue
-            | ShippedLanguage::Svelte
-            | ShippedLanguage::JavaScript
-            | ShippedLanguage::TypeScript
-            | ShippedLanguage::TypeScriptTsx => crate::tailwind::restored_symbol_kind(name),
             _ => None,
         })
     }
@@ -321,9 +310,6 @@ pub(crate) fn validate_symbols(
 ) -> Result<(), RiftError> {
     if source.len() > limits.source_bytes_max() {
         return Err(errors::syntax::facts_source_too_large().error());
-    }
-    if parts.source_digest != FileDigest::of(source.as_bytes()) {
-        return Err(errors::syntax::facts_source_mismatch().error());
     }
     count(
         parts
@@ -620,7 +606,7 @@ const ASSIGNED_MEMBER_KIND: &str = "assignment_expression";
 /// A container names a qualified name. A nested declaration's container is the latest
 /// earlier declaration spelling that name that encloses the child. It need not be the
 /// latest earlier one: a member assigned through `this` inside a method of the same name is
-/// another facet of that member, and it sits inside the method without enclosing the
+/// another contribution of that member, and it sits inside the method without enclosing the
 /// method's later declarations. A member declared by an assignment (`Owner.name = value`,
 /// `Owner.prototype.name = value`) names its owner by binding, not by nesting: when no
 /// earlier declaration of its container encloses it, its container is the one declaration
@@ -864,7 +850,11 @@ impl SyntaxFacts {
         limits: SyntaxLimits,
         parts: SyntaxFactsParts,
     ) -> Result<Self, RiftError> {
-        if parts.variance_errors_only && (!parts.has_errors || parts.language.name != "typescript")
+        let language = ShippedLanguage::of(&parts.language);
+        if parts.variance_errors_only
+            && (!parts.has_errors
+                || !ShippedLanguage::of(&parts.language)
+                    .is_some_and(ShippedLanguage::is_typescript))
         {
             return errors::syntax::facts_structure_invalid().fail();
         }
@@ -873,19 +863,19 @@ impl SyntaxFacts {
         validate_macro_invocations(source, limits, &parts)?;
         validate_scope(source, limits, &parts)?;
         if let Some(facts) = &parts.static_facts {
-            if ![
-                ShippedLanguage::Rust,
-                ShippedLanguage::JavaScript,
-                ShippedLanguage::TypeScript,
-                ShippedLanguage::TypeScriptTsx,
-                ShippedLanguage::Python,
-            ]
-            .into_iter()
-            .any(|language| parts.language == language.language())
-            {
+            if !matches!(
+                language,
+                Some(
+                    ShippedLanguage::Rust
+                        | ShippedLanguage::JavaScript
+                        | ShippedLanguage::TypeScript
+                        | ShippedLanguage::TypeScriptTsx
+                        | ShippedLanguage::Python
+                )
+            ) {
                 return errors::syntax::facts_structure_invalid().fail();
             }
-            if parts.language.name != "javascript"
+            if ShippedLanguage::of(&parts.language) != Some(ShippedLanguage::JavaScript)
                 && facts
                     .references()
                     .iter()
@@ -898,7 +888,7 @@ impl SyntaxFacts {
             if let Some(export) = facts.commonjs_export() {
                 let witnessed = match export.literal {
                     Some(literal) => {
-                        parts.language == ShippedLanguage::JavaScript.language()
+                        language == Some(ShippedLanguage::JavaScript)
                             && crate::ecmascript::EcmaScriptKinds::checked_commonjs_literal(
                                 source,
                                 limits,
@@ -915,7 +905,8 @@ impl SyntaxFacts {
                     }),
                 };
                 if parts.has_errors
-                    || !matches!(parts.language.name.as_str(), "javascript" | "typescript")
+                    || !ShippedLanguage::of(&parts.language)
+                        .is_some_and(ShippedLanguage::is_ecmascript)
                     || !witnessed
                 {
                     return errors::syntax::facts_structure_invalid().fail();
@@ -923,11 +914,11 @@ impl SyntaxFacts {
             }
         }
         if let Some(markdown) = &parts.markdown_facts {
-            if parts.language != ShippedLanguage::Markdown.language() {
+            if language != Some(ShippedLanguage::Markdown) {
                 return Err(errors::syntax::facts_structure_invalid().error());
             }
             validate_markdown(source, &parts.symbols, limits, markdown.view())?;
-        } else if parts.language == ShippedLanguage::Markdown.language() {
+        } else if language == Some(ShippedLanguage::Markdown) {
             return Err(errors::syntax::facts_structure_invalid().error());
         }
         Ok(Self::restored(parts, limits))
@@ -941,7 +932,7 @@ fn validate_member_aliases(
     if aliases.is_empty() {
         return Ok(());
     }
-    if !matches!(parts.language.name.as_str(), "javascript" | "typescript") {
+    if !ShippedLanguage::of(&parts.language).is_some_and(ShippedLanguage::is_ecmascript) {
         return errors::syntax::facts_structure_invalid().fail();
     }
     let mut names = BTreeMap::new();
@@ -1036,15 +1027,16 @@ fn validate_export_bindings(
                 .is_some_and(|ranges| ranges.iter().any(|range| contains(*range, binding.range)))
             {
                 if container != crate::ecmascript::GLOBAL_AUGMENTATION_NAME
-                    || parts.language.name != "typescript"
+                    || !ShippedLanguage::of(&parts.language)
+                        .is_some_and(ShippedLanguage::is_typescript)
                 {
                     return errors::syntax::facts_reference_invalid().fail();
                 }
                 let ranges = match &mut global_exports {
                     Some(ranges) => ranges,
                     empty @ None => {
-                        let dialect = match parts.language.dialect.as_deref() {
-                            Some("tsx") => crate::TypeScriptDialect::Tsx,
+                        let dialect = match ShippedLanguage::of(&parts.language) {
+                            Some(ShippedLanguage::TypeScriptTsx) => crate::TypeScriptDialect::Tsx,
                             _ => crate::TypeScriptDialect::TypeScript,
                         };
                         empty.insert(crate::ecmascript::global_export_ranges(

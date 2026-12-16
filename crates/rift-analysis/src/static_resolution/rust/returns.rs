@@ -1,11 +1,11 @@
 //! Return-type owners rebound from a checked complete Rust source set.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use get_size2::GetSizeTracker;
-use rift_core::LoopBudget;
 use rift_syntax::ByteRange;
 
 use super::{CallableReturn, File, Namespaces, Target, Work};
@@ -37,20 +37,20 @@ impl PreparedReturns {
         work: &mut Work,
         previous: Option<&Arc<Self>>,
         capture: bool,
-    ) -> Option<(Option<Arc<Self>>, bool)> {
-        let before = work.budget.remaining();
-        if let Some(previous) = previous.filter(|prior| !work.exhausted && prior.used <= before)
+    ) -> (Option<Arc<Self>>, bool) {
+        let before = work.used;
+        if let Some(previous) = previous
             && previous.restore(namespaces, files)
         {
-            work.budget = LoopBudget::new(before - previous.used);
-            return Some((Some(Arc::clone(previous)), true));
+            work.used = work.used.saturating_add(previous.used);
+            return (Some(Arc::clone(previous)), true);
         }
-        namespaces.index_returns(files, work)?;
-        let saved = (capture && !work.exhausted && before > work.budget.remaining())
-            .then(|| Self::capture(namespaces, files, before - work.budget.remaining()))
+        namespaces.index_returns(files, work);
+        let saved = (capture && work.used > before)
+            .then(|| Self::capture(namespaces, files, work.used - before))
             .flatten()
             .map(Arc::new);
-        Some((saved, false))
+        (saved, false)
     }
 
     fn capture(
@@ -156,6 +156,6 @@ fn rust_files<'a, 'source>(
 ) -> Vec<&'a File<'source>> {
     files
         .values()
-        .filter(|file| file.document.facts.language().name == "rust")
+        .filter(|file| file.language == Some(ShippedLanguage::Rust))
         .collect()
 }

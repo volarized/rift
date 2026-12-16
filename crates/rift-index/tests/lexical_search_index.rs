@@ -8,15 +8,14 @@ use std::sync::Arc;
 use rift_core::{ProjectPath, SourceUnitId};
 use rift_error::errors;
 use rift_index::DatabaseName;
-use rift_index::{DatabasePool, FileDigest, WorkspaceDatabase, WorkspaceDigests};
+use rift_index::{DatabasePool, FileKey, WorkspaceDatabase, WorkspaceFileKeys};
 use rift_index::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,
     LexicalStamp, RevisionScoped,
 };
 use rift_ranking::{
-    DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet,
-    IDENTIFIER_TERMS_BYTES_MAX, IndexDocument, ParsedQuery, QueryPhase, SearchableField,
-    identifier_terms,
+    DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet, IndexDocument,
+    ParsedQuery, QueryPhase, SearchableField, identifier_terms,
 };
 use tempfile::TempDir;
 use toasty::Db;
@@ -33,10 +32,9 @@ async fn phase_ranking(
     tree_revision: &str,
     query: &str,
     phase: QueryPhase,
-    limit: u32,
 ) -> Result<LexicalRanking, Box<dyn std::error::Error>> {
     let parsed = ParsedQuery::parse(query)?;
-    match index.search(tree_revision, &parsed, phase, limit).await? {
+    match index.search(tree_revision, &parsed, phase).await? {
         RevisionScoped::Matched(ranking) => Ok(ranking),
         other => Err(format!("the store must hold {tree_revision}: {other:?}").into()),
     }
@@ -48,9 +46,8 @@ async fn phase_matches(
     tree_revision: &str,
     query: &str,
     phase: QueryPhase,
-    limit: u32,
 ) -> Result<Vec<LexicalMatch>, Box<dyn std::error::Error>> {
-    Ok(phase_ranking(index, tree_revision, query, phase, limit)
+    Ok(phase_ranking(index, tree_revision, query, phase)
         .await?
         .into_matches())
 }
@@ -61,9 +58,8 @@ async fn search_ranking(
     index: &LexicalSearchIndex,
     tree_revision: &str,
     query: &str,
-    limit: u32,
 ) -> Result<LexicalRanking, Box<dyn std::error::Error>> {
-    phase_ranking(index, tree_revision, query, QueryPhase::Precise, limit).await
+    phase_ranking(index, tree_revision, query, QueryPhase::Precise).await
 }
 
 /// The matches the precise phase returned, best first.
@@ -71,9 +67,8 @@ async fn search_matches(
     index: &LexicalSearchIndex,
     tree_revision: &str,
     query: &str,
-    limit: u32,
 ) -> Result<Vec<LexicalMatch>, Box<dyn std::error::Error>> {
-    Ok(search_ranking(index, tree_revision, query, limit)
+    Ok(search_ranking(index, tree_revision, query)
         .await?
         .into_matches())
 }
@@ -91,14 +86,12 @@ fn document(
     kind: DocumentKind,
     fields: DocumentFields,
 ) -> Result<IndexDocument, Box<dyn std::error::Error>> {
-    let digest = fields.digest();
     Ok(IndexDocument::new(
         DocumentIdentity::new(identity)?,
         DocumentLocation::Project(ProjectPath::new(path)?),
         kind,
-        digest,
         fields,
-    )?)
+    ))
 }
 
 /// Builds one text-file document under an explicit identity: the final path segment with
@@ -112,10 +105,7 @@ fn text_chunk(
     let name = path.rsplit('/').next().unwrap_or(path);
     let fields = DocumentFields::empty()
         .with(SearchableField::Name, name)
-        .with(
-            SearchableField::IdentifierTerms,
-            identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX),
-        )
+        .with(SearchableField::IdentifierTerms, identifier_terms([name]))
         .with(SearchableField::FileContent, content);
     document(identity, path, DocumentKind::TextFile, fields)
 }
@@ -135,10 +125,7 @@ fn symbol_document(
 ) -> Result<IndexDocument, Box<dyn std::error::Error>> {
     let fields = DocumentFields::empty()
         .with(SearchableField::Name, name)
-        .with(
-            SearchableField::IdentifierTerms,
-            identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX),
-        )
+        .with(SearchableField::IdentifierTerms, identifier_terms([name]))
         .with(SearchableField::Signature, signature);
     document(identity, path, DocumentKind::Symbol, fields)
 }
@@ -168,15 +155,14 @@ async fn test_lexical_search_index_precise_requires_every_term_and_broad_widens_
     ];
     index.replace_all(&documents, "revision-1").await?;
 
-    let precise =
-        phase_matches(&index, "revision-1", "alpha other", QueryPhase::Precise, 10).await?;
+    let precise = phase_matches(&index, "revision-1", "alpha other", QueryPhase::Precise).await?;
     assert_eq!(
         precise,
         Vec::new(),
         "the precise phase requires every term, and no document carries both"
     );
 
-    let broad = phase_matches(&index, "revision-1", "alpha other", QueryPhase::Broad, 10).await?;
+    let broad = phase_matches(&index, "revision-1", "alpha other", QueryPhase::Broad).await?;
     let identities: Vec<&str> = broad.iter().map(|hit| hit.identity().as_str()).collect();
     assert_eq!(
         identities.len(),
@@ -191,7 +177,6 @@ async fn test_lexical_search_index_precise_requires_every_term_and_broad_widens_
         "revision-1",
         "alpha configuration",
         QueryPhase::Precise,
-        10,
     )
     .await?;
     assert_eq!(
@@ -219,7 +204,7 @@ async fn test_lexical_search_index_a_quoted_phrase_stays_one_phrase_in_both_phas
     index.replace_all(&documents, "revision-1").await?;
 
     for phase in [QueryPhase::Precise, QueryPhase::Broad] {
-        let hits = phase_matches(&index, "revision-1", "\"alpha beacon\"", phase, 10).await?;
+        let hits = phase_matches(&index, "revision-1", "\"alpha beacon\"", phase).await?;
         let label = phase.label();
         assert_eq!(
             hits.len(),
@@ -262,7 +247,7 @@ async fn test_lexical_search_index_search_names_the_column_that_carried_the_term
         .replace_all(&[named, documented], "revision-1")
         .await?;
 
-    let hits = search_matches(&index, "revision-1", "beacon", 10).await?;
+    let hits = search_matches(&index, "revision-1", "beacon").await?;
     assert_eq!(hits.len(), 2, "both documents carry the term somewhere");
     let name_hit = hits
         .iter()
@@ -325,7 +310,7 @@ async fn test_lexical_search_index_search_reaches_a_document_through_any_one_fie
             SearchableField::FileContent,
         ),
     ] {
-        let hits = search_matches(&index, "revision-1", query, 10).await?;
+        let hits = search_matches(&index, "revision-1", query).await?;
         assert_eq!(
             hits.len(),
             1,
@@ -357,7 +342,7 @@ async fn test_lexical_search_index_search_orders_better_match_first() -> TestRes
     ];
     index.replace_all(&documents, "revision-1").await?;
 
-    let hits = search_matches(&index, "revision-1", "beacon", 10).await?;
+    let hits = search_matches(&index, "revision-1", "beacon").await?;
     assert_eq!(hits.len(), 2);
     assert_eq!(
         hits[0].identity().as_str(),
@@ -372,9 +357,9 @@ async fn test_lexical_search_index_search_orders_better_match_first() -> TestRes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lexical_search_index_search_limit_and_matches_max_cap_results() -> TestResult {
+async fn test_lexical_search_index_search_keeps_every_matching_document() -> TestResult {
     let directory = TempDir::new()?;
-    let limits = LexicalIndexLimits::new(100, 1_048_576, 2, 4, 1_000);
+    let limits = LexicalIndexLimits::new(1_048_576, 4, 1_000);
     let path = database_path(&directory);
     let index = LexicalSearchIndex::attached(
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
@@ -390,62 +375,38 @@ async fn test_lexical_search_index_search_limit_and_matches_max_cap_results() ->
     }
     index.replace_all(&documents, "revision-1").await?;
 
-    let capped_by_matches_max = search_matches(&index, "revision-1", "shared", 10).await?;
-    assert_eq!(
-        capped_by_matches_max.len(),
-        2,
-        "matches_max must cap results"
-    );
-
-    let capped_by_limit = search_matches(&index, "revision-1", "shared", 1).await?;
-    assert_eq!(capped_by_limit.len(), 1, "explicit limit must cap results");
+    let matches = search_matches(&index, "revision-1", "shared").await?;
+    assert_eq!(matches.len(), documents.len());
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lexical_search_index_search_names_the_bound_a_match_lies_past() -> TestResult {
+async fn test_lexical_search_index_search_keeps_matches_after_replacement() -> TestResult {
     let directory = TempDir::new()?;
-    let limits = LexicalIndexLimits::new(100, 1_048_576, 2, 4, 1_000);
+    let limits = LexicalIndexLimits::new(1_048_576, 4, 1_000);
     let path = database_path(&directory);
     let index = LexicalSearchIndex::attached(
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
         limits,
     );
 
-    let at_the_bound = [
+    let initial = [
         text_document("docs/0.md", "shared token")?,
         text_document("docs/1.md", "shared token")?,
     ];
-    index.replace_all(&at_the_bound, "revision-1").await?;
-    let whole = search_ranking(&index, "revision-1", "shared", 10).await?;
+    index.replace_all(&initial, "revision-1").await?;
+    let whole = search_ranking(&index, "revision-1", "shared").await?;
     assert_eq!(whole.matches().len(), 2);
-    assert_eq!(
-        whole.truncated_at(),
-        None,
-        "exactly matches_max matches is not truncated"
-    );
 
-    let past_the_bound = [
+    let expanded = [
         text_document("docs/0.md", "shared token")?,
         text_document("docs/1.md", "shared token")?,
         text_document("docs/2.md", "shared token")?,
     ];
-    index.replace_all(&past_the_bound, "revision-2").await?;
-    let cut = search_ranking(&index, "revision-2", "shared", 10).await?;
-    assert_eq!(cut.matches().len(), 2, "the answer keeps matches_max rows");
-    assert_eq!(
-        cut.truncated_at(),
-        Some(2),
-        "one match past matches_max names the bound"
-    );
+    index.replace_all(&expanded, "revision-2").await?;
+    let cut = search_ranking(&index, "revision-2", "shared").await?;
+    assert_eq!(cut.matches().len(), 3);
 
-    let cut_by_limit = search_ranking(&index, "revision-2", "shared", 1).await?;
-    assert_eq!(cut_by_limit.matches().len(), 1);
-    assert_eq!(
-        cut_by_limit.truncated_at(),
-        Some(1),
-        "a limit below matches_max is the bound that cut"
-    );
     Ok(())
 }
 
@@ -461,7 +422,7 @@ async fn test_lexical_search_index_search_empty_query_returns_empty() -> TestRes
     let documents = [text_document("docs/a.md", "content")?];
     index.replace_all(&documents, "revision-1").await?;
 
-    let hits = search_matches(&index, "revision-1", "   ", 10).await?;
+    let hits = search_matches(&index, "revision-1", "   ").await?;
     assert_eq!(hits, Vec::new());
     Ok(())
 }
@@ -470,7 +431,7 @@ async fn test_lexical_search_index_search_empty_query_returns_empty() -> TestRes
 async fn test_lexical_search_index_open_with_single_pool_slot_still_serves_search() -> TestResult {
     let directory = TempDir::new()?;
     let path = database_path(&directory);
-    let limits = LexicalIndexLimits::new(100, 1_048_576, 100, 1, 1_000);
+    let limits = LexicalIndexLimits::new(1_048_576, 1, 1_000);
     let index = LexicalSearchIndex::attached(
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
         limits,
@@ -479,7 +440,7 @@ async fn test_lexical_search_index_open_with_single_pool_slot_still_serves_searc
     let documents = [text_document("docs/a.md", "single slot content")?];
     index.replace_all(&documents, "revision-1").await?;
 
-    let hits = search_matches(&index, "revision-1", "single", 10).await?;
+    let hits = search_matches(&index, "revision-1", "single").await?;
     assert_eq!(
         hits.len(),
         1,
@@ -489,10 +450,9 @@ async fn test_lexical_search_index_open_with_single_pool_slot_still_serves_searc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lexical_search_index_replace_all_over_units_max_refuses_and_prior_state_still_served()
--> TestResult {
+async fn test_lexical_search_index_replace_all_publishes_every_document() -> TestResult {
     let directory = TempDir::new()?;
-    let limits = LexicalIndexLimits::new(1, 1_048_576, 100, 4, 1_000);
+    let limits = LexicalIndexLimits::new(1_048_576, 4, 1_000);
     let path = database_path(&directory);
     let index = LexicalSearchIndex::attached(
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
@@ -506,17 +466,11 @@ async fn test_lexical_search_index_replace_all_over_units_max_refuses_and_prior_
         text_document("docs/one.md", "one")?,
         text_document("docs/two.md", "two")?,
     ];
-    let outcome = index.replace_all(&oversized_batch, "revision-2").await;
-    let error = outcome.expect_err("batch bound violation must refuse");
-    assert_eq!(error.slug(), errors::index::lexical_unit_limit::SLUG);
-
-    let hits = search_matches(&index, "revision-1", "kept", 10).await?;
-    assert_eq!(
-        hits.len(),
-        1,
-        "refused batch must not disturb prior committed state"
-    );
-    assert_eq!(index.tree_revision().await?, Some("revision-1".to_owned()));
+    index.replace_all(&oversized_batch, "revision-2").await?;
+    for query in ["one", "two"] {
+        assert_eq!(search_matches(&index, "revision-2", query).await?.len(), 1);
+    }
+    assert_eq!(index.tree_revision().await?, Some("revision-2".to_owned()));
     Ok(())
 }
 
@@ -524,7 +478,7 @@ async fn test_lexical_search_index_replace_all_over_units_max_refuses_and_prior_
 async fn test_lexical_search_index_replace_all_content_over_bytes_max_refuses_naming_path()
 -> TestResult {
     let directory = TempDir::new()?;
-    let limits = LexicalIndexLimits::new(100, 8, 100, 4, 1_000);
+    let limits = LexicalIndexLimits::new(8, 4, 1_000);
     let path = database_path(&directory);
     let index = LexicalSearchIndex::attached(
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
@@ -562,16 +516,14 @@ async fn test_lexical_search_index_replace_all_refuses_a_document_addressed_by_a
     // This store holds project documents. A document addressed by a source unit belongs
     // to the global index, and filing its unit URI in the path column would make the
     // stored row unreadable as a project path.
-    let unit = SourceUnitId::parse("rift://source/cargo/helper/~/src/lib.rs")?;
+    let unit = SourceUnitId::parse("rift://source?namespace=cargo&package=helper&path=src/lib.rs")?;
     let fields = DocumentFields::empty().with(SearchableField::Name, "helper");
-    let digest = fields.digest();
     let packaged = IndexDocument::new(
-        identity("rift://source/cargo/helper/~/src/lib.rs")?,
+        identity("rift://source?namespace=cargo&package=helper&path=src/lib.rs")?,
         DocumentLocation::Unit(unit),
         DocumentKind::Symbol,
-        digest,
         fields,
-    )?;
+    );
 
     let error = index
         .replace_all(&[packaged], "revision-2")
@@ -635,9 +587,9 @@ async fn test_lexical_search_index_second_replace_all_fully_supersedes_first() -
     let second = [text_document("docs/b.md", "secondwordonly content")?];
     index.replace_all(&second, "revision-2").await?;
 
-    let stale_hits = search_matches(&index, "revision-2", "firstwordonly", 10).await?;
+    let stale_hits = search_matches(&index, "revision-2", "firstwordonly").await?;
     assert_eq!(stale_hits, Vec::new(), "old rows must be unfindable");
-    let hits = search_matches(&index, "revision-2", "secondwordonly", 10).await?;
+    let hits = search_matches(&index, "revision-2", "secondwordonly").await?;
     assert_eq!(hits.len(), 1);
     assert_eq!(index.tree_revision().await?, Some("revision-2".to_owned()));
     Ok(())
@@ -719,7 +671,7 @@ async fn test_lexical_search_index_reopen_from_file_serves_persisted_rows() -> T
         reopened.tree_revision().await?,
         Some("revision-1".to_owned())
     );
-    let hits = search_matches(&reopened, "revision-1", "persisted", 10).await?;
+    let hits = search_matches(&reopened, "revision-1", "persisted").await?;
     assert_eq!(
         hits.len(),
         1,
@@ -746,7 +698,7 @@ async fn test_lexical_search_index_symbol_and_text_file_documents_coexist() -> T
     let text = text_document("docs/widgets.md", "widget documentation prose")?;
     index.replace_all(&[symbol, text], "revision-1").await?;
 
-    let symbol_hits = search_matches(&index, "revision-1", "paint_surface", 10).await?;
+    let symbol_hits = search_matches(&index, "revision-1", "paint_surface").await?;
     assert_eq!(symbol_hits.len(), 1);
     assert_eq!(symbol_hits[0].kind(), DocumentKind::Symbol);
     assert_eq!(symbol_hits[0].path().as_str(), "src/widgets.rs");
@@ -755,7 +707,7 @@ async fn test_lexical_search_index_symbol_and_text_file_documents_coexist() -> T
         FieldSet::of(SearchableField::Signature)
     );
 
-    let text_hits = search_matches(&index, "revision-1", "prose", 10).await?;
+    let text_hits = search_matches(&index, "revision-1", "prose").await?;
     assert_eq!(text_hits.len(), 1);
     assert_eq!(text_hits[0].kind(), DocumentKind::TextFile);
     assert_eq!(text_hits[0].path().as_str(), "docs/widgets.md");
@@ -766,7 +718,7 @@ async fn test_lexical_search_index_symbol_and_text_file_documents_coexist() -> T
 
     // A text file's `name` is its final path segment with the extension, so the file is
     // reachable by its own name and not only by what it contains.
-    let by_name = search_matches(&index, "revision-1", "widgets.md", 10).await?;
+    let by_name = search_matches(&index, "revision-1", "widgets.md").await?;
     assert_eq!(by_name.len(), 1);
     assert_eq!(by_name[0].identity().as_str(), "docs/widgets.md");
     assert!(by_name[0].fields().holds(SearchableField::Name));
@@ -806,7 +758,7 @@ async fn test_lexical_search_index_search_ranks_a_name_hit_above_a_signature_hit
     )?;
     index.replace_all(&[named, bodied], "revision-1").await?;
 
-    let hits = search_matches(&index, "revision-1", "search", 10).await?;
+    let hits = search_matches(&index, "revision-1", "search").await?;
     assert_eq!(
         hits.len(),
         2,
@@ -843,7 +795,7 @@ async fn test_lexical_search_index_search_finds_camel_case_name_by_expanded_word
     )?;
     index.replace_all(&[declaration], "revision-1").await?;
 
-    let hits = search_matches(&index, "revision-1", "user name", 10).await?;
+    let hits = search_matches(&index, "revision-1", "user name").await?;
     assert_eq!(
         hits.len(),
         1,
@@ -865,7 +817,6 @@ struct ConcurrentDocumentRecord {
     identity: String,
     path: String,
     kind: String,
-    digest: String,
     byte_length: i64,
     byte_offset: Option<i64>,
     name: Option<String>,
@@ -913,7 +864,6 @@ async fn test_lexical_search_index_content_sees_only_committed_writes_during_con
         identity: "docs/b.md",
         path: "docs/b.md",
         kind: "text_file",
-        digest: "0f1e2d3c",
         byte_length: 5,
         byte_offset: Some(0),
         name: Some("b.md".to_owned()),
@@ -954,7 +904,6 @@ async fn insert_corrupt_lexical_row(
         identity: identity.to_owned(),
         path: path.to_owned(),
         kind: kind.to_owned(),
-        digest: "0f1e2d3c".to_owned(),
         byte_length: i64::try_from(content.len())?,
         byte_offset: Some(0),
         name: None,
@@ -1003,7 +952,7 @@ async fn test_lexical_search_index_search_stored_invalid_path_refuses() -> TestR
 
     let query = ParsedQuery::parse("corrupt")?;
     let outcome = index
-        .search("revision-1", &query, QueryPhase::Precise, 10)
+        .search("revision-1", &query, QueryPhase::Precise)
         .await;
     let error = outcome.expect_err("a stored row with an invalid path must refuse");
     assert_eq!(
@@ -1035,7 +984,7 @@ async fn test_lexical_search_index_search_stored_invalid_kind_refuses() -> TestR
 
     let query = ParsedQuery::parse("corrupt")?;
     let outcome = index
-        .search("revision-1", &query, QueryPhase::Precise, 10)
+        .search("revision-1", &query, QueryPhase::Precise)
         .await;
     let error = outcome.expect_err("a stored row with an unknown kind must refuse");
     assert_eq!(
@@ -1204,18 +1153,18 @@ async fn test_lexical_search_index_apply_replaces_one_path_and_keeps_the_rest() 
         Some("revision-two".to_owned())
     );
     assert_eq!(
-        search_matches(&index, "revision-two", "secondgamma", 8)
+        search_matches(&index, "revision-two", "secondgamma")
             .await?
             .len(),
         1
     );
     assert!(
-        search_matches(&index, "revision-two", "firstbeta", 8)
+        search_matches(&index, "revision-two", "firstbeta")
             .await?
             .is_empty()
     );
     assert_eq!(
-        search_matches(&index, "revision-two", "keptalpha", 8)
+        search_matches(&index, "revision-two", "keptalpha")
             .await?
             .len(),
         1
@@ -1241,7 +1190,7 @@ async fn test_lexical_search_index_apply_deletes_every_chunk_filed_under_one_pat
     let second = text_chunk("docs/guide.md#1", "docs/guide.md", "chapter betatwo")?;
     index.replace_all(&[first, second], "revision-one").await?;
     assert_eq!(
-        search_matches(&index, "revision-one", "chapter", 8)
+        search_matches(&index, "revision-one", "chapter")
             .await?
             .len(),
         2
@@ -1252,7 +1201,7 @@ async fn test_lexical_search_index_apply_deletes_every_chunk_filed_under_one_pat
         .apply(&change, &LexicalStamp::published("revision-two", ""))
         .await?;
     assert!(
-        search_matches(&index, "revision-two", "chapter", 8)
+        search_matches(&index, "revision-two", "chapter")
             .await?
             .is_empty()
     );
@@ -1264,9 +1213,9 @@ async fn test_lexical_search_index_apply_deletes_every_chunk_filed_under_one_pat
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lexical_search_index_apply_refuses_a_resulting_set_past_units_max() -> TestResult {
+async fn test_lexical_search_index_apply_keeps_the_growing_set() -> TestResult {
     let directory = TempDir::new()?;
-    let limits = LexicalIndexLimits::new(2, 65_536, 64, 4, 1_000);
+    let limits = LexicalIndexLimits::new(65_536, 4, 1_000);
     let index = LexicalSearchIndex::attached(
         WorkspaceDatabase::open(
             &database_path(&directory),
@@ -1286,24 +1235,24 @@ async fn test_lexical_search_index_apply_refuses_a_resulting_set_past_units_max(
         )
         .await?;
 
-    // Nothing is dropped, so the two stored documents plus one insert cross the bound the
-    // stored set is measured against, not the batch.
     let change = LexicalChange::new(Vec::new(), vec![text_document("docs/c.md", "gammathree")?]);
-    let error = index
+    index
         .apply(&change, &LexicalStamp::published("revision-two", ""))
-        .await
-        .expect_err("a resulting set past units_max must refuse");
-    assert_eq!(error.slug(), errors::index::lexical_unit_limit::SLUG);
+        .await?;
     assert_eq!(
         index.tree_revision().await?,
-        Some("revision-one".to_owned()),
-        "a refused apply leaves the previous stamp intact"
+        Some("revision-two".to_owned())
     );
     assert_eq!(
-        search_matches(&index, "revision-one", "alphaone", 8)
-            .await?
-            .len(),
-        1
+        phase_matches(
+            &index,
+            "revision-two",
+            "alphaone betatwo gammathree",
+            QueryPhase::Broad
+        )
+        .await?
+        .len(),
+        3
     );
     Ok(())
 }
@@ -1377,13 +1326,13 @@ async fn test_lexical_search_index_apply_survives_a_reopen_of_the_same_database(
         Some("revision-two".to_owned())
     );
     assert_eq!(
-        search_matches(&reopened, "revision-two", "betatwo", 8)
+        search_matches(&reopened, "revision-two", "betatwo")
             .await?
             .len(),
         1
     );
     assert!(
-        search_matches(&reopened, "revision-two", "alphaone", 8)
+        search_matches(&reopened, "revision-two", "alphaone")
             .await?
             .is_empty()
     );
@@ -1442,7 +1391,7 @@ async fn test_lexical_search_index_search_under_another_revision_names_the_store
     let query = ParsedQuery::parse("alphaone")?;
     assert_eq!(
         index
-            .search("revision-one", &query, QueryPhase::Precise, 8)
+            .search("revision-one", &query, QueryPhase::Precise)
             .await?,
         RevisionScoped::OtherRevision("revision-two".to_owned())
     );
@@ -1466,7 +1415,7 @@ async fn test_lexical_search_index_search_before_any_population_reports_no_revis
     let query = ParsedQuery::parse("alphaone")?;
     assert_eq!(
         index
-            .search("revision-one", &query, QueryPhase::Precise, 8)
+            .search("revision-one", &query, QueryPhase::Precise)
             .await?,
         RevisionScoped::NoRevision
     );
@@ -1491,19 +1440,18 @@ async fn test_lexical_search_index_search_qualifies_an_empty_query_by_revision_t
     let query = ParsedQuery::parse("   ")?;
     assert_eq!(
         index
-            .search("revision-one", &query, QueryPhase::Precise, 8)
+            .search("revision-one", &query, QueryPhase::Precise)
             .await?,
         RevisionScoped::NoRevision
     );
     index.replace_all(&[], "revision-one").await?;
     let matched = index
-        .search("revision-one", &query, QueryPhase::Precise, 8)
+        .search("revision-one", &query, QueryPhase::Precise)
         .await?;
     let RevisionScoped::Matched(ranking) = matched else {
         return Err("the store holds the tree that was just stamped".into());
     };
     assert!(ranking.matches().is_empty());
-    assert_eq!(ranking.truncated_at(), None);
     Ok(())
 }
 
@@ -1538,7 +1486,7 @@ async fn test_lexical_search_index_apply_of_one_change_twice_leaves_one_document
         .await?;
 
     assert_eq!(
-        search_matches(&index, "revision-two", "alphaone", 8)
+        search_matches(&index, "revision-two", "alphaone")
             .await?
             .len(),
         1,
@@ -1580,9 +1528,16 @@ async fn assert_index_matches_rows(index: &LexicalSearchIndex, path: &Path) -> T
 
 fn recorded(
     path: &str,
-    bytes: &[u8],
-) -> Result<(ProjectPath, FileDigest), Box<dyn std::error::Error>> {
-    Ok((ProjectPath::new(path)?, FileDigest::of(bytes)))
+    generation: u64,
+) -> Result<(ProjectPath, FileKey), Box<dyn std::error::Error>> {
+    Ok((
+        ProjectPath::new(path)?,
+        FileKey::released(
+            "lexical-fixture".into(),
+            generation.to_string(),
+            path.into(),
+        ),
+    ))
 }
 
 /// Mixed declarations and file chunks carrying every stored field across an insert batch.
@@ -1639,7 +1594,7 @@ async fn test_typed_insert_batches_preserve_documents_and_both_indexes() -> Test
             );
         }
         assert_eq!(
-            search_matches(&index, "revision-one", "batchmarker", 100)
+            search_matches(&index, "revision-one", "batchmarker")
                 .await?
                 .len(),
             count,
@@ -1658,7 +1613,7 @@ async fn test_typed_insert_batches_preserve_documents_and_both_indexes() -> Test
         .apply(&removal, &LexicalStamp::published("revision-two", ""))
         .await?;
     assert!(
-        search_matches(&index, "revision-two", "batchmarker", 100)
+        search_matches(&index, "revision-two", "batchmarker")
             .await?
             .is_empty(),
         "deleting both paths removes every batch row"
@@ -1677,10 +1632,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     );
     let prior = text_document("docs/batch.md", "priorcontent")?;
     let kept = text_document("docs/kept.md", "keptcontent")?;
-    let prior_files = vec![
-        recorded("docs/batch.md", b"priorcontent")?,
-        recorded("docs/kept.md", b"keptcontent")?,
-    ];
+    let prior_files = vec![recorded("docs/batch.md", 1)?, recorded("docs/kept.md", 2)?];
     let baseline = LexicalChange::new(
         prior_files.iter().map(|(path, _)| path.clone()).collect(),
         vec![prior.clone(), kept.clone()],
@@ -1704,10 +1656,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     .await?;
     drop(connection);
 
-    let changed_files = vec![
-        recorded("docs/batch.md", b"changedcontent")?,
-        recorded("src/batch.rs", b"changedsource")?,
-    ];
+    let changed_files = vec![recorded("docs/batch.md", 3)?, recorded("src/batch.rs", 4)?];
     let replacement = LexicalChange::new(
         changed_files.iter().map(|(path, _)| path.clone()).collect(),
         batch_documents(65)?,
@@ -1732,7 +1681,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     );
     assert_eq!(
         index.recorded_files("derivation").await?,
-        Some(WorkspaceDigests::new(prior_files)),
+        Some(WorkspaceFileKeys::new(prior_files)),
         "the failed change keeps the previous recorded digests"
     );
     for document in [&prior, &kept] {
@@ -1743,7 +1692,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     }
     assert_eq!(index.document(&identity("batch/0")?).await?, None);
     assert!(
-        search_matches(&index, "revision-one", "batchmarker", 100)
+        search_matches(&index, "revision-one", "batchmarker")
             .await?
             .is_empty(),
         "the failed change contributes no word-index rows"
@@ -1771,8 +1720,8 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
         "an empty store records nothing"
     );
 
-    let alpha = recorded("alpha.rs", b"pub fn alpha() {}")?;
-    let beta = recorded("beta.rs", b"pub fn beta() {}")?;
+    let alpha = recorded("alpha.rs", 5)?;
+    let beta = recorded("beta.rs", 6)?;
     let change = LexicalChange::new(
         vec![alpha.0.clone(), beta.0.clone()],
         vec![
@@ -1800,7 +1749,7 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
 
     assert_eq!(
         index.recorded_files("derivation-a").await?,
-        Some(WorkspaceDigests::new([alpha.clone(), beta])),
+        Some(WorkspaceFileKeys::new([alpha.clone(), beta])),
     );
     assert_eq!(
         index.recorded_files("derivation-b").await?,
@@ -1817,11 +1766,11 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
         .await?;
     assert_eq!(
         index.recorded_files("derivation-a").await?,
-        Some(WorkspaceDigests::new([alpha])),
+        Some(WorkspaceFileKeys::new([alpha])),
         "a replaced path the change records nothing for is forgotten"
     );
     assert!(
-        search_matches(&index, "revision-two", "beta", 8)
+        search_matches(&index, "revision-two", "beta")
             .await?
             .is_empty()
     );
@@ -1829,7 +1778,7 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lexical_search_index_recorded_files_past_units_max_refuse() -> TestResult {
+async fn test_lexical_search_index_recorded_files_keeps_every_file() -> TestResult {
     let directory = TempDir::new()?;
     let database = WorkspaceDatabase::open(
         &database_path(&directory),
@@ -1839,10 +1788,11 @@ async fn test_lexical_search_index_recorded_files_past_units_max_refuse() -> Tes
     .await?;
     let writer = LexicalSearchIndex::attached(Arc::clone(&database), LexicalIndexLimits::default());
     let files = vec![
-        recorded("a.rs", b"a")?,
-        recorded("b.rs", b"b")?,
-        recorded("c.rs", b"c")?,
+        recorded("a.rs", 7)?,
+        recorded("b.rs", 8)?,
+        recorded("c.rs", 9)?,
     ];
+    let expected = WorkspaceFileKeys::new(files.clone());
     let paths = files.iter().map(|(path, _)| path.clone()).collect();
     writer
         .apply(
@@ -1850,39 +1800,8 @@ async fn test_lexical_search_index_recorded_files_past_units_max_refuse() -> Tes
             &LexicalStamp::published("revision-one", "derivation-a"),
         )
         .await?;
-
-    // A lowered `units` bound meets a store an earlier run filled under a wider one.
-    let reader =
-        LexicalSearchIndex::attached(database, LexicalIndexLimits::new(2, 65_536, 64, 4, 1_000));
-    let error = reader
-        .recorded_files("derivation-a")
-        .await
-        .expect_err("more recorded files than units_max must refuse, never truncate");
-    assert_eq!(error.slug(), errors::index::lexical_record_limit::SLUG);
-    let evidence = error
-        .context()
-        .find(|(key, _)| *key == "field")
-        .map(|(_, value)| value)
-        .expect("a record limit names its field");
-    assert_eq!(evidence, "lexical.files");
-    assert_eq!(
-        error
-            .context()
-            .filter(|(key, _)| *key == "maximum")
-            .map(|(_, value)| value)
-            .next()
-            .as_deref(),
-        Some("2")
-    );
-    assert_eq!(
-        error
-            .context()
-            .filter(|(key, _)| *key == "observed")
-            .map(|(_, value)| value)
-            .next()
-            .as_deref(),
-        Some("3")
-    );
+    let reader = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
+    assert_eq!(reader.recorded_files("derivation-a").await?, Some(expected));
     Ok(())
 }
 
@@ -1899,7 +1818,7 @@ async fn test_lexical_search_index_a_whole_replace_records_nothing_a_later_write
         .await?,
         LexicalIndexLimits::default(),
     );
-    let alpha = recorded("alpha.rs", b"pub fn alpha() {}")?;
+    let alpha = recorded("alpha.rs", 5)?;
     let change = LexicalChange::new(vec![alpha.0.clone()], Vec::new()).with_recorded(vec![alpha]);
     index
         .apply(
@@ -1912,9 +1831,7 @@ async fn test_lexical_search_index_a_whole_replace_records_nothing_a_later_write
         .await?;
     assert_eq!(index.recorded_files("derivation-a").await?, None);
     assert_eq!(
-        search_matches(&index, "revision-two", "gamma", 8)
-            .await?
-            .len(),
+        search_matches(&index, "revision-two", "gamma").await?.len(),
         1
     );
     Ok(())
@@ -1936,7 +1853,7 @@ async fn test_lexical_search_index_an_unpublished_stamp_answers_no_revision_and_
     index
         .replace_all(&[text_document("notes.md", "delta notes")?], "revision-one")
         .await?;
-    let epsilon = recorded("epsilon.md", b"epsilon notes")?;
+    let epsilon = recorded("epsilon.md", 10)?;
     let part = LexicalChange::new(
         vec![epsilon.0.clone()],
         vec![text_document("epsilon.md", "epsilon notes")?],
@@ -1950,14 +1867,14 @@ async fn test_lexical_search_index_an_unpublished_stamp_answers_no_revision_and_
     let query = ParsedQuery::parse("epsilon")?;
     assert_eq!(
         index
-            .search("revision-one", &query, QueryPhase::Precise, 8)
+            .search("revision-one", &query, QueryPhase::Precise)
             .await?,
         RevisionScoped::NoRevision,
         "rows mid-write answer for no publication, neither the previous nor the next"
     );
     assert_eq!(
         index.recorded_files("derivation-a").await?,
-        Some(WorkspaceDigests::new([epsilon])),
+        Some(WorkspaceFileKeys::new([epsilon])),
         "a write stopped between its parts keeps what those parts recorded"
     );
     Ok(())
@@ -1971,7 +1888,7 @@ async fn test_lexical_search_index_clear_empties_rows_records_and_the_publicatio
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
         LexicalIndexLimits::default(),
     );
-    let zeta = recorded("zeta.md", b"zeta notes")?;
+    let zeta = recorded("zeta.md", 11)?;
     let change = LexicalChange::new(
         vec![zeta.0.clone()],
         vec![text_document("zeta.md", "zeta notes")?],
@@ -1989,7 +1906,7 @@ async fn test_lexical_search_index_clear_empties_rows_records_and_the_publicatio
     assert_eq!(index.tree_revision().await?, None);
     assert_eq!(
         index.recorded_files("derivation-b").await?,
-        Some(WorkspaceDigests::default())
+        Some(WorkspaceFileKeys::default())
     );
     assert_eq!(index.recorded_files("derivation-a").await?, None);
     let refill = LexicalChange::new(Vec::new(), vec![text_document("zeta.md", "zeta again")?]);
@@ -2000,9 +1917,7 @@ async fn test_lexical_search_index_clear_empties_rows_records_and_the_publicatio
         )
         .await?;
     assert_eq!(
-        search_matches(&index, "revision-two", "again", 8)
-            .await?
-            .len(),
+        search_matches(&index, "revision-two", "again").await?.len(),
         1
     );
     assert_index_matches_rows(&index, &path).await
@@ -2041,14 +1956,12 @@ async fn test_lexical_search_index_keeps_the_full_text_index_in_step_with_the_ro
         .await?;
     assert_index_matches_rows(&index, &path).await?;
     assert!(
-        search_matches(&index, "revision-two", "eta", 8)
+        search_matches(&index, "revision-two", "eta")
             .await?
             .is_empty()
     );
     assert_eq!(
-        search_matches(&index, "revision-two", "iota", 8)
-            .await?
-            .len(),
+        search_matches(&index, "revision-two", "iota").await?.len(),
         1
     );
 
@@ -2060,7 +1973,7 @@ async fn test_lexical_search_index_keeps_the_full_text_index_in_step_with_the_ro
         .await?;
     assert_index_matches_rows(&index, &path).await?;
     assert_eq!(
-        search_matches(&index, "revision-three", "iota", 8)
+        search_matches(&index, "revision-three", "iota")
             .await?
             .len(),
         1,
@@ -2171,7 +2084,7 @@ async fn test_a_ranked_file_row_states_the_bytes_of_its_file_it_holds() -> TestR
         "fn marker()",
     )?);
     index.replace_all(&documents, "revision-1").await?;
-    let matches = search_matches(&index, "revision-1", "marker", 1_000).await?;
+    let matches = search_matches(&index, "revision-1", "marker").await?;
     let mut file_rows = 0;
     for matched in &matches {
         let Some(range) = matched.file_range() else {
@@ -2195,7 +2108,7 @@ async fn test_a_ranked_file_row_states_the_bytes_of_its_file_it_holds() -> TestR
         file_rows > 6,
         "every chunk of the three files ranks: {file_rows}"
     );
-    let input = search_ranking(&index, "revision-1", "marker", 1_000)
+    let input = search_ranking(&index, "revision-1", "marker")
         .await?
         .into_input();
     assert!(
@@ -2378,7 +2291,7 @@ async fn test_lexical_search_index_store_refuses_a_row_its_reads_cannot_decode()
     }
     drop(probe_connection);
 
-    let hits = search_matches(&index, "revision-1", "beacon", 8).await?;
+    let hits = search_matches(&index, "revision-1", "beacon").await?;
     assert_eq!(hits.len(), 1, "the store must keep serving: {hits:?}");
     Ok(())
 }

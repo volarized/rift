@@ -27,9 +27,9 @@ pub(super) struct Scopes {
 }
 
 impl Scopes {
-    pub(super) fn new(file: &File<'_>, work: &mut Work) -> Option<Self> {
-        let before = work.budget.remaining();
-        let captured = FunctionScopes::capture(file.facts, work)?;
+    pub(super) fn new(file: &File<'_>, work: &mut Work) -> Self {
+        let before = work.used;
+        let captured = FunctionScopes::capture(file.facts, work);
         let value_ranges = crate::EnclosingDefinitions::new(
             captured
                 .values
@@ -45,7 +45,7 @@ impl Scopes {
                 .map(|range| (range.start, range.end, *range))
                 .collect::<BTreeSet<_>>(),
         );
-        let deferred = deferred_scopes(file, work)?;
+        let deferred = deferred_scopes(file, work);
         let mut classes = Vec::new();
         let mut definitions = Vec::new();
         let mut callables = Vec::new();
@@ -55,9 +55,7 @@ impl Scopes {
             if symbol.is_ecmascript_package_binding() {
                 continue;
             }
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             let entry = (symbol.range.start, symbol.range.end, ordinal);
             let class_body = if symbol.kind == EcmaScriptSymbolKind::Class.as_str() {
                 symbol.body_range
@@ -87,7 +85,7 @@ impl Scopes {
             .filter(|range| !fields.contains(range))
             .map(|range| (range.start, range.end, range))
             .collect::<Vec<_>>();
-        Some(Self {
+        Self {
             values,
             classes: crate::EnclosingDefinitions::new(classes),
             deferred,
@@ -102,9 +100,9 @@ impl Scopes {
                     .map(|range| (range.start, range.end, range))
                     .collect::<Vec<_>>(),
             ),
-            used: before.saturating_sub(work.budget.remaining()),
+            used: work.used.saturating_sub(before),
             bytes: OnceLock::new(),
-        })
+        }
     }
 
     pub(super) fn reusable(file: &File<'_>) -> bool {
@@ -205,33 +203,24 @@ impl File<'_> {
     }
 }
 
-fn deferred_scopes(
-    file: &File<'_>,
-    work: &mut Work,
-) -> Option<crate::EnclosingDefinitions<ByteRange>> {
+fn deferred_scopes(file: &File<'_>, work: &mut Work) -> crate::EnclosingDefinitions<ByteRange> {
     let mut callees = Vec::new();
     for call in file.facts.calls() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let range = call.callee_range;
         callees.push((range.start, range.end, range));
     }
     let immediate = crate::EnclosingDefinitions::new(callees);
     let mut functions = BTreeSet::new();
     for &(range, _) in file.facts.function_values() {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         functions.insert(range);
     }
     for symbol in file.document.facts.symbols() {
         if symbol.is_ecmascript_package_binding() {
             continue;
         }
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         if matches!(
             EcmaScriptSymbolKind::parse(symbol.kind),
             Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method)
@@ -253,7 +242,7 @@ fn deferred_scopes(
         .filter(|range| immediate.resolve(range.start, range.end).is_none())
         .map(|range| (range.start, range.end, range))
         .collect::<Vec<_>>();
-    Some(crate::EnclosingDefinitions::new(spans))
+    crate::EnclosingDefinitions::new(spans)
 }
 
 #[derive(Default)]
@@ -264,27 +253,21 @@ struct FunctionScopes {
 }
 
 impl FunctionScopes {
-    fn capture(facts: &StaticFacts, work: &mut Work) -> Option<Self> {
+    fn capture(facts: &StaticFacts, work: &mut Work) -> Self {
         let mut captured = Self::default();
         for &(range, value) in facts.function_values() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             captured.values.insert(value, range);
         }
         for &range in facts.function_scopes() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             captured.functions.push(range);
         }
         for &range in facts.static_blocks() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             captured.blocks.push(range);
         }
-        Some(captured)
+        captured
     }
 
     fn callable(

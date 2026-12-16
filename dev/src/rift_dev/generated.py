@@ -39,13 +39,13 @@ def generate(check: bool) -> None:
 def write_client(destination: Path) -> None:
     """Generates the global API client's Rust types into `destination`."""
     document = json.loads((REPOSITORY / OPENAPI).read_text(encoding="utf-8"))
-    request = document["components"]["schemas"]["EdgeSearchRequest"]
-    if request.get("type") != "object" or "properties" not in request:
-        fail("edge request must retain its shared object schema")
-    # oas3-gen 0.28 treats this object-presence condition as enum<Value>, then
-    # emits a struct constructor for it. Rust owns the fields and admission;
-    # the published contract retains its complete condition unchanged.
-    request.pop("anyOf", None)
+    address = document["components"]["schemas"]["SourceAddress"]
+    if address.get("type") != "string" or "oneOf" not in address:
+        fail("source address must retain its shared string schema")
+    # oas3-gen 0.28 emits an enum<Value> for namespace-specific string conditions,
+    # then applies string-length validation to that enum. The protocol codec owns
+    # admission; retain every condition in the published contract.
+    address.pop("oneOf")
     with tempfile.TemporaryDirectory() as directory:
         source_contract = Path(directory) / "global-api.openapi.json"
         source_contract.write_text(json.dumps(document), encoding="utf-8")
@@ -75,6 +75,68 @@ def write_client(destination: Path) -> None:
         + "pub type RegistryFilter = rift_protocol::identity::RegistryFilter;"
         + source[end:]
     )
+    # Pattern declarations and search share one authored hit model.
+    hit = source.index("pub struct SearchHit {")
+    start = source.rindex("#[derive(", 0, hit)
+    prefix = "#[serde_with::skip_serializing_none]\n"
+    if source[:start].endswith(prefix):
+        start -= len(prefix)
+    end = source.index("\n}", hit) + 2
+    source = source[:start] + "pub use rift_protocol::read::SearchHit;" + source[end:]
+    # The generated search operation returns the same typed refusal as local reads.
+    unavailable = source.index("pub enum SearchUnavailable {")
+    start = source.rindex("#[derive(", 0, unavailable)
+    end = source.index("\n}", source.index("impl SearchUnavailable {", unavailable)) + 2
+    source = (
+        source[:start]
+        + "pub use rift_protocol::search_read::SearchUnavailable;"
+        + source[end:]
+    )
+    start = source.index(
+        "/// Presence or absence cannot be established in the requested selection."
+    )
+    end = (
+        source.index("\n}", source.index("pub struct SearchUnavailableObject {", start))
+        + 2
+    )
+    source = source[:start] + source[end:]
+    # oas3-gen 0.28 tests both JSON media types with contains("json"), so the
+    # problem branch otherwise consumes a typed search refusal.
+    start = source.index("impl SearchPackagesRequest {")
+    end = source.index("/// Response types for searchPackages", start)
+    operation = source[start:end]
+    operation = operation.replace('.unwrap_or("application/json")', '.unwrap_or("")')
+    for media in ("application/problem+json", "application/json"):
+        operation = operation.replace(
+            'content_type_str.contains("json")',
+            "content_type_str.split(';').next().is_some_and(|media| "
+            f'media.trim().eq_ignore_ascii_case("{media}"))',
+            1,
+        )
+    source = source[:start] + operation + source[end:]
+    # Requests reuse the authored context model and its owner validation.
+    context = source.index("pub struct ReadContext {")
+    start = source.rindex("#[serde_with::skip_serializing_none]", 0, context)
+    end = source.index("\n}", context) + 2
+    source = (
+        source[:start] + "pub type ReadContext = crate::ReadContext;" + source[end:]
+    )
+    # oas3-gen 0.28 emits String for enum items in arrays. Keep the
+    # source request's typed enum in the generated client as the contract declares.
+    source_include = document["components"]["schemas"]["ReadSourceParams"][
+        "properties"
+    ]["include"]["anyOf"]
+    array = next(branch for branch in source_include if branch.get("type") == "array")
+    items = array["items"]
+    if items.get("type") != "string" or not items.get("enum"):
+        fail("source include must retain its shared enum items")
+    field = "pub include: Option<Vec<String>>,"
+    if source.count(field) != 1:
+        fail("generated source include must have one enum array field")
+    source = source.replace(
+        field, "pub include: Option<Vec<rift_protocol::source_bytes::SourceInclude>>,"
+    )
+
     destination.write_text(
         source.replace(f"//! Source: {source_contract}", f"//! Source: {OPENAPI}")
         .replace(

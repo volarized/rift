@@ -209,7 +209,7 @@ fn declaration_keyof_index_recovers_every_checked_nested_member() {
                     let expected = ["Routes".to_owned(), route.to_owned(), member.to_owned()];
                     assert!(
                         references.iter().any(|target| {
-                            rift_protocol::identity::SymbolFqdn::parse(target)
+                            rift_protocol::identity::SymbolAddress::parse(target)
                                 .expect("checked member identity")
                                 .qualified_path()
                                 .ends_with(&expected)
@@ -614,7 +614,7 @@ fn checked_local_export_selectors_survive_a_separate_import_type() {
 fn assert_local_export_bounds(
     publication: &PackagePublication,
     semantics: &crate::WorkspaceSemantics,
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
     references: &[rift_protocol::index::StoredEdge],
 ) {
     let prior = publication
@@ -624,7 +624,7 @@ fn assert_local_export_bounds(
         .cloned()
         .collect::<Vec<_>>();
     assert!(!prior.is_empty());
-    for spare in [0, 1, references.len()] {
+    {
         let mut records = Records {
             objects: publication.objects.clone(),
             declarations: publication.declarations.clone(),
@@ -632,14 +632,14 @@ fn assert_local_export_bounds(
             edges: prior.clone(),
             ..Records::default()
         };
-        records.retain_incomplete_local_export_references(semantics, prior.len() + spare);
+        records.retain_incomplete_local_export_references(semantics);
         assert_eq!(&records.edges[..prior.len()], prior.as_slice());
-        assert_eq!(records.edges.len(), prior.len() + spare);
-        assert!(
-            records.edges[prior.len()..]
+        assert_eq!(records.edges.len(), prior.len() + references.len());
+        assert!(records.edges[prior.len()..].iter().all(|edge| {
+            references
                 .iter()
-                .all(|edge| references.contains(edge))
-        );
+                .any(|reference| before_release_binding(reference) == *edge)
+        }));
     }
     let mut records = Records {
         objects: publication.objects.clone(),
@@ -653,7 +653,7 @@ fn assert_local_export_bounds(
             retained.source_complete = false;
         }
     }
-    records.retain_incomplete_local_export_references(semantics, prior.len() + references.len());
+    records.retain_incomplete_local_export_references(semantics);
     assert_eq!(records.edges, prior);
 }
 #[test]
@@ -744,52 +744,6 @@ fn mapped_type_parameters_keep_their_exact_alias_and_distinct_bodies() {
             assert_eq!(matched.len(), if competing { 1 } else { 3 });
         }
     }
-}
-
-#[test]
-fn mapped_type_parameters_use_only_remaining_declaration_capacity() {
-    let mut identity = fixture::identity();
-    identity.manager = "npm".to_owned();
-    identity.registry = "registry.npmjs.org".to_owned();
-    let owner = identity.namespace().expect("package owner");
-    let origin = fixture::origin(&identity);
-    let language = ShippedLanguage::TypeScript.language();
-    let path = ProjectPath::new("index.d.ts").expect("entry path");
-    let manifest = ProjectPath::new("package.json").expect("manifest path");
-    let files = [PackageSource::new(
-        &path,
-        "export type Copy<Original> = { [Key in keyof Original]: Original[Key] };\n",
-    )];
-    let metadata = [PackageSource::new(
-        &manifest,
-        r#"{"name":"beacon","version":"1.0.0","types":"./index.d.ts"}"#,
-    )];
-    let collect = |declarations| {
-        let mut limits = ExactPackageLimits::new(2, 4096);
-        if let Some(declarations) = declarations {
-            limits = limits
-                .with_declarations(declarations)
-                .expect("declaration limit");
-        }
-        let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)
-            .expect("complete source")
-            .with_framework_context(&metadata, &[])
-            .expect("npm manifest");
-        PackageAnalyzer::analyze(input, 1)
-            .expect("selected declarations")
-            .into_parts()
-            .0
-    };
-    let full = collect(None);
-    let remaining = full
-        .declarations
-        .iter()
-        .filter(|row| row.source != "Key")
-        .collect::<Vec<_>>();
-    assert_eq!(full.declarations.len(), remaining.len() + 1);
-    let limit = u32::try_from(remaining.len()).expect("earlier declarations");
-    let bounded = collect(Some(limit));
-    assert_eq!(bounded.declarations.iter().collect::<Vec<_>>(), remaining);
 }
 
 #[test]

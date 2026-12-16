@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::IndexCompactStep;
 use tokio_util::sync::CancellationToken;
@@ -184,7 +183,7 @@ impl IndexCounts {
         Self {
             revision: reads.tree_revision().to_owned(),
             symbols: u64::try_from(reads.symbol_count()).unwrap_or(u64::MAX),
-            edges: u64::try_from(reads.edges().edges().count()).unwrap_or(u64::MAX),
+            edges: u64::try_from(reads.static_use_count()).unwrap_or(u64::MAX),
         }
     }
 }
@@ -243,10 +242,9 @@ pub async fn sync(
     root: &Path,
     checkout: BuildCheckout,
     mode: SyncMode,
-    max_revisions: u64,
+
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<SyncResult, RiftError> {
-    accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
     let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&launch_root)?;
@@ -267,23 +265,10 @@ pub async fn sync(
     let _cancel = cancellation.clone().drop_guard();
     let history = tokio::task::spawn_blocking(move || {
         let _lock = history_lock;
-        history::sync(
-            &history_root,
-            &configuration,
-            mode,
-            max_revisions,
-            &cancellation,
-        )
+        history::sync(&history_root, &configuration, mode, &cancellation)
     });
     let (counts, revisions_written) = tokio::join!(
-        crate::server::maintenance::sync_workspace(
-            root,
-            storage.clone(),
-            checkout,
-            mode,
-            max_revisions,
-            progress
-        ),
+        crate::server::maintenance::sync_workspace(root, storage.clone(), checkout, mode, progress),
         history
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -308,13 +293,7 @@ pub async fn sync(
 ///
 /// # Errors
 /// Reports invalid revision limits, a held workspace election, or a failed launch.
-pub fn spawn_sync(
-    root: &Path,
-    mode: SyncMode,
-    max_revisions: u64,
-    projects: bool,
-) -> Result<u32, RiftError> {
-    accept_revisions(max_revisions)?;
+pub fn spawn_sync(root: &Path, mode: SyncMode, projects: bool) -> Result<u32, RiftError> {
     let directory = state::state_directory(root)?;
     if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
         return Err((*error).clone());
@@ -329,7 +308,7 @@ pub fn spawn_sync(
     if !projects && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, mode.argument(), max_revisions, projects)
+    state::spawn(root, &directory, mode.argument(), projects)
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`
@@ -366,15 +345,8 @@ pub struct Pruned {
 /// # Errors
 /// Reports a refused repository or a refused configuration at `root`, a worktree whose
 /// checked-out commit cannot be read, a held history writer, or a failed trim.
-pub fn prune(
-    root: &Path,
-    revisions: Option<u64>,
-    progress: &dyn Fn(usize, usize),
-) -> Result<Pruned, RiftError> {
-    if let Some(revisions) = revisions {
-        accept_revisions(revisions)?;
-    }
-    history::prune(root, revisions, progress)
+pub fn prune(root: &Path, progress: &dyn Fn(usize, usize)) -> Result<Pruned, RiftError> {
+    history::prune(root, progress)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's
@@ -431,16 +403,6 @@ pub async fn compact(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let closed = database.shutdown(deadline).await;
     compacted.and(closed).map(|()| false)
-}
-
-pub(crate) fn accept_revisions(revisions: u64) -> Result<(), RiftError> {
-    if !(1..=HISTORY_REVISIONS_MAX).contains(&revisions) {
-        return Err(unavailable(
-            "select Git revisions",
-            format!("expected a revision limit from 1 to {HISTORY_REVISIONS_MAX}"),
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn unavailable(operation: &'static str, detail: impl std::fmt::Display) -> RiftError {

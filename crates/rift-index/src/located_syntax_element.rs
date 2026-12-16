@@ -1,19 +1,19 @@
 //! A syntax element located in one held file, addressed by its place inside its symbol or unit.
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::FILE_SYNTAX_ELEMENT_KIND;
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxHolder, SyntaxMatch, SyntaxPlace};
 
 /// Where one syntax element sits: inside a declaration of a symbol, or inside its unit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SyntaxAddress {
-    /// Syntax element `index` inside one facet of `symbol`, in pre-order from its item at 0.
-    Facet {
-        /// The symbol the facet binds.
-        symbol: SymbolFqdn,
-        /// The enclosing facet's byte range in the held file.
+    /// Syntax element `index` inside one contribution of `symbol`, in pre-order from its item at 0.
+    Contribution {
+        /// The symbol the contribution binds.
+        symbol: SymbolAddress,
+        /// The enclosing contribution's byte range in the held file.
         range: ByteRange,
-        /// Pre-order position inside the facet's item subtree.
+        /// Pre-order position inside the contribution's item subtree.
         index: usize,
     },
     /// Syntax element `index` of its unit: 0 for the file syntax element, then the syntax elements no declaration holds.
@@ -46,7 +46,7 @@ impl LocatedSyntax {
     pub fn in_document(
         document: &SyntaxDocument,
         source: &str,
-        declarations: &[Option<SymbolFqdn>],
+        declarations: &[Option<SymbolAddress>],
         range: ByteRange,
         matching: SyntaxMatch,
     ) -> Option<Self> {
@@ -91,16 +91,16 @@ impl SyntaxAddress {
     /// The address `place` names, given the address of each declaration of its file.
     fn of(
         place: SyntaxPlace,
-        declarations: &[Option<SymbolFqdn>],
+        declarations: &[Option<SymbolAddress>],
         document: &SyntaxDocument,
     ) -> Self {
         if let SyntaxHolder::Declaration(position) = place.holder
             && let Some(Some(symbol)) = declarations.get(position)
-            && let Some(facet) = document.symbols().get(position)
+            && let Some(contribution) = document.symbols().get(position)
         {
-            return Self::Facet {
+            return Self::Contribution {
                 symbol: symbol.clone(),
-                range: facet.item_range,
+                range: contribution.item_range,
                 index: place.index,
             };
         }
@@ -169,7 +169,7 @@ mod tests {
             .expect("the function syntax element");
         assert_eq!(exact.kind, "function_item");
         assert_eq!(exact.range, function);
-        let SyntaxAddress::Facet {
+        let SyntaxAddress::Contribution {
             symbol,
             range,
             index: 0,
@@ -194,7 +194,7 @@ mod tests {
         assert!(
             matches!(
                 &enclosing.address,
-                SyntaxAddress::Facet { symbol: held, range, index }
+                SyntaxAddress::Contribution { symbol: held, range, index }
                     if held == symbol && *range == function && *index > 0
             ),
             "the literal lies inside the function's declaration: {enclosing:?}"

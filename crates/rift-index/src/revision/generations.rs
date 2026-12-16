@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rift_core::{FileDigest, FileIdentity, ProjectPath, SourceVisibility};
+use rift_core::{FileIdentity, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
 use rift_history::{Repository, ResolvedRevision, TreeFile, WindowCommit};
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
@@ -16,12 +16,14 @@ use crate::workspace::{CommittedFile, WorkspaceIndex};
 
 /// The key of one committed file: its blob id names the bytes, so a checkout whose file
 /// is that blob keys it the same without reading it.
-fn committed_digest(file: &TreeFile, text: &str) -> FileDigest {
-    FileIdentity::Blob {
-        id: file.blob(),
-        length: u64::try_from(text.len()).unwrap_or(u64::MAX),
-    }
-    .digest()
+fn committed_digest(file: &TreeFile, text: &str) -> FileKey {
+    FileKey::captured(
+        Path::new(file.path()),
+        FileIdentity::Blob {
+            id: file.blob(),
+            length: u64::try_from(text.len()).unwrap_or(u64::MAX),
+        },
+    )
 }
 
 impl WorkspaceIndex {
@@ -34,7 +36,6 @@ impl WorkspaceIndex {
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         view: &RepositoryView,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<GenerationHead>, RiftError> {
@@ -43,7 +44,7 @@ impl WorkspaceIndex {
         let Some(head) = repository.default_branch_head()? else {
             return Ok(None);
         };
-        let window = repository.first_parent_window(&head, commits_max)?;
+        let window = repository.first_parent_window(&head)?;
         let paths = RevisionPaths::build(self.root(), visibility)?;
         let mut prior: Option<(ResolvedRevision, GenerationHead)> = None;
         let mut previous_tree = None;
@@ -60,11 +61,7 @@ impl WorkspaceIndex {
                 continue;
             }
             let tree = |rev: &ResolvedRevision| {
-                let listed = repository.tree_files(
-                    rev,
-                    &|path| paths.includes(path),
-                    self.limits().revision_tree_entries_max(),
-                )?;
+                let listed = repository.tree_files(rev, &|path| paths.includes(path))?;
                 Ok::<_, RiftError>(
                     listed
                         .into_iter()
@@ -83,7 +80,7 @@ impl WorkspaceIndex {
                 .map(|id| view.inventory(id, self.limits().files_max()))
                 .transpose()?
                 .unwrap_or_default();
-            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileDigest)>>::new();
+            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileKey)>>::new();
             let mut admitted = (0usize, 0usize);
             for (path, entry) in &inventory {
                 if listed
@@ -124,7 +121,7 @@ impl WorkspaceIndex {
                 .map(|(path, file)| GenerationChange {
                     path,
                     file: file.as_ref().map(|(text, executable, digest)| {
-                        GenerationFile::source(text, *digest, *executable)
+                        GenerationFile::source(text, digest.clone(), *executable)
                     }),
                 })
                 .collect::<Vec<_>>();
@@ -238,7 +235,7 @@ impl WorkspaceIndex {
             .map(|gap| CommittedFile {
                 path: &gap.path,
                 source: &gap.source,
-                digest: gap.source_digest,
+                file_key: gap.source_key.clone(),
                 executable: gap.executable,
             })
             .collect::<Vec<_>>();
@@ -419,14 +416,13 @@ mod tests {
         )?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         assert!(index.publish_repository_generation(
             "policy",
             bounds,
             false,
             None,
-            (&visibility, 2),
+            &visibility,
             &|| false
         )?);
         let view = WorkspaceContentCache::default()
@@ -448,7 +444,7 @@ mod tests {
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");
-        let hits = read.search_history(&query, QueryPhase::Broad, None, 10)?;
+        let hits = read.search_history(&query, QueryPhase::Broad, None)?;
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|hit| hit.commit() == base));
         let beacon = hits
@@ -496,7 +492,6 @@ mod tests {
         let visibility = SourceVisibility::default();
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         let sync = || -> Result<WorkspaceIndex, Box<dyn std::error::Error>> {
             let index = WorkspaceIndex::build(
@@ -510,7 +505,7 @@ mod tests {
                 bounds,
                 false,
                 None,
-                (&visibility, 2),
+                &visibility,
                 &|| false,
             )?;
             Ok(index)
@@ -548,7 +543,6 @@ mod tests {
             &ParsedQuery::parse("departed_beacon")?,
             QueryPhase::Precise,
             None,
-            10,
         )?;
         let removed = hits
             .iter()
@@ -580,7 +574,7 @@ mod tests {
                 .for_workspace(root)?
                 .repository_view(&SymbolNamespace::Local, "policy")?
                 .expect("versioned root");
-            index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+            index.seed_repository_generations(&visibility, &view, &|| false)?;
             Ok(view)
         };
         drop(seed()?);
@@ -638,30 +632,25 @@ mod tests {
             .expect("versioned root");
         // The wider window adds the oldest commit after the two newer ones: its generation
         // id is the largest, its position the smallest.
-        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
-        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, &view, &|| false)?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         assert!(index.publish_repository_generation(
             "policy",
             bounds,
             false,
             None,
-            (&visibility, 3),
+            &visibility,
             &|| false
         )?);
         index.fill_commit_history(&view, (65_536, None), &|| false)?;
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");
-        let hits = read.search_history(
-            &ParsedQuery::parse("middle_era")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let hits =
+            read.search_history(&ParsedQuery::parse("middle_era")?, QueryPhase::Broad, None)?;
         let named = |suffix: &str| {
             hits.iter()
                 .find(|hit| hit.lexical().identity().as_str().ends_with(suffix))
@@ -671,12 +660,8 @@ mod tests {
         assert_eq!(named("/first_era"), Some(first));
         // Both older commits hold old.rs: the newer of them names it, whatever the order
         // the seeds wrote them in.
-        let hits = read.search_history(
-            &ParsedQuery::parse("shared_old")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let hits =
+            read.search_history(&ParsedQuery::parse("shared_old")?, QueryPhase::Broad, None)?;
         assert_eq!(
             hits.iter()
                 .find(|hit| hit.lexical().identity().as_str().ends_with("/shared_old"))
@@ -722,14 +707,13 @@ mod tests {
         )?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         assert!(index.publish_repository_generation(
             "policy",
             bounds,
             false,
             None,
-            (&visibility, 4),
+            &visibility,
             &|| false
         )?);
         let view = WorkspaceContentCache::default()
@@ -742,12 +726,8 @@ mod tests {
             .expect("served generation");
         // Only the first version matches. The reworded version still held the function
         // until the commit that removed it, so the last revision is the commit before.
-        let hits = read.search_history(
-            &ParsedQuery::parse("obsidian")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let hits =
+            read.search_history(&ParsedQuery::parse("obsidian")?, QueryPhase::Broad, None)?;
         let glow = hits
             .iter()
             .find(|hit| hit.declaration().name() == "lantern_glow")
@@ -794,7 +774,7 @@ mod tests {
         let peer = scope(&linked)?;
         let repo = Repository::open(&root)?;
         let previous = repo.resolve("HEAD")?.commit_id();
-        index.seed_repository_generations(&visibility, 1, &peer, &|| false)?;
+        index.seed_repository_generations(&visibility, &peer, &|| false)?;
         let active = Cell::new(Some(main.claim_commit_seed(&|| false)?));
         let polls = Cell::new(0);
         let cancelled = peer
@@ -805,7 +785,7 @@ mod tests {
             .expect_err("cancellation while another checkout owns the seed");
         assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
         polls.set(0);
-        let selected = index.seed_repository_generations(&visibility, 1, &peer, &|| {
+        let selected = index.seed_repository_generations(&visibility, &peer, &|| {
             polls.set(polls.get() + 1);
             if polls.get() == 2 {
                 std::fs::write(root.join("second.rs"), "fn second() {}").expect("fixture");
@@ -817,7 +797,7 @@ mod tests {
         let current = repo.resolve("HEAD")?.commit_id();
         assert!(selected.is_some());
         assert_eq!(selected, peer.commit(&current)?);
-        assert!(main.commit(&previous)?.is_none());
+        assert!(main.commit(&previous)?.is_some());
         Ok(())
     }
 
@@ -844,7 +824,7 @@ mod tests {
             .for_workspace(root)?
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
-        index.seed_repository_generations(&visibility, 1, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, &view, &|| false)?;
         let seeded = view.commit(&commit)?.expect("seeded commit");
         assert!(
             view.file(seeded.id, &ProjectPath::new("blob.rs")?)?
@@ -889,11 +869,11 @@ mod tests {
         let lib = ProjectPath::new("lib.rs")?;
         let gone = ProjectPath::new("gone.rs")?;
         let error = index
-            .seed_repository_generations(&visibility, 3, &view, &|| true)
+            .seed_repository_generations(&visibility, &view, &|| true)
             .expect_err("cancelled");
         assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
         assert!(view.commit(&base)?.is_none());
-        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, &view, &|| false)?;
         let a = view.commit(&base)?.expect("base");
         let b = view.commit(&middle)?.expect("second commit");
         let c = view.commit(&newest)?.expect("latest commit");
@@ -916,8 +896,8 @@ mod tests {
                 changes
             );
         }
-        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
-        assert!(view.commit(&base)?.is_none());
+        index.seed_repository_generations(&visibility, &view, &|| false)?;
+        assert_eq!(view.commit(&base)?, Some(a));
         assert_eq!(view.commit(&newest)?, Some(c));
         Ok(())
     }

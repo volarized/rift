@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::FileDigest;
+use rift_core::FileKey;
 use rift_error::RiftError;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
@@ -8,10 +8,10 @@ use super::{
     GenerationChange, GenerationFile, GenerationHead, HistoryGap, PublishResult, RepositoryView,
     UnfilledVersion,
 };
-use crate::repository_content::{open_connection, storage_error, write_error};
+use crate::repository_content::{open_connection, storage_error};
 
 struct File<'a> {
-    source: Option<FileDigest>,
+    source: Option<FileKey>,
     payload: Option<GenerationFile<'a>>,
 }
 
@@ -29,8 +29,8 @@ impl<'a> Delta<'a> {
         for change in changes {
             payloads += usize::from(change.file.is_some());
             let file = File {
-                source: change.file.map(|file| file.source_digest),
-                payload: change.file,
+                source: change.file.as_ref().map(|file| file.source_key.clone()),
+                payload: change.file.clone(),
             };
             if paths.insert(change.path.as_str(), file).is_some() {
                 return Err(storage_error(
@@ -63,6 +63,7 @@ impl<'a> Delta<'a> {
         tx: &Transaction<'_>,
         generation: i64,
         base: Option<i64>,
+        scope: &[u8],
     ) -> rusqlite::Result<i64> {
         // The step covers these paths once the transaction writes them, so a publication
         // that returns early covers none.
@@ -78,7 +79,13 @@ impl<'a> Delta<'a> {
         let mut lexical_context = tx.prepare_cached(
             "INSERT INTO repo_lexical_contexts(generation,path,context) VALUES(?1,?2,?3)",
         )?;
-        let mut semantic = tx.prepare_cached("INSERT INTO repo_semantic(bytes) VALUES(?1)")?;
+        let mut semantic =
+            tx.prepare_cached("INSERT INTO repo_semantic(bytes,context) VALUES(?1,?2)")?;
+        let mut contexts = BTreeMap::new();
+        let mut put_context = tx.prepare_cached("INSERT INTO repo_semantic_contexts(scope,language,bytes) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING")?;
+        let mut context_id = tx.prepare_cached(
+            "SELECT id FROM repo_semantic_contexts WHERE scope=?1 AND language=?2 AND bytes=?3",
+        )?;
         let mut replaced = tx.prepare_cached(&format!(
             "{} SELECT coalesce(v.documents,0) FROM ancestors a
              JOIN repo_paths p ON p.generation=a.id AND p.path=?2
@@ -94,7 +101,7 @@ impl<'a> Delta<'a> {
                     .optional()?
                     .unwrap_or(0);
             }
-            let lexical = match file.payload.and_then(|value| value.lexical) {
+            let lexical = match file.payload.as_ref().and_then(|value| value.lexical) {
                 Some(bytes) => {
                     let writer = match &mut projections {
                         Some(writer) => writer,
@@ -107,9 +114,22 @@ impl<'a> Delta<'a> {
                 }
                 None => None,
             };
-            let semantic = match file.payload.and_then(|value| value.semantic) {
-                Some(bytes) => {
-                    semantic.execute([bytes])?;
+            let semantic = match file.payload.as_ref().and_then(|value| value.semantic) {
+                Some((context, bytes)) => {
+                    let key = std::ptr::from_ref(context).addr();
+                    let context = match contexts.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let fields = params![
+                                scope,
+                                context.language.spelling().0,
+                                context.bytes.as_ref()
+                            ];
+                            put_context.execute(fields)?;
+                            *entry.insert(context_id.query_row(fields, |row| row.get::<_, i64>(0))?)
+                        }
+                    };
+                    semantic.execute(params![bytes, context])?;
                     Some(tx.last_insert_rowid())
                 }
                 None => None,
@@ -117,13 +137,17 @@ impl<'a> Delta<'a> {
             change.execute(params![
                 generation,
                 path,
-                file.source.as_ref().map(FileDigest::as_bytes),
-                file.payload.is_some_and(|file| file.executable),
+                file.source.as_ref().map(super::stored_key).transpose()?,
+                file.payload.as_ref().is_some_and(|file| file.executable),
                 lexical,
                 semantic
             ])?;
-            if let Some(context) = file.payload.and_then(|value| value.lexical_context) {
-                lexical_context.execute(params![generation, path, context.as_bytes()])?;
+            if let Some(context) = file
+                .payload
+                .as_ref()
+                .and_then(|value| value.lexical_context.as_ref())
+            {
+                lexical_context.execute(params![generation, path, context])?;
             }
             // The whole generation commits as one transaction, so a path counts once its
             // rows are written into it: counting at the commit would move once per sync.
@@ -136,24 +160,24 @@ impl<'a> Delta<'a> {
         Ok(documents)
     }
 
-    // Source bytes are keyed by the content digest the capture already holds, so worktrees
+    // Source bytes are keyed by the file identity the capture already holds, so worktrees
     // that hold the same file share one copy.
     fn write_sources(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         const LARGE_PAYLOAD_BYTES: usize = 64 * 1024;
-        let mut present = tx.prepare_cached("SELECT 1 FROM repo_payloads WHERE digest=?1")?;
+        let mut present = tx.prepare_cached("SELECT 1 FROM repo_payloads WHERE source_key=?1")?;
         let mut put = tx.prepare_cached(
-            "INSERT INTO repo_payloads(digest,bytes) VALUES(?1,?2) ON CONFLICT(digest) DO NOTHING",
+            "INSERT INTO repo_payloads(source_key,bytes) VALUES(?1,?2) ON CONFLICT(source_key) DO NOTHING",
         )?;
         let mut sources = BTreeMap::new();
         for file in self.paths.values() {
-            if let Some((digest, value)) = file.source.zip(file.payload) {
+            if let Some((digest, value)) = file.source.as_ref().zip(file.payload.as_ref()) {
                 sources.entry(digest).or_insert(value.source.as_bytes());
             }
         }
-        // Digest order follows the primary key, keeping nearby writes on the same pages.
+        // File identity order follows the primary key, keeping nearby writes on the same pages.
         for (digest, bytes) in sources {
-            if bytes.len() < LARGE_PAYLOAD_BYTES || !present.exists([digest.as_bytes()])? {
-                put.execute(params![digest.as_bytes(), bytes])?;
+            if bytes.len() < LARGE_PAYLOAD_BYTES || !present.exists([super::stored_key(digest)?])? {
+                put.execute(params![super::stored_key(digest)?, bytes])?;
             }
         }
         Ok(())
@@ -230,7 +254,7 @@ impl RepositoryView {
             tx.execute(
                 "INSERT INTO repo_views(scope,registration,generation) VALUES(?1,?2,?3)
                 ON CONFLICT(scope,registration) DO UPDATE SET generation=excluded.generation",
-                params![self.scope, self.registration, generation.id],
+                params![self.scope.as_ref(), self.registration, generation.id],
             )?;
             Ok(PublishResult::Published(generation))
         });
@@ -280,7 +304,7 @@ impl RepositoryView {
             Some(parent) => self.read("read parent commit position", |db| {
                 db.query_row(
                     "SELECT position+1 FROM repo_commits WHERE scope=?1 AND generation=?2",
-                    params![self.scope, parent],
+                    params![self.scope.as_ref(), parent],
                     |row| row.get(0),
                 )
                 .optional()
@@ -316,7 +340,7 @@ impl RepositoryView {
             let new = self.add(tx, parent, oid, Some(oid), &delta)?;
             tx.execute(
                 "INSERT INTO repo_commits(scope,oid,generation,position) VALUES(?1,?2,?3,?4)",
-                params![self.scope, oid, new.id, position],
+                params![self.scope.as_ref(), oid, new.id, position],
             )?;
             Ok(new)
         });
@@ -331,7 +355,7 @@ impl RepositoryView {
     pub fn served_keys(
         &self,
         served: i64,
-    ) -> Result<std::collections::HashSet<(String, FileDigest)>, RiftError> {
+    ) -> Result<std::collections::HashSet<(String, FileKey)>, RiftError> {
         self.read("read served source keys", |db| {
             let mut query = db.prepare(
                 "WITH RECURSIVE ancestors(id,depth) AS (
@@ -345,9 +369,7 @@ impl RepositoryView {
                 SELECT path,source FROM ranked WHERE ordinal=1 AND source IS NOT NULL",
             )?;
             query
-                .query_map([served], |row| {
-                    Ok((row.get(0)?, FileDigest::from_bytes(row.get(1)?)))
-                })?
+                .query_map([served], |row| Ok((row.get(0)?, super::read_key(row, 1)?)))?
                 .collect()
         })
     }
@@ -364,17 +386,17 @@ impl RepositoryView {
             let mut query = db.prepare(
                 "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
                  JOIN repo_paths p ON p.generation=c.generation
-                 JOIN repo_payloads s ON s.digest=p.source
+                 JOIN repo_payloads s ON s.source_key=p.source
                  WHERE c.scope=?1 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
                      WHERE v.generation=p.generation AND v.path=p.path)
                  ORDER BY c.position,p.path",
             )?;
             query
-                .query_map([self.scope], |row| {
+                .query_map([&self.scope], |row| {
                     Ok(UnfilledVersion {
                         generation: row.get(0)?,
                         path: row.get(1)?,
-                        source: FileDigest::from_bytes(row.get(2)?),
+                        source: super::read_key(row, 2)?,
                         bytes: usize::try_from(row.get::<_, i64>(3)?).unwrap_or(usize::MAX),
                     })
                 })?
@@ -394,13 +416,13 @@ impl RepositoryView {
         self.read("read history gaps", |db| {
             let mut query = db.prepare_cached(
                 "SELECT CAST(s.bytes AS TEXT),p.source,p.executable FROM repo_paths p
-                 JOIN repo_payloads s ON s.digest=p.source WHERE p.generation=?1 AND p.path=?2",
+                 JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation=?1 AND p.path=?2",
             )?;
             let mut gaps = Vec::with_capacity(paths.len());
             for path in paths {
                 let Some((source, digest, executable)) = query
                     .query_row(params![generation, path], |row| {
-                        Ok((row.get(0)?, row.get::<_, [u8; 32]>(1)?, row.get(2)?))
+                        Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
                     })
                     .optional()?
                 else {
@@ -415,7 +437,7 @@ impl RepositoryView {
                         )
                     })?,
                     source,
-                    source_digest: FileDigest::from_bytes(digest),
+                    source_key: digest,
                     executable,
                 });
             }
@@ -463,7 +485,7 @@ impl RepositoryView {
             let removed = {
                 let mut stmt = tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1")?;
                 let mut removed = Vec::new();
-                for oid in stmt.query_map([self.scope], |r| r.get::<_, String>(0))? {
+                for oid in stmt.query_map([&self.scope], |r| r.get::<_, String>(0))? {
                     let oid = oid?;
                     if !keep.contains(&oid) {
                         removed.push(oid);
@@ -473,7 +495,7 @@ impl RepositoryView {
             };
             let mut delete = tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND oid=?2")?;
             for oid in &removed {
-                delete.execute(params![self.scope, oid])?;
+                delete.execute(params![self.scope.as_ref(), oid])?;
             }
             Ok(removed.len())
         })
@@ -506,6 +528,10 @@ impl RepositoryView {
                 { tx.commit() }
             )?;
             self.store.committed();
+            self.contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             Ok(result)
         };
         result().map_err(|error: rusqlite::Error| match error {
@@ -513,7 +539,7 @@ impl RepositoryView {
                 Ok(refusal) => *refusal,
                 Err(cause) => storage_error(&self.store.path, operation, cause),
             },
-            error => write_error(&self.store.path, operation, error),
+            error => storage_error(&self.store.path, operation, error),
         })
     }
 
@@ -525,37 +551,25 @@ impl RepositoryView {
         commit: Option<&str>,
         delta: &Delta<'_>,
     ) -> rusqlite::Result<GenerationHead> {
-        tx.prepare_cached("INSERT OR IGNORE INTO repo_scopes(scope,analyzer) VALUES(?1,?2)")?
-            .execute(params![self.scope, self.store.analyzer.as_str()])?;
+        tx.execute("INSERT INTO repo_scopes(scope,analyzer) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET analyzer=excluded.analyzer", params![self.scope, self.store.analyzer.as_str()])?;
         tx.execute(
             "INSERT INTO repo_generations(scope,parent,revision,git_commit) VALUES(?1,?2,?3,?4)",
-            params![self.scope, base, revision, commit],
+            params![self.scope.as_ref(), base, revision, commit],
         )?;
         let id = tx.last_insert_rowid();
         let change = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_delta_write",
             paths = delta.paths.len(),
-            { delta.write(tx, id, base) }
+            { delta.write(tx, id, base, &self.scope) }
         )?;
-        let documents: i64 = tx.query_row(
+        tx.query_row::<i64, _, _>(
             "UPDATE repo_generations SET documents=max(0,
                 coalesce((SELECT documents FROM repo_generations WHERE id=?2),0)+?3)
              WHERE id=?1 RETURNING documents",
             params![id, base, change],
             |row| row.get(0),
         )?;
-        if let Some(maximum) = self.units_max
-            && documents > i64::from(maximum)
-        {
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                rift_error::errors::index::lexical_unit_limit()
-                    .field("units_max")
-                    .observed(u64::try_from(documents).unwrap_or(u64::MAX))
-                    .maximum(u64::from(maximum))
-                    .error(),
-            )));
-        }
         Ok(GenerationHead {
             id,
             revision: revision.to_owned(),
@@ -568,7 +582,7 @@ impl RepositoryView {
         let in_scope = db
             .query_row(
                 "SELECT scope=?1 FROM repo_generations WHERE id=?2",
-                params![self.scope, id],
+                params![self.scope.as_ref(), id],
                 |row| row.get::<_, bool>(0),
             )
             .optional()?;

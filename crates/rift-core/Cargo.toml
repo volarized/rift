@@ -8,7 +8,6 @@ publish.workspace = true
 description = "Domain vocabulary and correctness primitives for Rift"
 
 [dependencies]
-sha2.workspace = true
 percent-encoding.workspace = true
 rift-protocol.workspace = true
 get-size2.workspace = true

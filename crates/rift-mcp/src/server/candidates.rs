@@ -1,18 +1,15 @@
 mod graph_query;
 pub(crate) use graph_query::EngineInventoryCache;
-pub(crate) use graph_query::{
-    QueryPageOptions, query_page,
-    retrieval::{bound_combined_rows, collect_retrieval, retrieval_coverage_for},
-};
+pub(crate) use graph_query::{QueryPageOptions, query_page, retrieval::collect_retrieval};
 mod symbol;
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-pub(in crate::server) use symbol::{project_facets, release_group_facets};
 
 use rift_error::{RiftError, errors};
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{ReadWarning, SearchParams};
-use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
+use rift_protocol::symbol_read::CapturedView;
 use rift_server::SearchCandidateInputs;
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaObject};
@@ -23,24 +20,44 @@ use serde::{Deserialize, Serialize};
 use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
-/// The producer's typed coverage outcome on a peer read.
-pub(crate) const RETRIEVAL_COVERAGE_KEY: &str = "rift/retrieval-coverage";
+/// Publication agreement carried by an internal retrieval producer, including empty pages.
+pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
+
+pub(crate) fn set_retrieval_publication(
+    result: &mut CallToolResult,
+    publication: &PublicationAgreement,
+) {
+    let value = serde_json::to_value(publication)
+        .unwrap_or_else(|error| unreachable!("publication agreement serializes: {error}"));
+    result
+        .meta
+        .get_or_insert_with(MetaObject::new)
+        .insert(RETRIEVAL_PUBLICATION_KEY.to_owned(), value);
+}
+
+pub(crate) fn retrieval_publication(
+    result: &CallToolResult,
+) -> Result<PublicationAgreement, RiftError> {
+    let value = result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(RETRIEVAL_PUBLICATION_KEY))
+        .ok_or_else(|| {
+            crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::NoResultsFound,
+            )
+        })?;
+    serde_json::from_value(value.clone()).map_err(|_| {
+        crate::global::publication_failure(
+            rift_protocol::context::SelectionUnavailable::NoResultsFound,
+        )
+    })
+}
+
 // The default `[search.query] retained_views`, the rows' initial capacity.
 const SLOTS_DEFAULT: usize = 256;
 // The largest `[search.query] retained_views`, `QUERY_RETAINED_VIEWS_MAX`; a test pins it.
 const RELEASED_KEYS_MAX: usize = 4096;
-
-pub(super) fn set_retrieval_coverage(
-    result: &mut CallToolResult,
-    reason: Option<SymbolUnavailableReason>,
-) {
-    let value = serde_json::to_value(reason)
-        .unwrap_or_else(|error| unreachable!("a retrieval outcome serializes: {error}"));
-    result
-        .meta
-        .get_or_insert_with(MetaObject::new)
-        .insert(RETRIEVAL_COVERAGE_KEY.to_owned(), value);
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,8 +65,6 @@ pub(crate) struct SearchCandidateRequest {
     pub(crate) params: SearchParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view: Option<CapturedView>,
-    #[serde(default)]
-    pub(crate) require_ready_ranking: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -63,7 +78,7 @@ pub(crate) struct SearchCandidateResponse {
     pub(crate) revision: Option<rift_protocol::revision::Revision>,
     pub(crate) inputs: SearchCandidateInputs,
     pub(crate) ranking: rift_protocol::configuration::RankingConfiguration,
-    pub(crate) results_max: usize,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) global: Option<crate::global::candidates::SearchCandidatePool>,
 }
@@ -127,35 +142,10 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
     Ok(())
 }
 
-fn preparing_candidates(
-    resolved: &super::ResolvedWorkspace,
-    warnings: &[ReadWarning],
-    lexical_commit_pending: bool,
-) -> Option<rift_protocol::search_read::SearchUnavailable> {
-    let warning = resolved
-        .published
-        .preparation
-        .as_ref()
-        .and_then(crate::validation::LocalIndexPreparation::warning);
-    if warning.is_none() && !lexical_commit_pending {
-        return None;
-    }
-    let mut answer_warnings = warnings.to_vec();
-    answer_warnings.extend(resolved.stale.clone());
-    answer_warnings.extend(resolved.context_pending.clone());
-    answer_warnings.extend(warning);
-    Some(rift_protocol::search_read::SearchUnavailable::Unavailable {
-        reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
-        view: None,
-        warnings: answer_warnings,
-    })
-}
-
 impl RiftMcp {
     pub(in crate::server) async fn captured_query(
         &self,
         params: &SearchParams,
-        require_ready_ranking: bool,
     ) -> Result<Option<rift_protocol::search_read::SearchReadResult>, ToolFailure> {
         use rift_protocol::symbol_read::SymbolUnavailableReason;
         let unavailable = |reason, view| {
@@ -209,7 +199,6 @@ impl RiftMcp {
         let arguments = serde_json::to_value(SearchCandidateRequest {
             params: normalized,
             view: selected,
-            require_ready_ranking,
         })
         .map_err(transport_failure)?
         .as_object()
@@ -234,24 +223,17 @@ impl RiftMcp {
             namespace: Some(captured.namespace),
             view: captured.view.clone(),
             revision: captured.revision,
+            publication: None,
             inputs: captured.inputs,
         }];
         pools.extend(captured.global);
-        Self::merge_captured_query(
-            params,
-            &captured.ranking,
-            captured.view,
-            captured.results_max,
-            &pools,
-        )
-        .map(Some)
+        Self::merge_captured_query(params, &captured.ranking, captured.view, &pools).map(Some)
     }
 
     fn merge_captured_query(
         params: &SearchParams,
         ranking: &rift_protocol::configuration::RankingConfiguration,
         view: CapturedView,
-        results_max: usize,
         pools: &[crate::global::candidates::SearchCandidatePool],
     ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
         let weights = rift_ranking::RankingWeights::new(
@@ -260,19 +242,45 @@ impl RiftMcp {
             ranking.history_weight,
         )
         .map_err(read_failure)?;
-        let mut result =
-            crate::global::candidates::merge_candidate_pools(params, pools, weights, results_max)
-                .map_err(read_failure)?;
+        let mut result = crate::global::candidates::merge_candidate_pools(params, pools, weights)
+            .map_err(read_failure)?;
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
             Box::new(result),
         ))
     }
 
+    pub(super) fn retrieval_publication(
+        &self,
+        result: &rift_protocol::read::SearchResult,
+    ) -> Result<PublicationAgreement, ToolFailure> {
+        let Some(view) = &result.view else {
+            return Ok(PublicationAgreement::Unread);
+        };
+        let Some(saved) = self.candidate_responses.read_used(view.id.as_str(), |row| {
+            serde_json::from_slice::<SavedResponse>(&row.bytes)
+        }) else {
+            return Err(read_failure(crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::NoResultsFound,
+            )));
+        };
+        let saved = saved.map_err(transport_failure)?;
+        let Some(global) = saved.response.global else {
+            return Ok(PublicationAgreement::Unread);
+        };
+        global
+            .publication
+            .map(PublicationAgreement::Read)
+            .ok_or_else(|| {
+                read_failure(crate::global::publication_failure(
+                    rift_protocol::context::SelectionUnavailable::NoResultsFound,
+                ))
+            })
+    }
+
     async fn current_captured_read<Answer>(
         &self,
         resolved: &super::ResolvedWorkspace,
-        include_local_preparation: bool,
         operation: impl FnOnce(
             &rift_server::ReadService,
             Vec<ReadWarning>,
@@ -294,15 +302,6 @@ impl RiftMcp {
         let mut warnings = Vec::new();
         warnings.extend(resolved.stale.clone());
         warnings.extend(resolved.context_pending.clone());
-        if include_local_preparation {
-            warnings.extend(
-                resolved
-                    .published
-                    .preparation
-                    .as_ref()
-                    .and_then(crate::validation::LocalIndexPreparation::warning),
-            );
-        }
         self.blocking
             .run("current workspace read", move || {
                 operation(&reads, warnings)
@@ -317,45 +316,30 @@ impl RiftMcp {
         request: CallToolRequestParams,
         operation: &rift_tracing::Span,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let current = request
-            .arguments
-            .as_ref()
-            .and_then(|arguments| arguments.get("view"))
-            .is_none_or(serde_json::Value::is_null);
         let result = self.search_candidates_request(request).await;
         match result {
             Ok(mut answer) => {
                 use rift_protocol::search_read::SearchUnavailable;
-                let coverage = match &mut answer {
+                match &mut answer {
                     SearchCandidateResult::Captured(response) => {
-                        let warnings = response.inputs.warnings.iter().chain(
-                            response
-                                .global
-                                .iter()
-                                .flat_map(|pool| &pool.inputs.warnings),
-                        );
-                        let coverage = retrieval_coverage_for(warnings, current);
                         crate::output::record_warnings(&mut response.inputs.warnings);
                         if let Some(pool) = &mut response.global {
                             crate::output::record_warnings(&mut pool.inputs.warnings);
                         }
-                        coverage
                     }
                     SearchCandidateResult::Unavailable(SearchUnavailable::Unavailable {
                         warnings,
                         ..
                     }) => {
                         crate::output::record_warnings(warnings);
-                        None
                     }
-                };
+                }
                 let value = serde_json::to_value(answer).map_err(|source| {
                     let error = errors::mcp::forward_failed().source(source).error();
                     operation.record("error.type", error.slug().as_str());
                     error.mcp().tool_error(wire::ErrorPhase::Read)
                 })?;
-                let mut result = CallToolResult::structured(value);
-                set_retrieval_coverage(&mut result, coverage);
+                let result = CallToolResult::structured(value);
                 Ok(result.into())
             }
             Err(failure) => {
@@ -392,21 +376,13 @@ impl RiftMcp {
         validate_candidate_query(&requested.params)?;
         let (resolved, ranking, references, deadline) =
             self.current_search_inputs(&requested.params).await?;
-        if let Some(answer) = preparing_candidates(
-            &resolved,
-            &ranking.warnings,
-            requested.require_ready_ranking && ranking.lexical_commit_pending,
-        ) {
-            return Ok(SearchCandidateResult::Unavailable(answer));
-        }
         let answer = ranking.answer;
         let warnings = ranking.warnings;
-        let ready = resolved.published.preparation.is_none();
         let params = requested.params.clone();
         let (mut inputs, material) = self
-            .current_captured_read(&resolved, true, move |reads, capture_warnings| {
+            .current_captured_read(&resolved, move |reads, capture_warnings| {
                 let (mut inputs, material) =
-                    reads.search_candidate_view_input(&params, &answer, &references, ready)?;
+                    reads.search_candidate_view_input(&params, &answer, &references)?;
                 inputs.warnings.extend(capture_warnings.iter().cloned());
                 let material = material.with_warnings(capture_warnings)?;
                 Ok((inputs, material))
@@ -423,8 +399,6 @@ impl RiftMcp {
             .await?;
         inputs.warnings.extend(global_warnings);
         let configuration = resolved.published.configuration.search_configuration();
-        let results_max = usize::try_from(configuration.results)
-            .map_err(|_| unavailable("configured result bound does not fit this server"))?;
         let root = material
             .root()
             .to_str()
@@ -447,7 +421,7 @@ impl RiftMcp {
                     revision: Some(revision.clone()),
                     inputs,
                     ranking: configuration.ranking,
-                    results_max,
+
                     global,
                 };
                 self.save_candidates(requested.params, answer.clone(), limits.views_max())?;
@@ -500,7 +474,7 @@ impl RiftMcp {
                     crate::global::captured_package_search(&client, params, &query, &packages).await
                 },
             )
-            .await;
+            .await?;
         captured.candidates.warnings.extend(route.warnings());
         let warnings = std::mem::take(&mut captured.candidates.warnings);
         let pool = crate::global::candidates::package_candidate_pool(
@@ -638,7 +612,7 @@ mod captured_search_startup_tests {
             "query": "beacon", "scope": "local", "include": {"source": true}
         }))?;
         let initial = server
-            .search(super::super::Parameters(params.clone()))
+            .graph_search(params.clone())
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -653,7 +627,7 @@ mod captured_search_startup_tests {
         std::fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
         params.view = Some(view.id.clone());
         let later = server
-            .search(super::super::Parameters(params.clone()))
+            .graph_search(params.clone())
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -663,7 +637,7 @@ mod captured_search_startup_tests {
         assert_eq!(later, initial);
         params.page = 2;
         let page = server
-            .search(super::super::Parameters(params.clone()))
+            .graph_search(params.clone())
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -675,7 +649,7 @@ mod captured_search_startup_tests {
         params.query = Some("replacement".to_owned());
         assert!(matches!(
             server
-                .search(super::super::Parameters(params))
+                .graph_search(params)
                 .await
                 .map_err(|failure| format!("{failure:?}"))?
                 .0,
@@ -709,7 +683,6 @@ mod captured_search_startup_tests {
         let request = serde_json::to_value(SearchCandidateRequest {
             params: params.clone(),
             view: None,
-            require_ready_ranking: false,
         })?
         .as_object()
         .ok_or("candidate arguments must be an object")?
@@ -791,7 +764,6 @@ mod captured_search_startup_tests {
         let arguments = serde_json::to_value(SearchCandidateRequest {
             params: params.clone(),
             view: None,
-            require_ready_ranking: false,
         })?
         .as_object()
         .ok_or("candidate arguments must be an object")?
@@ -813,7 +785,6 @@ mod captured_search_startup_tests {
         let arguments = serde_json::to_value(SearchCandidateRequest {
             params,
             view: Some(captured.view.clone()),
-            require_ready_ranking: false,
         })?
         .as_object()
         .ok_or("candidate arguments must be an object")?
@@ -987,20 +958,34 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn retrieval_coverage_producer_always_sets_metadata() {
-        for reason in [
-            None,
-            Some(rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed),
+    fn retrieval_publication_requires_explicit_valid_metadata() {
+        use rift_protocol::context::{PublicationAgreement, PublicationEvidence};
+        let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({}));
+        assert!(super::retrieval_publication(&result).is_err());
+        for publication in [
+            PublicationAgreement::Unread,
+            PublicationAgreement::Read(
+                PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("evidence"),
+            ),
         ] {
-            let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({}));
-            super::set_retrieval_coverage(&mut result, reason);
+            super::set_retrieval_publication(&mut result, &publication);
+            let decoded = super::retrieval_publication(&result).expect("explicit publication");
             assert_eq!(
-                result
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.0.get(super::RETRIEVAL_COVERAGE_KEY)),
-                Some(&serde_json::to_value(reason).expect("typed coverage")),
+                serde_json::to_value(decoded).expect("decoded"),
+                serde_json::to_value(publication).expect("encoded")
             );
+        }
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({"state":"read","evidence":null}),
+            serde_json::json!({"state":"read","evidence":{"analyzer_revision":"","corpus_revision":"corpus-v1"}}),
+        ] {
+            result
+                .meta
+                .as_mut()
+                .expect("metadata")
+                .insert(super::RETRIEVAL_PUBLICATION_KEY.to_owned(), invalid);
+            assert!(super::retrieval_publication(&result).is_err());
         }
     }
 
@@ -1023,10 +1008,9 @@ mod tests {
         }))?;
         let failure = assembled
             .server
-            .search(super::super::Parameters(params))
+            .graph_search(params)
             .await
-            .err()
-            .expect("preparing publication must refuse the malformed query");
+            .expect_err("preparing publication must refuse the malformed query");
         let super::ToolFailure::Registered(failure, phase) = failure else {
             return Err("query refusal must remain registered".into());
         };
@@ -1100,51 +1084,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparing_retries_allocate_no_candidates_then_capture_ready() -> TestResult {
+    async fn a_read_during_preparation_allocates_no_candidates_then_captures_ready() -> TestResult {
         let (_directory, assembled) = super::super::tests::starting_fixture().await?;
-        for attempt in 0..30 {
-            let answer = assembled
+        let refused = assembled
+            .server
+            .search_candidates_request(request()?)
+            .await
+            .expect_err("a read during preparation waits out the readiness timeout");
+        let super::ToolFailure::Registered(failure, _) = refused else {
+            return Err("the readiness refusal is registered".into());
+        };
+        assert_eq!(
+            failure.slug(),
+            super::errors::server::read_unavailable::SLUG
+        );
+        assert!(
+            assembled
                 .server
-                .search_candidates_request(request()?)
-                .await?;
-            let value = serde_json::to_value(&answer)?;
-            assert_eq!(value["outcome"], "unavailable");
-            assert_eq!(value["reason"], "index_preparing");
-            assert!(value.get("view").is_none());
-            assert!(value.get("results").is_none());
-            let warnings = value["warnings"].as_array().ok_or("candidate warnings")?;
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| warning["code"] == "local_index_preparing")
-            );
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| warning["code"] == "lexical_ranking_unavailable")
-            );
-            if attempt == 0 {
-                let params = serde_json::from_value(serde_json::json!({
-                    "query": "beacon", "scope": "local", "target": "symbol"
-                }))?;
-                let direct = assembled
-                    .server
-                    .search(super::super::Parameters(params))
-                    .await
-                    .map_err(|failure| format!("{failure:?}"))?
-                    .0;
-                assert_eq!(serde_json::to_value(direct)?, value);
-            }
-            assert!(
-                assembled
-                    .server
-                    .candidate_responses
-                    .bytes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty()
-            );
-        }
+                .candidate_responses
+                .bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;

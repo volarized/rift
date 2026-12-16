@@ -47,7 +47,7 @@ Let's assume we're working with the following example project:
 
 ## Search [#tool-search]
 
-The search tool allows you to query the codebase and find relevant symbols, facets, edges and
+The search tool allows you to query the codebase and find relevant symbols, sources, edges and
 flows between them. Search supports queries in SPARQL language, and follows the
 [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
 
@@ -63,8 +63,8 @@ A name is a fact rather than a ranking request:
 
 <ReadExample name="symbol-name" />
 
-A symbol's fully qualified name (**FQDN**) is its canonical `rift://symbol/...` address.
-Pass the FQDN returned by search to `symbols` or `facets`. A syntax element relates to
+A symbol address identifies a declaration by language, module and members.
+Pass the address returned by search in the `fqdn` field of `symbols`. A syntax element relates to
 its symbol through `:of` and can carry a `:range` and `:source`.
 
 ### Full-text search [#search-fulltext]
@@ -78,8 +78,7 @@ Project `:source` or `:score` when needed. Use outer `ORDER BY`, `LIMIT`, and `O
 to order and select the rows. The service's `:max_results` and `:page` select a producer page
 before SPARQL evaluates filters, joins, and aggregates.
 
-Search also reads the retained revisions. Set how many with
-`rift index sync --max-revisions`. A declaration that a retained revision holds and the
+Search also reads the retained revisions. Run `rift index sync` to collect them. A declaration that a retained revision holds and the
 current files do not comes after every current hit. Its row shows `last revision` with the
 newest retained revision that held it. The path, line, and source come from that revision.
 These hits answer the `local` scope only and follow `:paths`. A request with `:rev` gets none.
@@ -123,7 +122,7 @@ Global edge queries read facts already collected for the selected package or run
 A supported manifest that names a package links `rift://namespace/local` to that
 package's namespace. For example, a `pyproject.toml` with `[project]` name
 `utils` links to `rift://namespace/pypi/utils`. Both ends have type `:Namespace`.
-Workspace symbols keep their `local` FQDNs.
+Workspace symbol addresses stay unchanged when a request selects another context.
 
 ```sparql
 SELECT ?package WHERE {
@@ -168,11 +167,11 @@ scope remain separate rows. Its enclosing declaration, when available, is a sepa
 <ReadExample name="transitive-references" />
 
 Use a SPARQL 1.2 annotation to read exact target evidence on a call. This query returns
-calls whose target has multiple facets and whose resolver picked a specific facet.
+calls whose target has multiple contributions and whose resolver picked a specific contribution.
 
 ```sparql
 SELECT ?caller ?target ?unit ?start ?end {
-  ?caller :calls ?target {| :targetFacet [ :unit ?unit ; :start ?start ; :end ?end ] |} .
+  ?caller :calls ?target {| :targetContribution [ :unit ?unit ; :start ?start ; :end ?end ] |} .
 }
 ```
 
@@ -196,16 +195,27 @@ not enter global collection. Captured static calls and references answer first. 
 ### Changes and commits [#search-change]
 
 Revision comparisons use `SERVICE :search` with a `:change` JSON literal. Project the
-returned change record's kind and base and head paths. The comparison producer preserves
+returned change record's kind and before/after source identities. The comparison producer preserves
 its existing revision, history, and change bounds.
 
 <ReadExample name="changes" />
+
+`:introducedIn`, `:changedIn`, and `:removedIn` name the commits in a local symbol's history.
+`:coChanges` names each symbol changed in the same first-parent commits, and its
+`:commitCount` annotation counts those commits. This query lists the symbols that most
+often change with `load_config`:
+
+```sparql
+SELECT ?other ?count {
+  ?symbol :name "load_config" ; :coChanges ?other {| :commitCount ?count |} .
+} ORDER BY DESC(?count)
+```
 
 ### Commit messages [#search-commits]
 
 Use `:target "commit"` and `:query` inside the service. Commit records retain their message,
 author, timestamp, revision, and ordered paths. SPARQL chooses which fields to project.
-An incomplete history store cannot establish a complete answer.
+The server records missing history evidence and history bounds in its operator logs.
 
 <ReadExample name="commits" />
 
@@ -220,92 +230,50 @@ set before paging. `ASK` returns a boolean without pagination.
 
 ## Symbols [#tool-symbols]
 
-Pass the symbol FQDN for `load_config` to `symbols`. `fqdn` takes one FQDN or a list of them, and the
-answer holds one entry per FQDN, in request order.
+Pass a public symbol address to `symbols`. `fqdn` takes one address or a list of addresses.
+The answer holds one entry per address, in request order. Each entry contains independent
+candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
+independent declarations remain separate.
+
+`symbols` answers declarations of programming languages, which have public symbol addresses.
+Markdown headings and JSON, YAML, and TOML keys belong to their file and have no symbol
+address; find them with [`search`](#tool-search).
 
 <ReadExample name="local-symbol" />
 
-The `revision` for a runtime symbol such as Python's `len` names its release.
-
-<ReadExample name="runtime-symbol" />
-
-The default selection is `["documentation", "source"]`. Use `include` to add selections
-and `exclude` to remove them. If both arrays name a field, `exclude` wins.
-
-| Selection | Result |
-| --- | --- |
-| `documentation` | Attached documentation and bounded documentation that refers to the symbol |
-| `source` | A source excerpt from each declaration |
-| `history` | The commits that touched a project symbol and the symbols changed beside it, or the releases that changed a package or runtime symbol |
-
-This request excludes source.
+Use `include: ["signatures", "documentation"]` to request authored metadata. Each source keeps
+its language, dialect and origin. Fileless sources retain metadata even when source bytes
+are unavailable. Without `include`, the response omits signatures and documentation.
 
 <ReadExample name="local-symbol-selection" />
 
-Each declaration lists its known edges under `in` and `out`, at most 5 per direction, with the
-number shown and the total, such as `in: 2/5`. An edge line names the edge kind, the symbol at the
-other end, and the path and line where that symbol is declared. Outgoing edges occur in the
-declaration; incoming edges name the symbol, so each declaration lists the same ones. A direction
-without edges is left out. When some direction shows fewer edges than its total, the answer ends
-with a note.
+A candidate's `binding` contains its complete resolver facts. Pass that binding and a `source`
+address together to select their intersection. Selection occurs before grouping, bounds and
+paging.
 
-Use [`facets`](#tool-facets) to read a declaration with its own source range and edges, and
-[`edges`](#tool-edges) to read every edge of a symbol.
+A symbol address stays the same across projects and profiles. The `context` field selects
+an accepted project registration for an exact read:
 
-`history` answers edges from the symbol. The commit edges come first, newest first, each naming
-its commit as a `rift://revision/git/<commit>` revision with the commit's author and the path the
-declaration lived at:
+```json
+{
+  "fqdn": "rift://symbol/rust/docs_sdk#load_config",
+  "context": { "kind": "named_local", "name": "docs_sdk" }
+}
+```
 
-- `introduced_in` - the commit brought the symbol into existence
-- `changed_in` - the commit changed the declaration in place. `change` says whether the
-  signature, the body, or the decorators changed
-- `renamed_from` - the commit moved the declaration unchanged. `from` is the path it came from
-- `removed_in` - the commit deleted the declaration
+A list shares one `context` and revision selection. Use separate requests to read addresses
+in different projects.
 
-The `co_changes` edges follow, most shared commits first: each names a symbol the listed commits
-changed beside this one and how many of them did. A commit that changed more than 256
-declarations, such as a sweeping rename, counts toward no co-change edge, and one history answers
-at most 32 of them. `co_changes_truncated` counts what either bound left out.
+Use `resources/read` for source bytes and [`edges`](#tool-edges) for edges. The local `symbols`
+result contains candidates and sources. Public HTTP symbol transport and release reads have
+their own contract.
 
-The local server fills its history store in the background. An incomplete history answers
-`complete: false` until the store holds the selected revision.
-
-A package or runtime symbol has no commits in your project, so its `history` names releases
-instead. Rift reads it from the global API: the collected releases of the symbol's namespace that
-introduced, changed, or removed its declaration, newest release first. Each edge names its
-release as a revision such as `rift://revision/cargo/demo@1.0.0`:
-
-- `introduced_in_release` - the oldest collected release that declares the symbol
-- `changed_in_release` - the release changed the declaration from the collected release before
-  it. `change` names the part, as it does for `changed_in`
-- `removed_in_release` - the release no longer declares the symbol the release before it declared
-
-A release history carries no `co_changes` edges. `complete: false` means the history stopped
-before the oldest collected release of the namespace.
-
-<ReadExample name="global-symbol-history" />
-
-`max_results` bounds returned declarations. Send `page` and the reported `revision` for
-later declarations. The server refuses a tree revision once the index serves another tree.
+`max_results` bounds candidates. `page` selects a page after source and full binding selection.
+Readable output labels these pages `sources 1/2:` and `sources 2/2:` and lists each
+candidate's sources. Several independent candidates can share one address, such as the
+`cfg(unix)` and `cfg(windows)` sources of `data_dir`:
 
 <span id="symbols-scope" />
-
-A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects a
-project registered under `[projects]` and accepted by the connection.
-
-A package or runtime identity names a symbol across releases. Use
-`:registry "npmjs.org"` inside `SERVICE :search` to select that registry. To read a
-package result with `symbols`, pass its reported `fqdn`, `registry` and `revision`.
-For a runtime result, pass its `fqdn` and `revision`.
-
-<ReadExample name="global-symbol-documentation" />
-
-If the requested release has no complete coverage, `search` can return an unavailable
-answer. Check `rift server logs` for the release and the coverage details.
-
-Several declaration bindings share one identity, such as the `cfg(unix)` and `cfg(windows)`
-declarations of `data_dir` in the example below. `page` and `max_results` select those bindings
-at the same revision:
 
 <ReadExample name="multi-declaration-full" />
 
@@ -313,67 +281,65 @@ at the same revision:
 
 <ReadExample name="multi-declaration-next" />
 
-For a package or runtime symbol, `revision` can only name a release of the symbol's namespace. Released source units remain physical addresses separate from
-logical symbol FQDNs.
+A completed selection with no candidates proves absence and answers an empty list. When the
+server cannot prove absence and finds no candidate, the entry is unavailable with
+`no_results_found`; candidates that are found always answer. An unavailable entry carries the
+requested `fqdn` and a typed `reason`, such as `no_results_found` or a refused selection.
+A conflicting source and binding cannot establish absence.
+The result's `revision` names the publication shared by candidates and proven absence.
 
 <ReadExample name="missing-symbol" />
 
-A malformed symbol FQDN fails validation before lookup.
+A malformed symbol address fails validation before lookup.
 
 <ReadExample name="malformed-symbol" />
 
-An unavailable entry carries the requested `fqdn` and a typed `reason`. When a server reads several
-FQDNs, a failed global request gives each affected FQDN the reason `read_failed`. The server refuses
-the request when a project read fails. It also refuses a request for one FQDN when its global read
-fails.
-
-For a list spanning several projects, the proxy keeps the entries from projects that answer.
-Each symbol from a project that refuses its read carries the reason `read_failed`.
-
 <McpTool name="symbols" />
 
-## Facets [#tool-facets]
+## Source resources [#resource-source]
 
-Pass a symbol FQDN from `search` or `symbols` as `fqdn` to `facets`, or a list of them, to read
-the symbol's facets and edges. The `span` of each facet gives its source unit and byte range
-at the answer's `revision`. Facets are ordered by unit, start byte and end byte. A successful
-answer holds one entry per symbol, in request order. Each unavailable entry carries its `fqdn`
-and a typed `reason`.
+`resources/read` reads the bytes selected by a source address. The address names the file state
+and an optional zero-based byte range. The server returns UTF-8 bytes as `text` and other bytes
+as base64 `blob`. Unavailable bytes produce a resource error.
 
-When a server reads several symbols, a failed global request gives each affected symbol the
-reason `read_failed`. The server uses the same reason for a project symbol with no declaration.
-The server refuses the request for other project read failures, or when it reads one symbol
-and that read fails. The proxy handles lists spanning projects as it does for
-[`symbols`](#tool-symbols).
+<ReadExample name="source-bytes" />
 
-<ReadExample name="symbol-facets" />
+Use `search` to query syntax metadata for a symbol. `:SyntaxElement` records the grammar kind,
+byte range and exact source text. `symbols` reads the symbol's candidates and requested metadata.
 
-Each facet lists the edges that occur in it under `in` and `out`, in the layout of a `symbols`
-declaration: each line names the edge kind and the symbol at the other end. A facet lists every
-such edge, so it shows no counts and no declaration places.
+```sparql
+SELECT ?kind ?source {
+  ?element a :SyntaxElement ; :of ?symbol ; :kind ?kind ; :source ?source .
+  ?symbol :name "load_config" .
+}
+```
 
-Use the JSON response for syntax elements within a facet. Each syntax element names its facet
-by span and gives its preorder `index` within that facet.
-
-For a package or runtime symbol, Rift reads the global API at the release `revision`
-names. If the request omits it, Rift uses the version the project's dependencies pin
-when there is one. A package read selects its configured registry unless the request
-supplies `registry`. The answer reports the selected package `origin` beside `revision`.
-The declaration's `source.span.unit` names its source unit, such as
-`rift://source/cargo/itoa/~/src/lib.rs`.
-
-Send `page` with the same symbol, revision and registry selection to read later
-declarations.
-
-<McpTool name="facets" />
+The global HTTP `POST /v1/sources` route accepts a source `uri` and optional `include: ["syntax"]`.
+The response carries `contents` and metadata for syntax elements entirely in range. Element offsets
+refer to the full file. The same route accepts `positions` with `position_encoding` for declaration
+lookup by language engines.
 
 ## Edges [#tool-edges]
 
-`edges` reads the known edges of a symbol and reports the `revision` it read. Pass the symbol FQDN
-for `load_config`. The answer groups its edges under `in:` and `out:`, and each edge names its
-`kind` and the symbol at its other end. `fqdn` takes one FQDN or a list of them, and the answer holds
-one entry per FQDN, in request order. Each entry carries an `outcome`: `found` with the edges,
-`missing` when the revision proved the symbol absent, or `unavailable` with a typed `reason`.
+`edges` reads the edges of each candidate of a symbol address. It accepts the `symbols` selectors:
+`fqdn`, `context`, `revision`, `source`, `binding`, `page`, and `max_results`. Rift selects candidates and
+sources first, then reads their edges.
+
+`max_results` also bounds edge entries on that candidate page; claims at one physical occurrence
+stay together, even when they exceed the limit. When the answer carries `next_cursor`, repeat the
+selection, direction and `max_results` with that value as `edge_cursor`. Continue each symbol
+separately until `next_cursor` is omitted, then advance the candidate `page`.
+
+An edge points from a source contribution to a symbol. Rift groups occurrences by owning
+contribution, target candidate, provider, and exact `kind`, for every kind a provider establishes:
+calls, imports, reads, writes, references, structural relations and the rest. Each entry is one
+physical occurrence with its byte `range`, `derivation`, and any established `target_source`. Two
+calls at different ranges stay two entries. A use at module scope belongs to its module.
+
+`direction` set to `in` or `out` reads one direction. Omitted, it reads both. On incoming edges,
+`from_symbol` names the caller. `include: {"providers": true}` lists the providers of each edge.
+
+A selection Rift cannot establish answers `outcome: unavailable` with a typed `reason`.
 
 <ReadExample name="local-edges" />
 
@@ -383,24 +349,35 @@ Use [`search`](#tool-search) for walks over several edges.
 
 ## Flows [#tool-flows]
 
-`flows` reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-lead from one to the other, shortest first, each listing its steps in call order. Both symbols
-belong to one namespace, and `max_results` bounds the flows returned, from 1 to 32. This request
-reads the flow from `load_default_config` through `load_config` to `parse_config`:
+`flows` reads the flows from `from` to `to`: the paths of edges that lead from one to the other,
+shortest first, each listing its steps in order. An endpoint is a public symbol address, a source
+address, or an object with `fqdn` and the `source` and `binding` selectors of
+[`symbols`](#tool-symbols). A source address selects the contribution at that range, or the
+callable scope inside a contribution, such as one closure. `max_results` bounds the flows
+returned on one page, from 1 to 32. Continue with `next_cursor` as `cursor`, keeping
+the same endpoints and `revision`. Path enumeration stops at the page end. This request reads the flow from `load_default_config` through
+`load_config` to `parse_config`:
 
 <ReadExample name="flows" />
 
 The answer repeats `from` and `to`, names the `revision` it read, and lists each flow under
-`flows` with its `steps`, `from` first and `to` last. A git `revision` reads the flows from stored
-call edges.
+`flows` with its `steps`, `from` first and `to` last. Each step after the first names the exact
+`kind` of the edge that reaches it. A step names its `source` when its address has several
+contributions or the walk entered a callable scope, and its `binding` when several candidates
+share the address. A call through a parameter, a closure, or a generator continues only into the
+target its analysis established. A closure or generator body runs only through the call or
+resume that enters it.
 
-When a provider covers only part of the required calls, the server returns the usable paths and
-logs `edge_coverage_missing`. A discovery bound that cuts the walk logs `traversal_truncated`.
+When providers disagree on a target, or one symbol address has several targets, that branch
+stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
+that disagree answer `unavailable` with `selection`. An endpoint or walk that finds nothing
+answers `unavailable` with `no_results_found`. The server logs stopped branches for the operator.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer
-`:max_results` from 1 to 32, whose default is 5. The service applies it to whole flows, so an
-outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
+`:max_results` from 1 to 32, whose default is 5, and a one-based `:page`, whose default is 1.
+All matched seeds and connected claims remain available. Pages list whole flows in descending
+score and then candidate order; advancing `:page` continues that ordering. An outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
 steps, each with a zero-based `:index` and a `:value` naming the symbol. The destination step of a
 call can carry several `:evidence` occurrences, each with a `:range` for the call site.
 
@@ -422,21 +399,24 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
-`search` also reaches collected package and runtime facts. `symbols` reads the exact
-namespace named in its FQDN. Edits to project source update
-the local index. See [Index](/docs/developer/architecture#index) for local updates and
-[package scope](#symbols-scope) for dependency reads.
+While the server builds its first index, a read waits for it for up to
+[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default. If the index
+is still being built when that time ends, the read fails with the indexing progress, and the
+agent can send the same request again later.
+
+`search` also reaches collected package and runtime facts. `symbols` selects candidates through
+their public address, `context`, source and binding. Edits to project source update the local index.
+See [Index](/docs/developer/architecture#index) for local updates.
 
 ## Reading results [#reads]
 
 `search` projects the variables named in `SELECT`, returns a boolean for `ASK`, or returns
-RDF triples for a graph query. `page` and `max_results` select answer rows. Exact `symbols`
-and `facets` reads select declarations with the same pair at the reported revision.
+RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
+reads select candidates with the same pair at the reported revision.
 
-A query over the captured inventory answers from partly covered facts. An empty result, a false
-`ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
-`rift server logs` to inspect missing facts or preparation still in progress.
+A query answers from the facts the selected analyses established. A read that finds no answer
+reports `no_results_found`. The server records missing source evidence in its operator logs.
+Run `rift server logs` to inspect those records.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.
@@ -444,14 +424,14 @@ results and output schemas. The map then carries both compact text and JSON.
 <Accordions>
 <Accordion title="Earlier revisions" id="revision-reads">
 
-Successful `symbols` and `facets` reads name the revision they were read at, such as
+Successful `symbols` reads name the revision they were read at, such as
 `rift://revision/tree/<origin>.<serial>` for the working tree the index serves. The agent can read older
 project code by adding `revision` to either tool. For example, this reads the function from
 `main` without changing the working tree:
 
 ```json
 {
-  "fqdn": "rift://symbol/local/~/rust/example_project/config#load_config",
+  "fqdn": "rift://symbol/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```
@@ -468,8 +448,8 @@ changes and the index serves another tree, the server refuses that read with
 </Accordion>
 <Accordion title="Errors" id="errors">
 
-Text starts with a short error heading and explains the failure. If indexing is in progress,
-the message says when to try again.
+Text starts with a short error heading and explains the failure. If the index is still being
+built, the message reports how far indexing has come.
 
 The [error registry](/docs/developer/errors) describes how failures travel and lists registered
 errors.

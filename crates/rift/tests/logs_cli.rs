@@ -578,7 +578,7 @@ async fn repository_beacon(
           ?symbol a :Symbol; :name "beacon"; :name ?name; :kind ?kind;
             :language ?language; :revision ?revision .
           ?syntax_element :of ?symbol; :index 0; :source ?source;
-            :range [ :unit <rift://source/project/lib.rs>; :start ?start; :end ?end ] .
+            :range [ :unit <rift://source?namespace=local&path=lib.rs>; :start ?start; :end ?end ] .
           FILTER(?language = "rust")
         }
     "#}),
@@ -593,12 +593,7 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: identity }) = row.get("symbol") else {
         return Err("captured canonical identity".into());
     };
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "fixture owner: {answer}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity.as_str());
     assert_eq!(parsed.language().name, "rust", "{answer}");
     assert!(
@@ -608,51 +603,56 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: revision }) = row.get("revision") else {
         return Err("captured revision".into());
     };
-    let lookup = proxied_call(
-        client,
-        "symbols",
-        &serde_json::json!({"fqdn":identity,"revision":revision}),
-    )
-    .await?;
-    assert!(lookup.get("outcome").is_none(), "{lookup}");
-    assert_eq!(lookup["symbol"]["fqdn"], identity.as_str(), "{lookup}");
-    assert_eq!(lookup["symbol"]["name"], "beacon", "{lookup}");
+    let mut request = crate::workspace_client::symbol_source_request(
+        identity,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
+    request["revision"] = serde_json::json!(revision);
+    let lookup = harness::proxied_result(client, "symbols", &request)
+        .await?
+        .structured_content
+        .ok_or("candidate result")?;
+    let candidate = &lookup["symbols"][0]["candidates"][0];
+    assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{lookup}");
+    assert_eq!(candidate["symbol"]["name"], "beacon", "{lookup}");
     assert_eq!(lookup["revision"], revision.as_str(), "{lookup}");
-    let declarations = lookup["declarations"]
+    let [declaration] = candidate["sources"]
         .as_array()
-        .ok_or("source declarations")?;
-    let mut matching = declarations
-        .iter()
-        .filter(|declaration| declaration["path"] == "lib.rs");
-    let declaration = matching.next().ok_or("original source path")?;
-    assert!(
-        matching.next().is_none(),
-        "one original seed binding: {lookup}"
+        .ok_or("source declarations")?
+        .as_slice()
+    else {
+        return Err(format!("one original seed binding: {lookup}").into());
+    };
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        declaration["uri"].as_str().ok_or("original source URI")?,
+    )?;
+    assert_eq!(
+        uri.target(),
+        &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
     );
-    for field in ["start", "end"] {
+    let range = uri.range().ok_or("captured byte range")?;
+    for (field, actual) in [("start", range.start), ("end", range.end)] {
         let Some(RdfTerm::Literal { value, .. }) = row.get(field) else {
             return Err("captured byte range".into());
         };
-        assert_eq!(
-            declaration["range"][field],
-            value.parse::<u64>()?,
-            "{lookup}"
-        );
+        assert_eq!(actual, value.parse::<u64>()?, "{lookup}");
     }
-    let Some(RdfTerm::Literal { value: source, .. }) = row.get("source") else {
+    let Some(RdfTerm::Literal {
+        value: expected, ..
+    }) = row.get("source")
+    else {
         return Err("captured source bytes".into());
     };
-    let syntax_elements = proxied_call(
-        client,
-        "facets",
-        &serde_json::json!({"fqdn":identity,"revision":revision}),
-    )
-    .await?;
-    assert_eq!(
-        syntax_elements["declarations"][0]["source"]["text"],
-        source.as_str(),
-        "{syntax_elements}"
-    );
+    let resource = client
+        .read_resource(ReadResourceRequestParams::new(uri.to_string()))
+        .await?;
+    let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+        resource.contents.as_slice()
+    else {
+        return Err(format!("text bytes at {uri}").into());
+    };
+    assert_eq!(text, expected, "{uri}");
     Ok(())
 }
 

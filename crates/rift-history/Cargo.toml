@@ -11,13 +11,11 @@ description = "Version-control access for Rift workspaces"
 workspace = true
 
 [dependencies]
-digest-io.workspace = true
 data-encoding.workspace = true
 gix.workspace = true
 rift-core.workspace = true
 rift-error.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [features]
 # Deterministic git fixtures for dependent crates' tests; never a production feature.

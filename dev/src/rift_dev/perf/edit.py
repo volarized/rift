@@ -20,19 +20,41 @@ from urllib.parse import quote
 import psutil
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rift_dev.check_corpus import CONTRIBUTION_PAGES_MAX
+from rift_dev.check_corpus import Corpus as CorpusChecks
 from rift_dev.commands import REPOSITORY, Command, Process
+from rift_dev.corpus_assertions import (
+    REPOSITORY_LIVE,
+    checkout_generation,
+    index_database,
+    number,
+    syntax_elements,
+)
 from rift_dev.corpus_cache import Pin, git, pins
 from rift_dev.log_records import Line, lines
 from rift_dev.machine import machine
 from rift_dev.perf.stages import parse_stages, render_table, stage_table
+from rift_dev.query import (
+    QUERY_MAX_RESULTS,
+    bindings,
+    iri,
+    literal,
+    project_source_unit,
+)
 from rift_dev.rift_test_client import (
     Client,
+    JsonObject,
     Server,
     ToolFailure,
     array_value,
+    candidate_sources,
+    git_directories,
     object_value,
     only_symbol,
+    require,
+    source_range,
     string_value,
+    symbol_address,
 )
 
 Corpus = Literal["bun", "fastapi"]
@@ -157,10 +179,56 @@ async def wait_publication(
         await asyncio.sleep(0.005)
 
 
+def lexical_revision(root: Path) -> str:
+    """Capture the ready workspace revision before the measured write."""
+    database_path = index_database(root).as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(database_path, uri=True, timeout=0.1)) as database:
+        database.execute("BEGIN")
+        if git_directories(root) is not None:
+            generation = checkout_generation(database, root)
+            rows = database.execute(
+                "SELECT g.revision FROM repo_generations g "
+                "JOIN repo_lexical_ready ready ON ready.generation=g.id WHERE g.id=?",
+                (generation,),
+            ).fetchall()
+        else:
+            rows = database.execute(
+                "SELECT tree_revision FROM lexical_index_state"
+            ).fetchall()
+    require(len(rows) == 1, "expected one ready workspace revision")
+    return "rift://revision/tree/" + string_value(rows[0][0], "lexical revision")
+
+
 def lexical_state(root: Path, marker: str, path: str) -> tuple[str, str] | None:
     """Observe the real FTS row and revision through a read-only connection."""
-    database_path = (root / ".rift/index").as_uri() + "?mode=ro"
+    database_path = index_database(root).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(database_path, uri=True, timeout=0.1)) as database:
+        database.execute("BEGIN")
+        if git_directories(root) is not None:
+            generation = checkout_generation(database, root)
+            # Contentless FTS folds names; the declaration identity keeps the exact spelling.
+            language = "python" if path.endswith(".py") else "typescript"
+            identity = (
+                f"rift://declaration/{language}/"
+                + quote(path, safe="/!$&'()*+,;=:@")
+                + "/"
+                + quote(marker, safe="!$&'()*+,;=:@")
+            )
+            rows = database.execute(
+                f"{REPOSITORY_LIVE} SELECT d.identity,g.revision FROM live "
+                "JOIN repo_lexical_documents d ON d.projection=live.lexical "
+                "JOIN repo_lexical_fts ON repo_lexical_fts.rowid=d.id "
+                "JOIN repo_generations g ON g.id=?1 "
+                "JOIN repo_lexical_ready ready ON ready.generation=g.id "
+                "WHERE repo_lexical_fts MATCH ?2 AND live.path=?3 AND d.identity=?4",
+                {
+                    "1": generation,
+                    "2": 'name : "' + marker + '"',
+                    "3": path,
+                    "4": identity,
+                },
+            ).fetchall()
+            return (rows[0][0], rows[0][1]) if len(rows) == 1 else None
         rows = database.execute(
             "SELECT d.identity FROM lexical_documents_fts JOIN lexical_documents d "
             "ON d.id=lexical_documents_fts.rowid WHERE lexical_documents_fts MATCH ? AND d.path=? AND d.name=?",
@@ -198,46 +266,192 @@ def declaration(corpus: Corpus, step: int) -> tuple[str, bytes, str]:
         else f"\nexport function {marker}() {{ return {step}; }}\n"
     )
     prefix = (
-        "rift://symbol/local/~/python/fastapi/exceptions#"
+        "rift://symbol/python/fastapi/exceptions#"
         if corpus == "fastapi"
-        else "rift://symbol/local/~/typescript/@file/"
+        else "rift://symbol/typescript/"
         + quote(PATHS[corpus], safe="/._-!$&'()*+,;=:@")
         + "#"
     )
     return marker, body.encode(), prefix + marker
 
 
+async def read_edit_syntax(
+    client: Client,
+    symbol: str,
+    revision: str,
+    path: str,
+    content: bytes,
+    start: int,
+    end: int,
+) -> dict[str, int]:
+    """Acquire the complete edited contribution at the source read's revision."""
+    arguments: JsonObject = {
+        "query": f"SELECT (<{symbol}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ "
+        f"?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; "
+        ":language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] "
+        "OPTIONAL { ?element :parent ?parent_element . ?parent_element :index ?parent } } "
+        "ORDER BY ?unit ?start ?index",
+        "revision": revision,
+        "max_results": QUERY_MAX_RESULTS,
+    }
+    selection = None
+    parents: dict[int, int | None] = {}
+    for page in range(1, CONTRIBUTION_PAGES_MAX + 1):
+        arguments["page"] = page
+        answer = await client.call("search", arguments)
+        require(not answer.get("warnings"), "edited syntax requires complete coverage")
+        require(answer.get("revision") == revision, "edited syntax changed revision")
+        pagination = object_value(answer.get("pagination"), "syntax pagination")
+        pages = number(pagination.get("pages"), "syntax pages")
+        total = number(pagination.get("total"), "syntax total")
+        require(pagination.get("page") == page, "edited syntax changed page")
+        require(
+            pagination.get("max_results") == QUERY_MAX_RESULTS
+            and 1 <= page <= pages <= CONTRIBUTION_PAGES_MAX
+            and pages == (total + QUERY_MAX_RESULTS - 1) // QUERY_MAX_RESULTS,
+            "edited syntax exceeds page bound or changed selection",
+        )
+        require(selection in (None, (pages, total)), "edited syntax changed selection")
+        selection = (pages, total)
+        elements = syntax_elements(answer)
+        rows = bindings(answer)
+        require(
+            len(rows) == min(QUERY_MAX_RESULTS, total - (page - 1) * QUERY_MAX_RESULTS),
+            "edited syntax omitted page rows",
+        )
+        CorpusChecks.require_syntax_sources(elements, path, content, Path(path))
+        for row, element in zip(rows, elements, strict=True):
+            require(iri(row, "symbol") == symbol, "edited syntax changed symbol")
+            require(
+                element["unit"] == project_source_unit(path),
+                "edited syntax changed document",
+            )
+            span = object_value(element["range"], "syntax range")
+            require(
+                start
+                <= number(span["start"], "syntax start")
+                <= number(span["end"], "syntax end")
+                <= end,
+                "edited syntax exceeds declaration scope",
+            )
+            require(bool(literal(row, "kind")), "edited syntax omitted kind")
+            require(
+                literal(row, "language")
+                == ("python" if path.endswith(".py") else "typescript"),
+                "edited syntax changed language",
+            )
+            index = number(element["index"], "syntax index")
+            require(index not in parents, "edited syntax repeated index")
+            parent = int(literal(row, "parent")) if "parent" in row else None
+            parents[index] = parent
+            if index == 0:
+                require(
+                    span == {"start": start, "end": end} and parent is None,
+                    "edited syntax changed declaration root",
+                )
+        if page == pages:
+            require(
+                len(parents) == total > 1 and set(parents) == set(range(total)),
+                "edited syntax omitted declaration elements",
+            )
+            require(
+                all(
+                    parent is not None and parent in parents and parent < index
+                    for index, parent in parents.items()
+                    if index
+                ),
+                "edited syntax omitted parent",
+            )
+            return {"syntax_pages": pages, "syntax_elements": total}
+    raise AssertionError("edited syntax exceeds page bound")
+
+
 async def read_edit(
-    client: Client, symbol: str, marker: str, step: int
+    client: Client,
+    symbol: str,
+    marker: str,
+    step: int,
+    *,
+    path: str,
+    content: bytes,
+    previous_revision: str,
 ) -> dict[str, Any]:
     attempts: deque[str] = deque(maxlen=64)
     attempt_count = 0
     while True:
         try:
-            result = only_symbol(
-                await client.call("facets", {"fqdn": symbol, "max_results": 10})
+            address = symbol_address(symbol)
+            answer = await client.call("symbols", {"fqdn": address, "max_results": 10})
+            result = only_symbol(answer)
+            require(
+                not result.get("warnings"), "edited source requires complete coverage"
             )
-            break
+            require(result.get("fqdn") == address, "edited source changed symbol")
+            revision = string_value(answer.get("revision"), "edited revision")
+            sources = candidate_sources(answer, address)
+            pagination = object_value(result.get("pagination"), "source pagination")
+            if not sources:
+                require(
+                    set(result) == {"fqdn", "candidates", "pagination"}
+                    and pagination
+                    == {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                    and previous_revision is not None
+                    and revision == previous_revision,
+                    f"edited symbol absence is not from the pre-write revision: {answer}",
+                )
+                attempts.append(json.dumps(answer, sort_keys=True))
+                attempt_count += 1
+                await asyncio.sleep(0.01)
+                continue
+            require(
+                revision != previous_revision, "edited source did not advance revision"
+            )
+            require(
+                len(array_value(result.get("candidates"), "symbol candidates"))
+                == len(sources)
+                == 1,
+                "edited source requires one candidate and source",
+            )
+            candidate = object_value(
+                array_value(result["candidates"], "symbol candidates")[0], "candidate"
+            )
+            require(
+                object_value(candidate.get("symbol"), "edited symbol").get("name")
+                == marker,
+                "edited source changed marker",
+            )
+            require(
+                pagination == {"page": 1, "pages": 1, "max_results": 10, "total": 1},
+                "edited source omitted candidate pages",
+            )
+            source = sources[0]
+            source_path, start, end = source_range(source)
+            require(source_path == path, "edited source changed document")
+            data = await client.source(string_value(source.get("uri"), "source URI"))
+            text = data.decode()
+            require(
+                0 <= start < end <= len(content)
+                and data == content[start:end]
+                and marker in text
+                and f"return {step}" in text,
+                f"source read missed {marker}: {answer}",
+            )
+            syntax = await read_edit_syntax(
+                client, symbol, revision, path, content, start, end
+            )
+            return {
+                "revision": revision,
+                "warnings": result.get("warnings", []),
+                "attempts": list(attempts),
+                "retry_count": attempt_count,
+                **syntax,
+            }
         except ToolFailure as failure:
             attempts.append(failure.text)
             attempt_count += 1
             if failure.retry != "same_request":
                 raise
             await asyncio.sleep(0.01)
-    declarations = array_value(result["declarations"], "facets declarations")
-    sources = [
-        object_value(object_value(row, "declaration")["source"], "source")
-        for row in declarations
-    ]
-    texts = [string_value(source["text"], "source text") for source in sources]
-    if not any(marker in text and f"return {step}" in text for text in texts):
-        raise AssertionError(f"source read missed {marker}: {result}")
-    return {
-        "revision": result["revision"],
-        "warnings": result.get("warnings", []),
-        "attempts": list(attempts),
-        "retry_count": attempt_count,
-    }
 
 
 class EditRun:
@@ -292,6 +506,7 @@ class EditRun:
         marker, body, symbol = declaration(options.corpus, step)
         offset = self.server.log_path.stat().st_size
         process = psutil.Process(self.server.process.pid)
+        previous_revision = lexical_revision(self.root)
         before_host = host()
         cpu_before = process.cpu_times()
         rss_before = process.memory_info().rss
@@ -300,6 +515,7 @@ class EditRun:
         self.path.write_bytes(original + body)
         self.report["pending_edit"] = {
             "step": step,
+            "previous_revision": previous_revision,
             "write": written.isoformat(),
             "offset": offset,
         }
@@ -312,7 +528,19 @@ class EditRun:
             lexical = tasks.create_task(
                 wait_lexical(self.server, marker, PATHS[options.corpus])
             )
-            result = await read_edit(client, symbol, marker, step)
+            if options.corpus == "bun":
+                # This corpus cannot prove TypeScript absence before publication.
+                # Bind the exact projection first; the wait counts toward read latency.
+                await lexical
+            result = await read_edit(
+                client,
+                symbol,
+                marker,
+                step,
+                path=PATHS[options.corpus],
+                content=original + body,
+                previous_revision=previous_revision,
+            )
             read = time.perf_counter_ns()
         ended = time.perf_counter_ns()
         cpu_after = process.cpu_times()
@@ -328,6 +556,7 @@ class EditRun:
         lexical_time, lexical_row = lexical.result()
         edit = {
             "step": step,
+            "previous_revision": previous_revision,
             "marker": marker,
             "symbol": symbol,
             "write": written.isoformat(),
@@ -398,12 +627,12 @@ class EditRun:
         try:
             self.server.start(wait_for_publication=False)
             self.report["server_pid"] = self.server.process.pid
-            async with asyncio.timeout(self.options.startup_seconds):
-                await wait_publication(self.server, 0, "startup")
-                while "lexical commit settled" not in self.server.read_log():
-                    self.server.check_running()
-                    await asyncio.sleep(0.1)
             async with self.server.connect(self.options.timeout_seconds) as client:
+                async with asyncio.timeout(self.options.startup_seconds):
+                    await wait_publication(self.server, 0, "startup")
+                    while "lexical commit settled" not in self.server.read_log():
+                        self.server.check_running()
+                        await asyncio.sleep(0.1)
                 with ExitStack() as stack:
                     sampler = await self.sample(stack)
                     for step in range(self.options.steps):

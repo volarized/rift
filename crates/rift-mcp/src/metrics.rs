@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use rift_tracing::{Counter, Histogram, ObservableUpDownCounter};
+use rift_tracing::{Counter, Histogram};
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, ErrorCode, ProtocolVersion};
 
@@ -21,10 +21,6 @@ use crate::failure::RIFT_ERROR_CODE;
 /// name and version.
 pub(crate) const SCOPE: rift_tracing::InstrumentScope =
     rift_tracing::InstrumentScope::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-
-/// `cache.entry.count`: entries held by the prepared resolution cache.
-pub(crate) static PREPARED_RESOLUTION_CACHE_ENTRIES: ObservableUpDownCounter<1> =
-    ObservableUpDownCounter::declare(SCOPE, "cache.entry.count", "{entry}", &["cache.name"]);
 
 /// `index.symbols`: symbols an index sync published for the workspace's source.
 pub(crate) static INDEX_SYMBOLS: Counter<0> =
@@ -58,8 +54,8 @@ pub(crate) const SKILLS_GET: &str = "skills/get";
 
 /// The tools `RiftMcp` serves, the only values `gen_ai.tool.name` takes.
 pub(crate) const SERVED_TOOLS: [&str; 6] = [
+    "change",
     "edges",
-    "facets",
     crate::feedback::TOOL_NAME,
     "flows",
     "search",

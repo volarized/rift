@@ -1,15 +1,15 @@
 //! Calls through an object returned by a checked local binding.
 
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptNodeKind;
 use rift_syntax::EcmaScriptWellKnownName;
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
-    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxElement,
-    SyntaxSource, registry,
+    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxElement, registry,
 };
 
 use super::super::javascript::js_binding;
@@ -32,16 +32,13 @@ struct SourceTree {
 
 impl SourceTree {
     fn capture(file: &File<'_>, work: &mut Work) -> Option<Self> {
-        if !file.document.facts.declaration_syntax_complete() || !work.charge() {
+        if !file.document.facts.declaration_syntax_complete() {
             return None;
         }
         let document =
             registry::provider_for_extension(&rift_syntax::EcmaScriptExtension::Js.as_str()[1..])?
                 .analyze(
-                    SyntaxSource {
-                        path: file.document.path,
-                        text: file.document.source,
-                    },
+                    file.document.syntax_source(),
                     file.document.facts.syntax_limits()?,
                 )
                 .ok()?;
@@ -53,9 +50,7 @@ impl SourceTree {
         let mut locations = BTreeMap::new();
         let mut unchecked_bindings = BTreeSet::new();
         for (index, node) in nodes.iter().enumerate() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             locations.insert((node.range, node.kind), index);
             if node.kind == EcmaScriptNodeKind::WithStatement.as_str()
                 || (binding_token(node.kind)
@@ -138,9 +133,7 @@ impl SourceTree {
         };
         let mut names = BTreeSet::new();
         self.children(object).all(|(index, member)| {
-            if !work.charge() {
-                return false;
-            }
+            work.charge();
             let key = match EcmaScriptNodeKind::parse(member.kind) {
                 Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier) => member,
                 Some(EcmaScriptNodeKind::Pair | EcmaScriptNodeKind::MethodDefinition) => {
@@ -165,7 +158,7 @@ impl SourceTree {
         })
     }
 
-    fn checks_binding_scope(&self, scope: ByteRange, work: &mut Work) -> bool {
+    fn checks_binding_scope(&self, scope: ByteRange) -> bool {
         let start = ByteRange {
             start: scope.start,
             end: scope.start,
@@ -173,7 +166,7 @@ impl SourceTree {
         self.unchecked_bindings
             .range(start..)
             .take_while(|range| range.start < scope.end)
-            .all(|range| work.charge() && !scope.encloses(*range))
+            .all(|range| !scope.encloses(*range))
     }
 
     fn receiver_sites(
@@ -182,15 +175,13 @@ impl SourceTree {
         binding: &StaticBinding,
         work: &mut Work,
     ) -> Option<Vec<ByteRange>> {
-        if !self.checks_binding_scope(binding.scope, work) {
+        if !self.checks_binding_scope(binding.scope) {
             return None;
         }
         let name = file.text(binding.name)?;
         let mut sites = Vec::new();
         for node in self.within(binding.scope) {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if binding_token(node.kind)
                 && node.range != binding.name
                 && file.text(node.range) == Some(name)
@@ -201,12 +192,11 @@ impl SourceTree {
         Some(sites)
     }
 
-    fn receiver_free_function(&self, file: &File<'_>, target: Target<'_>, work: &mut Work) -> bool {
+    fn receiver_free_function(&self, file: &File<'_>, target: Target<'_>) -> bool {
         plain_function(file, target)
             && target.symbol.body_range.is_some()
             && self.within(target.symbol.item_range).all(|node| {
-                work.charge()
-                    && !EcmaScriptNodeKind::This.matches(node.kind)
+                !EcmaScriptNodeKind::This.matches(node.kind)
                     && !EcmaScriptNodeKind::Super.matches(node.kind)
                     && !EcmaScriptNodeKind::CallExpression.matches(node.kind)
                     && !EcmaScriptNodeKind::NewExpression.matches(node.kind)
@@ -262,10 +252,9 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         let mut syntax = BTreeMap::new();
         for file in self.files.values() {
-            if work.exhausted {
-                break;
-            }
-            if file.document.facts.language().name != EcmaScriptLanguage::JavaScript.as_str() {
+            if ShippedLanguage::of(file.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
+            {
                 continue;
             }
             let Some(coverage) = result.edge_calls.get_mut(file.document.placement.unit()) else {
@@ -276,9 +265,7 @@ impl<'source> Index<'source> {
             }
             let mut recovered = BTreeSet::new();
             for range in &coverage.unresolved {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if recovered.contains(range) {
                     continue;
                 }
@@ -324,7 +311,6 @@ impl<'source> Index<'source> {
                 declared.symbol.item_range.end,
                 call.range.start,
                 &BTreeSet::new(),
-                work,
             )
         {
             return None;
@@ -407,7 +393,7 @@ impl<'source> Index<'source> {
             work,
         )?;
         (!file.javascript_binding_reassigned(binding)
-            && tree(syntax, file, work)?.checks_binding_scope(binding.scope, work))
+            && tree(syntax, file, work)?.checks_binding_scope(binding.scope))
         .then_some(binding)
     }
 
@@ -457,7 +443,8 @@ impl<'source> Index<'source> {
         work.javascript_lookup(|work| {
             let (function, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
-            if declared.document.facts.language().name != EcmaScriptLanguage::JavaScript.as_str()
+            if ShippedLanguage::of(declared.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
                 || !plain_function(declared, function)
             {
                 return None;
@@ -492,13 +479,7 @@ impl<'source> Index<'source> {
         let mut allowed_calls = BTreeSet::new();
         if parsed.closed_object(file, initializer, work) {
             return (sites.as_slice() == [name]
-                && only_intervening_calls(
-                    file,
-                    declaration_end,
-                    statement.start,
-                    &allowed_calls,
-                    work,
-                ))
+                && only_intervening_calls(file, declaration_end, statement.start, &allowed_calls))
             .then_some(ReturnedObject {
                 file,
                 range: initializer,
@@ -513,14 +494,14 @@ impl<'source> Index<'source> {
             if site.start < declaration_end || site.end > statement.start {
                 return None;
             }
-            let call = forwarded_method(file, parsed, body, site, work)?;
+            let call = forwarded_method(file, parsed, body, site)?;
             let StaticCallee::Member { member, .. } = call.callee else {
                 return None;
             };
             methods.push(file.text(member)?);
             allowed_calls.insert(call.range);
         }
-        if !only_intervening_calls(file, declaration_end, statement.start, &allowed_calls, work) {
+        if !only_intervening_calls(file, declaration_end, statement.start, &allowed_calls) {
             return None;
         }
         let object = self.checked_returned_object(file, call, syntax, work)?;
@@ -528,11 +509,8 @@ impl<'source> Index<'source> {
             let pair = Self::javascript_literal_member(object.file, object.range, method, work)?;
             let implementation = self.javascript_local_pair_callable(object.file, pair, work)?;
             if !self.checked_function_binding(object.file, implementation, syntax, work)
-                || !tree(syntax, object.file, work)?.receiver_free_function(
-                    object.file,
-                    implementation,
-                    work,
-                )
+                || !tree(syntax, object.file, work)?
+                    .receiver_free_function(object.file, implementation)
             {
                 return None;
             }
@@ -546,13 +524,12 @@ fn only_intervening_calls(
     start: u64,
     end: u64,
     allowed: &BTreeSet<ByteRange>,
-    work: &mut Work,
 ) -> bool {
     file.callbacks
         .calls
         .range(ByteRange { start, end: start }..)
         .take_while(|(range, _)| range.start < end)
-        .all(|(range, _)| work.charge() && allowed.contains(range))
+        .all(|(range, _)| allowed.contains(range))
 }
 
 fn forwarded_method<'source>(
@@ -560,14 +537,12 @@ fn forwarded_method<'source>(
     parsed: &SourceTree,
     block: usize,
     receiver: ByteRange,
-    work: &mut Work,
 ) -> Option<&'source StaticCall> {
     let name = parsed.locate(receiver, EcmaScriptNodeKind::Identifier.as_str())?;
     let member = parsed.nodes[name].parent?;
     let call = parsed.nodes[member].parent?;
     let statement = parsed.nodes[call].parent?;
-    if !work.charge()
-        || parsed.nodes[statement].kind != EcmaScriptNodeKind::ExpressionStatement.as_str()
+    if parsed.nodes[statement].kind != EcmaScriptNodeKind::ExpressionStatement.as_str()
         || parsed.nodes[statement].parent != Some(block)
     {
         return None;

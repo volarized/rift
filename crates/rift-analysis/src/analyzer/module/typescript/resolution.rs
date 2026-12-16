@@ -205,7 +205,7 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
                                 .selected_target(
                                     false,
                                     consumer_conditions(
-                                        rift_syntax::EcmaScriptLanguage::TypeScript.as_str(),
+                                        rift_syntax::ShippedLanguage::TypeScript,
                                         Loader::CommonJs,
                                     ),
                                 )

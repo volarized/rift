@@ -6,17 +6,12 @@ use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation, Sou
 use rift_error::{RiftError, errors};
 #[cfg(feature = "collector")]
 use rift_protocol::configuration::WorkspaceConfiguration;
-use rift_protocol::identity::{SourceDigest, SymbolNamespace};
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::index::PACKAGE_SOURCE_BYTES_CEILING;
 use rift_protocol::index::PackageArtifact;
 use rift_protocol::read::Language;
 #[cfg(feature = "collector")]
-use rift_provider::{
-    CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT, PROVIDERS_MAX_DEFAULT, PublicationLimits,
-};
-#[cfg(feature = "collector")]
 use rift_syntax::SyntaxLimits;
-use sha2::{Digest as _, Sha256};
 
 /// Original entry kind retained by a captured source inventory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,10 +41,7 @@ mod dependency;
 #[cfg(feature = "collector")]
 pub use dependency::PackageDependency;
 
-pub use import_root::{
-    PACKAGE_IMPORT_BYTES_MAX, PACKAGE_IMPORT_ENTRIES_MAX, PackageImportRoot,
-    PackageImportRootOrigin,
-};
+pub use import_root::{PackageImportRoot, PackageImportRootOrigin};
 
 /// Checked retained-source bounds supplied by the package caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,11 +56,6 @@ pub struct ExactPackageLimits {
     files_max: u32,
     bytes_max: u64,
     retained_source: Option<RetainedSourceLimits>,
-    publication: Option<rift_protocol::configuration::PackageConfiguration>,
-    edges_max: Option<usize>,
-    documentation: Option<crate::documentation::DocumentationLimits>,
-    #[cfg(feature = "collector")]
-    declarations_max: Option<u32>,
     #[cfg(feature = "collector")]
     syntax: Option<SyntaxLimits>,
 }
@@ -81,11 +68,6 @@ impl ExactPackageLimits {
             files_max,
             bytes_max,
             retained_source: None,
-            publication: None,
-            edges_max: None,
-            documentation: None,
-            #[cfg(feature = "collector")]
-            declarations_max: None,
             #[cfg(feature = "collector")]
             syntax: None,
         }
@@ -143,33 +125,6 @@ impl ExactPackageLimits {
         }
     }
 
-    /// Applies a positive declaration bound to semantic assembly.
-    ///
-    /// Package publication bounds still apply after assembly and module joining.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when `declarations_max` is zero.
-    #[cfg(feature = "collector")]
-    pub fn with_declarations(self, declarations_max: u32) -> Result<Self, RiftError> {
-        let maximum = declarations_max as usize;
-        PublicationLimits::new(PROVIDERS_MAX_DEFAULT, maximum, maximum)?;
-        Ok(Self {
-            declarations_max: Some(declarations_max),
-            ..self
-        })
-    }
-
-    /// Maximum parsed declarations admitted to semantic assembly, or the provider's default bound.
-    #[cfg(feature = "collector")]
-    #[must_use]
-    pub fn declarations_max(self) -> usize {
-        self.declarations_max
-            .map_or(CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT, |maximum| {
-                maximum as usize
-            })
-    }
-
     /// Uses the `[source]` and `[providers.syntax]` bounds for one package analysis.
     ///
     /// Callers may accept it with `rift_core::acceptance::accept_configuration`, which
@@ -192,18 +147,12 @@ impl ExactPackageLimits {
             .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
         let source = &configuration.source;
         let syntax = SyntaxLimits::from_configuration(&configuration.providers.syntax)?;
-        let documentation = crate::documentation::DocumentationLimits::from_configuration(
-            &configuration.documentation,
-        )?;
         Self::new(source.files as u32, source.workspace_size.bytes())
             .with_syntax(syntax)
-            .with_documentation(documentation)
-            .with_declarations(source.declarations as u32)?
-            .with_edges(source.edges as usize)?
             .with_publication(configuration.package)
     }
 
-    /// Applies validated `[package]` publication counts and retained-source bounds.
+    /// Applies validated `[package]` retained-source bounds.
     /// Archive admission uses `archive::ArchiveLimits::from_configuration` separately.
     ///
     /// # Errors
@@ -219,64 +168,12 @@ impl ExactPackageLimits {
         configuration
             .validate()
             .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
-        let limits = self.with_retained_source_bytes(
+        self.with_retained_source_bytes(
             configuration.retained_source.bytes() as u32,
             configuration
                 .retained_total
                 .map_or(u64::MAX, rift_protocol::configuration::ByteSize::bytes),
-        )?;
-        Ok(Self {
-            publication: Some(configuration),
-            ..limits
-        })
-    }
-
-    pub(crate) fn publication(self) -> rift_protocol::configuration::PackageConfiguration {
-        self.publication.unwrap_or_default()
-    }
-
-    /// Sets the edge edge capacity used by semantic assembly.
-    ///
-    /// # Errors
-    /// Returns a configuration error for zero or capacity above the supported range.
-    pub fn with_edges(self, maximum: usize) -> Result<Self, RiftError> {
-        let source = rift_protocol::source::SourceConfiguration {
-            edges: maximum as u64,
-            ..rift_protocol::source::SourceConfiguration::default()
-        };
-        let configuration = rift_protocol::configuration::WorkspaceConfiguration {
-            source,
-            ..rift_protocol::configuration::WorkspaceConfiguration::default()
-        };
-        configuration
-            .validate()
-            .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
-        Ok(Self {
-            edges_max: Some(maximum),
-            ..self
-        })
-    }
-
-    #[cfg(feature = "collector")]
-    pub(crate) fn edges_max(self) -> usize {
-        self.edges_max.unwrap_or_else(|| {
-            usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
-                .expect("default edge count fits usize")
-        })
-    }
-
-    /// Applies accepted documentation collection bounds.
-    #[must_use]
-    pub fn with_documentation(self, limits: crate::documentation::DocumentationLimits) -> Self {
-        Self {
-            documentation: Some(limits),
-            ..self
-        }
-    }
-
-    #[cfg(feature = "collector")]
-    pub(crate) fn documentation(self) -> crate::documentation::DocumentationLimits {
-        self.documentation.unwrap_or_default()
+        )
     }
 
     /// Syntax bounds every source parses under: the caller's, or the default bounds.
@@ -305,7 +202,7 @@ pub struct PackageSource<'source> {
     path: &'source ProjectPath,
     text: &'source str,
     physical: Option<(&'source SourceUnitId, &'source ContributionOrigin)>,
-    source_digest: Option<rift_core::FileDigest>,
+    identity: Option<&'source rift_core::FileKey>,
 }
 
 impl<'source> PackageSource<'source> {
@@ -316,8 +213,22 @@ impl<'source> PackageSource<'source> {
             path,
             text,
             physical: None,
-            source_digest: None,
+            identity: None,
         }
+    }
+
+    /// Names the identity key the caller holds for these bytes: a Git blob or stat key of a
+    /// workspace file. A source without one stands under its release and path.
+    #[must_use]
+    pub const fn with_identity(mut self, identity: &'source rift_core::FileKey) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// The Git or stat record supplied by capture, absent for released files.
+    #[must_use]
+    pub fn capture_identity(self) -> Option<rift_protocol::file_identity::FileIdentity> {
+        self.identity.and_then(rift_core::FileKey::capture_identity)
     }
 
     /// Retains a released physical source unit and its origin beside the analysis path.
@@ -338,36 +249,49 @@ impl<'source> PackageSource<'source> {
         Ok(self)
     }
 
-    /// Retains a captured external source with its original path and complete digest.
+    /// Retains a captured external source with its original path. Its identity key comes
+    /// from [`Self::with_identity`].
     ///
     /// Acquisition and captured-view membership are validated by the caller.
     ///
     /// # Errors
-    /// Returns [`RiftError`] when the unit, origin, original path, or source digest differs.
+    /// Returns [`RiftError`] when the unit, origin, or original path differs.
     pub fn with_captured_source_unit(
         mut self,
         unit: &'source SourceUnitId,
         origin: &'source ContributionOrigin,
         original_path: &rift_core::SourcePath,
-        digest: &SourceDigest,
     ) -> Result<Self, RiftError> {
         validate_captured_origin(unit, origin)?;
-        let actual = Sha256::digest(self.text.as_bytes());
-        if unit.key() != original_path || data_encoding::HEXLOWER.encode(&actual) != digest.as_str()
-        {
+        if unit.key() != original_path {
             return errors::analysis::package_input_identity_invalid()
                 .path(self.path.as_str())
                 .fail();
         }
         self.physical = Some((unit, origin));
-        self.source_digest = Some(rift_core::FileDigest::from_bytes(actual.into()));
         Ok(self)
     }
 
+    /// The identity key the caller named for these bytes, if any.
+    #[must_use]
+    pub const fn identity(self) -> Option<&'source rift_core::FileKey> {
+        self.identity
+    }
+
+    /// The captured identity, or the immutable package release and source path.
     #[cfg(feature = "collector")]
-    pub(crate) fn source_digest(self) -> rift_core::FileDigest {
-        self.source_digest
-            .unwrap_or_else(|| rift_core::FileDigest::of(self.text.as_bytes()))
+    pub(crate) fn release_identity(
+        &self,
+        namespace: &SymbolNamespace,
+        release_version: &str,
+    ) -> rift_core::FileKey {
+        self.identity.cloned().unwrap_or_else(|| {
+            rift_core::FileKey::released(
+                crate::analyzer::package_label(namespace),
+                release_version.to_owned(),
+                self.path.as_str().to_owned(),
+            )
+        })
     }
 
     /// Explicit physical source unit, when supplied.
@@ -496,6 +420,20 @@ impl<'input> ExactPackageInput<'input> {
         rift_protocol::revision::Revision::release(self.namespace, self.release_version)
     }
 
+    /// The release version this input's origin names.
+    #[cfg(feature = "collector")]
+    pub(crate) const fn release_version(self) -> &'input str {
+        self.release_version
+    }
+
+    /// The identity key one of this input's sources stands under: the key its caller named,
+    /// or else the key of this release and the source's path.
+    #[cfg(feature = "collector")]
+    #[must_use]
+    pub fn source_identity(self, source: PackageSource<'_>) -> rift_core::FileKey {
+        source.release_identity(self.namespace, self.release_version)
+    }
+
     /// Borrows the admitted source and metadata context for namespace placement.
     #[cfg(feature = "collector")]
     #[must_use]
@@ -599,7 +537,7 @@ impl<'input> ExactPackageInput<'input> {
         Ok(self)
     }
 
-    /// Adds the validated selected artifact and its full content digest.
+    /// Adds the validated selected artifact.
     #[must_use]
     pub const fn with_artifact(mut self, artifact: &'input PackageArtifact) -> Self {
         self.artifact = Some(artifact);
@@ -676,7 +614,7 @@ impl<'input> ExactPackageInput<'input> {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let observed = self.files.len().saturating_add(sources.len());
-        let bound = self.limits.files_max.min(self.limits.publication().units);
+        let bound = self.limits.files_max;
         if observed > bound as usize {
             return errors::analysis::package_input_too_many_files()
                 .field("package_files_max")
@@ -787,10 +725,7 @@ pub(crate) fn observed_origin(origin: &ContributionOrigin) -> Option<(SymbolName
 }
 
 fn validate_source_count(observed: usize, limits: ExactPackageLimits) -> Result<(), RiftError> {
-    validate_source_count_at_bound(
-        observed,
-        limits.files_max.min(limits.publication().units) as usize,
-    )
+    validate_source_count_at_bound(observed, limits.files_max as usize)
 }
 
 fn validate_source_count_at_bound(observed: usize, bound: usize) -> Result<(), RiftError> {
@@ -907,9 +842,8 @@ mod tests {
     use rift_protocol::read::{Language, PackageIdentity};
 
     use super::{ExactPackageInput, ExactPackageLimits, PackageSource};
-    use rift_protocol::identity::{SourceDigest, SymbolNamespace};
+    use rift_protocol::identity::SymbolNamespace;
     use rift_protocol::read::RuntimeIdentity;
-    use sha2::{Digest as _, Sha256};
 
     #[cfg(feature = "collector")]
     #[test]
@@ -1037,10 +971,37 @@ mod tests {
     }
 
     #[test]
-    fn captured_external_source_requires_original_path_digest_and_origin() {
+    fn released_paths_keep_one_key_per_release_and_path() {
+        let alias = rift_core::ProjectPath::new("src/lib.rs").expect("source path");
+        let owner = SymbolNamespace::Local;
+        let ordinary = PackageSource::new(&alias, "pub fn open() {}");
+        assert_eq!(ordinary.identity(), None);
+        assert_eq!(
+            ordinary.release_identity(&owner, "1.0.0"),
+            PackageSource::new(&alias, "other bytes").release_identity(&owner, "1.0.0"),
+            "a released path keeps its key whatever bytes it holds"
+        );
+        assert_ne!(
+            ordinary.release_identity(&owner, "1.0.0"),
+            ordinary.release_identity(&owner, "1.0.1")
+        );
+        let held =
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into());
+        assert_eq!(
+            ordinary
+                .with_identity(&held)
+                .release_identity(&owner, "1.0.0"),
+            held
+        );
+    }
+
+    #[test]
+    fn captured_external_source_requires_original_path_and_origin() {
         let alias = ProjectPath::new("runtime/module.pyi").expect("analysis path");
-        let original =
-            rift_core::SourcePath::new("captured/stdlib/module.pyi").expect("original source path");
+        let original = rift_core::SourcePath::new(
+            "typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/module.pyi",
+        )
+        .expect("original source path");
         let unit = SourceUnitId::new(
             rift_core::SourceResolverId::new("external").expect("external resolver"),
             original.clone(),
@@ -1050,24 +1011,21 @@ mod tests {
             ContributionOrigin::new(Some(SourceLocation::External {}), SourceKind::Authored)
                 .expect("physical origin");
         let text = "def open() -> None: ...";
-        let digest =
-            SourceDigest::parse(&data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())))
-                .expect("complete source digest");
+        let checked =
+            rift_core::FileKey::released("fixture-record".into(), "3".into(), "source".into());
         let source = PackageSource::new(&alias, text)
-            .with_captured_source_unit(&unit, &external, &original, &digest)
+            .with_identity(&checked)
+            .with_captured_source_unit(&unit, &external, &original)
             .expect("captured source proof");
         assert_eq!(source.path(), &alias);
         assert_eq!(source.source_unit(), Some(&unit));
         assert_eq!(source.origin(), Some(&external));
         assert_eq!(source.text(), text);
-        let checked = rift_core::FileDigest::of(text.as_bytes());
-        assert_eq!(source.source_digest, Some(checked));
-        assert_eq!(source.source_digest(), checked);
+        let owner = SymbolNamespace::Local;
+        assert_eq!(source.identity(), Some(&checked));
+        assert_eq!(source.release_identity(&owner, "1.0.0"), checked);
         let copied = source;
-        assert_eq!(copied.source_digest, Some(checked));
-        let ordinary = PackageSource::new(&alias, text);
-        assert_eq!(ordinary.source_digest, None);
-        assert_eq!(ordinary.source_digest(), checked);
+        assert_eq!(copied.identity(), Some(&checked));
         assert!(
             PackageSource::new(&alias, text)
                 .with_source_unit(&unit, &external)
@@ -1076,19 +1034,14 @@ mod tests {
         let wrong_path = rift_core::SourcePath::new("other/module.pyi").expect("other path");
         assert!(
             PackageSource::new(&alias, text)
-                .with_captured_source_unit(&unit, &external, &wrong_path, &digest)
-                .is_err()
-        );
-        assert!(
-            PackageSource::new(&alias, "changed source")
-                .with_captured_source_unit(&unit, &external, &original, &digest)
+                .with_captured_source_unit(&unit, &external, &wrong_path)
                 .is_err()
         );
         let package = identity();
         let package_origin = origin(&package);
         assert!(
             PackageSource::new(&alias, text)
-                .with_captured_source_unit(&unit, &package_origin, &original, &digest)
+                .with_captured_source_unit(&unit, &package_origin, &original)
                 .is_err()
         );
         let namespace = package.namespace().expect("logical package namespace");
@@ -1096,10 +1049,11 @@ mod tests {
         let syntax = crate::package_syntax::PackageSyntaxSource::new(
             source,
             &namespace,
+            "1.0.0",
             &language,
             rift_syntax::SyntaxLimits::default(),
         );
-        assert_eq!(syntax.identity().source_digest, checked);
+        assert_eq!(syntax.identity().source_identity, checked);
         let files = [source];
         let input = ExactPackageInput::new(
             &namespace,
@@ -1112,7 +1066,7 @@ mod tests {
         assert_eq!(input.namespace(), &namespace);
         let second_path = ProjectPath::new("runtime/second.pyi").expect("second analysis path");
         let second = PackageSource::new(&second_path, text)
-            .with_captured_source_unit(&unit, &external, &original, &digest)
+            .with_captured_source_unit(&unit, &external, &original)
             .expect("same physical source");
         let files = [source, second];
         assert!(
@@ -1171,9 +1125,12 @@ mod tests {
         );
         let custom = rift_core::SourceUnitId::new(
             rift_core::SourceResolverId::new("external").expect("resolver"),
-            rift_core::SourcePath::new("original.rs").expect("original path"),
+            rift_core::SourcePath::new(
+                "typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/original.pyi",
+            )
+            .expect("original path"),
         )
-        .expect("custom source unit");
+        .expect("captured source unit");
         assert!(
             PackageSource::new(&alias, "source")
                 .with_source_unit(&custom, &physical_origin)
@@ -1495,11 +1452,14 @@ mod tests {
         .expect("registry selection is independent of the source address length");
 
         let encoded_path = "é".repeat(1_000);
-        let error = rift_protocol::identity::released_source_identity(
+        let address = rift_protocol::identity::SourceAddress::released_file(
             &long_owner.address_namespace(),
             &encoded_path,
         )
-        .expect_err("the package name and percent-encoded path exceed the source address bound");
-        assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
+        .expect("long released source address");
+        assert_eq!(
+            rift_protocol::identity::SourceAddress::parse(address.as_str()).expect("replay"),
+            address
+        );
     }
 }

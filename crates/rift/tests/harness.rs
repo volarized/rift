@@ -1451,6 +1451,24 @@ fn cut_notice(cut: u64) -> String {
     format!("[the first {cut} bytes are cut by the {WINDOW_SOURCE_BYTES_MAX}-byte bound]\n")
 }
 
+/// Keeps an explicitly configured loopback fixture ahead of the default empty collection.
+fn global_endpoint(root: &Path) -> String {
+    rift_server::load_configuration(root)
+        .ok()
+        .map(|configuration| configuration.global.endpoint)
+        .filter(|endpoint| {
+            reqwest::Url::parse(endpoint).is_ok_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|address| address.is_loopback())
+                })
+            })
+        })
+        .unwrap_or_else(|| crate::global_api::empty_endpoint().to_owned())
+}
+
 /// Runs the real binary with `arguments` inside the fixture workspace,
 /// off the async runtime.
 pub(crate) async fn run_rift(root: &Path, arguments: &[&str]) -> TestResult<std::process::Output> {
@@ -1458,6 +1476,7 @@ pub(crate) async fn run_rift(root: &Path, arguments: &[&str]) -> TestResult<std:
     // test case name the child carries.
     let mut command = std::process::Command::new(rift_binary());
     with_child_log_variables(&mut command)
+        .env("RIFT_GLOBAL_ENDPOINT", global_endpoint(root))
         .args(arguments)
         .current_dir(root)
         .stdin(Stdio::null());
@@ -1496,6 +1515,7 @@ pub(crate) async fn within<Value>(
 fn base_command(root: &Path, arguments: &[&str]) -> tokio::process::Command {
     let mut command = std::process::Command::new(rift_binary());
     with_child_log_variables(&mut command)
+        .env("RIFT_GLOBAL_ENDPOINT", global_endpoint(root))
         .arg("mcp")
         .args(arguments)
         .current_dir(root);
@@ -1774,62 +1794,39 @@ pub(crate) fn resource_json(
     Ok(serde_json::from_str(body)?)
 }
 
-/// Waits for a complete captured local graph through the public search route.
+/// Reads a captured local graph through the public readiness gate.
 pub(crate) async fn await_workspace_ready(client: &RunningService<RoleClient, ()>) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let arguments = serde_json::json!({"query": "ASK { ?subject a :Symbol }"});
-    loop {
-        let result =
-            tokio::time::timeout_at(deadline, proxied_result(client, "search", &arguments))
-                .await??;
-        if result.is_error == Some(true) {
-            return Err(format!(
-                "graph readiness probe failed: {}",
-                tool_failure(&result)?.text
-            )
-            .into());
-        }
-        let preparing = match &result.structured_content {
-            Some(body) if body["reason"] == "index_preparing" => true,
-            Some(body) if body["answer"]["value"].is_boolean() => false,
-            None => {
-                let lines = result
-                    .content
-                    .first()
-                    .and_then(|block| block.as_text())
-                    .map(|block| block.text.lines().collect::<Vec<_>>());
-                match lines.as_deref() {
-                    Some([line, ..])
-                        if line.starts_with("unavailable | indexing is in progress")
-                            || line.starts_with("Indexing in progress,") =>
-                    {
-                        true
-                    }
-                    Some(
-                        [
-                            "row 1 | page 1/1",
-                            "",
-                            "| result |",
-                            "| ------ |",
-                            "| true   |" | "| false  |",
-                        ],
-                    ) => false,
-                    _ => {
-                        return Err(
-                            format!("unexpected text graph readiness probe: {result:?}").into()
-                        );
-                    }
-                }
-            }
-            Some(body) => return Err(format!("unexpected graph readiness probe: {body}").into()),
-        };
-        if !preparing {
+    let result = proxied_result(client, "search", &arguments).await?;
+    if result.is_error == Some(true) {
+        return Err(format!(
+            "graph readiness probe failed: {}",
+            tool_failure(&result)?.text
+        )
+        .into());
+    }
+    if let Some(body) = &result.structured_content {
+        if body["answer"]["value"].is_boolean() {
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("workspace graph remained in preparation".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        return Err(format!("unexpected graph readiness probe: {body}").into());
+    }
+    let lines = result
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .map(|block| block.text.lines().collect::<Vec<_>>());
+    match lines.as_deref() {
+        Some(
+            [
+                "row 1 | page 1/1",
+                "",
+                "| result |",
+                "| ------ |",
+                "| true   |" | "| false  |",
+            ],
+        ) => Ok(()),
+        _ => Err(format!("unexpected text graph readiness probe: {result:?}").into()),
     }
 }
 
@@ -1856,10 +1853,10 @@ async fn proxied_call_within(
     let structured = called
         .structured_content
         .ok_or_else(|| format!("{name} must return structured content"))?;
-    if !matches!(name, "symbols" | "facets") {
+    if !matches!(name, "symbols") {
         return Ok(structured);
     }
-    // A `symbols` or `facets` answer holds one entry per requested symbol; these calls name
+    // A `symbols` answer holds one entry per requested symbol; these calls name
     // one.
     let Some([entry]) = structured["symbols"].as_array().map(Vec::as_slice) else {
         return Err(format!("one requested id answers one entry: {structured:#}").into());

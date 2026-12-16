@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rift_core::ProjectPath;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
 use super::{PreparedModule, SelectedFile, prepare_context};
@@ -20,19 +20,29 @@ fn prepared_with_paths(
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("source path"))
         .collect::<Vec<_>>();
+    let source_keys = files
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .zip(&source_keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let metadata_paths = metadata
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("metadata path"))
         .collect::<Vec<_>>();
+    let metadata_keys = metadata
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .zip(&metadata_keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let facts = sources
         .iter()
@@ -49,6 +59,7 @@ fn prepared_with_paths(
                     SyntaxSource {
                         path: source.path(),
                         text: source.text(),
+                        identity: source.identity(),
                     },
                     SyntaxLimits::DEFAULT,
                 )
@@ -63,6 +74,7 @@ fn prepared_with_paths(
             path: source.path(),
             source: source.text(),
             syntax,
+            identity: source.identity().expect("captured source").clone(),
         })
         .collect::<Vec<_>>();
     let owner = SymbolNamespace::Local;
@@ -81,34 +93,39 @@ fn prepared_with_paths(
     prepare_context(&input, &selected)
 }
 
-fn identity(found: &PreparedModule, path: &str, name: &str) -> SymbolFqdn {
+fn identity(found: &PreparedModule, path: &str, name: &str) -> SymbolAddress {
     let anchors = found.anchors.get(path).expect("file anchors");
     let id = anchors
         .get(name)
         .unwrap_or_else(|| panic!("declaration {name} at {path}: {anchors:?}"));
-    SymbolFqdn::parse(id.as_str()).expect("canonical identity")
+    SymbolAddress::parse(id.as_str()).expect("canonical identity")
 }
 
 #[test]
 fn typescript_local_files_and_tsx_use_relative_modules() {
     for (path, address) in [
-        (
-            "src/main.ts",
-            "rift://symbol/local/~/typescript/@file/src/main.ts#beacon",
-        ),
-        (
-            "src/main.tsx",
-            "rift://symbol/local/~/typescript:tsx/@file/src/main.tsx#beacon",
-        ),
+        ("src/main.ts", "rift://symbol/typescript/src/main#beacon"),
+        ("src/main.tsx", "rift://symbol/typescript/src/main#beacon"),
     ] {
         let found = prepared(
             &[(path, "export function beacon(): number { return 1; }")],
             &[],
         );
         let id = identity(&found, path, "beacon");
-        assert_eq!(id.namespace(), SymbolNamespace::Local);
-        assert_eq!(id.path(), SymbolPath::file(path, vec!["beacon".to_owned()]));
+        assert_eq!(
+            id.path(),
+            SymbolAddress::parse(address)
+                .expect("public address")
+                .path()
+        );
         assert_eq!(found.anchors[path]["beacon"].as_str(), address);
+        let public = crate::PackageAnalyzer::symbol_address(
+            &SymbolNamespace::Local,
+            &id.language(),
+            &id.path(),
+        )
+        .expect("public symbol address");
+        assert_eq!(public.as_str(), "rift://symbol/typescript/src/main#beacon");
     }
 }
 
@@ -133,8 +150,10 @@ fn python_local_layouts_do_not_depend_on_build_backend() {
 fn assert_python_layouts(context: &[(&str, &str)]) {
     for path in ["pkg/models.py", "src/pkg/models.py", "pkg/space/models.py"] {
         let found = prepared(&[(path, "class Model:\n    pass\n")], context);
+        // Only a project's build backend imports from its `src` directory.
         let expected = path
             .strip_prefix("src/")
+            .filter(|_| !context.is_empty())
             .unwrap_or(path)
             .strip_suffix(".py")
             .expect("module");
@@ -156,7 +175,7 @@ fn python_nested_projects_and_package_initializers_keep_module_names() {
         identity(&found, "nested/src/pkg/__init__.py", "beacon")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/~/python/pkg#beacon"
+        "rift://symbol/python/pkg#beacon"
     );
 }
 
@@ -198,7 +217,7 @@ fn python_module_keeps_id_with_broken_function() {
         let found = prepared(&[(path, text)], &[]);
         assert_eq!(
             identity(&found, path, ".").as_str().to_owned(),
-            "rift://symbol/local/~/python/pkg/bad"
+            "rift://symbol/python/pkg/bad"
         );
         assert!(!found.anchors[path].contains_key("broken"));
     }
@@ -229,7 +248,7 @@ fn missing_container_token_keeps_valid_member_identity() {
     let found = prepared(&[("main.ts", "class Container { method() {}\n")], &[]);
     assert_eq!(
         identity(&found, "main.ts", "method").as_str().to_owned(),
-        "rift://symbol/local/~/typescript/@file/main.ts#method"
+        "rift://symbol/typescript/main#method"
     );
     assert!(!found.anchors["main.ts"].contains_key("Container"));
 }
@@ -247,11 +266,14 @@ fn document_declarations_use_original_paths_and_qualified_names() {
         for path in [path, other.as_str()] {
             assert_eq!(
                 identity(&found, path, name).path(),
-                SymbolPath::file(path, vec![name.to_owned()])
+                SymbolPath::declaration(
+                    path.split('/').map(str::to_owned).collect(),
+                    vec![name.to_owned()]
+                )
             );
             assert_eq!(
                 found.anchors[path][name].as_str(),
-                format!("rift://symbol/local/~/{language}/@file/{path}#{name}")
+                format!("rift://symbol/{language}/{path}#{name}")
             );
         }
     }
@@ -298,13 +320,13 @@ fn python_local_package_fallback_keeps_captured_roots_for_other_packages() {
         identity(&found, "pdm/pkg/__init__.py", "pdm_beacon")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/~/python/pkg#pdm_beacon"
+        "rift://symbol/python/pkg#pdm_beacon"
     );
     assert_eq!(
         identity(&found, "other/src/pkg/main.py", "beacon")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/~/python/pkg/main#beacon"
+        "rift://symbol/python/pkg/main#beacon"
     );
 }
 
@@ -321,6 +343,36 @@ fn python_project_files_outside_distribution_keep_local_identity() {
         identity(&found, "docs_src/tutorial.py", "Item")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/~/python/docs_src/tutorial#Item"
+        "rift://symbol/python/docs_src/tutorial#Item"
     );
+}
+
+#[test]
+fn public_addresses_follow_captured_python_and_rust_module_placement() {
+    for (path, source, metadata, name, expected) in [
+        (
+            "demo.py",
+            "def ﬀ():\n    return 1\n",
+            vec![],
+            "ﬀ",
+            "rift://symbol/python/demo#ff",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn beacon() {}",
+            vec![("Cargo.toml", "[package]\nname='demo'\nversion='1.0.0'\n")],
+            "beacon",
+            "rift://symbol/rust/demo#beacon",
+        ),
+    ] {
+        let found = prepared(&[(path, source)], &metadata);
+        let lookup = identity(&found, path, name);
+        let address = crate::PackageAnalyzer::symbol_address(
+            &SymbolNamespace::Local,
+            &lookup.language(),
+            &lookup.path(),
+        )
+        .expect("public symbol address");
+        assert_eq!(address.as_str(), expected);
+    }
 }

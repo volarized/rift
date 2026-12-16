@@ -1,21 +1,15 @@
-//! Agreement between a publication's facts and the coverage that states them.
+//! Validation of published occurrence coordinates and target evidence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rift_error::{RiftError, errors};
 
-use super::{PackageCoverage, PackageOccurrence, PackagePublication, PackageSourceUnit};
+use super::{PackageOccurrence, PackagePublication, PackageSourceUnit};
 use crate::edge_projection::valid_target_evidence;
-use crate::producer::{FactKind, FactProducer};
-use crate::read::Language;
 
-/// Reason a publication's facts disagree with its coverage.
+/// Reason a publication's facts are invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FactViolation {
-    /// Two coverage entries of one language name the same kind and producer.
-    Duplicate,
-    /// No coverage entry of the fact's language names its kind and producer.
-    Uncovered,
     /// An occurrence names a unit the publication does not carry.
     Unit,
     /// An occurrence's range falls outside its unit's source.
@@ -29,8 +23,6 @@ enum FactViolation {
 impl FactViolation {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Duplicate => "duplicate",
-            Self::Uncovered => "uncovered",
             Self::Unit => "unit",
             Self::Range => "range",
             Self::Target => "target",
@@ -47,32 +39,24 @@ impl FactViolation {
 }
 
 impl PackagePublication {
-    /// Checks every edge and occurrence against the coverage that states it.
-    ///
-    /// Each fact's language, kind, and producer must be named by one coverage entry, and
-    /// each occurrence must lie inside a unit the publication carries, in unit, range, and
-    /// symbol and producer order. The work is linear in the facts and units the publication holds.
+    /// Checks occurrence ranges and ordering, and exact target evidence for every fact.
+    /// Work is linear in the facts and units the publication holds.
     ///
     /// # Errors
     /// Returns `producer_fact_invalid` naming the field and the rule it breaks.
     pub fn validate_facts(&self) -> Result<(), RiftError> {
-        validate_coverage(&self.coverage)?;
-        let covered = |language: &Language, kind, producer: Option<&FactProducer>| {
-            self.coverage
-                .iter()
-                .any(|coverage| &coverage.language == language && coverage.covers(kind, producer))
-        };
         for edge in &self.edges {
-            let language = edge.from.language();
-            if !covered(&language, FactKind::Edges, edge.producer.as_ref()) {
-                return Err(FactViolation::Uncovered.error("edges"));
-            }
             if !valid_target_evidence(
                 &edge.to,
-                edge.target_facet.as_ref(),
+                edge.target_source.as_ref(),
                 edge.target_revision.as_ref(),
             ) {
                 return Err(FactViolation::Target.error("edges.target"));
+            }
+        }
+        for pair in self.occurrences.windows(2) {
+            if !pair[0].stored_order(&pair[1]).is_lt() {
+                return Err(FactViolation::Order.error("occurrences"));
             }
         }
         let units = self
@@ -80,11 +64,6 @@ impl PackagePublication {
             .iter()
             .map(|unit| (&unit.unit, unit))
             .collect::<BTreeMap<_, _>>();
-        for pair in self.occurrences.windows(2) {
-            if !pair[0].stored_order(&pair[1]).is_lt() {
-                return Err(FactViolation::Order.error("occurrences"));
-            }
-        }
         for occurrence in &self.occurrences {
             let unit = units
                 .get(&occurrence.unit)
@@ -94,33 +73,14 @@ impl PackagePublication {
             }
             if !valid_target_evidence(
                 &occurrence.symbol,
-                occurrence.target_facet.as_ref(),
+                occurrence.target_source.as_ref(),
                 occurrence.target_revision.as_ref(),
             ) {
                 return Err(FactViolation::Target.error("occurrences.target"));
             }
-            if !covered(
-                &unit.language,
-                FactKind::Occurrences,
-                occurrence.producer.as_ref(),
-            ) {
-                return Err(FactViolation::Uncovered.error("occurrences"));
-            }
         }
         Ok(())
     }
-}
-
-fn validate_coverage(coverage: &[PackageCoverage]) -> Result<(), RiftError> {
-    for language in coverage {
-        let mut seen = BTreeSet::new();
-        for fact in &language.facts {
-            if !seen.insert((fact.kind, fact.producer.as_ref())) {
-                return Err(FactViolation::Duplicate.error("coverage.facts"));
-            }
-        }
-    }
-    Ok(())
 }
 
 impl PackageOccurrence {
@@ -133,7 +93,7 @@ impl PackageOccurrence {
             &self.symbol,
             &self.producer,
             &self.target_revision,
-            &self.target_facet,
+            &self.target_source,
         )
             .cmp(&(
                 &other.unit,
@@ -141,7 +101,7 @@ impl PackageOccurrence {
                 &other.symbol,
                 &other.producer,
                 &other.target_revision,
-                &other.target_facet,
+                &other.target_source,
             ))
     }
 }

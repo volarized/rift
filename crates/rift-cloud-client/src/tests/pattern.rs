@@ -5,7 +5,7 @@ use crate::pattern::{
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 use serde_json::{Value, json};
 
-const UNIT: &str = "rift://source/cargo/demo/~/src/first.rs";
+const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/first.rs";
 
 /// One edit to a pattern page fixture, beside the field the client names when it refuses it.
 type PageEdit = (&'static str, fn(&mut Value));
@@ -15,21 +15,16 @@ const FILE_SIZE: u64 = 64;
 
 fn pattern_hit_json(unit: &str, start: u64) -> Value {
     let mut symbol = symbol_json("demo", "first");
-    symbol["fqdn"] = json!(pattern_symbol_fqdn("demo", "rust"));
+    symbol["fqdn"] = json!(pattern_symbol_fqdn("rust"));
     json!({
         "package": package_json("demo"), "unit": unit,
         "range": {"start": start, "end": start + 4}, "line": 2, "size": FILE_SIZE,
-        "declaration": {"symbol": symbol, "range": {"start": 0, "end": 40}, "line": 1}
+        "declaration": {"hit":{"target":"symbol", "symbol": symbol}, "unit":unit, "matched_by":["content"], "range": {"start": 0, "end": 40}, "line": 1}
     })
 }
 
-fn pattern_symbol_fqdn(package: &str, language: &str) -> String {
-    rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Package {
-            manager: "cargo".to_owned(),
-            registry: "crates.io".to_owned(),
-            name: package.to_owned(),
-        },
+fn pattern_symbol_fqdn(language: &str) -> String {
+    rift_protocol::identity::SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment(language).expect("fixture language"),
         &rift_protocol::identity::SymbolPath::declaration(
             vec!["library".into()],
@@ -49,7 +44,7 @@ pub(super) fn pattern_page_json(page: Option<&str>) -> Value {
     let start = if page.is_none() { 10 } else { 20 };
     json!({
         "pattern": PATTERN,
-        "view": {"id":"b".repeat(64),"expires_at":"2099-10-10T12:00:00Z"},
+        "view": {"id":"remote.1","expires_at":"2099-10-10T12:00:00Z"},
         "items": [pattern_hit_json(UNIT, start)], "warnings": [],
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
         "revision":"corpus-v1", "pagination":{"page":1,"pages":1,"max_results":20,"total":1}
@@ -73,7 +68,7 @@ fn pattern_pages_preserve_original_views_including_complete_empty() {
         serde_json::from_value(value.clone()).expect("captured page");
     let original = page.captured_view(None).expect("checked view");
     assert!(page.items.is_empty());
-    assert_eq!(original.id.as_str(), "b".repeat(64));
+    assert_eq!(original.id.as_str(), "remote.1");
     assert_eq!(
         page.captured_view(Some(&original)).expect("same view"),
         original
@@ -82,7 +77,7 @@ fn pattern_pages_preserve_original_views_including_complete_empty() {
     for change in ["identity", "expiry", "expired", "malformed"] {
         let mut changed = value.clone();
         match change {
-            "identity" => changed["view"]["id"] = serde_json::json!("c".repeat(64)),
+            "identity" => changed["view"]["id"] = serde_json::json!("remote.2"),
             "expiry" => changed["view"]["expires_at"] = serde_json::json!("2100-10-10T12:00:00Z"),
             "expired" => changed["view"]["expires_at"] = serde_json::json!("2020-10-10T12:00:00Z"),
             "malformed" => changed["view"]["id"] = serde_json::json!("opaque"),
@@ -109,6 +104,7 @@ fn pattern_pages_preserve_original_views_including_complete_empty() {
 
 pub(super) fn pattern_request() -> PackagePatternRequest {
     PackagePatternRequest {
+        context: None,
         revision: None,
         registry: None,
         pattern: PATTERN.to_owned(),
@@ -117,8 +113,8 @@ pub(super) fn pattern_request() -> PackagePatternRequest {
     }
 }
 
-fn pattern_capabilities() -> ContextBounds {
-    let mut capabilities: ContextBounds =
+fn pattern_capabilities() -> Capabilities {
+    let mut capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     capabilities.supported_features.push("patterns".to_owned());
     capabilities
@@ -126,11 +122,19 @@ fn pattern_capabilities() -> ContextBounds {
 
 fn check(
     request: &PackagePatternRequest,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     page: Value,
     requested_page: Option<&str>,
 ) -> Result<(), RiftError> {
-    let page: PackagePatternPage = serde_json::from_value(page).expect("pattern page fixture");
+    let page: PackagePatternPage = serde_json::from_value(page).map_err(|error| {
+        failure::response_source(
+            "pattern",
+            "body",
+            "global response decode failed",
+            None,
+            error,
+        )
+    })?;
     PatternPageCheck {
         request,
         capabilities,
@@ -154,7 +158,9 @@ async fn test_fixture_pattern_pages_carry_matches_and_follow_the_callers_page() 
         .declaration
         .as_ref()
         .expect("the match names its declaration");
-    assert_eq!(declaration.symbol.name, "demo");
+    assert!(
+        matches!(&declaration.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.name == "demo")
+    );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
         Some("/rift/rest/v1/search")
@@ -220,7 +226,7 @@ async fn test_fixture_pattern_search_requires_the_advertised_capability() {
     );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/context"),
+        Some("/rift/rest/v1/stats"),
         "the refusal sends no pattern request"
     );
 
@@ -384,16 +390,19 @@ fn test_pattern_pages_refuse_matches_breaking_the_contract() {
             page["items"][0]["source"] = json!("fn demo");
         }),
         ("source_identity", |page| {
-            page["items"][0]["unit"] = json!("rift://source/cargo/other/~/src/first.rs");
+            page["items"][0]["unit"] =
+                json!("rift://source?namespace=cargo&package=other&path=src/first.rs");
         }),
         ("source_identity", |page| {
-            page["items"][0]["unit"] = json!("rift://source/npm/demo@1.0.0/src/first.rs");
+            page["items"][0]["unit"] =
+                json!("rift://source?namespace=local&path=demo@1.0.0/src/first.rs");
         }),
         ("declaration", |page| {
             page["items"][0]["declaration"]["range"] = json!({"start": 0, "end": 12});
         }),
         ("origin", |page| {
-            page["items"][0]["declaration"]["symbol"]["origin"]["location"] = json!("project");
+            page["items"][0]["declaration"]["hit"]["symbol"]["origin"]["location"] =
+                json!("project");
         }),
         ("duplicate_item", |page| {
             let hit = page["items"][0].clone();
@@ -422,7 +431,10 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
     let converted = PackagePatternMatch::try_from(&hit).expect("canonical declaration converts");
     let declaration = converted.declaration.expect("declaration retained");
     assert_eq!(
-        declaration.unit.as_ref().map(|unit| unit.0.as_str()),
+        declaration
+            .unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
         Some(UNIT)
     );
     let rift_protocol::read::SearchHitTarget::Symbol { symbol } = declaration.hit else {
@@ -432,40 +444,51 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
         symbol
             .fqdn
             .as_ref()
-            .map(rift_protocol::identity::SymbolFqdn::as_str),
+            .map(rift_protocol::identity::SymbolAddress::as_str),
         hit.declaration
             .as_ref()
-            .and_then(|declaration| declaration.symbol.fqdn.as_deref())
+            .and_then(|declaration| match &declaration.hit {
+                rift_protocol::read::SearchHitTarget::Symbol { symbol } => symbol
+                    .fqdn
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolAddress::as_str),
+                _ => None,
+            })
     );
 
     let invalid_identities = [
         ("symbol.fqdn", "not-an-identity".to_owned(), "crates.io"),
         (
             "symbol.fqdn",
-            "rift://symbol/rust/cargo/demo/src/first.rs/demo".to_owned(),
+            "rift://symbol/rust/demo%2fdemo".to_owned(),
             "crates.io",
         ),
         (
             "symbol.fqdn",
-            pattern_symbol_fqdn("other", "rust"),
+            "rift://symbol/rust/demo%ZZ".to_owned(),
             "crates.io",
         ),
-        (
-            "registry",
-            pattern_symbol_fqdn("demo", "rust"),
-            "other.example",
-        ),
+        ("registry", pattern_symbol_fqdn("rust"), "other.example"),
         (
             "symbol.fqdn",
-            pattern_symbol_fqdn("demo", "typescript"),
+            pattern_symbol_fqdn("typescript"),
             "crates.io",
         ),
     ];
     for (field, id, registry) in invalid_identities {
         let mut invalid_page = page.clone();
-        let symbol = &mut invalid_page["items"][0]["declaration"]["symbol"];
+        let symbol = &mut invalid_page["items"][0]["declaration"]["hit"]["symbol"];
         symbol["fqdn"] = json!(id);
         symbol["registry"] = json!(registry);
+        if serde_json::from_value::<PackagePatternHit>(invalid_page["items"][0].clone()).is_err() {
+            assert_registered_field(
+                &check(&request, &capabilities, invalid_page, None)
+                    .expect_err("invalid identity refused at decoding"),
+                "rift.client.response_invalid",
+                "body",
+            );
+            continue;
+        }
         assert_registered_field(
             &check(&request, &capabilities, invalid_page.clone(), None)
                 .expect_err("invalid canonical declaration refused"),
@@ -481,7 +504,7 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
         );
     }
     let mut missing = page;
-    missing["items"][0]["declaration"]["symbol"]
+    missing["items"][0]["declaration"]["hit"]["symbol"]
         .as_object_mut()
         .expect("symbol object")
         .remove("fqdn");
@@ -532,7 +555,9 @@ fn test_pattern_pages_refuse_past_their_bounds() {
             (0..count)
                 .map(|file| {
                     pattern_hit_json(
-                        &format!("rift://source/cargo/demo/~/src/first{file}.rs"),
+                        &format!(
+                            "rift://source?namespace=cargo&package=demo&path=src/first{file}.rs"
+                        ),
                         10,
                     )
                 })
@@ -547,10 +572,7 @@ fn test_pattern_pages_refuse_past_their_bounds() {
         page: 1,
         source_bytes_max: SOURCE_BYTES_MAX,
     };
-    for (count, accepted) in [
-        (PATTERN_PAGE_FILES_MAX, true),
-        (PATTERN_PAGE_FILES_MAX + 1, false),
-    ] {
+    for count in [500, 501, 1000] {
         let mut page = files(count);
         page.pagination = serde_json::from_value(
             serde_json::to_value(rift_protocol::read::Pagination::new(
@@ -564,16 +586,8 @@ fn test_pattern_pages_refuse_past_their_bounds() {
         for hit in &mut page.items {
             hit.declaration = None;
         }
-        let result = wide.validate(&page);
-        if accepted {
-            result.expect("exact file bound accepted");
-        } else {
-            assert_registered_field(
-                &result.expect_err("file bound refusal"),
-                "rift.client.response_invalid",
-                "files",
-            );
-        }
+        wide.validate(&page)
+            .expect("every published file fits the requested page");
     }
 
     let mut stalled = pattern_page_json(None);
@@ -593,6 +607,7 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
     value["source"] = json!("fn demo");
     let hit: PackagePatternHit = serde_json::from_value(value).expect("pattern hit fixture");
     let matched = PackagePatternMatch::try_from(&hit).expect("a valid match converts");
+    assert_eq!(matched.declaration.as_ref(), hit.declaration.as_ref());
     assert_eq!(matched.package.name, "demo");
     let file = &matched.file;
     assert_eq!(
@@ -602,7 +617,12 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
             languages: Vec::new(),
         }
     );
-    assert_eq!(file.unit.as_ref().map(|unit| unit.0.as_str()), Some(UNIT));
+    assert_eq!(
+        file.unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
+        Some(UNIT)
+    );
     assert_eq!(file.path, None);
     assert_eq!(file.source.as_deref(), Some("fn demo"));
     assert_eq!(
@@ -626,7 +646,10 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
         Some(rift_protocol::read::TextRange { start: 0, end: 40 })
     );
     assert_eq!(
-        declaration.unit.as_ref().map(|unit| unit.0.as_str()),
+        declaration
+            .unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
         Some(UNIT)
     );
 
@@ -645,7 +668,7 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
         "location",
     );
     let mut foreign = hit;
-    foreign.unit = "rift://source/cargo/other/~/src/first.rs".to_owned();
+    foreign.unit = "rift://source?namespace=cargo&package=other&path=src/first.rs".to_owned();
     assert_registered_field(
         &PackagePatternMatch::try_from(&foreign).expect_err("registered refusal"),
         "rift.client.response_invalid",
@@ -653,7 +676,7 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
     );
 
     let mut value = pattern_hit_json(UNIT, 10);
-    value["declaration"]["symbol"]["origin"]["location"] = json!("project");
+    value["declaration"]["hit"]["symbol"]["origin"]["location"] = json!("project");
     let project: PackagePatternHit = serde_json::from_value(value).expect("pattern hit fixture");
     assert_registered_field(
         &PackagePatternMatch::try_from(&project).expect_err("registered refusal"),

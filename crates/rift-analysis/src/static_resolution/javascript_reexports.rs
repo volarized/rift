@@ -1,5 +1,6 @@
 //! Admits ECMAScript re-export declarations before graph normalization.
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptWellKnownName;
 pub(super) mod directory;
 
@@ -7,8 +8,7 @@ use directory::{Directory, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ProjectPath, ReferenceRole};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_syntax::EcmaScriptLanguage;
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_syntax::{DocumentPlacement, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind};
 
 use super::javascript::{
@@ -20,7 +20,6 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{binding_name_from_token, commonjs};
 use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile};
 
-const WORK_PER_DECLARATION: usize = 16;
 /// The name an ECMAScript module gives its default export and a `CommonJS` module value.
 const DEFAULT_NAME: &str = "default";
 
@@ -29,12 +28,11 @@ pub(super) fn prepare(
     prepared: &mut PreparedModule,
     selected: &[SelectedFile<'_>],
     placements: &[&DocumentPlacement],
-    aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
 ) {
     if !selected
         .iter()
-        .any(|file| javascript_or_typescript(&file.syntax.language().name))
+        .any(|file| javascript_or_typescript(file.syntax.language()))
     {
         return;
     }
@@ -43,14 +41,14 @@ pub(super) fn prepare(
         return;
     };
     if captured.is_some() {
-        documents.retain(|document| javascript_or_typescript(&document.facts.language().name));
+        documents.retain(|document| javascript_or_typescript(document.facts.language()));
     }
     let unresolved = prepared.unresolved_exports;
-    if !prepare_directory(input, prepared, &documents, aliases_max, captured) {
+    if !prepare_directory(input, prepared, &documents, captured) {
         // An unchanged, successful file should have its recorded charge. If that
         // invariant fails, restart the same bounded pass without any receipts.
         prepared.unresolved_exports = unresolved;
-        let _ = prepare_directory(input, prepared, &documents, aliases_max, None);
+        let _ = prepare_directory(input, prepared, &documents, None);
     }
 }
 
@@ -58,10 +56,9 @@ fn prepare_directory(
     input: &ModulePlacementInput<'_>,
     prepared: &mut PreparedModule,
     documents: &[StaticSource<'_>],
-    aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
 ) -> bool {
-    let mut work = Work::new(aliases_max.saturating_mul(WORK_PER_DECLARATION));
+    let mut work = Work::new();
     let files = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.javascript_reexport_files",
@@ -72,11 +69,9 @@ fn prepare_directory(
                     &mut work,
                     capture.previous,
                     |document| {
-                        capture.namespace?.reexport_work(
-                            document.path,
-                            document.replay_content?,
-                            document.replay_facts?,
-                        )
+                        capture
+                            .namespace?
+                            .reexport_work(document.path, document.replay_facts?)
                     },
                 )
                 .map(Directory::captured),
@@ -88,10 +83,7 @@ fn prepare_directory(
         prepared.unresolved_exports = true;
         return true;
     };
-    let Some(modes) = PackageModes::new(input, &BTreeMap::new(), &mut work, None) else {
-        prepared.unresolved_exports = true;
-        return true;
-    };
+    let modes = PackageModes::new(input, &BTreeMap::new(), &mut work, None);
     let names = NameIndex::default();
     let resolver = Exports {
         files: &files,
@@ -104,16 +96,11 @@ fn prepare_directory(
         operation = "analysis.javascript_reexport_lookup",
         {
             files.visit(|row| {
-                work.charge().then_some(())?;
+                work.charge();
                 match row {
-                    Row::Ready(file) => collect(
-                        &resolver,
-                        file,
-                        prepared,
-                        &mut additions,
-                        aliases_max,
-                        &mut work,
-                    ),
+                    Row::Ready(file) => {
+                        collect(&resolver, file, prepared, &mut additions, &mut work);
+                    }
                     Row::Deferred(file) => {
                         commonjs_source(&resolver, file.document, file.facts, &mut work);
                         charge_local_bindings(file.document, &mut work);
@@ -127,8 +114,7 @@ fn prepare_directory(
         return false;
     }
     append_unclaimed(prepared, additions);
-    collect_commonjs_modules(input, &resolver, prepared, aliases_max, &mut work);
-    prepared.unresolved_exports |= work.exhausted;
+    collect_commonjs_modules(input, &resolver, prepared, &mut work);
     let refused =
         crate::analyzer::module::typescript::conflicting_export_identities(&prepared.exports);
     prepared.unresolved_exports |= !refused.is_empty();
@@ -183,6 +169,8 @@ fn sources<'source>(
                 replay_content: document.map(|doc| doc.source_content()),
                 replay_placement: None,
                 placement: *placements.get(index)?,
+                capture_identity: None,
+                identity: file.identity.clone(),
             })
         })
         .collect()
@@ -191,8 +179,8 @@ fn sources<'source>(
 struct CommonJsModules<'input> {
     package_name: &'input str,
     physical_paths: BTreeSet<&'input ProjectPath>,
-    module_owners: BTreeMap<SymbolFqdn, Option<String>>,
-    alias_ids: BTreeSet<SymbolFqdn>,
+    module_owners: BTreeMap<SymbolAddress, Option<String>>,
+    alias_ids: BTreeSet<SymbolAddress>,
 }
 
 impl CommonJsModules<'_> {
@@ -249,6 +237,7 @@ impl CommonJsModules<'_> {
             path: imported.document.path,
             source: imported.document.source,
             syntax: imported.document.facts,
+            identity: imported.document.identity.clone(),
         };
         let already_placed = prepared.anchors.get(path.as_str()).is_some_and(|anchors| {
             anchors.get(".") == Some(&module_identity)
@@ -285,7 +274,6 @@ fn collect_commonjs_modules(
     input: &ModulePlacementInput<'_>,
     resolver: &Exports<'_, '_>,
     prepared: &mut PreparedModule,
-    aliases_max: usize,
     work: &mut Work,
 ) {
     let SymbolNamespace::Package { name, manager, .. } = input.namespace() else {
@@ -296,17 +284,13 @@ fn collect_commonjs_modules(
     }
     let mut physical_paths = BTreeSet::new();
     for source in input.files().iter().chain(input.context_sources()) {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         physical_paths.insert(source.path());
     }
     let root_files = std::mem::take(&mut prepared.commonjs_modules);
-    let mut module_owners = BTreeMap::<SymbolFqdn, Option<String>>::new();
+    let mut module_owners = BTreeMap::<SymbolAddress, Option<String>>::new();
     for (path, anchors) in &prepared.anchors {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         if let Some(identity) = anchors.get(".") {
             module_owners
                 .entry(identity.clone())
@@ -316,9 +300,7 @@ fn collect_commonjs_modules(
     }
     let mut alias_ids = BTreeSet::new();
     for export in &prepared.exports {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         alias_ids.insert(export.identity.clone());
     }
     let mut modules = CommonJsModules {
@@ -328,9 +310,7 @@ fn collect_commonjs_modules(
         alias_ids,
     };
     for source_path in root_files {
-        if !work.charge() {
-            return;
-        }
+        work.charge();
         let Some(file) = resolver.files.get(source_path.as_str()) else {
             continue;
         };
@@ -351,10 +331,7 @@ fn collect_commonjs_modules(
             continue;
         }
         for binding in file.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() || prepared.exports.len() >= aliases_max {
-                prepared.unresolved_exports = true;
-                return;
-            }
+            work.charge();
             modules.collect_forward(input, resolver, file, binding, prepared, work);
         }
     }
@@ -374,7 +351,7 @@ fn commonjs_source(
     facts: &rift_syntax::StaticFacts,
     work: &mut Work,
 ) -> bool {
-    EcmaScriptLanguage::JavaScript.matches(&document.facts.language().name)
+    ShippedLanguage::of(document.facts.language()) == Some(ShippedLanguage::JavaScript)
         && !facts.has_javascript_module_syntax()
         && resolver.modes.mode(document.path.as_str(), work) == ModuleMode::CommonJs
 }
@@ -393,8 +370,7 @@ fn commonjs_value<'source>(
     let bindings = file.document.facts.export_bindings()?;
     let index = bindings.partition_point(|binding| binding.range < witness.assignment);
     let export = bindings.get(index)?;
-    if !work.charge()
-        || export.range != witness.assignment
+    if export.range != witness.assignment
         || export.kind != SyntaxExportKind::Default
         || !file.javascript_export_is_stable(export)
     {
@@ -427,8 +403,7 @@ fn commonjs_value<'source>(
     if synchronized {
         // A reference outside the wrapper could freeze or replace the function's export names.
         for reference in file.facts.references() {
-            if !work.charge() || (reference.target != local && file.text(reference.target)? == name)
-            {
+            if reference.target != local && file.text(reference.target)? == name {
                 return None;
             }
         }
@@ -505,11 +480,9 @@ fn files<'source>(
     let mut files = BTreeMap::new();
     for document in documents
         .iter()
-        .filter(|document| javascript_or_typescript(&document.facts.language().name))
+        .filter(|document| javascript_or_typescript(document.facts.language()))
     {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let Some(facts) = admitted_facts(document) else {
             continue;
         };
@@ -526,7 +499,6 @@ fn collect<'source>(
     file: &File<'source>,
     prepared: &mut PreparedModule,
     additions: &mut Vec<ExportBinding>,
-    aliases_max: usize,
     work: &mut Work,
 ) {
     let forwarding = Forwarding {
@@ -551,12 +523,7 @@ fn collect<'source>(
             && names.iter().any(|name| name.starts_with(['"', '\''])))
         .then(BTreeSet::new);
         for name in names {
-            if !work.charge()
-                || additions.len().saturating_add(prepared.exports.len()) >= aliases_max
-            {
-                prepared.unresolved_exports = true;
-                return;
-            }
+            work.charge();
             let Some(target) = forwarding
                 .target(binding, name, work)
                 .and_then(|target| forwarding.place(binding, name, target, prepared))
@@ -600,9 +567,7 @@ fn local_binding(file: &File<'_>, binding: &SyntaxExportBinding) -> bool {
 
 fn charge_local_bindings(document: &StaticSource<'_>, work: &mut Work) {
     for _ in document.facts.export_bindings().unwrap_or_default() {
-        if !work.charge() {
-            break;
-        }
+        work.charge();
     }
 }
 
@@ -645,9 +610,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
 
     /// The names a binding can give to declarations of other files.
     fn names(&self, binding: &SyntaxExportBinding, work: &mut Work) -> Option<Vec<&'source str>> {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let Self {
             resolver,
             file,
@@ -757,11 +720,15 @@ fn own_export<'source>(
         .or_else(|| resolver.resolve_file(file, name, ModuleMode::Esm, ReferenceRole::Read, work))
 }
 
-fn module_id(file: &StaticSource<'_>, prepared: &PreparedModule) -> Option<SymbolFqdn> {
+fn module_id(file: &StaticSource<'_>, prepared: &PreparedModule) -> Option<SymbolAddress> {
     prepared.anchors.get(file.path.as_str())?.get(".").cloned()
 }
 
-fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedModule) -> Option<SymbolFqdn> {
+fn export_identity(
+    file: &File<'_>,
+    name: &str,
+    prepared: &PreparedModule,
+) -> Option<SymbolAddress> {
     if !rift_core::is_portable_name(name) {
         return None;
     }
@@ -887,15 +854,15 @@ fn identity_for(
     owner: &SymbolNamespace,
     language: &rift_protocol::read::Language,
     path: &rift_protocol::identity::SymbolPath,
-) -> Option<SymbolFqdn> {
-    SymbolFqdn::new(owner.clone(), language, path).ok()
+) -> Option<SymbolAddress> {
+    crate::PackageAnalyzer::symbol_address(&(owner.clone()), language, path).ok()
 }
 
 fn placed_target(
     file: &File<'_>,
     binding: &SyntaxExportBinding,
     name: &str,
-    identity: SymbolFqdn,
+    identity: SymbolAddress,
     resolved: ResolvedExport<'_>,
     prepared: &PreparedModule,
 ) -> Option<ExportBinding> {
@@ -919,6 +886,10 @@ fn placed_target(
         ResolvedExport::Declaration { .. } => return None,
     };
     Some(ExportBinding {
+        target_owner: match target_file.placement.unit().resolver().as_str() {
+            "project" => SymbolNamespace::Local,
+            _ => target_file.placement.unit().source_owner()?.clone(),
+        },
         path: file.document.path.as_str().to_owned(),
         binding: binding.clone(),
         identity,
@@ -953,19 +924,18 @@ mod preparation_tests {
             crate::ExactPackageLimits::new(32, 32_768),
         )
         .expect("test namespace");
-        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(1024), None)
-            .expect("modes");
+        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(), None);
         let files = super::super::replay::Files::default();
         let resolver = Exports {
             files: &files,
             modes: &modes,
             names: None,
         };
-        for limit in 0..=bindings.len() + 1 {
-            let mut actual = Work::new(limit);
+        {
+            let mut actual = Work::new();
             commonjs_source(&resolver, local.document, local.facts, &mut actual);
             charge_local_bindings(local.document, &mut actual);
-            let mut expected = Work::new(limit);
+            let mut expected = Work::new();
             let mut prepared = PreparedModule::default();
             let mut additions = Vec::new();
             collect(
@@ -973,19 +943,45 @@ mod preparation_tests {
                 local,
                 &mut prepared,
                 &mut additions,
-                1024,
                 &mut expected,
             );
             assert!(additions.is_empty() && !prepared.unresolved_exports);
-            assert_eq!(
-                (actual.budget.remaining(), actual.exhausted),
-                (expected.budget.remaining(), expected.exhausted)
-            );
+            assert_eq!(actual.used, expected.used);
         }
     }
 
+    /// TypeScript facts parsed from `text` under the identity key of its bytes.
+    fn typescript(path: &ProjectPath, text: &str) -> std::sync::Arc<rift_syntax::SyntaxFacts> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::typescript").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: Some(&fixture_file_key_1),
+        };
+        registry::provider_for_extension("ts")
+            .expect("TypeScript")
+            .analyze(source, SyntaxLimits::default())
+            .expect("source syntax")
+            .into_facts()
+    }
+
     #[test]
-    fn captured_reexport_tables_keep_sequential_work_and_cutoff_for_each_budget() {
+    fn captured_reexport_tables_keep_sequential_work_and_all_files() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::captured_reexport_tables_keep_sequential_work_and_all_files"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let texts = [
             "export function a() { return 1; }",
             "export { a } from './a';",
@@ -997,19 +993,7 @@ mod preparation_tests {
         let placements = paths
             .each_ref()
             .map(|path| DocumentPlacement::project_path(path).expect("placement"));
-        let parsed: [_; 4] = std::array::from_fn(|index| {
-            registry::provider_for_extension("ts")
-                .expect("TypeScript")
-                .analyze(
-                    SyntaxSource {
-                        path: &paths[index],
-                        text: texts[index],
-                    },
-                    SyntaxLimits::default(),
-                )
-                .expect("source syntax")
-                .into_facts()
-        });
+        let parsed: [_; 4] = std::array::from_fn(|index| typescript(&paths[index], texts[index]));
         let docs: [_; 4] = std::array::from_fn(|index| StaticSource {
             path: &paths[index],
             source: texts[index],
@@ -1019,6 +1003,8 @@ mod preparation_tests {
             replay_content: None,
             replay_placement: None,
             placement: &placements[index],
+            capture_identity: None,
+            identity: fixture_file_key_1.clone(),
         });
         let receipts = paths.each_ref().map(|_| std::sync::OnceLock::new());
         let receipt_for = |doc: &StaticSource<'_>| {
@@ -1029,37 +1015,30 @@ mod preparation_tests {
         };
         let recorded = super::super::preparation::PreparedFiles::ecmascript(
             &docs,
-            &mut Work::new(1024),
+            &mut Work::new(),
             None,
             receipt_for,
         )
         .expect("initial work");
         assert!(recorded.deferred.is_empty());
-        assert!(receipts[0].get().is_some());
-        assert!(receipts[1].get().is_none());
-        assert!(receipts[2].get().is_some());
-        assert!(receipts[3].get().is_none());
+        let held = receipts.each_ref().map(|receipt| receipt.get().is_some());
+        assert_eq!(held, [true, false, true, false]);
         check_local_binding_charges(&recorded.files["a.ts"]);
-        let mut full = Work::new(1024);
+        let mut full = Work::new();
         let ordinary = files(&docs, &mut full).expect("complete sequential re-export preparation");
         assert_eq!(ordinary.0.len(), 4);
-        let complete = 1024 - full.budget.remaining();
-        for budget in (0..=complete + 1).chain(std::iter::once(65_536)) {
-            let mut sequential = Work::new(budget);
+        {
+            let mut sequential = Work::new();
             let baseline = files(&docs, &mut sequential);
-            let mut captured = Work::new(budget);
+            let mut captured = Work::new();
             let result = super::super::preparation::PreparedFiles::ecmascript(
                 &docs,
                 &mut captured,
                 None,
                 receipt_for,
             );
-            assert_eq!(baseline.is_some(), result.is_some(), "budget={budget}");
-            assert_eq!(
-                (sequential.budget.remaining(), sequential.exhausted),
-                (captured.budget.remaining(), captured.exhausted),
-                "budget={budget}"
-            );
+            assert_eq!(baseline.is_some(), result.is_some(), "captured preparation");
+            assert_eq!(sequential.used, captured.used, "captured preparation");
             if let (Some(expected), Some(result)) = (baseline, result) {
                 assert_eq!(
                     result.deferred.keys().copied().collect::<Vec<_>>(),

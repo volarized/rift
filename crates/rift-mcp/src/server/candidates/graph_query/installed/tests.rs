@@ -2,7 +2,7 @@ use rift_analysis::{
     ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageImportRoot, PackageSource,
 };
 use rift_core::{ContributionOrigin, PackageIdentity, ProjectPath, SourceKind, SourceLocation};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::RuntimeIdentity;
 
 use super::declaration_at;
@@ -94,10 +94,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
         assert_eq!(analysis.publication().namespace, owner);
         assert_eq!(
             selected.symbol.as_str(),
-            format!(
-                "rift://symbol/{manager}/{name}/~/{}/{suffix}",
-                language.name
-            )
+            format!("rift://symbol/{}/{suffix}", language.name)
         );
         assert!(selected.range.start <= offset && offset < selected.range.end);
     }
@@ -141,7 +138,7 @@ fn captured_runtime_stub_uses_exact_runtime_owner() -> TestResult {
     )?;
     assert_eq!(
         selected.symbol.as_str(),
-        "rift://symbol/stdlib/cpython/~/python/builtins#list/append"
+        "rift://symbol/python/builtins#list/append"
     );
     assert_eq!(
         analysis.publication().namespace,
@@ -210,8 +207,7 @@ fn an_unnamed_declaration_never_selects_the_named_enclosing_module() -> TestResu
         let analysis = PackageAnalyzer::analyze(input, 1)?;
         assert_eq!(
             analysis.publication().declarations.iter().any(|item| {
-                item.symbol.as_str()
-                    == "rift://symbol/npm/greeting/~/typescript/greeting/internal.d.ts"
+                item.symbol.as_str() == "rift://symbol/typescript/greeting/internal.d.ts"
             }),
             has_module,
             "{text}",
@@ -225,7 +221,7 @@ fn an_unnamed_declaration_never_selects_the_named_enclosing_module() -> TestResu
             let selected = declaration_at(&analysis, &path, u64::try_from(offset)?)
                 .ok()
                 .map(|found| {
-                    SymbolFqdn::parse(found.symbol.as_str())
+                    SymbolAddress::parse(found.symbol.as_str())
                         .map(|identity| identity.qualified_path().join("/"))
                 })
                 .transpose()?;

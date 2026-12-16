@@ -104,8 +104,7 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
         "modules name directories, not files: {body:#}"
     );
 
-    let main = rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Local,
+    let main = rift_protocol::identity::SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment("rust")?,
         &rift_protocol::identity::SymbolPath::declaration(
             vec!["probe".into()],
@@ -279,7 +278,13 @@ async fn only_map_is_listed_and_previous_workspace_uris_are_refused() -> TestRes
             .collect::<Vec<_>>(),
         ["rift://map"]
     );
-    assert!(client.list_all_resource_templates().await?.is_empty());
+    let templates = client.list_all_resource_templates().await?;
+    assert_eq!(templates.len(), 1);
+    assert_eq!(
+        templates[0].uri_template,
+        "rift://source?namespace={namespace}&path={path}"
+    );
+    assert_eq!(templates[0].name, "source");
 
     for uri in [
         "rift://workspace",
@@ -322,10 +327,7 @@ async fn map_answers_both_formats_with_totals_and_effective_settings() -> TestRe
     assert_eq!(answer.contents.len(), 2);
     let compact = resource_text(&answer, uri)?;
     let body = resource_json(&answer, uri)?;
-    assert_eq!(
-        body["configuration_revision"].as_str().map(str::len),
-        Some(8)
-    );
+
     assert!(
         body["revision"]
             .as_str()

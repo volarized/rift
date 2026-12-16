@@ -2,7 +2,7 @@ mod admitted;
 mod records;
 mod syntax_unit;
 use self::records::Records;
-pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitReceipt, VerifiedSyntaxUnit};
+pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -12,7 +12,7 @@ use rift_core::{
     EquivalenceEvidence, IndexRevision, ReferenceRole, SourceApplicability, SourceRevision,
     SourceUnitId, SymbolKind, SymbolRecord, SymbolResolution, TreeRevision,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 
 use rift_error::RiftError;
 
@@ -41,7 +41,7 @@ pub struct AssociationCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizedTarget {
     /// Target record has established workspace identity.
-    Symbol(SymbolFqdn),
+    Symbol(SymbolAddress),
     /// Target remains provider-local.
     Contribution(ContributionReference),
 }
@@ -55,7 +55,7 @@ pub struct NormalizedEdge {
     target: NormalizedTarget,
     derivation: Option<rift_protocol::read::EdgeDerivation>,
     occurrence: Option<DeclarationBinding>,
-    target_facet: Option<Box<DeclarationBinding>>,
+    target_source: Option<Box<DeclarationBinding>>,
 }
 
 impl NormalizedEdge {
@@ -72,8 +72,8 @@ impl NormalizedEdge {
     }
     /// Returns the exact target binding when supplied.
     #[must_use]
-    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
-        self.target_facet.as_deref()
+    pub fn target_source(&self) -> Option<&DeclarationBinding> {
+        self.target_source.as_deref()
     }
 
     /// Returns captured index revision.
@@ -291,9 +291,28 @@ impl NormalizedGraph {
         self.records.len()
     }
 
+    /// The record segments this graph reads: its root, then one layer per later
+    /// publication that added records, oldest first. A segment is shared by every graph
+    /// that still reads it, so a directory over one holds for each of them. Record keys
+    /// can name an earlier provider revision; identities are current.
+    #[must_use]
+    pub fn record_segments(&self) -> &[Arc<Vec<SymbolRecord>>] {
+        self.records.segments()
+    }
+
+    /// Current position of the record at `offset` in segment `segment` of
+    /// [`Self::record_segments`], absent when this graph no longer holds it.
+    #[must_use]
+    pub fn record_position(&self, segment: usize, offset: usize) -> Option<usize> {
+        self.records.position_of(segment, offset)
+    }
+
     /// The resolution and established identity at one current record position.
     #[must_use]
-    pub fn record_state(&self, position: usize) -> Option<(SymbolResolution, Option<&SymbolFqdn>)> {
+    pub fn record_state(
+        &self,
+        position: usize,
+    ) -> Option<(SymbolResolution, Option<&SymbolAddress>)> {
         let row = self.records.template(position)?;
         Some((row.resolution(), row.identity()))
     }
@@ -404,7 +423,7 @@ impl NormalizedGraph {
 
     /// Returns established identity associated with provider-local reference.
     #[must_use]
-    pub fn identity_for(&self, reference: &ContributionReference) -> Option<&SymbolFqdn> {
+    pub fn identity_for(&self, reference: &ContributionReference) -> Option<&SymbolAddress> {
         self.records
             .template(self.record_position_for(reference)?)?
             .identity()
@@ -627,7 +646,7 @@ impl Normalizer {
         source_revision: SourceRevision,
         tree_revision: TreeRevision,
         publications: &Arc<PublicationSet>,
-        external: &dyn Fn(&ContributionReference) -> Option<SymbolFqdn>,
+        external: &dyn Fn(&ContributionReference) -> Option<SymbolAddress>,
     ) -> Result<NormalizedGraph, RiftError> {
         let graph_publications = Arc::clone(publications);
         let contributions = applicable_contributions(publications, source_revision, tree_revision);
@@ -654,7 +673,7 @@ impl Normalizer {
 }
 
 struct Associations {
-    anchors: Vec<BTreeSet<SymbolFqdn>>,
+    anchors: Vec<BTreeSet<SymbolAddress>>,
     groups: UnionFind,
     conflicting: BTreeSet<usize>,
     candidates: Vec<AssociationCandidate>,
@@ -687,7 +706,7 @@ fn group_contributions(contributions: &[&Contribution]) -> Associations {
 fn initial_anchors(
     contributions: &[&Contribution],
     groups: &mut UnionFind,
-) -> Vec<BTreeSet<SymbolFqdn>> {
+) -> Vec<BTreeSet<SymbolAddress>> {
     let mut identities = BTreeMap::new();
     contributions
         .iter()
@@ -695,7 +714,9 @@ fn initial_anchors(
         .map(|(index, contribution)| {
             let mut anchors = BTreeSet::new();
             if let Some(identity) = contribution.identity_anchor() {
-                if let Some(previous) = identities.insert(identity, index) {
+                if let Some(previous) =
+                    identities.insert((identity, contribution.candidate_binding()), index)
+                {
                     groups.union(previous, index);
                 }
                 anchors.insert(identity.clone());
@@ -736,17 +757,22 @@ fn reference_index(contributions: &[&Contribution]) -> BTreeMap<ContributionRefe
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct BindingKey {
+struct BindingKey<'a> {
     unit: String,
     start: u64,
     end: u64,
+    candidate_binding: Option<&'a rift_protocol::symbol_read::SymbolBinding>,
 }
 
-fn binding_key(binding: &rift_core::DeclarationBinding) -> BindingKey {
+fn binding_key<'a>(
+    binding: &rift_core::DeclarationBinding,
+    candidate_binding: Option<&'a rift_protocol::symbol_read::SymbolBinding>,
+) -> BindingKey<'a> {
     BindingKey {
         unit: binding.unit().to_string(),
         start: binding.range().start(),
         end: binding.range().end(),
+        candidate_binding,
     }
 }
 
@@ -760,7 +786,7 @@ fn association_edges(
     for (index, contribution) in contributions.iter().enumerate() {
         if let Some(binding) = contribution.source() {
             by_binding
-                .entry(binding_key(binding))
+                .entry(binding_key(binding, contribution.candidate_binding()))
                 .or_default()
                 .push(index);
         }
@@ -777,7 +803,9 @@ fn association_edges(
         for evidence in contribution.equivalence() {
             match evidence {
                 EquivalenceEvidence::Declaration(binding) => {
-                    if let Some(targets) = by_binding.get(&binding_key(binding)) {
+                    if let Some(targets) =
+                        by_binding.get(&binding_key(binding, contribution.candidate_binding()))
+                    {
                         for &target in targets {
                             if index != target {
                                 edges.insert(ordered_edge(index, target));
@@ -786,8 +814,14 @@ fn association_edges(
                     }
                 }
                 EquivalenceEvidence::Explicit(target) => match references.get(target) {
-                    Some(&target_index) => {
+                    Some(&target_index)
+                        if contribution.candidate_binding()
+                            == contributions[target_index].candidate_binding() =>
+                    {
                         edges.insert(ordered_edge(index, target_index));
+                    }
+                    Some(&target_index) => {
+                        retain_conflict(index, target_index, contributions, candidates);
                     }
                     None => candidates.push(AssociationCandidate::new(
                         contribution.key().reference().clone(),
@@ -819,7 +853,7 @@ const fn ordered_edge(left: usize, right: usize) -> (usize, usize) {
 fn union_compatible_edges(
     groups: &mut UnionFind,
     edges: &[(usize, usize)],
-    anchors: &[BTreeSet<SymbolFqdn>],
+    anchors: &[BTreeSet<SymbolAddress>],
 ) {
     for &(left, right) in edges {
         let left_anchors = &anchors[left];
@@ -834,8 +868,8 @@ fn union_compatible_edges(
 
 fn component_anchors(
     groups: &mut UnionFind,
-    anchors: &[BTreeSet<SymbolFqdn>],
-) -> Vec<BTreeSet<SymbolFqdn>> {
+    anchors: &[BTreeSet<SymbolAddress>],
+) -> Vec<BTreeSet<SymbolAddress>> {
     let mut combined = vec![BTreeSet::new(); anchors.len()];
     for (index, identities) in anchors.iter().enumerate() {
         let root = groups.find(index);
@@ -847,11 +881,11 @@ fn component_anchors(
 fn attach_unanchored_components(
     groups: &mut UnionFind,
     edges: &[(usize, usize)],
-    anchors: &[BTreeSet<SymbolFqdn>],
+    anchors: &[BTreeSet<SymbolAddress>],
     contributions: &[&Contribution],
     candidates: &mut Vec<AssociationCandidate>,
 ) -> BTreeSet<usize> {
-    let mut neighbors = BTreeMap::<usize, BTreeMap<SymbolFqdn, usize>>::new();
+    let mut neighbors = BTreeMap::<usize, BTreeMap<SymbolAddress, usize>>::new();
     for &(left, right) in edges {
         let left_root = groups.find(left);
         let right_root = groups.find(right);
@@ -922,17 +956,17 @@ struct GraphBuild<'a> {
     tree_revision: TreeRevision,
     publications: Arc<PublicationSet>,
     contributions: &'a [&'a Contribution],
-    anchors: &'a [BTreeSet<SymbolFqdn>],
+    anchors: &'a [BTreeSet<SymbolAddress>],
     groups: UnionFind,
     conflicting: &'a BTreeSet<usize>,
     candidates: Vec<AssociationCandidate>,
-    external: &'a dyn Fn(&ContributionReference) -> Option<SymbolFqdn>,
+    external: &'a dyn Fn(&ContributionReference) -> Option<SymbolAddress>,
 }
 
 fn build_records(
     index_revision: IndexRevision,
     contributions: &[&Contribution],
-    anchors: &[BTreeSet<SymbolFqdn>],
+    anchors: &[BTreeSet<SymbolAddress>],
     groups: &mut UnionFind,
     conflicting: &BTreeSet<usize>,
     mut ordinals: Option<&mut admitted::RecordOrdinals>,
@@ -995,9 +1029,9 @@ fn build_records(
 }
 
 fn record_identity(
-    anchors: &BTreeSet<SymbolFqdn>,
+    anchors: &BTreeSet<SymbolAddress>,
     conflicting: bool,
-) -> (Option<SymbolFqdn>, SymbolResolution) {
+) -> (Option<SymbolAddress>, SymbolResolution) {
     if conflicting || anchors.len() > 1 {
         (None, SymbolResolution::Conflicting)
     } else if let Some(identity) = anchors.first() {
@@ -1011,9 +1045,9 @@ fn normalize_edges<'a, 'r>(
     index_revision: IndexRevision,
     contributions: impl IntoIterator<Item = &'a Contribution>,
     current_key: impl Fn(&Contribution) -> ContributionKey,
-    identity_at: impl Fn(usize) -> Option<&'r SymbolFqdn>,
+    identity_at: impl Fn(usize) -> Option<&'r SymbolAddress>,
     record_position: impl Fn(&ContributionReference) -> Option<usize>,
-    external: &dyn Fn(&ContributionReference) -> Option<SymbolFqdn>,
+    external: &dyn Fn(&ContributionReference) -> Option<SymbolAddress>,
 ) -> (Vec<NormalizedReference>, Vec<NormalizedEdge>) {
     let normalize_target = |target: &ContributionReference| {
         let identity = if let Some(index) = record_position(target) {
@@ -1048,7 +1082,7 @@ fn normalize_edges<'a, 'r>(
             target: normalize_target(edge.target()),
             derivation: edge.derivation(),
             occurrence: edge.occurrence().cloned(),
-            target_facet: edge.target_facet().cloned().map(Box::new),
+            target_source: edge.target_source().cloned().map(Box::new),
         }));
     }
     (references, edges)
@@ -1239,9 +1273,9 @@ impl get_size2::GetSize for NormalizedEdge {
             get_size2::GetSize::get_heap_size_with_tracker(&self.occurrence, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
-        let (target_facet, tracker) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.target_facet, tracker);
-        (bytes.saturating_add(target_facet), tracker)
+        let (target_source, tracker) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.target_source, tracker);
+        (bytes.saturating_add(target_source), tracker)
     }
 }
 
@@ -1338,10 +1372,10 @@ mod tests {
         SemanticReference, SourceApplicability, SourceKind, SourceLocation, SourceRange,
         SourceResolverId, SourceRevision, SourceUnitId, SymbolResolution, TreeRevision,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
 
     use super::{AssociationState, NormalizedGraph, Normalizer};
-    use crate::{ProviderPublication, PublicationLimits, PublicationSet};
+    use crate::{ProviderPublication, PublicationSet};
 
     fn provider(value: &str) -> ProviderId {
         ProviderId::new(value).expect("provider")
@@ -1432,7 +1466,7 @@ mod tests {
             builder = builder.source(source);
         }
         if let Some(identity) = input.identity {
-            builder = builder.identity_anchor(SymbolFqdn::parse(identity).expect("symbol FQDN"));
+            builder = builder.identity_anchor(SymbolAddress::parse(identity).expect("symbol FQDN"));
         }
         builder.build().expect("Contribution")
     }
@@ -1486,15 +1520,14 @@ mod tests {
             provider(provider_id),
             provider_revision(revision),
             contributions,
-            PublicationLimits::default(),
         )
         .expect("publication")
     }
 
     fn publications(values: Vec<ProviderPublication>) -> Arc<PublicationSet> {
-        let mut set = PublicationSet::empty(PublicationLimits::default());
+        let mut set = PublicationSet::empty();
         for publication in values {
-            set = set.replaced(publication).expect("publication set");
+            set = set.replaced(publication);
         }
         Arc::new(set)
     }
@@ -1587,7 +1620,7 @@ mod tests {
         rows.push(row(
             "retained",
             100,
-            Some("rift://symbol/local/~/rust/app#Retained"),
+            Some("rift://symbol/rust/app#Retained"),
         ));
         publications(vec![publication("syntax", revision, rows)])
     }
@@ -1598,7 +1631,7 @@ mod tests {
         let changed = |revision| {
             moving_publication(
                 revision,
-                Some(("rift://symbol/local/~/rust/app#Marker", 150)),
+                Some(("rift://symbol/rust/app#Marker", 150)),
                 false,
             )
         };
@@ -1671,11 +1704,8 @@ mod tests {
         let first = normalize(&moving_publication(1, None, false), 1, None);
         let target = || reference("syntax", "marker");
         assert!(first.record_for(&target()).is_none());
-        let with_marker = moving_publication(
-            2,
-            Some(("rift://symbol/local/~/rust/app#Marker", 150)),
-            false,
-        );
+        let with_marker =
+            moving_publication(2, Some(("rift://symbol/rust/app#Marker", 150)), false);
         let second = check_admitted(&with_marker, 2, &first, true);
         assert!(second.identity_for(&target()).is_some());
         assert_ne!(first.edges()[0].target(), second.edges()[0].target());
@@ -1690,25 +1720,13 @@ mod tests {
         let first = normalize(&moving_publication(1, None, false), 1, None);
         for changed in [
             moving_publication(2, None, true),
-            moving_publication(
+            moving_publication(2, Some(("rift://symbol/rust/app#Retained", 150)), false),
+            moving_publication(2, Some(("rift://symbol/rust/app#Marker", 20)), false),
+            Arc::new(moving_publication(2, None, false).replaced(publication(
+                "external",
                 2,
-                Some(("rift://symbol/local/~/rust/app#Retained", 150)),
-                false,
-            ),
-            moving_publication(
-                2,
-                Some(("rift://symbol/local/~/rust/app#Marker", 20)),
-                false,
-            ),
-            Arc::new(
-                moving_publication(2, None, false)
-                    .replaced(publication(
-                        "external",
-                        2,
-                        vec![independent("external", 2, "imported", vec![])],
-                    ))
-                    .expect("additional provider"),
-            ),
+                vec![independent("external", 2, "imported", vec![])],
+            ))),
         ] {
             check_admitted(&changed, 2, &first, false);
         }
@@ -1748,40 +1766,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_explicit_anchors_remain_unresolved_with_their_source_facts() {
-        assert!(SymbolFqdn::parse("rift://symbol/rust/lib.rs/Beacon").is_err());
-        let set = publications(vec![publication(
-            "syntax",
-            1,
-            vec![exact(
-                "syntax",
-                1,
-                "Beacon",
-                1,
-                binding("lib.rs", 0),
-                None,
-                vec![],
-            )],
-        )]);
-        let graph = normalize(&set, 1, None);
-        let record = graph
-            .record_for(&reference("syntax", "Beacon"))
-            .expect("retained record");
-        assert_eq!(record.resolution(), SymbolResolution::Unresolved);
-        assert!(record.identity().is_none());
-        assert!(
-            graph
-                .contribution(&record.contributions()[0])
-                .expect("retained facts")
-                .source()
-                .is_some()
-        );
-    }
-
-    #[test]
     fn test_source_less_anchors_keep_distinct_owners_and_unresolved_facts() {
-        let package = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
-        let runtime = "rift://symbol/stdlib/rust/~/rust/core#Beacon";
+        let package = "rift://symbol/rust/tokio#Beacon";
+        let runtime = "rift://symbol/rust/core#Beacon";
         let anchored = |provider, identity| {
             contribution(ContributionInput {
                 provider,
@@ -1809,10 +1796,13 @@ mod tests {
                 .record_for(&reference(provider, "Beacon"))
                 .expect("record");
             assert_eq!(record.resolution(), SymbolResolution::Established);
-            assert_eq!(record.identity().map(SymbolFqdn::as_str), Some(identity));
+            assert_eq!(record.identity().map(SymbolAddress::as_str), Some(identity));
             let assembled =
                 crate::SymbolAssembler::assemble(&graph, record, &[]).expect("assembly");
-            assert_eq!(assembled.identity().map(SymbolFqdn::as_str), Some(identity));
+            assert_eq!(
+                assembled.identity().map(SymbolAddress::as_str),
+                Some(identity)
+            );
             assert_eq!(assembled.facts().expect("facts").name(), "Beacon");
             assert_eq!(assembled.origin().source_kind(), SourceKind::Synthetic);
             assert!(assembled.origin().location().is_none());
@@ -1909,10 +1899,7 @@ mod tests {
             assert!(graph.contribution(key).is_none());
         }
 
-        let next_set = Arc::new(
-            set.replaced(publication("syntax", 2, vec![new]))
-                .expect("replacement"),
-        );
+        let next_set = Arc::new(set.replaced(publication("syntax", 2, vec![new])));
         let next = normalize(&next_set, 1, Some(&graph));
         assert!(next.contribution(&old).is_none());
         assert!(next.contribution(&new_key).is_some());
@@ -1965,7 +1952,7 @@ mod tests {
     #[test]
     fn shared_declaration_binding_joins_provider_facts() {
         let declaration = binding("src/lib.rs", 0);
-        let identity = "rift://symbol/local/~/rust/app#Beacon";
+        let identity = "rift://symbol/rust/app#Beacon";
         let set = publications(vec![
             publication(
                 "syntax",
@@ -1989,7 +1976,7 @@ mod tests {
         let graph = normalize(&set, 1, None);
         assert_eq!(graph.records().len(), 1);
         let record = &graph.records()[0];
-        assert_eq!(record.identity().map(SymbolFqdn::as_str), Some(identity));
+        assert_eq!(record.identity().map(SymbolAddress::as_str), Some(identity));
         assert_eq!(record.contributions().len(), 2);
     }
 
@@ -2006,7 +1993,7 @@ mod tests {
                     "Beacon",
                     1,
                     binding("src/lib.rs", 0),
-                    Some("rift://symbol/local/~/rust/app#Beacon"),
+                    Some("rift://symbol/rust/app#Beacon"),
                     vec![],
                 )],
             ),
@@ -2071,7 +2058,7 @@ mod tests {
                     "Beacon",
                     1,
                     binding("src/lib.rs", 0),
-                    Some("rift://symbol/local/~/rust/app#Beacon"),
+                    Some("rift://symbol/rust/app#Beacon"),
                     vec![],
                 )],
             ),
@@ -2084,7 +2071,7 @@ mod tests {
                     "Other",
                     1,
                     binding("src/other.rs", 0),
-                    Some("rift://symbol/local/~/rust/other#Other"),
+                    Some("rift://symbol/rust/other#Other"),
                     vec![EquivalenceEvidence::Explicit(syntax)],
                 )],
             ),
@@ -2130,7 +2117,7 @@ mod tests {
         assert_eq!(second.records().len(), 1);
         assert_eq!(current.resolution(), SymbolResolution::Established);
         assert_eq!(
-            current.identity().map(SymbolFqdn::as_str),
+            current.identity().map(SymbolAddress::as_str),
             Some(current_identity)
         );
         assert!(second.candidates().is_empty());
@@ -2143,7 +2130,7 @@ mod tests {
             SymbolResolution::Established,
         );
         assert_eq!(
-            first.identity_for(&reference).map(SymbolFqdn::as_str),
+            first.identity_for(&reference).map(SymbolAddress::as_str),
             Some(previous_identity)
         );
     }
@@ -2151,23 +2138,23 @@ mod tests {
     #[test]
     fn explicit_owner_anchor_replaces_previous_provider_local_identity() {
         assert_explicit_anchor_replacement(
-            "rift://symbol/cargo/tokio/~/rust/tokio#Beacon",
-            "rift://symbol/cargo/tokio-util/~/rust/tokio#Beacon",
+            "rift://symbol/rust/tokio#Beacon",
+            "rift://symbol/rust/tokio#Beacon",
         );
     }
 
     #[test]
     fn explicit_namespace_anchor_replaces_previous_provider_local_identity() {
         assert_explicit_anchor_replacement(
-            "rift://symbol/cargo/tokio/~/rust/tokio/old_module#Beacon",
-            "rift://symbol/cargo/tokio/~/rust/tokio/new_module#Beacon",
+            "rift://symbol/rust/tokio/old_module#Beacon",
+            "rift://symbol/rust/tokio/new_module#Beacon",
         );
     }
 
     #[test]
     fn competing_canonical_anchors_remain_distinct_despite_explicit_equivalence() {
-        let first_identity = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
-        let other_identity = "rift://symbol/cargo/tokio/~/rust/tokio#Other";
+        let first_identity = "rift://symbol/rust/tokio#Beacon";
+        let other_identity = "rift://symbol/rust/tokio#Other";
         let first = contribution(ContributionInput {
             provider: "syntax",
             publication: 1,
@@ -2200,7 +2187,7 @@ mod tests {
                 .record_for(&reference(provider, symbol))
                 .expect("record");
             assert_eq!(record.resolution(), SymbolResolution::Established);
-            assert_eq!(record.identity().map(SymbolFqdn::as_str), Some(identity));
+            assert_eq!(record.identity().map(SymbolAddress::as_str), Some(identity));
         }
         assert_eq!(graph.candidates().len(), 1);
         assert_eq!(graph.candidates()[0].state(), AssociationState::Conflicting);
@@ -2208,7 +2195,7 @@ mod tests {
 
     #[test]
     fn equal_canonical_anchors_join_independent_provider_contributions() {
-        let identity = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
+        let identity = "rift://symbol/rust/tokio#Beacon";
         let anchored = |provider| {
             contribution(ContributionInput {
                 provider,
@@ -2228,7 +2215,7 @@ mod tests {
         assert_eq!(graph.records().len(), 1);
         let record = &graph.records()[0];
         assert_eq!(record.resolution(), SymbolResolution::Established);
-        assert_eq!(record.identity().map(SymbolFqdn::as_str), Some(identity));
+        assert_eq!(record.identity().map(SymbolAddress::as_str), Some(identity));
         assert_eq!(record.contributions().len(), 2);
         for provider in ["syntax", "native"] {
             assert_eq!(
@@ -2241,8 +2228,8 @@ mod tests {
 
     #[test]
     fn canonical_anchor_union_preserves_record_and_member_order() {
-        let shared = "rift://symbol/local/~/rust/app#Shared";
-        let distinct = "rift://symbol/local/~/rust/app#Distinct";
+        let shared = "rift://symbol/rust/app#Shared";
+        let distinct = "rift://symbol/rust/app#Distinct";
         let rows = [
             ("z-first", Some(shared)),
             ("intervening", Some(distinct)),
@@ -2271,7 +2258,7 @@ mod tests {
         let graph = normalize(&set, 1, None);
         assert_eq!(graph.records().len(), 3);
         let combined = &graph.records()[0];
-        assert_eq!(combined.identity().map(SymbolFqdn::as_str), Some(shared));
+        assert_eq!(combined.identity().map(SymbolAddress::as_str), Some(shared));
         let members = combined
             .contributions()
             .iter()
@@ -2279,7 +2266,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(members, ["a-later", "m-last", "z-first"]);
         assert_eq!(
-            graph.records()[1].identity().map(SymbolFqdn::as_str),
+            graph.records()[1].identity().map(SymbolAddress::as_str),
             Some(distinct)
         );
         assert_eq!(
@@ -2298,7 +2285,7 @@ mod tests {
     #[test]
     fn missing_current_namespace_does_not_inherit_a_previous_anchor() {
         for current_path in ["src/lib.rs", "src/moved.rs"] {
-            let previous_identity = "rift://symbol/local/~/rust/app#Beacon";
+            let previous_identity = "rift://symbol/rust/app#Beacon";
             let first_set = publications(vec![publication(
                 "syntax",
                 1,
@@ -2340,7 +2327,7 @@ mod tests {
                 &source_unit(current_path)
             );
             assert_eq!(
-                first.identity_for(&reference).map(SymbolFqdn::as_str),
+                first.identity_for(&reference).map(SymbolAddress::as_str),
                 Some(previous_identity)
             );
             assert_eq!(
@@ -2364,7 +2351,7 @@ mod tests {
                 "Beacon",
                 1,
                 binding("src/lib.rs", 0),
-                Some("rift://symbol/local/~/rust/app#Beacon"),
+                Some("rift://symbol/rust/app#Beacon"),
                 vec![],
             )],
         )]);
@@ -2378,7 +2365,7 @@ mod tests {
                 "Beacon",
                 2,
                 binding("src/lib.rs", 0),
-                Some("rift://symbol/local/~/rust/app#Beacon"),
+                Some("rift://symbol/rust/app#Beacon"),
                 vec![],
             )],
         )]);
@@ -2387,8 +2374,8 @@ mod tests {
             second
                 .record_for(&reference("syntax", "Beacon"))
                 .and_then(rift_core::SymbolRecord::identity)
-                .map(SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/rust/app#Beacon")
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/rust/app#Beacon")
         );
     }
 
@@ -2401,7 +2388,7 @@ mod tests {
             "Beacon",
             1,
             binding("src/lib.rs", 0),
-            Some("rift://symbol/local/~/rust/app#Beacon"),
+            Some("rift://symbol/rust/app#Beacon"),
             vec![],
         );
         let semantic_base = exact(
@@ -2444,12 +2431,12 @@ mod tests {
         assert!(matches!(
             graph.references()[0].targets(),
             [super::NormalizedTarget::Symbol(identity)]
-                if identity.as_str() == "rift://symbol/local/~/rust/app#Beacon"
+                if identity.as_str() == "rift://symbol/rust/app#Beacon"
         ));
         assert!(matches!(
             graph.edges()[0].target(),
             super::NormalizedTarget::Symbol(identity)
-                if identity.as_str() == "rift://symbol/local/~/rust/app#Beacon"
+                if identity.as_str() == "rift://symbol/rust/app#Beacon"
         ));
         assert!(matches!(
             graph.edges()[1].target(),
@@ -2468,5 +2455,99 @@ mod tests {
             outside.contributions()[0].reference().provider().as_str(),
             "docs"
         );
+    }
+    #[test]
+    fn full_candidate_bindings_keep_shared_declarations_and_addresses_independent() {
+        let owner = SymbolAddress::parse("rift://symbol/rust/demo#open").expect("owner");
+        let source = binding("src/lib.rs", 0);
+        let rows = ["one", "two"].map(|graph| {
+            Contribution::builder(
+                ContributionKey::new(
+                    provider("syntax"),
+                    provider_revision(1),
+                    ProviderSymbolId::new(graph).expect("member"),
+                ),
+                SourceApplicability::Independent,
+                facts("open"),
+                ContributionOrigin::new(
+                    Some(SourceLocation::Project { package: None }),
+                    SourceKind::Authored,
+                )
+                .expect("origin"),
+            )
+            .identity_anchor(owner.clone())
+            .source(source.clone())
+            .candidate_binding(
+                rift_protocol::symbol_read::SymbolBinding::new(std::collections::BTreeMap::from([
+                    ("module".to_owned(), "reader".to_owned()),
+                    ("graph".to_owned(), graph.to_owned()),
+                ]))
+                .expect("binding"),
+            )
+            .build()
+            .expect("admitted contribution")
+        });
+        let graph = normalize(
+            &publications(vec![publication("syntax", 1, Vec::from(rows))]),
+            1,
+            None,
+        );
+        assert_eq!(graph.record_count(), 2);
+        assert_ne!(
+            graph.record_position_for(&reference("syntax", "one")),
+            graph.record_position_for(&reference("syntax", "two"))
+        );
+        assert_eq!(
+            graph.identity_for(&reference("syntax", "one")),
+            Some(&owner)
+        );
+        assert_eq!(
+            graph.identity_for(&reference("syntax", "two")),
+            Some(&owner)
+        );
+    }
+
+    #[test]
+    fn changed_candidate_bindings_rebuild_membership_like_a_cold_publication() {
+        let set = |revision, second: &str| {
+            let rows = [("one", "one"), ("two", second)].map(|(member, graph)| {
+                Contribution::builder(
+                    ContributionKey::new(
+                        provider("syntax"),
+                        provider_revision(revision),
+                        ProviderSymbolId::new(member).expect("member"),
+                    ),
+                    SourceApplicability::Exact {
+                        source_revision: source_revision(1),
+                        tree_revision: tree_revision(revision),
+                    },
+                    facts("open"),
+                    ContributionOrigin::new(
+                        Some(SourceLocation::Project { package: None }),
+                        SourceKind::Authored,
+                    )
+                    .expect("origin"),
+                )
+                .identity_anchor(
+                    SymbolAddress::parse("rift://symbol/rust/demo#open").expect("owner"),
+                )
+                .source(binding("src/lib.rs", 0))
+                .candidate_binding(
+                    rift_protocol::symbol_read::SymbolBinding::new(
+                        std::collections::BTreeMap::from([("graph".into(), graph.into())]),
+                    )
+                    .expect("binding"),
+                )
+                .build()
+                .expect("admitted contribution")
+            });
+            publications(vec![publication("syntax", revision, Vec::from(rows))])
+        };
+        let first = normalize(&set(1, "two"), 1, None);
+        assert_eq!(first.record_count(), 2);
+        let joined = check_admitted(&set(2, "one"), 2, &first, false);
+        assert_eq!(joined.record_count(), 1);
+        let split = check_admitted(&set(3, "two"), 3, &joined, false);
+        assert_eq!(split.record_count(), 2);
     }
 }

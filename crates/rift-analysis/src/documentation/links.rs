@@ -6,11 +6,11 @@ use std::collections::HashSet;
 
 use percent_encoding::percent_decode_str;
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationLink,
-    DocumentationLinkResolution, DocumentationSource, DocumentationSourceIdentity,
-    DocumentationTarget, DocumentationUnresolvedReason,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationLink,
+    DocumentationLinkResolution, DocumentationRecordKey, DocumentationSource,
+    DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{ProjectPath, SourceUnitId, TextRange};
+use rift_protocol::read::{ProjectPath, TextRange};
 use url::Url;
 
 use super::input::source_file_path;
@@ -45,7 +45,7 @@ impl get_size2::GetSize for DocumentationFragment {
     }
 }
 
-/// Resolves bounded authored destinations against the accepted source set.
+/// Resolves authored destinations against the accepted source set.
 ///
 /// `url::Url::join` handles relative URL references. Decoded paths then pass the
 /// existing project-path validator; a synthetic root prevents references from
@@ -53,26 +53,13 @@ impl get_size2::GetSize for DocumentationFragment {
 ///
 /// # Errors
 ///
-/// Refuses invalid input identities or collections beyond protocol bounds.
+/// Refuses invalid input identities or ranges.
 pub fn resolve_links(
     sources: &[DocumentationSource],
     blocks: &[DocumentationBlock],
     links: &mut [DocumentationLink],
     fragments: &[DocumentationFragment],
 ) -> Result<(), RiftError> {
-    use rift_protocol::documentation::{
-        DOCUMENTATION_BLOCKS_CEILING, DOCUMENTATION_REFERENCES_CEILING,
-        DOCUMENTATION_SOURCES_CEILING,
-    };
-    if sources.len() > DOCUMENTATION_SOURCES_CEILING as usize
-        || blocks.len() > DOCUMENTATION_BLOCKS_CEILING as usize
-        || links.len() > DOCUMENTATION_REFERENCES_CEILING as usize
-        || fragments.len() > DOCUMENTATION_REFERENCES_CEILING as usize
-    {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("links")
-            .fail();
-    }
     let sources: BTreeMap<_, _> = sources
         .iter()
         .map(|source| (&source.identity, source))
@@ -82,6 +69,16 @@ pub fn resolve_links(
         .map(|block| (&block.identity, block))
         .collect();
     let fragments = fragment_index(fragments)?;
+    resolve_indexed_links(&sources, &blocks, links, &fragments)
+}
+
+/// Resolves links using the current input's bounded source, block, and fragment indexes.
+pub(super) fn resolve_indexed_links(
+    sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
+    links: &mut [DocumentationLink],
+    fragments: &Fragments<'_>,
+) -> Result<(), RiftError> {
     for link in links {
         let block = blocks.get(&link.block).ok_or_else(|| {
             errors::analysis::documentation_target_missing()
@@ -93,7 +90,7 @@ pub fn resolve_links(
                 .field("block.source")
                 .error()
         })?;
-        link.resolution = resolve_destination(source, &link.authored, &sources, &fragments)?;
+        link.resolution = resolve_destination(source, &link.authored, sources, fragments)?;
     }
     Ok(())
 }
@@ -104,17 +101,17 @@ pub(super) type Fragments<'a> =
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg(feature = "collector")]
 pub(super) enum DeclarationLinkMatch {
-    Symbol(rift_protocol::read::SymbolFqdn),
+    Symbol(rift_protocol::read::SymbolAddress),
     Ambiguous,
     Missing,
 }
 
 #[cfg(feature = "collector")]
 pub(super) struct DeclarationLinkNames<'declaration> {
-    symbols: BTreeMap<&'declaration str, &'declaration rift_protocol::read::SymbolFqdn>,
+    symbols: BTreeMap<&'declaration str, &'declaration rift_protocol::read::SymbolAddress>,
     qualified: BTreeMap<
         (&'declaration DocumentationContentIdentity, String),
-        Option<&'declaration rift_protocol::read::SymbolFqdn>,
+        Option<&'declaration rift_protocol::read::SymbolAddress>,
     >,
 }
 
@@ -153,7 +150,7 @@ impl<'declaration> DeclarationLinkNames<'declaration> {
     pub(super) fn direct(
         &self,
         authored: &str,
-    ) -> Option<&'declaration rift_protocol::read::SymbolFqdn> {
+    ) -> Option<&'declaration rift_protocol::read::SymbolAddress> {
         self.symbols.get(authored).copied()
     }
 
@@ -196,13 +193,12 @@ impl<'declaration> DeclarationLinkNames<'declaration> {
 #[cfg(feature = "collector")]
 pub(super) fn resolve_declaration_links(
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&rift_protocol::documentation::DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&rift_protocol::documentation::DocumentationRecordKey, &DocumentationBlock>,
     links: &mut [DocumentationLink],
     names: &DeclarationLinkNames<'_>,
 ) -> Result<Vec<rift_protocol::documentation::DocumentationReference>, RiftError> {
     use rift_protocol::documentation::{DocumentationReference, DocumentationReferenceEvidence};
     let mut references = Vec::new();
-    let mut occurrences = BTreeMap::new();
     for link in links {
         let block = blocks.get(&link.block).ok_or_else(|| {
             errors::analysis::documentation_target_missing()
@@ -228,15 +224,13 @@ pub(super) fn resolve_declaration_links(
             },
         };
         let evidence = DocumentationReferenceEvidence::AuthoredLink;
-        let key = (
-            link.block.clone(),
-            symbol.clone(),
+        let identity = super::identity::record_key(&(
+            "reference",
+            &link.block,
+            &link.range,
+            &symbol,
             evidence,
-            link.authored.clone(),
-        );
-        let ordinal = occurrences.entry(key.clone()).or_insert(0_u32);
-        let identity = super::identity::canonical_digest(&(key, *ordinal))?;
-        *ordinal += 1;
+        ))?;
         references.push(DocumentationReference {
             identity,
             block: link.block.clone(),
@@ -255,9 +249,7 @@ pub(super) fn fragment_index(
     let mut index = BTreeMap::new();
     for fragment in fragments {
         super::input::validate_identity(&fragment.source)?;
-        let valid_name = !fragment.name.is_empty()
-            && fragment.name.len()
-                <= rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_CEILING as usize;
+        let valid_name = !fragment.name.is_empty();
         if !valid_name || fragment.range.end <= fragment.range.start {
             return errors::analysis::documentation_range_invalid()
                 .field("fragment")
@@ -316,10 +308,7 @@ pub(super) fn local_destination(
     authored: &str,
 ) -> Result<Destination, RiftError> {
     use DocumentationUnresolvedReason as Reason;
-    let authored_valid = !authored.is_empty()
-        && authored.len()
-            <= rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_CEILING as usize
-        && !authored.chars().any(char::is_control);
+    let authored_valid = !authored.is_empty() && !authored.chars().any(char::is_control);
     if !authored_valid {
         return Ok(Destination::Unresolved(Reason::Invalid));
     }
@@ -423,7 +412,7 @@ fn target_identity(
                     .error()
             })?;
             DocumentationSourceIdentity::Package {
-                unit: SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             }
         }
     };
@@ -438,10 +427,10 @@ fn target_identity(
 
 /// Returns source blocks whose authored links may change after sources or fragments change.
 ///
-/// The caller may rerun this bounded resolution pass without repeating syntax extraction.
+/// The caller may rerun resolution without repeating syntax extraction.
 #[must_use]
-pub fn linked_blocks(links: &[DocumentationLink]) -> BTreeMap<&str, Vec<&DocumentationDigest>> {
-    let mut reverse: BTreeMap<&str, Vec<&DocumentationDigest>> = BTreeMap::new();
+pub fn linked_blocks(links: &[DocumentationLink]) -> BTreeMap<&str, Vec<&DocumentationRecordKey>> {
+    let mut reverse: BTreeMap<&str, Vec<&DocumentationRecordKey>> = BTreeMap::new();
     for link in links {
         let blocks = reverse.entry(&link.authored).or_default();
         blocks.push(&link.block);

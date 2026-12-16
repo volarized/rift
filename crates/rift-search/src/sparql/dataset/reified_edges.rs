@@ -1,4 +1,4 @@
-//! Reifiers for physical uses of symbols with more than one possible target.
+//! Reifiers for the target coordinates of physical symbol uses.
 
 use std::mem::{Discriminant, discriminant};
 
@@ -15,7 +15,7 @@ use crate::sparql::{EdgeReification, VocabularyProperty as Property};
 pub(super) struct EdgeEvidence {
     relation: Triple,
     occurrence: Option<(String, u64, u64)>,
-    target_facet: Option<(String, u64, u64)>,
+    target_source: Option<(String, u64, u64)>,
     target_revision: Option<Revision>,
     derivation: &'static str,
     confidence: Option<u64>,
@@ -24,13 +24,13 @@ pub(super) struct EdgeEvidence {
 }
 
 fn span_key(span: &SourceUnitSpan) -> (String, u64, u64) {
-    (span.unit.0.clone(), span.range.start, span.range.end)
+    (span.unit.to_string(), span.range.start, span.range.end)
 }
 
 impl GraphDatasetBuilder {
     /// Writes a plain relation and the reifier data the query requests for this use.
-    /// Pass each target coordinate only when the caller can establish ambiguity and the
-    /// analysis names the exact facet or revision. Both absent writes just the relation.
+    /// Pass the exact contribution and revision the analysis establishes. Both absent
+    /// writes just the relation.
     ///
     /// # Errors
     /// Refuses an invalid identity or a fact that needs more triples or literal bytes than fit.
@@ -39,9 +39,9 @@ impl GraphDatasetBuilder {
         edge: &Edge,
         relation: SymbolRelation,
         selection: EdgeReification,
-        (target_facet, target_revision): (Option<&SourceUnitSpan>, Option<&Revision>),
+        (target_source, target_revision): (Option<&SourceUnitSpan>, Option<&Revision>),
     ) -> Result<(), RiftError> {
-        if selection.is_empty() || (target_facet.is_none() && target_revision.is_none()) {
+        if selection.is_empty() || (target_source.is_none() && target_revision.is_none()) {
             return self.insert(GraphFact::Relation {
                 source: &edge.from,
                 relation,
@@ -58,7 +58,7 @@ impl GraphDatasetBuilder {
         let evidence = EdgeEvidence {
             relation,
             occurrence: edge.occurrence.as_ref().map(span_key),
-            target_facet: target_facet.map(span_key),
+            target_source: target_source.map(span_key),
             target_revision: target_revision.cloned(),
             derivation: derivation_name(edge.derivation),
             confidence: edge.confidence.map(f64::to_bits),
@@ -69,13 +69,13 @@ impl GraphDatasetBuilder {
         let ordinal = known.unwrap_or(self.edge_reifiers.len());
         let node = BlankNode::new_unchecked(format!("reifier{ordinal}"));
         let before = out.0.len();
-        out.edge_annotations(&node, edge, selection, target_facet, target_revision)?;
+        out.edge_annotations(&node, edge, selection, target_source, target_revision)?;
         let annotated = out.0.len() > before;
         if annotated {
             out.0
                 .push(Triple::new(node, rdf::REIFIES, evidence.relation.clone()));
         }
-        self.insert_triples(out.0, GraphNameRef::DefaultGraph)?;
+        self.insert_triples(out.0, GraphNameRef::DefaultGraph);
         if annotated && known.is_none() {
             self.edge_reifiers.insert(evidence, ordinal);
         }
@@ -89,7 +89,7 @@ impl TripleWriter {
         node: &BlankNode,
         edge: &Edge,
         selection: EdgeReification,
-        target_facet: Option<&SourceUnitSpan>,
+        target_source: Option<&SourceUnitSpan>,
         target_revision: Option<&Revision>,
     ) -> Result<(), RiftError> {
         if selection.includes(Property::Occurrence)
@@ -97,10 +97,10 @@ impl TripleWriter {
         {
             self.location_with(node, Property::Occurrence, &span.unit, &span.range)?;
         }
-        if selection.includes(Property::TargetFacet)
-            && let Some(span) = target_facet
+        if selection.includes(Property::TargetContribution)
+            && let Some(span) = target_source
         {
-            self.location_with(node, Property::TargetFacet, &span.unit, &span.range)?;
+            self.location_with(node, Property::TargetContribution, &span.unit, &span.range)?;
         }
         if selection.includes(Property::TargetRevision)
             && let Some(revision) = target_revision

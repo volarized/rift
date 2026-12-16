@@ -343,7 +343,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.update_release_metadata_invalid",
                 "rift.cli.update_release_tag_invalid",
                 "rift.cli.update_version_invalid",
-                "rift.history.contribution_invalid",
                 "rift.index.lexical_document_location_unsupported",
                 "rift.index.lexical_duplicate_identity",
                 "rift.index.lexical_stored_kind_invalid",
@@ -381,7 +380,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::Never,
             &[
                 "rift.client.request_invalid",
-                "rift.analysis.documentation_digest_mismatch",
                 "rift.analysis.documentation_duplicate_source",
                 "rift.analysis.documentation_encoding_failed",
                 "rift.analysis.documentation_format_invalid",
@@ -412,7 +410,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.contribution_too_many_namespaced_facts",
                 "rift.core.contribution_too_much_evidence",
                 "rift.core.contribution_unbound_identity",
-                "rift.core.digest_invalid",
+                "rift.core.edge_record_identity_invalid",
                 "rift.core.identity_invalid",
                 "rift.core.symbol_fqdn_invalid",
                 "rift.core.resolver_id_empty",
@@ -424,18 +422,13 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.source_unit_id_invalid_key",
                 "rift.core.source_unit_id_invalid_resolver",
                 "rift.core.source_unit_id_non_canonical",
-                "rift.core.source_unit_id_too_long",
                 "rift.lsp.engine_refused_terminal",
                 "rift.mcp.arguments_not_object",
                 "rift.mcp.parameter_invalid",
-                "rift.provider.publication_contribution_limit",
                 "rift.provider.publication_duplicate_symbol",
-                "rift.provider.publication_provider_contribution_limit",
-                "rift.provider.publication_provider_limit",
                 "rift.provider.publication_provider_mismatch",
                 "rift.provider.publication_revision_mismatch",
                 "rift.provider.publication_source_mismatch",
-                "rift.provider.publication_zero_limit",
                 "rift.ranking.pattern_size",
                 "rift.ranking.pattern_syntax",
                 "rift.ranking.query_empty",
@@ -457,18 +450,12 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             &[
                 "rift.client.body_limit",
                 "rift.analysis.documentation_limit_exceeded",
-                "rift.analysis.package_declarations_exceeded",
-                "rift.analysis.package_input_import_limit_exceeded",
                 "rift.analysis.package_input_too_many_bytes",
                 "rift.analysis.package_input_too_many_files",
                 "rift.analysis.package_retained_source_bytes_exceeded",
                 "rift.history.blob_too_large",
-                "rift.history.too_many_tags",
-                "rift.history.tree_too_large",
                 "rift.index.lexical_record_limit",
-                "rift.index.lexical_unit_limit",
                 "rift.index.lexical_unit_too_large",
-                "rift.index.repository_size_limit",
                 "rift.index.workspace_documentation_limit",
                 "rift.index.workspace_file_too_large",
                 "rift.index.workspace_result_limit",
@@ -478,7 +465,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.lsp.correlation_pending_requests_exceeded",
                 "rift.lsp.framing_header_too_long",
                 "rift.lsp.framing_message_too_long",
-                "rift.mcp.answer_text_limit",
                 "rift.provider.cache_too_many_keys",
                 "rift.search.query_answer_limit",
                 "rift.search.query_deadline_exceeded",
@@ -498,7 +484,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::OperatorAction,
             &[
                 "rift.search.graph_dataset_limit",
-                "rift.server.read_symbol_alternatives_unavailable",
                 "rift.tracing.log_subscription_limit",
             ],
         ),
@@ -750,11 +735,6 @@ mod tests {
         use wire::{ErrorCode as Code, RetryDirective as Retry};
         for (slug, code, retry) in [
             (
-                "rift.core.digest_invalid",
-                Code::InvalidRequest,
-                Retry::Never,
-            ),
-            (
                 "rift.core.symbol_fqdn_invalid",
                 Code::InvalidRequest,
                 Retry::Never,
@@ -887,10 +867,6 @@ mod tests {
                 "rift.tracing.log_subscription_limit",
                 (Code::LimitExceeded, Retry::OperatorAction),
             ),
-            (
-                "rift.server.read_symbol_alternatives_unavailable",
-                (Code::LimitExceeded, Retry::OperatorAction),
-            ),
         ] {
             assert_eq!(super::wire_guidance(slug), Some(expected), "{slug}");
         }
@@ -1000,8 +976,8 @@ mod tests {
 
     #[test]
     fn index_bound_projects_generated_evidence_to_wire_limit() {
-        let error = errors::index::lexical_unit_limit()
-            .field("units_max")
+        let error = errors::index::lexical_unit_too_large()
+            .field("file_content")
             .maximum(10_u64)
             .observed(12_u64)
             .error()
@@ -1010,7 +986,7 @@ mod tests {
             .wire_error(wire::ErrorPhase::Read)
             .limit
             .expect("registered bound carries wire limit evidence");
-        assert_eq!(limit.field, "units_max");
+        assert_eq!(limit.field, "file_content");
         assert_eq!(limit.limit, 10);
         assert_eq!(limit.required, 12);
     }

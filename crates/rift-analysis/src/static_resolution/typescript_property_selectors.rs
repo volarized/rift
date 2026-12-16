@@ -1,13 +1,12 @@
 //! References from written TypeScript declaration property selectors.
 
-use rift_syntax::EcmaScriptLanguage;
+use rift_protocol::language::ShippedLanguage;
 use std::collections::BTreeMap;
 
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
-    ByteRange, CheckedKeyofBound, CheckedPropertySelector, StaticBindingKind, SyntaxSource,
-    TypeScriptDialect,
+    ByteRange, CheckedKeyofBound, CheckedPropertySelector, StaticBindingKind, TypeScriptDialect,
 };
 
 use super::javascript::{MemberMode, js_binding};
@@ -33,26 +32,21 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         let provider = TypeScriptDialect::TypeScript.provider();
         let mut keyof = KeyofRequests::default();
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             let document = file.document;
             let facts = document.facts;
-            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
                 || !is_declaration_file(document.path.as_str())
                 || !facts.declaration_syntax_complete()
                 || !document.source.contains(['[', '{'])
             {
                 continue;
             }
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let Some(limits) = facts.syntax_limits() else {
                 continue;
             };
-            let source = SyntaxSource {
-                path: document.path,
-                text: document.source,
-            };
+            let source = document.syntax_source();
             let Ok(selectors) = provider.checked_property_selectors(source, limits) else {
                 continue;
             };
@@ -65,9 +59,7 @@ impl<'source> Index<'source> {
                     .push((file, selector));
                     continue;
                 }
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 result.record(self.checked_property_selector(file, selector, work));
             }
         }
@@ -99,7 +91,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        'requests: for (using, selector) in requests {
+        for (using, selector) in requests {
             let CheckedPropertySelector::KeyofIndexedAccess {
                 owner,
                 bound,
@@ -112,9 +104,7 @@ impl<'source> Index<'source> {
             else {
                 continue;
             };
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             if !self.type_parameter_matches(using, key, parameter, work)
                 || matches!(proof, CheckedKeyofBound::TrueBranch { key: test }
                     if !self.type_parameter_matches(using, test, parameter, work))
@@ -138,9 +128,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             for &target in targets.iter() {
-                if !work.charge() {
-                    break 'requests;
-                }
+                work.charge();
                 let occurrence = self
                     .occurrence(using, selector, selector, ReferenceRole::Unknown, target)
                     .filter(|occurrence| matches!(occurrence.target, NormalizedTarget::Symbol(_)));
@@ -200,10 +188,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let limits = document.facts.syntax_limits()?;
-        let source = SyntaxSource {
-            path: document.path,
-            text: document.source,
-        };
+        let source = document.syntax_source();
         let ranges = TypeScriptDialect::TypeScript
             .provider()
             .closed_keyof_members(source, limits, anchor, selector)
@@ -211,9 +196,7 @@ impl<'source> Index<'source> {
         ranges
             .into_iter()
             .map(|range| {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let target = file.target_at(range)?;
                 target.admitted_path()?;
                 Some(target)

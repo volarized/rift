@@ -486,35 +486,6 @@ fn primary_profile_overlapping_a_registered_project_or_its_profile_is_refused() 
 }
 
 #[test]
-fn project_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
-    let bound = rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX;
-    let project = "p".repeat(bound / 2);
-    let profile = "d".repeat(bound - "local@:".len() - project.len());
-    let (_directory, primary, _api) =
-        project_fixture(&format!("[profiles.{profile}]\nroot = 'docs'\n"))?;
-    let configuration = saved(&[(project.as_str(), "../api")]);
-    let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
-        .with_profiles(&primary, &configuration)?;
-    assert_eq!(
-        accepted.names().count(),
-        2,
-        "the exact scope bound is accepted"
-    );
-    let longer = format!("{profile}d");
-    let (_directory, primary, _api) =
-        project_fixture(&format!("[profiles.{longer}]\nroot = 'docs'\n"))?;
-    let refused = Registrations::accept(&primary, &configuration.projects, &[], None)?
-        .with_profiles(&primary, &configuration)
-        .expect_err("a scope past the identity bound is unaddressable");
-    assert_profile_refusal(
-        &refused,
-        &format!("{project}:{longer}"),
-        "the scope of a registered project's profile exceeds the symbol FQDN byte bound",
-    );
-    Ok(())
-}
-
-#[test]
 fn cli_registrations_the_primary_also_serves_are_refused_unless_saved() -> TestResult {
     let (_directory, primary, _api) = project_fixture("")?;
     std::fs::create_dir_all(primary.join("vendor/app"))?;
@@ -559,14 +530,14 @@ fn refused_project_configuration_names_its_file_as_the_registration_writes_it() 
     let (_directory, primary, api) = project_fixture("[search.vector]\ndisabled = false\n")?;
     let inner = primary.join("app");
     std::fs::create_dir_all(inner.join(".git"))?;
-    std::fs::write(inner.join("rift.toml"), "[search]\nresults = false\n")?;
+    std::fs::write(inner.join("rift.toml"), "[search]\npool_slots = false\n")?;
     let configuration = saved(&[("api", "../api"), ("app", "app")]);
     let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
         .with_profiles(&primary, &configuration)?;
     assert!(api.join("rift.toml").exists());
     for (scope, location) in [
         ("api:guide", "../api/rift.toml:1:9"),
-        ("app:guide", "app/rift.toml:2:11"),
+        ("app:guide", "app/rift.toml:2:14"),
     ] {
         let refusal = accepted.refusal(scope, "search", "scope");
         assert_eq!(

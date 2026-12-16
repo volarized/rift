@@ -5,6 +5,16 @@ use rift_syntax::{RustSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource
 
 #[test]
 fn test_rust_reference_and_slice_impls_keep_authored_owner_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_reference_and_slice_impls_keep_authored_owner_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "impl<'a> Count for &'a Item { fn read(&self) {} } impl Count for &mut Item { fn read(&self) {} } impl Count for [u8] { fn read(&self) {} } impl Count for &[u8] { fn read(&self) {} }";
     let document = RustSyntaxProvider::default()
@@ -12,6 +22,7 @@ fn test_rust_reference_and_slice_impls_keep_authored_owner_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -49,6 +60,16 @@ fn test_rust_reference_and_slice_impls_keep_authored_owner_ranges() {
 
 #[test]
 fn test_rust_grouped_imports_keep_each_binding() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_grouped_imports_keep_each_binding"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "use crate::jobs::{Task, leaf as run};";
     let document = RustSyntaxProvider::default()
@@ -56,6 +77,7 @@ fn test_rust_grouped_imports_keep_each_binding() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -67,6 +89,16 @@ fn test_rust_grouped_imports_keep_each_binding() {
 
 #[test]
 fn test_rust_generic_impl_keeps_its_named_type() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_generic_impl_keeps_its_named_type"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "struct Task<T> { value: T } impl<T> Task<T> { fn new() {} }";
     let document = RustSyntaxProvider::default()
@@ -74,6 +106,7 @@ fn test_rust_generic_impl_keeps_its_named_type() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -83,7 +116,17 @@ fn test_rust_generic_impl_keeps_its_named_type() {
 }
 
 #[test]
-fn test_rust_impl_is_a_facet_of_its_named_type() {
+fn test_rust_impl_is_a_contribution_of_its_named_type() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_impl_is_a_contribution_of_its_named_type"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "struct Task; impl Task { fn run(&self) {} }";
     let document = RustSyntaxProvider::default()
@@ -91,6 +134,7 @@ fn test_rust_impl_is_a_facet_of_its_named_type() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -107,6 +151,16 @@ fn test_rust_impl_is_a_facet_of_its_named_type() {
 
 #[test]
 fn test_rust_pointer_impls_name_their_pointee_like_references() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_pointer_impls_name_their_pointee_like_references"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "impl<T> Pointer for *const T { fn p(self) {} } impl<T> Pointer for *mut Vec<T> { fn p(self) {} } impl<T> Pointer for *const &mut T { fn p(self) {} }";
     let document = RustSyntaxProvider::default()
@@ -114,6 +168,7 @@ fn test_rust_pointer_impls_name_their_pointee_like_references() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -139,6 +194,16 @@ fn test_rust_pointer_impls_name_their_pointee_like_references() {
 
 #[test]
 fn test_rust_cfg_attr_without_cfg_keeps_items_unconditional() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_cfg_attr_without_cfg_keeps_items_unconditional"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "#![cfg_attr(docsrs, feature(doc_cfg))]\n#![cfg_attr(not(feature = \"std\"), no_std)]\nfn leaf() {}";
     let document = RustSyntaxProvider::default()
@@ -146,6 +211,7 @@ fn test_rust_cfg_attr_without_cfg_keeps_items_unconditional() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -162,6 +228,16 @@ fn test_rust_cfg_attr_without_cfg_keeps_items_unconditional() {
 
 #[test]
 fn test_rust_named_closure_keeps_a_callable_declaration() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_named_closure_keeps_a_callable_declaration"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "fn run() { let next = || 1; next(); }";
     let document = RustSyntaxProvider::default()
@@ -169,6 +245,7 @@ fn test_rust_named_closure_keeps_a_callable_declaration() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -184,12 +261,23 @@ fn test_rust_named_closure_keeps_a_callable_declaration() {
 
 #[test]
 fn test_rust_wildcard_closure_does_not_declare_a_binding() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_wildcard_closure_does_not_declare_a_binding"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let document = RustSyntaxProvider::default()
         .analyze(
             SyntaxSource {
                 path: &path,
                 text: "fn run() { let _ = || 1; }",
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -267,6 +355,16 @@ fn test_rust_use_path_components_share_the_syntax_bound() {
 
 #[test]
 fn test_rust_grouped_imports_refuse_before_copying_past_the_bound() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_grouped_imports_refuse_before_copying_past_the_bound"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let names = (0..40)
         .map(|index| format!("t{index}"))
@@ -281,6 +379,7 @@ fn test_rust_grouped_imports_refuse_before_copying_past_the_bound() {
     let source = SyntaxSource {
         path: &path,
         text: &text,
+        identity: Some(&fixture_file_key_1),
     };
     let provider = RustSyntaxProvider::default();
     assert!(provider.analyze(source, SyntaxLimits::default()).is_ok());
@@ -293,6 +392,16 @@ fn test_rust_grouped_imports_refuse_before_copying_past_the_bound() {
 
 #[test]
 fn test_rust_trait_default_captures_its_receiver_owner() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_trait_default_captures_its_receiver_owner"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source =
         "trait Count { fn remaining(&self) -> usize; fn get(&self) -> usize { self.remaining() } }";
@@ -301,6 +410,7 @@ fn test_rust_trait_default_captures_its_receiver_owner() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -313,6 +423,16 @@ fn test_rust_trait_default_captures_its_receiver_owner() {
 
 #[test]
 fn test_rust_inline_and_where_bounds_retain_authored_paths() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_inline_and_where_bounds_retain_authored_paths"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source =
         "fn inline<T: Count>(item: &T) {} fn bounded<T>(item: &T) where T: crate::Count {}";
@@ -321,6 +441,7 @@ fn test_rust_inline_and_where_bounds_retain_authored_paths() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -342,6 +463,16 @@ fn test_rust_inline_and_where_bounds_retain_authored_paths() {
 
 #[test]
 fn test_rust_conditional_items_keep_their_authored_attribute_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_conditional_items_keep_their_authored_attribute_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "#[cfg(feature=\"std\")]\nfn leaf() {}";
     let document = RustSyntaxProvider::default()
@@ -349,6 +480,7 @@ fn test_rust_conditional_items_keep_their_authored_attribute_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -370,6 +502,16 @@ fn test_rust_conditional_items_keep_their_authored_attribute_ranges() {
 
 #[test]
 fn test_rust_local_return_facts_keep_authored_initializer_and_return_type() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_local_return_facts_keep_authored_initializer_and_return_type"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "struct Item; impl Item { fn copy(&self) -> Self { Self } fn run(&self) { let copy = self.copy(); } }";
     let document = RustSyntaxProvider::default()
@@ -377,6 +519,7 @@ fn test_rust_local_return_facts_keep_authored_initializer_and_return_type() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -397,6 +540,16 @@ fn test_rust_local_return_facts_keep_authored_initializer_and_return_type() {
 
 #[test]
 fn test_rust_macro_token_errors_keep_authored_declarations_and_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_macro_token_errors_keep_authored_declarations_and_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "macro_rules! marker { (~) => {}; } fn leaf() {} fn run() { leaf(); }";
     let document = RustSyntaxProvider::default()
@@ -404,6 +557,7 @@ fn test_rust_macro_token_errors_keep_authored_declarations_and_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -423,6 +577,7 @@ fn test_rust_macro_token_errors_keep_authored_declarations_and_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
             &[marker.item_range],
@@ -438,6 +593,16 @@ fn test_rust_macro_token_errors_keep_authored_declarations_and_ranges() {
 
 #[test]
 fn test_rust_tuple_impls_keep_authored_structural_owner_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_tuple_impls_keep_authored_structural_owner_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "impl Pair for (usize, u8) { fn total(&self) {} } impl Pair for (u8, usize) { fn total(&self) {} } impl Pair for (usize,) { fn total(&self) {} } impl Pair for () { fn total(&self) {} } impl<'a> Pair for (&'a Item, [u8]) { fn total(&self) {} } impl Pair for (Item) { fn total(&self) {} }";
     let document = RustSyntaxProvider::default()
@@ -445,6 +610,7 @@ fn test_rust_tuple_impls_keep_authored_structural_owner_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -490,6 +656,16 @@ fn test_rust_tuple_impls_keep_authored_structural_owner_ranges() {
 
 #[test]
 fn test_rust_reexport_imports_keep_authored_visibility_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_reexport_imports_keep_authored_visibility_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "pub(crate) use crate::Item; use crate::Other;";
     let document = RustSyntaxProvider::default()
@@ -497,6 +673,7 @@ fn test_rust_reexport_imports_keep_authored_visibility_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -517,6 +694,16 @@ fn test_rust_reexport_imports_keep_authored_visibility_ranges() {
 
 #[test]
 fn test_rust_function_pointer_results_keep_authored_types_and_receivers() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_function_pointer_results_keep_authored_types_and_receivers"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source =
         "struct Table { make: fn() -> Item } fn run(table: &Table) { (table.make)().read(); }";
@@ -525,6 +712,7 @@ fn test_rust_function_pointer_results_keep_authored_types_and_receivers() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -545,12 +733,19 @@ fn test_rust_function_pointer_results_keep_authored_types_and_receivers() {
 
 /// The texts of the places whose calls and bindings the parser could not read.
 fn unsupported(source: &str) -> Vec<&str> {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::unsupported").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let document = RustSyntaxProvider::default()
         .analyze(
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -609,6 +804,16 @@ fn test_rust_supported_syntax_keeps_only_the_unread_macro_range() {
 
 #[test]
 fn test_rust_pattern_macro_records_only_its_own_call() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_pattern_macro_records_only_its_own_call"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     // The walk reaches a macro in every pattern position, so the call itself is the only
     // unsupported range and a textual macro call.
     for source in [
@@ -631,6 +836,7 @@ fn test_rust_pattern_macro_records_only_its_own_call() {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -652,6 +858,16 @@ fn test_rust_pattern_macro_records_only_its_own_call() {
 
 #[test]
 fn test_rust_self_cast_operand_records_receiver_read() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_self_cast_operand_records_receiver_read"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "enum Id { One } impl Id { fn raw(self) -> u64 { self as u64 } }";
     let document = RustSyntaxProvider::default()
@@ -659,6 +875,7 @@ fn test_rust_self_cast_operand_records_receiver_read() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -682,6 +899,16 @@ fn test_rust_self_cast_operand_records_receiver_read() {
 
 #[test]
 fn test_rust_value_paths_record_receivers_and_operands_once() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_value_paths_record_receivers_and_operands_once"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "fn read() { VALUE.get(); crate::VALUE.get(); VALUE + OTHER; crate::VALUE - crate::OTHER; -VALUE; -crate::VALUE; }";
     let document = RustSyntaxProvider::default()
@@ -689,6 +916,7 @@ fn test_rust_value_paths_record_receivers_and_operands_once() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -726,6 +954,16 @@ fn test_rust_value_paths_record_receivers_and_operands_once() {
 
 #[test]
 fn test_rust_value_paths_record_every_expression_position_once() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_value_paths_record_every_expression_position_once"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "const Q: [u8; AA] = [0; 1]; enum E { V = BB } \
         fn f(p: u8) -> u8 { let local = CC[0]; xx += DD; yy = EE; (FF); &GG; HH as u8; [0; II]; \
@@ -736,6 +974,7 @@ fn test_rust_value_paths_record_every_expression_position_once() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -785,6 +1024,16 @@ fn test_rust_value_paths_record_every_expression_position_once() {
 
 #[test]
 fn test_rust_pattern_reads_in_refutable_positions_and_plain_lets() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_rust_pattern_reads_in_refutable_positions_and_plain_lets"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("path");
     for (statement, refutable) in [
         ("let LIMIT = x;", true),
@@ -806,6 +1055,7 @@ fn test_rust_pattern_reads_in_refutable_positions_and_plain_lets() {
                 SyntaxSource {
                     path: &path,
                     text: &source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )

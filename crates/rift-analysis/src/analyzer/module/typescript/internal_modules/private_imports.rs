@@ -1,8 +1,8 @@
 //! Same-archive modules reached from an exact private package import.
 
-use rift_syntax::EcmaScriptLanguage;
 mod runtime;
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::StaticBindingKind;
@@ -80,7 +80,8 @@ fn declaration_modules(
         .filter_map(|file| {
             let path = file.path.as_str();
             let (scope, manifest) = nearest_scope(path, scopes)?;
-            (file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
+            (ShippedLanguage::of(file.syntax.language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && manifest.is_some()
                 && is_declaration_file(path)
                 && is_foreign(path, foreign)
@@ -94,7 +95,7 @@ fn declaration_modules(
         if !imports.exact.contains_key(name) {
             return None;
         }
-        let target = imports.destination(name, true, false, || true)?;
+        let target = imports.destination(name, true, false, || {})?;
         if is_declaration_file(target.as_str()) {
             Some(target)
         } else {

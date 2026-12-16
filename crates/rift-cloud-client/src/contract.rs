@@ -15,14 +15,11 @@ use oas3::spec::{ObjectOrReference, ObjectSchema, Operation, Response, Schema, S
 use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
-use rift_protocol::dependencies::{DEPENDENCIES_PACKAGES_MAX, PackageContextEntry};
-use rift_protocol::documentation::{DocumentationContext, DocumentationHit};
+use rift_protocol::documentation::DocumentationHit;
 use rift_protocol::read::{
-    PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceUnitId, Symbol, SymbolFqdn,
+    PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceAddress, Symbol, SymbolAddress,
 };
-use rift_ranking::{
-    IDENTIFIER_CANDIDATES_MAX, PARSED_QUERY_MEMBERS_MAX, QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX,
-};
+use rift_ranking::{QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX};
 
 pub use document::document;
 
@@ -44,61 +41,54 @@ const ERROR_STATUSES: [StatusCode; 10] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-const ENDPOINTS: [Endpoint; 7] = [
+const ENDPOINTS: [Endpoint; 6] = [
     Endpoint::Stats,
-    Endpoint::Context,
     Endpoint::Search,
     Endpoint::Symbols,
     Endpoint::Edges,
     Endpoint::Flows,
-    Endpoint::Facets,
+    Endpoint::Sources,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Endpoint {
     Stats,
-    Context,
     Search,
     Symbols,
     Edges,
     Flows,
-    Facets,
+    Sources,
 }
 
 impl Endpoint {
     pub(crate) const fn path(self) -> &'static str {
         match self {
             Self::Stats => "/v1/stats",
-            Self::Context => "/v1/context",
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
             Self::Edges => "/v1/edges",
             Self::Flows => "/v1/flows",
-            Self::Facets => "/v1/facets",
+            Self::Sources => "/v1/sources",
         }
     }
 
     pub(crate) fn method(self) -> Method {
         match self {
             Self::Stats => Method::GET,
-            Self::Context
-            | Self::Search
-            | Self::Symbols
-            | Self::Edges
-            | Self::Flows
-            | Self::Facets => Method::POST,
+            Self::Search | Self::Symbols | Self::Edges | Self::Flows | Self::Sources => {
+                Method::POST
+            }
         }
     }
 
     pub(crate) const fn operation_id(self) -> &'static str {
         match self {
             Self::Stats => "getStats",
-            Self::Context => "resolvePackageContext",
             Self::Search => "searchPackages",
             Self::Symbols => "symbols",
             Self::Edges => "edges",
             Self::Flows => "flows",
-            Self::Facets => "facets",
+            Self::Sources => "sources",
         }
     }
 
@@ -106,9 +96,6 @@ impl Endpoint {
         let mut statuses = ERROR_STATUSES.into_iter().collect::<BTreeSet<_>>();
         statuses.insert(StatusCode::OK);
         statuses.insert(StatusCode::GATEWAY_TIMEOUT);
-        if self == Self::Facets {
-            statuses.insert(StatusCode::NOT_FOUND);
-        }
         if self == Self::Stats {
             statuses.remove(&StatusCode::PAYLOAD_TOO_LARGE);
             statuses.remove(&StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -217,7 +204,7 @@ pub fn validate(path: &Path) -> Result<(), ContractError> {
     validate_security(&spec).map_err(&invalid)?;
     validate_operations(&spec).map_err(&invalid)?;
     validate_symbol_contract(&document).map_err(&invalid)?;
-    validate_facets_contract(&document).map_err(&invalid)?;
+    validate_sources_contract(&document).map_err(&invalid)?;
     validate_search_contract(&document).map_err(&invalid)?;
     validate_edges_contract(&document).map_err(&invalid)?;
     validate_bounds(&spec).map_err(&invalid)?;
@@ -343,9 +330,7 @@ fn validate_response_media(
             }
             continue;
         }
-        if matches!(endpoint, Endpoint::Search | Endpoint::Edges)
-            && *status == StatusCode::SERVICE_UNAVAILABLE
-        {
+        if matches!(endpoint, Endpoint::Search) && *status == StatusCode::SERVICE_UNAVAILABLE {
             if response.content.len() != 2
                 || !response.content.contains_key("application/json")
                 || !response.content.contains_key("application/problem+json")
@@ -423,25 +408,21 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins `/v1/edges` to the raw edge request, its page, and the typed unavailable outcome.
+/// Pins `/v1/edges` to the shared candidate occurrence request and result.
 fn validate_edges_contract(document: &Value) -> Result<(), String> {
     let operation = &document["paths"]["/v1/edges"]["post"];
     for (schema, expected) in [
         (
             &operation["requestBody"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/EdgeSearchRequest"}),
+            json!({"$ref": "#/components/schemas/EdgesParams"}),
         ),
         (
             &operation["responses"]["200"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/EdgeSearchPage"}),
-        ),
-        (
-            &operation["responses"]["503"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/SearchUnavailable"}),
+            json!({"$ref": "#/components/schemas/EdgesResult"}),
         ),
     ] {
         if schema != &expected {
-            return Err("POST /v1/edges must declare raw edge reads".to_owned());
+            return Err("POST /v1/edges must declare candidate occurrence reads".to_owned());
         }
     }
     Ok(())
@@ -457,84 +438,64 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/symbols must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/ExactSymbolsParams"}) {
-        return Err("POST /v1/symbols request must use ExactSymbolsParams".to_owned());
+    if request != &json!({"$ref": "#/components/schemas/SymbolsParams"}) {
+        return Err("POST /v1/symbols request must use SymbolsParams".to_owned());
     }
     let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
-    if response != &json!({"$ref": "#/components/schemas/ExactSymbolsResult"}) {
-        return Err("POST /v1/symbols 200 response must use ExactSymbolsResult".to_owned());
+    if response != &json!({"$ref": "#/components/schemas/SymbolsResult"}) {
+        return Err("POST /v1/symbols 200 response must use SymbolsResult".to_owned());
     }
     let schemas = &document["components"]["schemas"];
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
-    for (path, actual, expected) in [
-        (
-            "ExactSymbolResult/found/declarations/maxItems",
-            schemas["ExactSymbolResult"]["oneOf"][0]["properties"]["declarations"]["maxItems"]
-                .as_u64(),
-            max_results_max,
-        ),
-        (
-            "ExactSymbolsParams/max_results/maximum",
-            schemas["ExactSymbolsParams"]["properties"]["max_results"]["maximum"].as_u64(),
-            max_results_max,
-        ),
-    ] {
-        expect_bound(path, actual, expected)?;
-    }
+    expect_bound(
+        "SymbolsParams/max_results/maximum",
+        schemas["SymbolsParams"]["properties"]["max_results"]["maximum"].as_u64(),
+        max_results_max,
+    )?;
     Ok(())
 }
 
-/// Pins `/v1/facets` to the shared syntax element models and the source bound a symbol read pages by.
-fn validate_facets_contract(document: &Value) -> Result<(), String> {
-    let operation = &document["paths"]["/v1/facets"]["post"];
+/// Pins source reads to the shared address, byte and position models.
+fn validate_sources_contract(document: &Value) -> Result<(), String> {
+    let operation = &document["paths"]["/v1/sources"]["post"];
     if operation.get("parameters").is_some() {
-        return Err("POST /v1/facets must not declare query selectors".to_owned());
+        return Err("POST /v1/sources must not declare query selectors".to_owned());
     }
-    let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request
-        != &json!({"oneOf": [
-            {"$ref": "#/components/schemas/FacetsParams"},
-            {"$ref": "#/components/schemas/FindDeclarationsParams"}
-        ]})
-    {
-        return Err(
-            "POST /v1/facets request must use FacetsParams or FindDeclarationsParams".to_owned(),
-        );
-    }
-    let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
-    if response
-        != &json!({"oneOf": [
-            {"$ref": "#/components/schemas/FacetsResult"},
-            {"$ref": "#/components/schemas/FindDeclarationsResult"}
-        ]})
-    {
-        return Err(
-            "POST /v1/facets 200 response must use FacetsResult or FindDeclarationsResult"
-                .to_owned(),
-        );
+    for (field, actual, expected) in [
+        (
+            "request",
+            &operation["requestBody"]["content"]["application/json"]["schema"],
+            json!({"oneOf":[
+                {"$ref":"#/components/schemas/ReadSourceParams"},
+                {"$ref":"#/components/schemas/FindDeclarationsParams"}
+            ]}),
+        ),
+        (
+            "response",
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+            json!({"oneOf":[
+                {"$ref":"#/components/schemas/ReadSourceResult"},
+                {"$ref":"#/components/schemas/FindDeclarationsResult"}
+            ]}),
+        ),
+    ] {
+        if actual != &expected {
+            return Err(format!(
+                "POST /v1/sources {field} must use the shared source models"
+            ));
+        }
     }
     expect_bound(
         "x-rift-page-source-bytes-max",
         operation["x-rift-page-source-bytes-max"].as_u64(),
-        rift_protocol::read::FACETS_SOURCE_BYTES_MAX,
-    )?;
-    expect_bound(
-        "FacetsParams/max_results/maximum",
-        document["components"]["schemas"]["FacetsParams"]["properties"]["max_results"]["maximum"]
-            .as_u64(),
-        rift_protocol::read::FACETS_MAX_RESULTS,
+        rift_protocol::read::SOURCE_READ_BYTES_MAX,
     )
 }
 
 fn validate_bounds(spec: &Spec) -> Result<(), String> {
-    // Before the pins below, so a package field raised past the detail bound names the
-    // detail it no longer fits.
-    validate_warning_detail_bound(spec)?;
     let page_items_max =
         usize::try_from(crate::PAGE_LIMIT_MAX).map_err(|error| error.to_string())?;
     let expected_max_items = [
-        ("ContextRequest", "entries", DEPENDENCIES_PACKAGES_MAX),
-        ("ContextResponse", "warnings", crate::DEPENDENCY_ENTRIES_MAX),
         ("PackageSearchPage", "items", page_items_max),
         ("PackagePatternPage", "items", page_items_max),
         (
@@ -546,12 +507,6 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
             "FindDeclarationsResult",
             "results",
             crate::DECLARATION_POSITIONS_MAX,
-        ),
-        ("PackageSearchRequest", "terms", PARSED_QUERY_MEMBERS_MAX),
-        (
-            "PackageSearchRequest",
-            "identifiers",
-            IDENTIFIER_CANDIDATES_MAX,
         ),
     ];
     for (component, property, value) in expected_max_items {
@@ -618,7 +573,7 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
             serde_json::Number::from(crate::POSITION_COMPONENT_MAX),
         )?;
     }
-    validate_pattern_page_bound(spec)
+    Ok(())
 }
 
 /// Pins each string bound the client enforces to the contract's `maxLength` for it.
@@ -626,15 +581,7 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
     let source_max = usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
         .map_err(|error| error.to_string())?;
     let expected_max_lengths = [
-        ("PackageSearchHit", "source", source_max),
-        ("PackagePatternDeclaration", "source", source_max),
         ("PackagePatternHit", "source", source_max),
-        (
-            "PackageDocumentationHit",
-            "source",
-            usize::try_from(rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX)
-                .map_err(|error| error.to_string())?,
-        ),
         ("PackageSearchRequest", "query", QUERY_BYTES_MAX),
         ("QueryTerm", "text", QUERY_TERM_BYTES_MAX),
         ("PackagePatternRequest", "pattern", SEARCH_PATTERN_CHARS_MAX),
@@ -650,22 +597,6 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
             "version",
             crate::PACKAGE_VERSION_CHARS_MAX,
         ),
-        (
-            "PackageContextEntry",
-            "manager",
-            crate::PACKAGE_MANAGER_CHARS_MAX,
-        ),
-        ("PackageContextEntry", "name", crate::PACKAGE_NAME_CHARS_MAX),
-        (
-            "PackageContextEntry",
-            "version",
-            crate::PACKAGE_VERSION_CHARS_MAX,
-        ),
-        (
-            "PackageContextEntry",
-            "requirement",
-            crate::PACKAGE_VERSION_CHARS_MAX,
-        ),
     ];
     for (component, property, value) in expected_max_lengths {
         let schema = property_schema(spec, component, property)?;
@@ -676,51 +607,6 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
         )?;
     }
     Ok(())
-}
-
-/// Pins the warning `detail` bound to the longest `requirement_unsatisfied` detail the
-/// contract's own package fields admit: `<manager>/<name> <requirement> answered by
-/// <version>`, each part at its `maxLength`.
-fn validate_warning_detail_bound(spec: &Spec) -> Result<(), String> {
-    let parts = [
-        ("PackageContextEntry", "manager"),
-        ("PackageContextEntry", "name"),
-        ("PackageContextEntry", "requirement"),
-        ("PackageIdentity", "version"),
-    ];
-    let mut longest = u64::try_from("/".len() + " ".len() + crate::ANSWERED_BY.len())
-        .map_err(|error| error.to_string())?;
-    for (component, property) in parts {
-        let bound = property_schema(spec, component, property)?
-            .max_length
-            .ok_or_else(|| format!("{component}/properties/{property}/maxLength is missing"))?;
-        longest = longest.saturating_add(bound);
-    }
-    let detail = property_schema(spec, "Warning", "detail")?;
-    expect_bound(
-        "Warning/properties/detail/maxLength",
-        detail.max_length,
-        longest,
-    )
-}
-
-/// Pins the files bound the search operation states for pattern pages to the one the client
-/// enforces.
-fn validate_pattern_page_bound(spec: &Spec) -> Result<(), String> {
-    let endpoint = Endpoint::Search;
-    let operation = spec
-        .operation(&endpoint.method(), endpoint.path())
-        .ok_or_else(|| format!("{} is missing", endpoint.path()))?;
-    let expected =
-        u64::try_from(crate::PATTERN_PAGE_FILES_MAX).map_err(|error| error.to_string())?;
-    expect_bound(
-        "x-rift-page-files-max",
-        operation
-            .extensions
-            .get("rift-page-files-max")
-            .and_then(Value::as_u64),
-        expected,
-    )
 }
 
 fn property_schema(spec: &Spec, component: &str, property: &str) -> Result<ObjectSchema, String> {
@@ -796,25 +682,71 @@ fn component_schemas(document: &Value) -> Result<&serde_json::Map<String, Value>
         .ok_or_else(|| "components/schemas must be an object".to_owned())
 }
 
-/// Refuses a component schema whose optional property accepts `null`.
-///
-/// The service omits an absent optional field, as the MCP surface does, so an optional
-/// property's `null` arm advertises a value no answer carries. The rule is the one
-/// `rift_protocol::schema::strip_optional_null_arms` applies to the served MCP schemas: a
-/// schema that stripping changes still holds such an arm.
+/// Refuses an optional response property accepting `null`, across all content types.
+/// Request schemas retain the values callers can send. Response schemas omit absent fields.
 fn validate_optional_properties_omit_null(document: &Value) -> Result<(), String> {
-    for (name, schema) in component_schemas(document)? {
-        let Some(schema) = schema.as_object() else {
+    let mut pending = response_schemas(document);
+    let mut seen = BTreeSet::new();
+    while let Some((name, value)) = pending.pop() {
+        pending.extend(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|child| (name, child)),
+        );
+        let Some(schema) = value.as_object() else {
             continue;
         };
-        let mut stripped = schema.clone();
-        rift_protocol::schema::strip_optional_null_arms(&mut stripped);
-        if &stripped != schema {
-            return Err(format!(
-                "schema `{name}` accepts `null` on an optional property; the service omits an \
-                 absent field, so the property states its value type alone"
-            ));
+        validate_response_properties(name, schema)?;
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+            && seen.insert(reference)
+        {
+            let target = reference
+                .strip_prefix('#')
+                .and_then(|path| document.pointer(path))
+                .ok_or_else(|| format!("response schema `{reference}` cannot resolve"))?;
+            pending.push((reference.rsplit('/').next().unwrap_or(reference), target));
         }
+        pending.extend(
+            schema
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "examples" | "example" | "default" | "const" | "enum"
+                    )
+                })
+                .map(|(_, child)| (name, child)),
+        );
+    }
+    Ok(())
+}
+
+fn response_schemas(document: &Value) -> Vec<(&str, &Value)> {
+    document["paths"]
+        .as_object()
+        .into_iter()
+        .flat_map(|paths| paths.values())
+        .filter_map(Value::as_object)
+        .flat_map(|operations| operations.values())
+        .filter_map(|operation| operation["responses"].as_object())
+        .flat_map(|responses| responses.values())
+        .map(|response| ("response", response))
+        .collect()
+}
+
+fn validate_response_properties(
+    name: &str,
+    schema: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let mut stripped = schema.clone();
+    rift_protocol::schema::strip_optional_null_arms(&mut stripped);
+    if &stripped != schema {
+        return Err(format!(
+            "schema `{name}` accepts `null` on an optional property; the service omits an \
+             absent field, so the property states its value type alone"
+        ));
     }
     Ok(())
 }
@@ -850,8 +782,8 @@ fn validate_patterns(document: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Compares each shared schema with its Rust model's, in the form the MCP surface serves:
-/// with the `null` arm stripped from every optional property.
+/// Compares each shared schema with its Rust model, retaining source input null arms
+/// and omitting absent response fields.
 fn validate_shared_schemas(document: &Value) -> Result<(), String> {
     let components = component_schemas(document)?;
     for (name, expected) in shared_schemas() {
@@ -873,34 +805,37 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let mut settings = SchemaSettings::draft2020_12();
     settings.definitions_path = "/components/schemas".into();
     settings.meta_schema = None;
+    // Source inputs retain null as an accepted omission; response schemas strip it.
+    let mut source_input = settings.clone().into_generator();
+    let _ = source_input.subschema_for::<rift_protocol::source_bytes::ReadSourceParams>();
     let mut generator = settings.into_generator();
-    let _ = generator.subschema_for::<PackageContextEntry>();
+    let _ = generator.subschema_for::<crate::ReadContext>();
     let _ = generator.subschema_for::<PackageIdentity>();
-    let _ = generator.subschema_for::<SourceUnitId>();
+    let _ = generator.subschema_for::<SourceAddress>();
     let _ = generator.subschema_for::<Symbol>();
     let _ = generator.subschema_for::<rift_protocol::identity::RegistryFilter>();
-    let _ = generator.subschema_for::<SymbolFqdn>();
+    let _ = generator.subschema_for::<SymbolAddress>();
     let _ = generator.subschema_for::<DocumentationHit>();
-    let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsParams>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsResult>();
-    let _ = generator.subschema_for::<rift_protocol::read::FacetsParams>();
-    let _ = generator.subschema_for::<rift_protocol::read::FacetsResult>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsResult>();
+    let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
+    let _ = generator.subschema_for::<rift_protocol::context::PublicationEvidence>();
 
-    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsParams>();
-    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
-    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchRequest>();
-    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchPage>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsToolParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsToolResult>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeFeature>();
+    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeInclude>();
     let _ = generator.subschema_for::<rift_protocol::search_read::SearchUnavailable>();
 
     // oas3 0.22 omits JSON Schema keywords used by shared models, including
     // patternProperties. Compare those schemas as JSON to retain their exact shape.
-    generator
+    let mut schemas: serde_json::Map<String, Value> = generator
         .take_definitions(true)
         .into_iter()
         .map(|(name, mut schema)| {
@@ -910,7 +845,84 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
             }
             (name, schema)
         })
-        .collect()
+        .chain(
+            source_input
+                .take_definitions(true)
+                .into_iter()
+                .map(|(name, mut schema)| {
+                    normalize_shared_string_enum(&mut schema);
+                    (name, schema)
+                }),
+        )
+        .collect();
+    let mut requests = vec![
+        "SymbolsParams".to_owned(),
+        "EdgesParams".to_owned(),
+        "FlowsToolParams".to_owned(),
+        "ReadSourceParams".to_owned(),
+        "FindDeclarationsParams".to_owned(),
+    ];
+    while let Some(name) = requests.pop() {
+        if let Some(schema) = schemas.get_mut(&name) {
+            if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                properties.insert(
+                    "context".to_owned(),
+                    serde_json::json!({"$ref":"#/components/schemas/ReadContext"}),
+                );
+            }
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    requests.extend(branches.iter().filter_map(|branch| {
+                        branch
+                            .get("$ref")
+                            .and_then(Value::as_str)
+                            .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+                            .map(str::to_owned)
+                    }));
+                }
+            }
+        }
+    }
+    let evidence = schemas["PublicationEvidence"].clone();
+    for name in [
+        "SourceRead",
+        "SourceUnavailable",
+        "FindDeclarationsResult",
+        "SymbolsResult",
+        "EdgesResult",
+    ] {
+        add_source_publication_evidence(&mut schemas[name], &evidence);
+    }
+    schemas
+}
+
+fn add_source_publication_evidence(schema: &mut Value, evidence: &Value) {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.extend(
+            evidence["properties"]
+                .as_object()
+                .expect("evidence properties")
+                .clone(),
+        );
+        schema["required"]
+            .as_array_mut()
+            .expect("source response required fields")
+            .extend(
+                evidence["required"]
+                    .as_array()
+                    .expect("evidence required fields")
+                    .iter()
+                    .cloned(),
+            );
+    } else {
+        for keyword in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = schema.get_mut(keyword).and_then(Value::as_array_mut) {
+                for branch in branches {
+                    add_source_publication_evidence(branch, evidence);
+                }
+            }
+        }
+    }
 }
 
 fn normalize_shared_string_enum(schema: &mut Value) {

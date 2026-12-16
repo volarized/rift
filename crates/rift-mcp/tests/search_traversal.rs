@@ -27,8 +27,8 @@ use crate::workspace_client;
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use serde_json::{Value, json};
 use workspace_client::{
-    ReadDiagnostics, TestResult, call_retrying_acceptance, captured_seed, failed_call,
-    populated_answer, served_workspace, tool_request,
+    ReadDiagnostics, TestResult, call_retrying_acceptance, captured_owner, captured_seed,
+    failed_call, populated_answer, served_workspace, tool_request,
 };
 
 /// `root` calls `branch_a` and `branch_b`, each of which calls `leaf`:
@@ -73,7 +73,7 @@ async fn search_traversal_neighbors_depth_one_reaches_the_direct_callers() -> Te
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "leaf", "graph.py").await?, "kinds": ["calls"] } }),
+            &json!({ "traversal": { "seed": captured_owner(&client, "leaf", "graph.py").await?, "kinds": ["calls"] } }),
         ),
     )
     .await?;
@@ -114,7 +114,7 @@ async fn search_traversal_impact_incoming_depth_two_reaches_every_caller() -> Te
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "direction": "in",
                     "kinds": ["calls"],
                     "depth": 2
@@ -156,9 +156,9 @@ async fn search_traversal_to_keeps_only_the_path_query_target() -> TestResult {
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "depth": 2,
-                    "to": captured_seed(&client, "root", "graph.py").await?
+                    "to": captured_owner(&client, "root", "graph.py").await?
                 }
             }),
         ),
@@ -193,7 +193,7 @@ async fn search_query_and_traversal_merge_carry_both_matched_by_entries_and_the_
             &json!({
                 "query": "branch_a",
                 "target": "symbol",
-                "traversal": { "seed": captured_seed(&client, "leaf", "graph.py").await? }
+                "traversal": { "seed": captured_owner(&client, "leaf", "graph.py").await? }
             }),
         ),
     )
@@ -218,10 +218,10 @@ async fn search_query_and_traversal_merge_carry_both_matched_by_entries_and_the_
     Ok(())
 }
 
-/// The engine lane resolves references alone, so an `implements` asked for beside them has
-/// no lane. The server logs the missing coverage and serves the available hits.
+/// A kinds list walks every relation it names: the references the engine resolved reach
+/// both callers, and `implements`, which no claim here holds, adds nothing.
 #[tokio::test]
-async fn search_traversal_over_an_unproduced_kind_serves_the_coverage_warning() -> TestResult {
+async fn search_traversal_over_a_kind_list_follows_each_named_relation() -> TestResult {
     let (_directory, client, _server_task) =
         served_workspace(CALL_GRAPH_FILES, Some(ENGINE.to_owned())).await?;
 
@@ -231,7 +231,7 @@ async fn search_traversal_over_an_unproduced_kind_serves_the_coverage_warning() 
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "kinds": ["implements", "references"]
                 }
             }),
@@ -240,14 +240,7 @@ async fn search_traversal_over_an_unproduced_kind_serves_the_coverage_warning() 
     .await?;
 
     assert_eq!(symbol_names(&structured), ["branch_a", "branch_b"]);
-
-    assert_eq!(warnings.len(), 1, "{structured}");
-    assert_eq!(
-        warnings[0]["code"],
-        json!("edge_coverage_missing"),
-        "{structured}"
-    );
-    assert_eq!(warnings[0]["kinds"], json!(["implements"]), "{structured}");
+    assert!(warnings.is_empty(), "{structured}");
 
     client.cancel().await?;
     Ok(())
@@ -262,7 +255,7 @@ async fn search_traversal_over_only_unproduced_kinds_refuses() -> TestResult {
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "leaf", "graph.py").await?, "kinds": ["implements"]}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "leaf", "graph.py").await?, "kinds": ["implements"]}}),
     )
     .await?;
 
@@ -284,7 +277,7 @@ async fn search_traversal_over_a_produced_kind_serves_no_coverage_warning() -> T
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "leaf", "graph.py").await?,
+                    "seed": captured_owner(&client, "leaf", "graph.py").await?,
                     "kinds": ["references"]
                 }
             }),
@@ -324,7 +317,7 @@ async fn search_traversal_without_an_engine_refuses_capability_unavailable() -> 
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
     )
     .await?;
 
@@ -343,8 +336,8 @@ async fn search_traversal_beside_a_change_refuses_capability_unavailable() -> Te
     let code = refusal_code(
         &client,
         &json!({
-            "change": {"base": "baseline"},
-            "traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}
+            "change": {"from": {"revision": "baseline"}},
+            "traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}
         }),
     )
     .await?;
@@ -376,15 +369,36 @@ done
 "#;
 
 /// An incoming walk whose engine still reads analyzing when its wait is
-/// spent answers with `engine_analysis_unavailable` and keeps the session, as an outgoing
+/// spent fails with readiness progress and keeps the session, as an outgoing
 /// walk does: every later walk meets the same engine process instead of starting a
 /// replacement.
 #[cfg(unix)]
 #[tokio::test]
-async fn search_traversal_past_the_readiness_timeout_warns_and_keeps_the_engine() -> TestResult {
+async fn search_traversal_past_the_readiness_timeout_refuses_and_keeps_the_engine() -> TestResult {
     incoming_walks_past_the_readiness_timeout(ANALYZING_ENGINE, "")
         .await
         .map(drop)
+}
+
+/// A read whose engine remains unready reports its progress and can be retried.
+#[cfg(unix)]
+fn assert_readiness_failure(refused: &workspace_client::ToolFailure) {
+    assert_eq!(
+        refused.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{refused:?}"
+    );
+    assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
+    assert!(
+        [
+            "language engine ",
+            "the index is still ",
+            "the index settled at epoch "
+        ]
+        .iter()
+        .any(|progress| refused.text.contains(progress)),
+        "{refused:?}"
+    );
 }
 
 /// A `sh` engine that reads analyzing on every attempt, as [`ANALYZING_ENGINE`] does,
@@ -439,7 +453,7 @@ done
 const IMMEDIATE_RETRY: &str = "retry = { delay = \"1ms\", delay_limit = \"1ms\" }\n";
 
 /// A retry still in flight when an incoming walk's wait is spent is abandoned there: the
-/// walk answers `engine_analysis_unavailable` inside `[server] readiness_timeout` instead
+/// walk fails with readiness progress inside `[server] readiness_timeout` instead
 /// of holding the request past its deadline, and the next walk meets the same engine
 /// process, which discards the held answer it reads first.
 #[cfg(unix)]
@@ -457,7 +471,7 @@ async fn search_traversal_abandons_a_retry_in_flight_past_the_readiness_timeout(
 
 /// Runs three incoming walks under a 1 s `[server] readiness_timeout` over the `sh` engine
 /// `script_source`, whose `[languages.rust.lsp]` table also holds `lsp_keys`, checks
-/// the static caller, the engine timeout, and reuse of the same engine process, then
+/// the readiness failure and reuse of the same engine process, then
 /// returns the log the engine appended to by the end of the third walk.
 ///
 /// The engine's paused-clock unit owns the retry deadline. This integration covers the LSP
@@ -505,28 +519,11 @@ async fn incoming_walks_past_the_readiness_timeout(
     };
     let mut starts_after = Vec::new();
     for _walk in 0..3 {
-        let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
-            &client,
-            tool_request(
-                "search_retrieval",
-                &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
-            ),
-        ))
-        .await?;
-        eprintln!("incoming walk: answer={structured}");
-        assert_eq!(symbol_names(&structured), ["caller"], "{structured}");
-        let warning = &warnings[0];
-        assert_eq!(
-            warning["code"],
-            json!("engine_analysis_unavailable"),
-            "{structured}"
-        );
-        assert!(
-            warning["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("readiness_timeout")),
-            "{structured}"
-        );
+        let refused = failed_call(client.call_tool(tool_request(
+            "search_retrieval",
+            &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        )).await)?;
+        assert_readiness_failure(&refused);
         starts_after.push(started_lines());
     }
     let log = std::fs::read_to_string(&log)?;
@@ -593,7 +590,7 @@ async fn search_traversal_tells_the_engine_of_files_changed_outside_the_walk() -
         Some(configuration),
     )
     .await?;
-    let seed = captured_seed(&client, "beacon", "lib.rs").await?;
+    let seed = captured_owner(&client, "beacon", "lib.rs").await?;
     let walk = || {
         call_retrying_acceptance(
             &client,
@@ -857,12 +854,7 @@ async fn live_seed(
     let identity = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("captured seed has an established identity")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "fixture owner: {answer}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity);
     Ok(identity.to_owned())
 }
@@ -1106,7 +1098,7 @@ async fn live_typescript_language_server_walks_both_directions() -> TestResult {
 #[tokio::test]
 async fn search_traversal_incoming_reaches_every_static_rust_edge_kind() -> TestResult {
     let (_directory, client, _server_task) = served_workspace(LIVE_RUST_FILES, None).await?;
-    let beacon = captured_seed(&client, "beacon", "hub.rs").await?;
+    let beacon = captured_owner(&client, "beacon", "hub.rs").await?;
     let (answer, warnings) = ReadDiagnostics::observe(assert_static_incoming(
         &client,
         &beacon,
@@ -1126,7 +1118,7 @@ async fn search_traversal_incoming_reaches_static_typescript_calls() -> TestResu
     let mut files = typescript_install::typescript_package_files().to_vec();
     files.extend_from_slice(LIVE_TYPESCRIPT_FILES);
     let (_directory, client, _server_task) = served_workspace(&files, None).await?;
-    let beacon = captured_seed(&client, "beacon", "hub.ts").await?;
+    let beacon = captured_owner(&client, "beacon", "hub.ts").await?;
     let (answer, warnings) = ReadDiagnostics::observe(assert_static_incoming(
         &client,
         &beacon,
@@ -1208,7 +1200,7 @@ async fn search_traversal_outgoing_depth_one_reaches_the_direct_callees() -> Tes
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out" } }),
+            &json!({ "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out" } }),
         ),
     )).await?;
     eprintln!("outgoing depth 1: {:?}", started.elapsed());
@@ -1224,7 +1216,7 @@ async fn search_traversal_outgoing_depth_one_reaches_the_direct_callees() -> Tes
         assert_eq!(hop["direction"], json!("out"), "{hit}");
         assert_eq!(
             hop["edge"]["from"],
-            json!(captured_seed(&client, "root", "graph.py").await?),
+            json!(captured_owner(&client, "root", "graph.py").await?),
             "{hit}"
         );
         assert_eq!(hop["edge"]["kinds"], json!(["calls"]), "{hit}");
@@ -1245,7 +1237,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "depth": 2 } }),
+            &json!({ "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "depth": 2 } }),
         ),
     )
     .await?;
@@ -1263,7 +1255,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
     assert_eq!(leaf["distance"], json!(2), "{leaf}");
     assert_eq!(
         leaf["traversal_path"][1]["edge"]["to"],
-        json!(captured_seed(&client, "leaf", "graph.py").await?),
+        json!(captured_owner(&client, "leaf", "graph.py").await?),
         "{leaf}"
     );
 
@@ -1272,7 +1264,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "depth": 2, "to": captured_seed(&client, "leaf", "graph.py").await? }
+                "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "depth": 2, "to": captured_owner(&client, "leaf", "graph.py").await? }
             }),
         ),
     )
@@ -1284,8 +1276,8 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
 }
 
 /// `query` and an outgoing walk merge as an incoming walk does, and kinds filter on
-/// `calls`: `references` has no outgoing lane, so asking for it alone refuses and beside
-/// `calls` it warns.
+/// `calls`: no claim leaves `root` as a reference, so asking for `references` alone refuses
+/// and beside `calls` it adds nothing.
 #[tokio::test]
 async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> TestResult {
     let (_directory, client, _server_task) =
@@ -1297,7 +1289,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
         &json!({
             "query": "branch_a",
             "target": "symbol",
-            "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["calls"] }
+            "traversal": { "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["calls"] }
         }),
     )
     .await?;
@@ -1315,18 +1307,17 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
         "search_retrieval",
         &json!({
             "traversal": {
-                "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references", "calls"]
+                "seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references", "calls"]
             }
         }),
     )
     .await?;
     assert_eq!(symbol_names(&warned), ["branch_a", "branch_b"], "{warned}");
-    assert_eq!(warned_warnings[0]["code"], json!("edge_coverage_missing"));
-    assert_eq!(warned_warnings[0]["kinds"], json!(["references"]));
+    assert!(warned_warnings.is_empty(), "{warned}");
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references"]}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references"]}}),
     )
     .await?;
     assert_eq!(code, ErrorCode::CapabilityUnavailable);
@@ -1352,7 +1343,7 @@ async fn search_traversal_outgoing_drops_a_standard_library_callee_and_walks_a_c
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -1376,7 +1367,7 @@ async fn search_traversal_outgoing_drops_a_standard_library_callee_and_walks_a_c
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "Holder", "extra.py").await?, "direction": "out", "kinds": ["calls"]
+                    "seed": captured_owner(&client, "Holder", "extra.py").await?, "direction": "out", "kinds": ["calls"]
                 }
             }),
         ),
@@ -1417,7 +1408,7 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
             .call_tool(tool_request(
                 "search_retrieval",
                 &json!({
-                    "traversal": { "seed": captured_seed(&client, "Beacon", "lib.rs").await?, "direction": "out" }
+                    "traversal": { "seed": captured_owner(&client, "Beacon", "lib.rs").await?, "direction": "out" }
                 }),
             ))
             .await,
@@ -1432,8 +1423,8 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
     let code = refusal_code(
         &client,
         &json!({
-            "change": {"base": "baseline"},
-            "traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}
+            "change": {"from": {"revision": "baseline"}},
+            "traversal": {"seed": captured_owner(&client, "caller", "lib.rs").await?, "direction": "out"}
         }),
     )
     .await?;
@@ -1469,12 +1460,12 @@ async fn search_traversal_over_an_engine_that_announces_nothing_warns_readiness_
     .await?;
     for (seed, direction, reached) in [
         (
-            captured_seed(&client, "caller", "lib.rs").await?,
+            captured_owner(&client, "caller", "lib.rs").await?,
             "out",
             "beacon",
         ),
         (
-            captured_seed(&client, "beacon", "lib.rs").await?,
+            captured_owner(&client, "beacon", "lib.rs").await?,
             "in",
             "caller",
         ),
@@ -1511,8 +1502,8 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
     let (_engine, (_directory, client, _server_task)) =
         fake_engine::scripted_calls_workspace(ANNOUNCED_WORK, UNSERVED_LINES).await?;
     for (seed, direction) in [
-        (captured_seed(&client, "caller", "lib.rs").await?, "out"),
-        (captured_seed(&client, "beacon", "lib.rs").await?, "in"),
+        (captured_owner(&client, "caller", "lib.rs").await?, "out"),
+        (captured_owner(&client, "beacon", "lib.rs").await?, "in"),
     ] {
         let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
             &client,
@@ -1614,7 +1605,7 @@ async fn engine_log_reaches(log: &std::path::Path, lines: usize) {
 
 /// A walk whose engine answers only after the request deadline ends its wait at the walk's
 /// deadline: the session cancels the request, the walk answers its static edge with
-/// `engine_analysis_unavailable`, and it keeps its engine session. The next walk is served
+/// readiness progress, and it keeps its engine session. The next walk is served
 /// by the same engine process, which reads `didClose` for the document the first walk opened
 /// before it reads that document's next `didOpen`, and the first walk's late answer is
 /// discarded on the way.
@@ -1649,31 +1640,13 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
     );
 
-    let mut diagnostics = ReadDiagnostics::capture()?;
-    let first = client.call_tool(walk.clone()).await?;
-    assert_ne!(first.is_error, Some(true), "{first:?}");
-    let first = first
-        .structured_content
-        .ok_or("the cut walk answers with structured content")?;
-    assert!(first.get("warnings").is_none(), "{first}");
-    let first_warnings = diagnostics.take()?;
-    assert_eq!(symbol_names(&first), ["caller"], "{first}");
-    assert_eq!(
-        first_warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{first}"
-    );
-
-    let (structured, warnings) =
-        ReadDiagnostics::observe(call_retrying_acceptance(&client, walk)).await?;
-    assert_eq!(
-        warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{structured}"
-    );
+    let first = failed_call(client.call_tool(walk.clone()).await)?;
+    assert_readiness_failure(&first);
+    let next = failed_call(client.call_tool(walk).await)?;
+    assert_readiness_failure(&next);
     engine_log_reaches(&log, 5).await;
     client.cancel().await?;
     let recorded = std::fs::read_to_string(&log)?;
@@ -1733,8 +1706,8 @@ done
 "#;
 
 /// A walk whose request waits past `request_timeout` on an engine that announced work keeps
-/// that engine: the walk made while the engine holds its work carries
-/// `engine_analysis_unavailable`, a walk after the engine ends that work takes its answer,
+/// that engine: the walk made while the engine holds its work fails with readiness
+/// progress, a walk after the engine ends that work takes its answer,
 /// and one engine process serves every walk.
 #[cfg(unix)]
 #[tokio::test]
@@ -1770,28 +1743,20 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "caller", "lib.rs").await?, "direction": "out"}}),
     );
-    let (first, first_warnings) =
-        ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
-    let codes: Vec<&Value> = first_warnings
-        .iter()
-        .map(|warning| &warning["code"])
-        .collect();
-    assert_eq!(
-        codes,
-        [&json!("engine_analysis_unavailable")],
-        "the walk made while the engine holds its work: warnings {first_warnings:?}, answer {first}"
-    );
+    let first = failed_call(client.call_tool(walk.clone()).await)?;
+    assert_readiness_failure(&first);
     std::fs::write(&loaded, "")?;
     let mut answered = None;
     for _walk in 0..20 {
-        let (structured, warnings) =
-            ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
-        if warnings.is_empty() {
-            answered = Some(structured);
-            break;
+        let result = client.call_tool(walk.clone()).await?;
+        if result.is_error == Some(true) {
+            assert_readiness_failure(&workspace_client::tool_failure(&result)?);
+            continue;
         }
+        answered = result.structured_content;
+        break;
     }
     let answered = answered.ok_or("a later walk takes the engine's answer")?;
     assert_eq!(symbol_names(&answered), ["beacon"], "{answered}");
@@ -1860,29 +1825,14 @@ async fn search_traversal_refused_while_the_engine_starts_keeps_the_start() -> T
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
     );
 
-    // The second walk overlaps the engine startup the first walk began.
-    // Keep one tracing dispatcher for that startup and both walks.
-    let mut diagnostics = ReadDiagnostics::capture()?;
+    // The second read meets the engine startup the first read began.
     let refused = failed_call(client.call_tool(walk.clone()).await)?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::TemporarilyUnavailable,
-        "{refused:?}"
-    );
-    assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
-    drop(diagnostics.take()?);
-
-    let structured = call_retrying_acceptance(&client, walk).await?;
-    assert!(structured.get("warnings").is_none(), "{structured}");
-    let warnings = diagnostics.take()?;
-    assert_eq!(
-        warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{structured}"
-    );
+    assert_readiness_failure(&refused);
+    let next = failed_call(client.call_tool(walk).await)?;
+    assert_readiness_failure(&next);
     client.cancel().await?;
     let recorded = std::fs::read_to_string(&log)?;
     assert_eq!(
@@ -1913,10 +1863,10 @@ done
 "#;
 
 /// An outgoing walk whose engine still reads analyzing when its wait is spent
-/// retains its static callee and reuses the engine session on the next walk.
+/// fails with readiness progress and reuses the engine session on the next walk.
 #[cfg(unix)]
 #[tokio::test]
-async fn search_traversal_outgoing_past_the_readiness_timeout_warns_and_keeps_the_engine()
+async fn search_traversal_outgoing_past_the_readiness_timeout_refuses_and_keeps_the_engine()
 -> TestResult {
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("engine.sh");
@@ -1948,31 +1898,14 @@ async fn search_traversal_outgoing_past_the_readiness_timeout_warns_and_keeps_th
     let mut starts_after = Vec::new();
     for _walk in 0..2 {
         let started = std::time::Instant::now();
-        let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
-            &client,
-            tool_request(
-                "search_retrieval",
-                &json!({"traversal": {
-                    "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"
-                }}),
-            ),
-        ))
-        .await?;
+        let refused = failed_call(client.call_tool(tool_request(
+            "search_retrieval",
+            &json!({"traversal": {
+                "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"
+            }}),
+        )).await)?;
+        assert_readiness_failure(&refused);
         let elapsed = started.elapsed();
-        eprintln!("outgoing walk: elapsed={elapsed:?} answer={structured}");
-        assert_eq!(symbol_names(&structured), ["beacon"], "{structured}");
-        let warning = &warnings[0];
-        assert_eq!(
-            warning["code"],
-            json!("engine_analysis_unavailable"),
-            "{structured}"
-        );
-        assert!(
-            warning["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("readiness_timeout")),
-            "{structured}"
-        );
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
         starts_after.push(started_lines());
     }
@@ -2005,7 +1938,7 @@ async fn a_global_search_with_traversal_refuses_invalid_request() -> TestResult 
                 &json!({
                     "query": "beacon",
                     "scope": "global",
-                    "traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}
+                    "traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}
                 }),
             ))
             .await,
@@ -2033,7 +1966,6 @@ fn global_table(endpoint: &str) -> String {
 async fn python_global_api() -> TestResult<global_api::GlobalFixture> {
     Ok(
         global_api::GlobalFixture::start_with(global_api::FixtureOptions {
-            python_collection: true,
             ..global_api::FixtureOptions::default()
         })
         .await?,
@@ -2047,7 +1979,7 @@ async fn declaration_requests(fixture: &global_api::GlobalFixture) -> Vec<Value>
         .await
         .into_iter()
         .filter(|request| {
-            request.uri.ends_with("/facets")
+            request.uri.ends_with("/sources")
                 && request
                     .body
                     .as_ref()
@@ -2065,31 +1997,35 @@ fn callee_hit(structured: &Value, name: &str) -> TestResult<Value> {
         .ok_or_else(|| format!("{name} must be a hit: {structured}").into())
 }
 
+/// Follows the dependency hit `hit` through `symbols` with its public address and the
+/// collected source of the release it names: one candidate, `greet`'s exact source, and
+/// its bytes.
 async fn read_dependency_hit(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     hit: &Value,
 ) -> TestResult {
-    let symbol = call_retrying_acceptance(
+    let (manager, name, version) = global_api::GREETING;
+    let package = rift_protocol::identity::SourceAddress::parse(&format!(
+        "rift://source?namespace={manager}&registry=pypi.org&package={name}&revision={version}&path=greeting/core.py"
+    ))?;
+    let declaration = "def greet(name: str) -> str:\n    return name";
+    let id = hit["hit"]["symbol"]["fqdn"]
+        .as_str()
+        .ok_or("hit identity")?;
+    let candidate = workspace_client::follow_release_symbol(
         client,
-        tool_request("symbols", &json!({"fqdn":hit["hit"]["symbol"]["fqdn"]})),
+        id,
+        &package,
+        &package,
+        0..declaration.len() as u64,
+        declaration,
     )
     .await?;
-    let symbol = &symbol["symbols"][0];
-    assert!(symbol.get("outcome").is_none(), "{symbol}");
+    assert_eq!(candidate["symbol"]["name"], "greet", "{candidate}");
+    assert_eq!(candidate["symbol"]["kind"], "function", "{candidate}");
     assert_eq!(
-        symbol["symbol"]["fqdn"], hit["hit"]["symbol"]["fqdn"],
-        "{symbol}"
-    );
-    let declaration = &symbol["declarations"][0];
-    assert_eq!(declaration["unit"], hit["unit"], "{symbol}");
-    assert_eq!(declaration["range"]["start"], 0, "{symbol}");
-    assert_eq!(
-        declaration["source"],
-        json!({
-            "span": {"unit": declaration["unit"], "range": declaration["range"]},
-            "text": "def greet(name: str) -> str:\n    return name",
-        }),
-        "{symbol}"
+        candidate["sources"][0]["origin"]["package"], hit["hit"]["symbol"]["origin"]["package"],
+        "{candidate}"
     );
     Ok(())
 }
@@ -2115,7 +2051,7 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -2148,7 +2084,7 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
     let hop = &len["traversal_path"][0]["edge"];
     assert_eq!(
         hop["from"],
-        json!(captured_seed(&client, "counted", "extra.py").await?)
+        json!(captured_owner(&client, "counted", "extra.py").await?)
     );
     assert_eq!(hop["to"], json!(id), "{len}");
     assert_eq!(hop["kinds"], json!(["calls"]), "{len}");
@@ -2162,24 +2098,41 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
     assert_eq!(positions.len(), 1, "{requests:?}");
     assert_eq!(
         positions[0]["unit"],
-        json!(global_api::named_unit(&global_api::NAMED_POSITIONS[0]))
+        json!(global_api::named_source(&global_api::NAMED_POSITIONS[0]))
     );
 
-    let runtime_id = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
+    let runtime_source = global_api::named_source(&global_api::NAMED_POSITIONS[0]);
     let stub_requests: Vec<Value> = fixture
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/facets"))
+        .filter(|request| request.uri.ends_with("/sources"))
         .filter_map(|request| request.body)
-        .filter(|body| body["fqdn"] == json!(runtime_id))
+        .filter(|body| {
+            body["uri"]
+                .as_str()
+                .and_then(|uri| rift_protocol::identity::SourceAddress::parse(uri).ok())
+                .is_some_and(|uri| uri.without_range() == runtime_source)
+        })
         .collect();
     assert_eq!(
         stub_requests.len(),
         1,
-        "one stub facets read: {stub_requests:?}"
+        "one stub contributions read: {stub_requests:?}"
     );
-    assert!(stub_requests[0]["revision"].is_string());
+    let selected = rift_protocol::identity::SourceAddress::parse(
+        stub_requests[0]["uri"].as_str().ok_or("source URI")?,
+    )?;
+    assert_eq!(
+        selected.selector("revision"),
+        Some(global_api::PYTHON_STANDARD_LIBRARY.2)
+    );
+    assert_eq!(
+        selected.namespace(),
+        rift_protocol::identity::SourceNamespace::Stdlib
+    );
+    assert_eq!(selected.selector("runtime"), Some("cpython"));
+    assert!(selected.range().is_some());
 
     client.cancel().await?;
     Ok(())
@@ -2239,7 +2192,7 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
         served_workspace(INSTALLED_FILES, Some(configuration)).await?;
 
     let request = json!({"include":{"source": true}, "max_results":1,
-        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
+        "traversal": { "seed": captured_owner(&client, "hello", "app.py").await?, "direction": "out" }
     });
     let (hello, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -2297,8 +2250,14 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
     assert_eq!(
         asked,
         [
-            (global_api::named_unit(&global_api::NAMED_POSITIONS[1]), 0),
-            (global_api::named_unit(&global_api::NAMED_POSITIONS[1]), 4),
+            (
+                global_api::named_source(&global_api::NAMED_POSITIONS[1]).to_string(),
+                0
+            ),
+            (
+                global_api::named_source(&global_api::NAMED_POSITIONS[1]).to_string(),
+                4
+            ),
         ],
         "each callee's position at its installed path, in one request: {requests:?}"
     );
@@ -2335,7 +2294,7 @@ async fn search_traversal_outgoing_names_a_callee_installed_after_the_first_walk
     before.push((".venv/lib/python3.12/site-packages/_virtualenv.py", ""));
     let (directory, client, _server_task) = served_workspace(&before, Some(configuration)).await?;
     let walk = json!({
-        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
+        "traversal": { "seed": captured_owner(&client, "hello", "app.py").await?, "direction": "out" }
     });
 
     let first = call_retrying_acceptance(&client, tool_request("search_retrieval", &walk)).await?;
@@ -2395,7 +2354,7 @@ async fn search_traversal_outgoing_over_an_unavailable_global_api_drops_package_
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -2425,8 +2384,8 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         python_runtime_environment::prepare,
     )
     .await?;
-    let caller = captured_seed(&client, "counted", "extra.py").await?;
-    let leaf = captured_seed(&client, "leaf", "graph.py").await?;
+    let caller = workspace_client::captured_owner(&client, "counted", "extra.py").await?;
+    let leaf = workspace_client::captured_owner(&client, "leaf", "graph.py").await?;
     for query in [
         format!("ASK {{ <{caller}> :calls <{leaf}> }}"),
         format!("ASK {{ <{caller}> :calls ?t FILTER(?t IN (<{leaf}>)) }}"),
@@ -2454,29 +2413,26 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
     assert_eq!(
         targets,
-        std::collections::BTreeSet::from([
-            leaf.as_str(),
-            "rift://symbol/stdlib/cpython/~/python/builtins#len"
-        ]),
+        std::collections::BTreeSet::from([leaf.as_str(), "rift://symbol/python/builtins#len"]),
         "{answer}"
     );
     let absent = call_retrying_acceptance(
         &client,
-        tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls <rift://symbol/local/~/python/absent> }}")})),
+        tool_request(
+            "search",
+            &json!({"query":format!("ASK {{ <{caller}> :calls <rift://symbol/python/absent> }}")}),
+        ),
     )
     .await?;
-    assert_eq!(
-        absent["answer"],
-        json!({"result":"boolean","value":false}),
-        "{absent}"
-    );
+    assert_eq!(absent["reason"], json!("no_results_found"), "{absent}");
     let continuation = call_retrying_acceptance(
         &client,
         tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls ?t FILTER NOT EXISTS {{ ?t :calls ?other }} }}")})),
     )
     .await?;
     assert_eq!(
-        continuation["reason"], "insufficient_coverage",
+        continuation["answer"],
+        json!({"result":"boolean","value":true}),
         "{continuation}"
     );
     client.cancel().await?;
@@ -2490,7 +2446,6 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
 async fn search_traversal_outgoing_over_a_global_api_without_declarations_drops_package_callees()
 -> TestResult {
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
-        python_collection: true,
         withheld_features: &["declarations"],
         ..global_api::FixtureOptions::default()
     })
@@ -2509,7 +2464,7 @@ async fn search_traversal_outgoing_over_a_global_api_without_declarations_drops_
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
+                    "seed": captured_owner(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
@@ -2584,7 +2539,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
+                "traversal": { "seed": captured_owner(&client, "hello", "app.py").await?, "direction": "out" }
             }),
         ),
     )
@@ -2602,9 +2557,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
     assert_eq!(
         requests[0]["positions"],
         json!([{
-            "unit": global_api::named_unit(&global_api::NAMED_POSITIONS[1]),
-            "revision": global_api::named_release(&global_api::NAMED_POSITIONS[1]),
-            "origin": {"kind": "registry", "endpoint": "pypi.org"},
+            "unit": global_api::named_source(&global_api::NAMED_POSITIONS[1]),
             "line": 0,
             "character": 4
         }])

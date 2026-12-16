@@ -1,22 +1,17 @@
-//! The analyzer manifest: what one publication's `analyzer_revision` is taken over.
+//! Inputs watched by the analyzer build: shipped grammar pins and source stat records.
 //!
-//! Two publications are comparable only when the analyzer that produced them is the same,
-//! so the revision has to change whenever the analysis would. The manifest states what
-//! the analysis depends on - each shipped grammar's package version, resolved source, and checksum, and the
-//! content digest of the extraction, normalization, identity, and document-builder source
-//! - and [`analyzer_revision`](crate::analyzer_revision) is the digest of that document.
-//!
-//! Cargo renders this document from the inputs of the current build and embeds its digest.
+//! Cargo reruns the build when a named source root or lockfile changes. The build advances
+//! its own revision counter; this document records the inputs without hashing their bytes.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rift_protocol::file_identity::FileStat;
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
 
-/// The lockfile the grammar versions and checksums are read from, relative to the
+/// The lockfile the grammar versions and resolved sources are read from, relative to the
 /// repository root.
 pub(super) const LOCKFILE_PATH: &str = "Cargo.lock";
 
@@ -27,7 +22,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 /// stands for every `.rs` file below it, because a publication's content is decided by
 /// the whole crate: which syntax element a grammar calls a declaration, which name it exports, and
 /// how a record is normalized and addressed. Grammars are not named here: the lockfile pins
-/// each one, a registry grammar by version and checksum and a forked grammar by its commit.
+/// each one, a registry grammar by version and a forked grammar by its commit.
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
@@ -62,19 +57,17 @@ struct GrammarPin {
     name: String,
     version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    checksum: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
 }
 
-/// One analyzed source file and the digest of its bytes.
+/// One analyzed source file and the stat captured from its path.
 #[derive(Debug, Serialize)]
 struct SourcePin {
     path: String,
-    digest: String,
+    stat: FileStat,
 }
 
-/// The document `analyzer_revision` is taken over.
+/// The source and grammar identities recorded beside one analyzer build.
 #[derive(Debug, Serialize)]
 struct AnalyzerManifest {
     grammars: Vec<GrammarPin>,
@@ -84,7 +77,7 @@ struct AnalyzerManifest {
 /// Renders the analyzer manifest from the tree below `root`.
 ///
 /// The rendering is RFC 8785 canonical JSON with a trailing newline. The work is one pass over the
-/// lockfile plus one read per analyzed source file, and the walk that finds those files
+/// lockfile plus one stat per analyzed source file, and the walk that finds those files
 /// examines at most 4096 entries at a depth of at most 8 directories below each named
 /// root.
 ///
@@ -103,10 +96,10 @@ pub fn render_analyzer_manifest(root: &Path) -> Result<String, ManifestError> {
         let found = analyzed_files(root, named, &mut examined)?;
         for relative in found {
             let path = root.join(&relative);
-            let bytes =
-                fs::read(&path).map_err(|source| ManifestError::Unreadable { path, source })?;
+            let metadata =
+                fs::metadata(&path).map_err(|source| ManifestError::Unreadable { path, source })?;
             sources.push(SourcePin {
-                digest: data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)),
+                stat: FileStat::of(&metadata),
                 path: relative,
             });
         }
@@ -202,7 +195,6 @@ fn grammar_pins(lockfile: &str) -> Vec<GrammarPin> {
             current = Some(GrammarPin {
                 name: String::new(),
                 version: String::new(),
-                checksum: None,
                 source: None,
             });
             continue;
@@ -214,8 +206,6 @@ fn grammar_pins(lockfile: &str) -> Vec<GrammarPin> {
             pin.name = value;
         } else if let Some(value) = quoted_value(line, "version") {
             pin.version = value;
-        } else if let Some(value) = quoted_value(line, "checksum") {
-            pin.checksum = Some(value);
         } else if let Some(value) = quoted_value(line, "source") {
             pin.source = Some(value);
         }
@@ -326,10 +316,9 @@ mod tests {
     use crate::analyzer_revision;
 
     #[test]
-    fn test_analyzer_revision_is_the_wire_digest_of_the_build_manifest() {
+    fn test_analyzer_revision_names_one_fixed_build() {
         let revision = analyzer_revision();
-        assert_eq!(revision.0.len(), 8, "{revision:?}");
-        assert!(revision.0.chars().all(|symbol| symbol.is_ascii_hexdigit()));
+        assert!(rift_protocol::revision::Revision::tree(&revision.0).is_ok());
         assert_eq!(
             revision,
             analyzer_revision(),
@@ -415,7 +404,6 @@ checksum = \"def\"\n";
         let named: Vec<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
         assert_eq!(named, ["tree-sitter", "tree-sitter-rust"]);
         assert_eq!(pins[0].version, "0.25.10");
-        assert_eq!(pins[0].checksum.as_deref(), Some("def"));
     }
 
     /// A tree carrying the lockfile and every analyzed source the renderer reads.
@@ -604,7 +592,6 @@ version = \"0.25.10\"\n";
 
         let named: Vec<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
         assert_eq!(named, ["tree-sitter"]);
-        assert_eq!(pins[0].checksum, None);
     }
 
     /// A refusal the renderer raised itself names no underlying failure: nothing below it

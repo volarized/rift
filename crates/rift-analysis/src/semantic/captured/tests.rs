@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_core::ProjectPath;
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
@@ -9,21 +9,51 @@ use crate::{
     ExactPackageLimits, IndexedFile, ModulePlacementInput, PackageSource, WorkspaceSemantics,
 };
 
+use crate::source::tests::captured_source;
+
+fn assert_same_uses(left: &WorkspaceSemantics, right: &WorkspaceSemantics) {
+    assert_eq!(left.modules, right.modules);
+    assert_eq!(
+        left.static_uses()
+            .map(|used| (left.use_owner(&used), used))
+            .collect::<Vec<_>>(),
+        right
+            .static_uses()
+            .map(|used| (right.use_owner(&used), used))
+            .collect::<Vec<_>>()
+    );
+}
+
 fn source() -> IndexedFile {
     source_file("src/lib.rs", "pub fn start() {}")
 }
 
 fn source_file(path: &str, text: &str) -> IndexedFile {
+    source_file_with_key(path, text, crate::test_capture::static_digest(text))
+}
+
+fn source_file_with_key(
+    path: &str,
+    text: &str,
+    fixture_file_key_1: rift_core::FileKey,
+) -> IndexedFile {
     let path = ProjectPath::new(path).expect("source path");
     let extension = path.as_str().rsplit_once('.').expect("source extension").1;
     let syntax = registry::provider_for_extension(extension)
         .expect("syntax provider")
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("source syntax");
     IndexedFile::new(
         path,
         Arc::new(text.to_owned()),
-        FileDigest::of(text.as_bytes()),
+        fixture_file_key_1,
         false,
         syntax,
     )
@@ -43,33 +73,37 @@ fn project_with_metadata(
     revision: u64,
     previous: Option<&WorkspaceSemantics>,
 ) -> WorkspaceSemantics {
-    project_with_edges(files, metadata, revision, previous, 64)
-}
-
-fn project_with_edges(
-    files: &[&IndexedFile],
-    metadata: &[PackageSource<'_>],
-    revision: u64,
-    previous: Option<&WorkspaceSemantics>,
-    edges_max: usize,
-) -> WorkspaceSemantics {
     let language = Language::from_identity_segment("javascript").expect("JavaScript language");
     let sources = files
         .iter()
-        .map(|file| PackageSource::new(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()))
+        .collect::<Vec<_>>();
+    let metadata_keys = metadata
+        .iter()
+        .map(|source| {
+            source
+                .identity()
+                .cloned()
+                .unwrap_or_else(|| crate::test_capture::digest(source.text()))
+        })
+        .collect::<Vec<_>>();
+    let metadata = metadata
+        .iter()
+        .zip(&metadata_keys)
+        .map(|(source, key)| source.with_identity(key))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
         &sources,
-        metadata,
+        &metadata,
         &[],
         ExactPackageLimits::new(16, 32_768),
     )
     .expect("captured context");
-    WorkspaceSemantics::prepare_captured_project_facts_after(input, files, 64, revision, previous)
+    WorkspaceSemantics::prepare_captured_project_facts_after(input, files, revision, previous)
         .expect("captured admission")
-        .build(edges_max, previous.map(WorkspaceSemantics::graph))
+        .build(previous.map(WorkspaceSemantics::graph))
         .expect("captured static semantics")
         .semantics
 }
@@ -93,11 +127,7 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
         .expect("local namespace");
     assert!(
         namespace
-            .reexport_work(
-                target.path(),
-                target.source_content(),
-                target.syntax_facts()
-            )
+            .reexport_work(target.path(), target.syntax_facts())
             .and_then(std::sync::OnceLock::get)
             .is_some()
     );
@@ -106,10 +136,10 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
     assert_eq!(warm.graph().records(), cold.graph().records());
     assert_eq!(warm.graph().edges(), cold.graph().edges());
     let has_forwarder = |view: &WorkspaceSemantics| {
-        view.edges().edges().any(|edge| {
-            edge.kind() == rift_protocol::read::EdgeKind::Aliases
-                && edge.from().as_str().ends_with("index.ts#forwarded")
-                && edge.to().as_str().contains("target.ts")
+        view.static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Aliases
+                && view.use_owner(&used).is_some_and(|owner| owner.as_str().ends_with("index#forwarded"))
+                && matches!(&used.target, rift_provider::NormalizedTarget::Symbol(to) if to.as_str().ends_with("/target"))
         })
     };
     assert!(!has_forwarder(&first));
@@ -118,6 +148,25 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
 
 #[test]
 fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::rust_namespace_reuses_checked_inputs_across_ecmascript_edits"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::rust_namespace_reuses_checked_inputs_across_ecmascript_edits"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+
     let lib = source_file(
         "src/lib.rs",
         "mod helper; pub fn start() { helper::ready(); }",
@@ -126,78 +175,73 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let original = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
-    let changed = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'second'\nversion = '0.1.0'",
-    )];
+    let original = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_1),
+    ];
+    let changed = [
+        PackageSource::new(&manifest, "[package]\nname = 'second'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_2),
+    ];
     let first = project_with_metadata(&[&lib, &helper, &before], &original, 1, None);
     let warm = project_with_metadata(&[&lib, &helper, &after], &original, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &original, 2, None);
-    assert!(Arc::ptr_eq(
-        first
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
-        warm.rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace")
+    assert!(std::ptr::eq(
+        rust_preparation(&first),
+        rust_preparation(&warm)
     ));
     assert_eq!(warm.graph().records(), cold.graph().records());
     assert_eq!(warm.graph().edges(), cold.graph().edges());
     assert_eq!(
-        warm.edges().edges().collect::<Vec<_>>(),
-        cold.edges().edges().collect::<Vec<_>>()
+        warm.static_uses().collect::<Vec<_>>(),
+        cold.static_uses().collect::<Vec<_>>()
     );
-    let reopened_lib = source_file("src/lib.rs", lib.source());
+    let reallocated_lib = IndexedFile::new_with_shared_syntax(
+        lib.path().clone(),
+        Arc::new(lib.source().to_owned()),
+        lib.file_key().clone(),
+        lib.executable(),
+        Arc::clone(lib.syntax_facts()),
+    );
+    let reallocated = project_with_metadata(
+        &[&reallocated_lib, &helper, &after],
+        &original,
+        3,
+        Some(&warm),
+    );
+    assert!(rust_preparation(&warm).shares_preparation(rust_preparation(&reallocated)));
+    let reallocated_cold =
+        project_with_metadata(&[&reallocated_lib, &helper, &after], &original, 3, None);
+    assert_eq!(
+        reallocated.graph().records(),
+        reallocated_cold.graph().records()
+    );
+    assert_eq!(
+        reallocated.graph().edges(),
+        reallocated_cold.graph().edges()
+    );
+    let reopened_lib = source_file_with_key("src/lib.rs", lib.source(), lib.file_key().clone());
     let reopened =
         project_with_metadata(&[&reopened_lib, &helper, &after], &original, 3, Some(&warm));
-    assert!(
-        warm.rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace")
-            .shares_preparation(
-                reopened
-                    .rust_module_cache
-                    .as_ref()
-                    .expect("captured Rust namespace")
-            )
-    );
+    assert!(rust_preparation(&warm).shares_preparation(rust_preparation(&reopened)));
     let reused = project_with_metadata(
         &[&reopened_lib, &helper, &after],
         &original,
         4,
         Some(&reopened),
     );
-    assert!(Arc::ptr_eq(
-        reopened
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
-        reused
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
+    assert!(std::ptr::eq(
+        rust_preparation(&reopened),
+        rust_preparation(&reused)
     ));
     let renamed = project_with_metadata(&[&lib, &helper, &after], &changed, 3, Some(&warm));
     let cold_renamed = project_with_metadata(&[&lib, &helper, &after], &changed, 3, None);
-    assert!(!Arc::ptr_eq(
-        warm.rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
-        renamed
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace")
+    assert!(!std::ptr::eq(
+        rust_preparation(&warm),
+        rust_preparation(&renamed)
     ));
     assert_eq!(renamed.graph().records(), cold_renamed.graph().records());
-    assert_eq!(
-        renamed.edges().edges().collect::<Vec<_>>(),
-        cold_renamed.edges().edges().collect::<Vec<_>>()
-    );
+    assert_same_uses(&renamed, &cold_renamed);
 }
 
 #[test]
@@ -210,21 +254,16 @@ fn removed_units_drop_their_definitions_and_only_the_original_publication_can_ca
     let fresh = static_project(&[&stable], 2, None);
     assert!(next.carries_declaration_identities(stable.path()));
     assert!(!next.carries_declaration_identities(removed.path()));
-    assert!(
-        first
-            .definitions
-            .as_ref()
-            .expect("previous definitions")
-            .shares_spans(
-                next.definitions.as_ref().expect("current definitions"),
-                &rift_core::SourceUnitId::for_project(stable.path()).expect("physical unit")
-            )
-    );
+    assert!(first.definitions.as_ref().shares_spans(
+        next.definitions.as_ref(),
+        &rift_core::SourceUnitId::for_project(stable.path()).expect("physical unit")
+    ));
     assert_eq!(next.graph().records(), fresh.graph().records());
-    assert_eq!(next.edges(), fresh.edges());
+    assert_same_uses(&next, &fresh);
 
     let language = Language::from_identity_segment("javascript").expect("language");
-    let sources = [PackageSource::new(stable.path(), stable.source())];
+    let sources =
+        [PackageSource::new(stable.path(), stable.source()).with_identity(stable.file_key())];
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
@@ -237,12 +276,11 @@ fn removed_units_drop_their_definitions_and_only_the_original_publication_can_ca
     let other = WorkspaceSemantics::prepare_captured_project_facts_after(
         input,
         &[&stable],
-        64,
         2,
         Some(&first),
     )
     .expect("prepared from original")
-    .build(64, Some(fork.graph()))
+    .build(Some(fork.graph()))
     .expect("normalized from fork")
     .semantics;
     assert!(!other.carries_declaration_identities(stable.path()));
@@ -272,6 +310,7 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
+        identity: document.file_key().clone(),
     };
     let other = SymbolNamespace::NamedLocal {
         name: "other".into(),
@@ -303,13 +342,7 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
             first
                 .definitions
                 .as_ref()
-                .expect("captured definition ranges")
-                .shares_spans(
-                    view.definitions
-                        .as_ref()
-                        .expect("captured definition ranges"),
-                    current.placement.unit(),
-                )
+                .shares_spans(view.definitions.as_ref(), current.placement.unit(),)
         );
         let row = |view: &WorkspaceSemantics| {
             let key = &view.graph().records()[0].contributions()[0];
@@ -330,7 +363,7 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
     assert_eq!(third.graph().records(), cold.graph().records());
     assert_eq!(third.graph().references(), cold.graph().references());
     assert_eq!(third.graph().edges(), cold.graph().edges());
-    assert_eq!(third.edges(), cold.edges());
+    assert_same_uses(&third, &cold);
     let (first_bytes, tracker) = first.get_heap_size_with_tracker(StandardTracker::new());
     let (second_bytes, tracker) = second.get_heap_size_with_tracker(tracker);
     let (third_bytes, _) = third.get_heap_size_with_tracker(tracker);
@@ -339,32 +372,6 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
     );
     assert!(first_bytes > 0 && second_bytes > 0 && third_bytes > 0);
     assert!(third_bytes < cold.get_heap_size_with_tracker(StandardTracker::new()).0);
-    let bounded_files = [&stable, &old];
-    let sources = bounded_files.map(|f| PackageSource::new(f.path(), f.source()));
-    let language = Language::from_identity_segment("javascript").expect("language");
-    let namespace = ModulePlacementInput::project(
-        &SymbolNamespace::Local,
-        &language,
-        &sources,
-        &[],
-        &[],
-        ExactPackageLimits::new(16, 32_768),
-    )
-    .expect("namespace");
-    let bounded = WorkspaceSemantics::prepare_captured_project_facts_after(
-        namespace,
-        &bounded_files,
-        first_stable.rows.len(),
-        4,
-        Some(&third),
-    )
-    .expect("bounded admission");
-    assert_eq!(
-        bounded.beyond_declaration_bound(),
-        std::slice::from_ref(old.path())
-    );
-    assert!(!bounded.admitted_all());
-    drop(bounded);
     let weak = Arc::downgrade(stable.syntax_facts());
     drop(stable);
     assert!(weak.upgrade().is_none());
@@ -372,6 +379,16 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
 
 #[test]
 fn unsupported_rust_use_keeps_independent_static_calls() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::unsupported_rust_use_keeps_independent_static_calls"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let rust = source_file(
         "src/lib.rs",
         "pub use ::dependency::Thing as Foreign; fn leaf() {} pub fn run() { leaf(); }",
@@ -381,12 +398,14 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         "function leaf() {} export function run() { leaf(); }",
     );
     let files = [&rust, &typescript];
-    let sources = files.map(|file| PackageSource::new(file.path(), file.source()));
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
+    let metadata = [captured_source(
         &manifest,
         "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n",
-    )];
+    )
+    .with_identity(&fixture_file_key_1)];
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -397,7 +416,7 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         ExactPackageLimits::new(16, 32_768),
     )
     .expect("captured context");
-    let view = WorkspaceSemantics::build_captured_project_facts(input, &files, 64, 256, 7, None)
+    let view = WorkspaceSemantics::build_captured_project_facts(input, &files, 7, None)
         .expect("captured static semantics")
         .semantics;
 
@@ -413,7 +432,7 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
             .expect("the file contributes its static call");
         let target = call.target_binding.as_ref().expect("local callee");
         assert_eq!(call.binding.unit(), target.unit());
-        assert!(view.static_edge_calls_complete(
+        assert!(view.static_call_evidence_complete(
             call.binding.unit(),
             Some(rift_syntax::ByteRange {
                 start: call.binding.range().start(),
@@ -434,17 +453,15 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
     let load = source_file("load.mjs", text);
     let other = source_file("other.mjs", "export function other() {}");
     let view = static_project(&[&load, &other], 7, None);
-    let target = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
-    )
-    .expect("runtime identity");
+    let target =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/javascript/fs#readFileSync")
+            .expect("runtime identity");
     let usages = view
         .static_usages(&target)
-        .map(|(binding, range, digest, role)| {
+        .map(|(binding, range, _, role)| {
             let start = usize::try_from(range.start).expect("start");
             let end = usize::try_from(range.end).expect("end");
             assert_eq!(binding.unit().key().as_str(), "load.mjs");
-            assert_eq!(digest, load.digest());
             (&text[start..end], role)
         })
         .collect::<Vec<_>>();
@@ -456,9 +473,8 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
         assert!(usages.contains(&("readFileSync", role)), "{usages:?}");
     }
     assert_eq!(usages.len(), 3, "{usages:?}");
-    let absent =
-        rift_protocol::identity::SymbolFqdn::parse("rift://symbol/stdlib/node/~/javascript/fs")
-            .expect("runtime identity");
+    let absent = rift_protocol::identity::SymbolAddress::parse("rift://symbol/javascript/fs")
+        .expect("runtime identity");
     assert_eq!(view.static_usages(&absent).count(), 0);
 
     let omitted = |path: &str| {
@@ -498,10 +514,13 @@ fn static_call_targets_follow_edits_and_held_views_keep_original_occurrences() {
     );
     let edited_view = static_project(&[&edited, &moved_target], 8, Some(&original_view));
     let cold_view = static_project(&[&edited, &moved_target], 8, None);
-    for (view, source, expected) in [
-        (&original_view, &original, "rift://source/project/jobs.mjs"),
-        (&edited_view, &edited, "rift://source/project/tasks.mjs"),
-        (&cold_view, &edited, "rift://source/project/tasks.mjs"),
+    for (view, expected) in [
+        (
+            &original_view,
+            "rift://source?namespace=local&path=jobs.mjs",
+        ),
+        (&edited_view, "rift://source?namespace=local&path=tasks.mjs"),
+        (&cold_view, "rift://source?namespace=local&path=tasks.mjs"),
     ] {
         let call = view
             .static_occurrences()
@@ -514,10 +533,6 @@ fn static_call_targets_follow_edits_and_held_views_keep_original_occurrences() {
                 .unit()
                 .to_string(),
             expected
-        );
-        assert_eq!(
-            call.source_digest,
-            FileDigest::of(source.source().as_bytes())
         );
     }
     let deleted_view = static_project(&[&edited], 9, Some(&edited_view));
@@ -560,12 +575,12 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
         .as_ref()
         .expect("captured replay");
     assert!(previous.compacted_positive_reads_for("main.mjs") > 0);
-    let row: Arc<[u8]> = first
+    let row = first
         .static_replay_artifact(caller.path())
-        .expect("portable row")
-        .into();
+        .expect("portable row");
     let files = [&caller, &target, &edited];
-    let sources = files.map(|file| PackageSource::new(file.path(), file.source()));
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
     let language = Language::from_identity_segment("javascript").expect("language");
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -577,10 +592,11 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
     )
     .expect("restart namespace");
     let restarted =
-        WorkspaceSemantics::prepare_captured_project_facts_after(namespace, &files, 64, 8, None)
+        WorkspaceSemantics::prepare_captured_project_facts_after(namespace, &files, 8, None)
             .expect("restart preparation")
-            .build_with_replay(64, None, &|path| {
-                (path == caller.path()).then(|| Arc::clone(&row))
+            .build_with_replay(None, &|path, context| {
+                (path == caller.path() && row.context.as_ref() == context.as_ref())
+                    .then(|| Arc::clone(&row.bytes))
             })
             .expect("portable restart")
             .semantics;
@@ -591,7 +607,7 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
         .expect("restored replay");
     assert_eq!(restored.restored, 1);
     assert!(restored.compacted_positive_reads_for("main.mjs") > 0);
-    assert_eq!(restarted.edges(), cold.edges());
+    assert_same_uses(&restarted, &cold);
 
     let renamed = source_file("jobs.mjs", "export function moved() {}");
     let changed = static_project(&[&caller, &renamed, &edited], 9, Some(&after));
@@ -617,7 +633,7 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
             .occurrences
             .shares_primary_at(&cold.static_resolution.occurrences, "main.mjs")
     );
-    assert_eq!(after.edges(), cold.edges());
+    assert_same_uses(&after, &cold);
     assert!(
         after
             .static_resolution
@@ -647,7 +663,7 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
 #[test]
 fn changed_captured_metadata_changes_identity_without_changing_source_or_history() {
     let file = source();
-    let sources = [PackageSource::new(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let owner = SymbolNamespace::Local;
@@ -655,7 +671,9 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
     let mut old_identity = None;
     for (revision, name) in [(7, "beacon"), (8, "compass")] {
         let metadata = format!("[package]\nname='{name}'\nversion='1.0.0'\n");
-        let context = [PackageSource::new(&metadata_path, &metadata)];
+        let fixture_file_key_1 = crate::test_capture::digest(&metadata);
+        let context =
+            [PackageSource::new(&metadata_path, &metadata).with_identity(&fixture_file_key_1)];
         let input = ModulePlacementInput::project(
             &owner,
             &language,
@@ -668,21 +686,20 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
         let prepared = WorkspaceSemantics::prepare_captured_project_facts_after(
             input,
             &[&file],
-            16,
             revision,
             captured.as_ref(),
         )
         .expect("admission with current metadata");
         assert!(prepared.admitted[0].held.is_none());
         let built = prepared
-            .build(16, captured.as_ref().map(WorkspaceSemantics::graph))
+            .build(captured.as_ref().map(WorkspaceSemantics::graph))
             .expect("captured semantics");
         let assembled = built
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained declaration");
-        let expected = SymbolFqdn::new(
-            owner.clone(),
+        let expected = crate::PackageAnalyzer::symbol_address(
+            &(owner.clone()),
             &language,
             &rift_protocol::identity::SymbolPath::declaration(
                 vec![name.to_owned()],
@@ -714,13 +731,24 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
 
 #[test]
 fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_history() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_history"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let file = source();
-    let sources = [PackageSource::new(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
-    let context = [PackageSource::new(
+    let context = [captured_source(
         &metadata_path,
         "[package]\nname='beacon'\nversion='1.0.0'\n",
-    )];
+    )
+    .with_identity(&fixture_file_key_1)];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     for owner in [
         SymbolNamespace::Local,
@@ -737,16 +765,15 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
             ExactPackageLimits::new(2, 256),
         )
         .expect("captured context");
-        let built =
-            WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 16, 7, None)
-                .expect("current namespace");
+        let built = WorkspaceSemantics::build_captured_project_facts(input, &[&file], 7, None)
+            .expect("current namespace");
         let assembled = built
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("declaration");
-        let logical = SymbolFqdn::parse(assembled.identity().expect("canonical identity").as_str())
+
+        SymbolAddress::parse(assembled.identity().expect("canonical identity").as_str())
             .expect("shared codec");
-        assert!(logical.matches_namespace(&owner));
         for key in assembled.contributions() {
             let contribution = built
                 .semantics
@@ -759,7 +786,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                     .expect("physical source")
                     .unit()
                     .to_string(),
-                "rift://source/project/src/lib.rs"
+                "rift://source?namespace=local&path=src/lib.rs"
             );
         }
         let input = ModulePlacementInput::project(
@@ -774,8 +801,6 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
         let unknown = WorkspaceSemantics::build_captured_project_facts(
             input,
             &[&file],
-            16,
-            16,
             8,
             Some(built.semantics.graph()),
         )
@@ -799,10 +824,22 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
 
 #[test]
 fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::captured_source_membership_mismatch_and_duplicate_documents_refuse"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let file = source();
     let owner = SymbolNamespace::Local;
     let language = Language::from_identity_segment("rust").expect("Rust language");
-    let changed = [PackageSource::new(file.path(), "pub fn changed() {}")];
+    let changed = [
+        PackageSource::new(file.path(), "pub fn changed() {}").with_identity(&fixture_file_key_1)
+    ];
     let input = ModulePlacementInput::project(
         &owner,
         &language,
@@ -812,10 +849,8 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
         ExactPackageLimits::new(1, 256),
     )
     .expect("different captured bytes");
-    assert!(
-        WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 16, 7, None).is_err()
-    );
-    let sources = [PackageSource::new(file.path(), file.source())];
+    assert!(WorkspaceSemantics::build_captured_project_facts(input, &[&file], 7, None).is_err());
+    let sources = [captured_source(file.path(), file.source())];
     let input = ModulePlacementInput::project(
         &owner,
         &language,
@@ -826,8 +861,7 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
     )
     .expect("captured source");
     assert!(
-        WorkspaceSemantics::build_captured_project_facts(input, &[&file, &file], 16, 16, 7, None)
-            .is_err()
+        WorkspaceSemantics::build_captured_project_facts(input, &[&file, &file], 7, None).is_err()
     );
 }
 
@@ -840,30 +874,26 @@ fn typescript_reexports_retain_alias_declarations_and_edges() {
     let jobs = source_file("jobs.ts", "export function leaf() {}");
     let job = source_file("job.ts", "export default function () { return 1; }");
     let view = static_project(&[&barrel, &jobs, &job], 1, None);
-    let aliases = view
-        .edges()
-        .edges()
-        .filter(|edge| edge.kind() == rift_protocol::read::EdgeKind::Aliases)
-        .collect::<Vec<_>>();
+    let aliases = graph_aliases(&view).collect::<Vec<_>>();
     assert_eq!(aliases.len(), 2);
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.from().as_str().ends_with("index.ts#leaf")
-                && edge.to().as_str().ends_with("jobs.ts#leaf"))
+            .any(|edge| edge.0.as_str().ends_with("index#leaf")
+                && edge.1.as_str().ends_with("jobs#leaf"))
     );
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.from().as_str().ends_with("index.ts#run")
-                && edge.to().as_str().ends_with("job.ts#default"))
+            .any(|edge| edge.0.as_str().ends_with("index#run")
+                && edge.1.as_str().ends_with("job#default"))
     );
     for alias in aliases {
         assert!(
             view.graph()
                 .records()
                 .iter()
-                .any(|record| record.identity() == Some(alias.from()))
+                .any(|record| record.identity() == Some(alias.0))
         );
     }
 }
@@ -871,15 +901,8 @@ fn typescript_reexports_retain_alias_declarations_and_edges() {
 #[test]
 fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     fn aliases(view: &WorkspaceSemantics) -> Vec<(String, String)> {
-        view.edges()
-            .edges()
-            .filter(|edge| edge.kind() == rift_protocol::read::EdgeKind::Aliases)
-            .map(|edge| {
-                (
-                    edge.from().as_str().to_owned(),
-                    edge.to().as_str().to_owned(),
-                )
-            })
+        graph_aliases(view)
+            .map(|edge| (edge.0.as_str().to_owned(), edge.1.as_str().to_owned()))
             .collect()
     }
     let barrel = source_file(
@@ -900,13 +923,9 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     assert!(
         edges
             .iter()
-            .any(|(from, to)| from.ends_with("index.ts#added") && to.ends_with("second.ts#added"))
+            .any(|(from, to)| from.ends_with("/index#added") && to.ends_with("/second#added"))
     );
-    assert!(
-        !edges
-            .iter()
-            .any(|(from, _)| from.ends_with("index.ts#kept"))
-    );
+    assert!(!edges.iter().any(|(from, _)| from.ends_with("/index#kept")));
     let changed = source_file("second.ts", "export function other() {}");
     let files = [&barrel, &first, &changed];
     let warm = static_project(&files, 3, Some(&warm));
@@ -914,7 +933,7 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     assert!(
         aliases(&warm)
             .iter()
-            .any(|(from, to)| from.ends_with("index.ts#kept") && to.ends_with("first.ts#kept"))
+            .any(|(from, to)| from.ends_with("/index#kept") && to.ends_with("/first#kept"))
     );
 }
 
@@ -942,19 +961,50 @@ fn assert_same_preparation(
 fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
     const LIBRARY: &str = "pub fn first() -> u8 {\n    1\n}\n\npub fn second() -> u8 {\n    2\n}\n\n\
                            pub struct Third;\n\npub use crate::second as again;\n";
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_keeps_the_rust_preparation_and_equals_cold"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_keeps_the_rust_preparation_and_equals_cold"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_3 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_keeps_the_rust_preparation_and_equals_cold"
+        )
+        .to_owned(),
+        "3".to_owned(),
+        "source".to_owned(),
+    );
+
     let paths = ["Cargo.toml", "a/Cargo.toml", "b/Cargo.toml"]
         .map(|path| ProjectPath::new(path).expect("manifest path"));
     let manifests = [
-        PackageSource::new(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+        PackageSource::new(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n")
+            .with_identity(&fixture_file_key_1),
         PackageSource::new(
             &paths[1],
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        ),
+        )
+        .with_identity(&fixture_file_key_2),
         PackageSource::new(
             &paths[2],
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
              [dependencies]\na = { path = \"../a\" }\n",
-        ),
+        )
+        .with_identity(&fixture_file_key_3),
     ];
     let library = source_file("a/src/lib.rs", LIBRARY);
     let caller = source_file(
@@ -1013,8 +1063,6 @@ fn static_outputs(view: &WorkspaceSemantics) -> String {
             resolution.analyzed_sources,
             resolution.unavailable_sources,
             resolution.unresolved_sites,
-            resolution.exhausted,
-            resolution.ended,
         )
     )
 }
@@ -1311,69 +1359,60 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
         ),
     ];
 
-    // Small edge limits end the static pass on its work budget at different places.
-    let mut carried_after_the_budget = 0;
-    for edges_max in (1..=40).chain([64]) {
-        let mut previous: Option<WorkspaceSemantics> = None;
-        for (step, (files, crate_manifest, package_manifest)) in steps.iter().enumerate() {
-            let metadata = [
-                PackageSource::new(&cargo, crate_manifest),
-                PackageSource::new(&package, package_manifest),
-                PackageSource::new(&tsconfig, tsconfig_text),
-            ];
-            let revision = u64::try_from(step).expect("step") + 1;
-            let at = format!("step {step} with {edges_max} edges");
-            let warm = project_with_edges(files, &metadata, revision, previous.as_ref(), edges_max);
-            let cold = project_with_edges(files, &metadata, revision, None, edges_max);
+    let mut previous: Option<WorkspaceSemantics> = None;
+    for (step, (files, crate_manifest, package_manifest)) in steps.iter().enumerate() {
+        let metadata = [
+            captured_source(&cargo, crate_manifest),
+            captured_source(&package, package_manifest),
+            captured_source(&tsconfig, tsconfig_text),
+        ];
+        let revision = u64::try_from(step).expect("step") + 1;
+        let at = format!("step {step}");
+        let warm = project_with_metadata(files, &metadata, revision, previous.as_ref());
+        let cold = project_with_metadata(files, &metadata, revision, None);
+        assert_eq!(
+            warm.graph().records(),
+            cold.graph().records(),
+            "records at {at}"
+        );
+        assert_eq!(
+            warm.graph().edges(),
+            cold.graph().edges(),
+            "graph edges at {at}"
+        );
+        assert_eq!(
+            warm.static_uses().collect::<Vec<_>>(),
+            cold.static_uses().collect::<Vec<_>>(),
+            "edges at {at}"
+        );
+        assert_eq!(
+            static_outputs(&warm),
+            static_outputs(&cold),
+            "static resolution at {at}"
+        );
+        let replay = warm.static_resolution.replay.as_deref();
+        let carried = replay
+            .zip(
+                previous
+                    .as_ref()
+                    .and_then(|previous| previous.static_resolution.replay.as_deref()),
+            )
+            .is_some_and(|(replay, previous)| replay.carries_rust_late_from(previous));
+        // Every step but the last changes what the static pass answers; the
+        // dependency edit names no source this fixture holds.
+        if let Some(previous) = previous.as_ref() {
             assert_eq!(
-                warm.graph().records(),
-                cold.graph().records(),
-                "records at {at}"
+                static_outputs(previous) != static_outputs(&warm),
+                step != 15,
+                "changed answers at {at}"
             );
-            assert_eq!(
-                warm.graph().edges(),
-                cold.graph().edges(),
-                "graph edges at {at}"
-            );
-            assert_eq!(
-                warm.edges().edges().collect::<Vec<_>>(),
-                cold.edges().edges().collect::<Vec<_>>(),
-                "edges at {at}"
-            );
-            assert_eq!(
-                static_outputs(&warm),
-                static_outputs(&cold),
-                "static resolution at {at}"
-            );
-            let replay = warm.static_resolution.replay.as_deref();
-            let carried = replay
-                .zip(
-                    previous
-                        .as_ref()
-                        .and_then(|previous| previous.static_resolution.replay.as_deref()),
-                )
-                .is_some_and(|(replay, previous)| replay.carries_rust_late_from(previous));
-            carried_after_the_budget += usize::from(carried && warm.static_resolution.exhausted);
-            if edges_max == 64 {
-                // Every step but the last changes what the static pass answers; the
-                // dependency edit names no source this fixture holds.
-                if let Some(previous) = previous.as_ref() {
-                    assert_eq!(
-                        static_outputs(previous) != static_outputs(&warm),
-                        step != 15,
-                        "changed answers at {at}"
-                    );
-                }
-                let replay = replay.expect("retained replay inputs");
-                // Only the ECMAScript edits leave every Rust input unchanged.
-                assert_eq!(carried, (1..=4).contains(&step), "late Rust at {at}");
-                assert_eq!(replay.built_rust_namespaces, !carried, "namespaces at {at}");
-            }
-            previous = Some(warm);
         }
+        let replay = replay.expect("retained replay inputs");
+        // Only the ECMAScript edits leave every Rust input unchanged.
+        assert_eq!(carried, (1..=4).contains(&step), "late Rust at {at}");
+        assert_eq!(replay.built_rust_namespaces, !carried, "namespaces at {at}");
+        previous = Some(warm);
     }
-    // Some late Rust passes that ended on the budget repeat from the same work left.
-    assert!(carried_after_the_budget > 0);
 }
 
 #[test]
@@ -1390,14 +1429,18 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
     );
     let files = [&lib, &helper];
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
+    let metadata = [captured_source(
         &manifest,
         "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
     )];
+    let metadata_keys = metadata.map(|source| crate::test_capture::digest(source.text()));
+    let metadata = std::array::from_fn::<_, 1, _>(|index| {
+        metadata[index].with_identity(&metadata_keys[index])
+    });
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let sources = files
         .iter()
-        .map(|file| PackageSource::new(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()))
         .collect::<Vec<_>>();
     let project = |flags: &[&str], revision, previous: Option<&WorkspaceSemantics>| {
         let input = ModulePlacementInput::project(
@@ -1416,13 +1459,11 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
                 .with_rust_configuration(&manifest, flags)
                 .expect("captured flags")
         };
-        WorkspaceSemantics::prepare_captured_project_facts_after(
-            input, &files, 64, revision, previous,
-        )
-        .expect("captured admission")
-        .build(64, previous.map(WorkspaceSemantics::graph))
-        .expect("captured static semantics")
-        .semantics
+        WorkspaceSemantics::prepare_captured_project_facts_after(input, &files, revision, previous)
+            .expect("captured admission")
+            .build(previous.map(WorkspaceSemantics::graph))
+            .expect("captured static semantics")
+            .semantics
     };
     let primary = ["feature=\"primary\""];
     let steps: [&[&str]; 4] = [&[], &primary, &primary, &[]];
@@ -1437,8 +1478,8 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
             "step {step}"
         );
         assert_eq!(
-            warm.edges().edges().collect::<Vec<_>>(),
-            cold.edges().edges().collect::<Vec<_>>(),
+            warm.static_uses().collect::<Vec<_>>(),
+            cold.static_uses().collect::<Vec<_>>(),
             "step {step}"
         );
         assert_eq!(static_outputs(&warm), static_outputs(&cold), "step {step}");
@@ -1463,6 +1504,16 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
 
 #[test]
 fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let lib = source_file(
         "src/lib.rs",
         "extern crate self as me; mod helper; \
@@ -1472,18 +1523,15 @@ fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_1),
+    ];
     let first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
     assert_eq!(warm.graph().records(), cold.graph().records());
-    assert_eq!(
-        warm.edges().edges().collect::<Vec<_>>(),
-        cold.edges().edges().collect::<Vec<_>>()
-    );
+    assert_same_uses(&warm, &cold);
     assert_eq!(static_outputs(&warm), static_outputs(&cold));
     let replay = warm
         .static_resolution
@@ -1503,62 +1551,17 @@ fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
 }
 
 #[test]
-fn carried_rust_namespaces_past_their_recorded_work_resolve_without_the_carry() {
-    let lib = source_file(
-        "src/lib.rs",
-        "mod helper; pub fn start() { helper::ready(); }",
-    );
-    let helper = source_file("src/helper.rs", "pub fn ready() { inner(); } fn inner() {}");
-    let before = source_file("index.ts", "export function initial() {}");
-    let after = source_file("index.ts", "export function updated() {}");
-    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
-    let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
-    // `src/lib.rs` runs again and builds the namespaces, which cannot fit no work.
-    let held = Arc::get_mut(
-        first
-            .static_resolution
-            .replay
-            .as_mut()
-            .expect("captured replay"),
-    )
-    .expect("unshared replay");
-    held.saturate_without("src/lib.rs");
-    held.record_no_rust_namespace_work();
-    let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
-    let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
-    assert_eq!(warm.graph().records(), cold.graph().records());
-    assert_eq!(
-        warm.edges().edges().collect::<Vec<_>>(),
-        cold.edges().edges().collect::<Vec<_>>()
-    );
-    assert_eq!(static_outputs(&warm), static_outputs(&cold));
-    assert!(
-        static_outputs(&warm).contains("ready"),
-        "resolved Rust calls"
-    );
-    let replay = warm
-        .static_resolution
-        .replay
-        .as_deref()
-        .expect("retained replay inputs");
-    // The publication kept nothing of the earlier one.
-    assert!(
-        !replay.carries_rust_late_from(
-            first
-                .static_resolution
-                .replay
-                .as_deref()
-                .expect("captured replay")
-        )
-    );
-}
-
-#[test]
 fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let lib = source_file(
         "src/lib.rs",
         "mod helper; pub fn start() { helper::ready(); }",
@@ -1567,10 +1570,10 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_1),
+    ];
     let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     // Without its held primary result, `src/lib.rs` runs again and reads the namespaces.
     Arc::get_mut(
@@ -1585,10 +1588,7 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
     let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
     assert_eq!(warm.graph().records(), cold.graph().records());
-    assert_eq!(
-        warm.edges().edges().collect::<Vec<_>>(),
-        cold.edges().edges().collect::<Vec<_>>()
-    );
+    assert_same_uses(&warm, &cold);
     assert_eq!(static_outputs(&warm), static_outputs(&cold));
     let replay = warm
         .static_resolution
@@ -1605,5 +1605,70 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
                 .as_deref()
                 .expect("captured replay")
         )
+    );
+}
+
+fn graph_aliases(
+    view: &WorkspaceSemantics,
+) -> impl Iterator<Item = (&SymbolAddress, SymbolAddress)> {
+    view.graph().edges().iter().filter_map(|edge| {
+        if edge.kind() != rift_core::EdgeKind::Alias {
+            return None;
+        }
+        let owner = view
+            .graph()
+            .record_for(edge.source().reference())?
+            .identity()?;
+        let rift_provider::NormalizedTarget::Symbol(target) = edge.target() else {
+            return None;
+        };
+        Some((owner, target.clone()))
+    })
+}
+
+#[test]
+fn shared_syntax_keeps_replay_under_a_new_capture_identity() {
+    use rift_protocol::file_identity::{FileIdentity, GitBlobId};
+    let original = source_file(
+        "main.ts",
+        "function leaf() {} export function main() { leaf(); }",
+    );
+    let first = static_project(&[&original], 7, None);
+    let identity = FileIdentity::Blob {
+        id: GitBlobId::from_bytes([93; 20]),
+        length: u64::try_from(original.source().len()).expect("source length"),
+    };
+    let captured = IndexedFile::new_with_shared_syntax(
+        original.path().clone(),
+        Arc::clone(original.source_content()),
+        original.file_key().clone(),
+        original.executable(),
+        Arc::clone(original.syntax_facts()),
+    )
+    .with_capture_identity(Some(identity));
+    let after = static_project(&[&captured], 8, Some(&first));
+    assert_same_uses(&after, &first);
+    assert!(
+        after
+            .static_resolution
+            .occurrences
+            .shares_primary_at(&first.static_resolution.occurrences, "main.ts")
+    );
+    let bytes = after
+        .static_replay_artifact(captured.path())
+        .expect("artifact")
+        .bytes;
+    let start = bytes
+        .iter()
+        .position(|byte| *byte == b'{')
+        .expect("payload");
+    let artifact: serde_json::Value = serde_json::from_slice(&bytes[start..]).expect("artifact");
+    assert_eq!(
+        artifact["source"]["identity"],
+        serde_json::to_value(rift_core::FileKey::captured(
+            std::path::Path::new("main.ts"),
+            identity
+        ))
+        .expect("identity")
     );
 }

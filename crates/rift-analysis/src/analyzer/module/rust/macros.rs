@@ -622,6 +622,11 @@ mod tests {
 
     #[test]
     fn captured_literal_definition_callbacks_keep_original_ranges_and_refuse_changed_definitions() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::captured_literal_definition_callbacks_keep_original_ranges_and_refuse_changed_definitions").to_owned(),
+            "1".to_owned(), "source".to_owned(),
+        );
+
         let source = "macro_rules! crate_root { () => { unknown! {}; pub mod de; include!(\"generated.rs\"); }; }";
         let path = rift_core::ProjectPath::new("src/crate_root.rs").expect("original path");
         let facts = rift_syntax::SyntaxProvider::analyze(
@@ -629,6 +634,7 @@ mod tests {
             rift_syntax::SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             rift_syntax::SyntaxLimits::default(),
         )
@@ -638,6 +644,7 @@ mod tests {
             path: &path,
             source,
             syntax: &facts,
+            identity: fixture_file_key_1.clone(),
         };
         let symbol = facts
             .symbols()
@@ -683,12 +690,24 @@ mod tests {
     }
 
     fn definition_scope(source: &str, changed: Option<&str>) -> Scope {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::definition_scope").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(module_path!(), "::definition_scope").to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("src/crate_root.rs").expect("captured path");
         let document = rift_syntax::SyntaxProvider::analyze(
             &rift_syntax::RustSyntaxProvider::default(),
             rift_syntax::SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             rift_syntax::SyntaxLimits::default(),
         )
@@ -698,6 +717,7 @@ mod tests {
             path: &path,
             source: changed.unwrap_or(source),
             syntax: &facts,
+            identity: fixture_file_key_2.clone(),
         };
         let symbol = facts
             .symbols()
@@ -913,7 +933,7 @@ fn events<'a>(file: &'a SelectedFile<'a>) -> Vec<Event<'a>> {
 
 struct Context<'a, 'configuration> {
     inventory: &'a Inventory<'a>,
-    originals: &'a BTreeMap<&'a str, &'a str>,
+    originals: &'a super::Originals<'a>,
     configurations: &'configuration super::configuration::Configurations<'a>,
     depth_max: usize,
     library: bool,
@@ -935,8 +955,11 @@ impl Context<'_, '_> {
         }
         let result = (|| {
             let file = self.inventory.get(path)?;
-            if self.originals.get(path).copied() != Some(file.source)
-                || !super::source_is_valid(file.syntax, file.source)
+            if !self
+                .originals
+                .get(path)
+                .is_some_and(|original| original.holds(file))
+                || !super::source_is_valid(file)
                 || file.syntax.macro_invocations().is_none()
             {
                 return None;
@@ -1038,7 +1061,10 @@ impl Context<'_, '_> {
         }
         let (path, range) = scope.definition(name)?;
         let defining = self.inventory.get(path.as_str())?;
-        if self.originals.get(path.as_str()).copied() != Some(defining.source)
+        if !self
+            .originals
+            .get(path.as_str())
+            .is_some_and(|original| original.holds(defining))
             || defining.syntax.has_errors()
             || !defining.syntax.symbols().iter().any(|symbol| {
                 symbol.name == name
@@ -1132,7 +1158,12 @@ impl Context<'_, '_> {
             match event {
                 Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
                     let transparent = transparent_definition(file.source, symbol, scope);
-                    scope.define(file, symbol, transparent, self.originals.get(path).copied());
+                    scope.define(
+                        file,
+                        symbol,
+                        transparent,
+                        self.originals.get(path).map(|original| original.text),
+                    );
                 }
                 Event::Symbol(symbol)
                     if macro_use(tokens, symbol, self.library, self.depth_max)? =>
@@ -1198,7 +1229,7 @@ pub(super) fn children<'a>(
     file: &'a SelectedFile<'a>,
     directory: &str,
     inventory: &'a Inventory<'a>,
-    originals: &'a BTreeMap<&'a str, &'a str>,
+    originals: &'a super::Originals<'a>,
     scope: (
         Scope,
         &mut std::collections::BTreeSet<ByteRange>,
@@ -1253,7 +1284,9 @@ pub(super) fn children<'a>(
         match event {
             Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
                 let transparent = transparent_definition(file.source, symbol, &scope);
-                let original = originals.get(file.path.as_str()).copied();
+                let original = originals
+                    .get(file.path.as_str())
+                    .map(|original| original.text);
                 scope.define(file, symbol, transparent, original);
             }
             Event::Symbol(symbol) => {
@@ -1783,7 +1816,10 @@ impl Context<'_, '_> {
     }
 
     fn outline_keeps_macro_scope(&self, file: &SelectedFile<'_>) -> bool {
-        if self.originals.get(file.path.as_str()).copied() != Some(file.source)
+        if !self
+            .originals
+            .get(file.path.as_str())
+            .is_some_and(|original| original.holds(file))
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1842,7 +1878,10 @@ impl Context<'_, '_> {
         if symbols.next().is_some()
             || symbol.item_range != *range
             || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
-            || self.originals.get(path.as_str()).copied() != Some(defining.source)
+            || !self
+                .originals
+                .get(path.as_str())
+                .is_some_and(|original| original.holds(defining))
             || defining.syntax.has_errors()
         {
             return None;

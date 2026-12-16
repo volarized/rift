@@ -4,43 +4,15 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::configuration::{CONFIGURATION_PATTERNS_MAX, LANGUAGES_MAX};
+use crate::configuration::CONFIGURATION_PATTERNS_MAX;
 use crate::dependencies::PackageContextEntry;
-use crate::read::{
-    Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolFqdn, TreeRevision,
-};
+use crate::read::{ExactKind, Language, ProjectPath, ReadWarning, SymbolAddress, TreeRevision};
 use crate::schema;
 use crate::search::PathPattern;
 
-/// Effective language entries one map carries, including configured and shipped languages.
-pub const MAP_LANGUAGES_MAX: usize = 128;
-const _: () = assert!(MAP_LANGUAGES_MAX > LANGUAGES_MAX);
 /// Bytes one LSP process key may hold.
 pub const MAP_LSP_PROCESS_KEY_BYTES_MAX: usize = 129;
 
-/// Directory depth a [`MapModule`] tree carries, at most. A directory deeper than this folds
-/// into its deepest listed ancestor's counts and lists no [`MapModule::children`] of its own.
-pub const MAP_MODULE_DEPTH_MAX: usize = 3;
-/// Directories at one level of the workspace map.
-pub const MAP_MODULES_MAX: usize = 1_000;
-/// [`WorkspaceMap::hubs`] entries one map carries, at most.
-pub const MAP_HUBS_MAX: usize = 20;
-/// [`WorkspaceMap::entry_points`] entries one map carries, at most.
-pub const MAP_ENTRY_POINTS_MAX: usize = 50;
-/// [`WorkspaceMap::docs`] entries one map carries, at most.
-pub const MAP_DOCS_MAX: usize = 100;
-/// [`WorkspaceMap::packages`] entries one map carries, at most.
-pub const MAP_PACKAGES_MAX: usize = 1_000;
-
-/// [`WorkspaceMap::module_edges`] entries one map carries, at most.
-pub const MAP_MODULE_EDGES_MAX: usize = 100;
-
-/// [`WorkspaceMap::recommendations`] entries one map carries, at most.
-pub const MAP_RECOMMENDATIONS_MAX: usize = 100;
-/// Characters in one recommendation's project folder, at most.
-pub const MAP_RECOMMENDATION_ROOT_CHARS_MAX: usize = 1_000;
-/// Characters in one recommendation's exact apply command, at most.
-pub const MAP_RECOMMENDATION_COMMAND_CHARS_MAX: usize = 8_192;
 /// Apply commands in one recommendation, at most: a new profile's root, then the language's
 /// `lsp` property.
 pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
@@ -55,55 +27,40 @@ pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
 pub struct WorkspaceMap {
     /// Tree revision of the publication this map was computed from.
     pub revision: TreeRevision,
-    /// Digest of the accepted configuration the language settings describe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configuration_revision: Option<Digest>,
     /// Per-language totals and effective settings. Indexed languages come first; each
     /// group is sorted by language identity. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = MAP_LANGUAGES_MAX))]
     pub languages: Vec<MapLanguage>,
     /// Workspace directories holding indexed files, in path order, each carrying counts
-    /// inclusive of its descendants. A directory deeper than [`MAP_MODULE_DEPTH_MAX`] folds
-    /// into its deepest listed ancestor. Absent when empty.
+    /// inclusive of its descendants. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = MAP_MODULES_MAX))]
     pub modules: Vec<MapModule>,
-    /// The most-referenced symbols, ranked by reference count descending with identity
-    /// breaking ties. Absent when empty.
+    /// Every symbol, ranked by reference count descending with identity breaking ties. Absent
+    /// when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 20))]
     pub hubs: Vec<MapHub>,
-    /// Symbols carrying the `entrypoint` facet, in identity order. Absent when empty.
+    /// Symbols carrying the `entrypoint` contribution, in identity order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 50))]
-    pub entry_points: Vec<SymbolFqdn>,
+    pub entry_points: Vec<SymbolAddress>,
     /// Markdown-language files, in path order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 100))]
     pub docs: Vec<ProjectPath>,
     /// Modules the workspace resolved a reference between, ranked by that count descending
     /// with `from` then `to` breaking ties. A reference whose source or target is not
     /// project-located contributes none, and a reference between two files of one module is
-    /// not an edge. At most [`MAP_MODULE_EDGES_MAX`] entries. Absent when
-    /// empty.
+    /// not an edge. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 100))]
     pub module_edges: Vec<MapModuleEdge>,
     /// Packages the workspace depends on, as its manifests and lockfiles state them, in
     /// `manager`, `name`, then selector order. Each entry carries the exact version a
     /// lockfile pins or the requirement a manifest declares, so a manifest-only project
-    /// lists no resolved version. At most [`MAP_PACKAGES_MAX`] entries; a workspace
-    /// depending on more lists the first in that order. Absent when empty.
+    /// lists no resolved version. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 1_000))]
     pub packages: Vec<PackageContextEntry>,
     /// Language servers not selected by this project's configuration, with exact commands that
     /// select them, and an install step for the user to confirm when the server is missing.
-    /// Sorted by project folder and language, at most [`MAP_RECOMMENDATIONS_MAX`] entries.
-    /// Absent when empty.
+    /// Sorted by project folder and language. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 100))]
     pub recommendations: Vec<MapRecommendation>,
     /// Conditions that qualify this map. Absent when empty.
     #[serde(default, skip_serializing)]
@@ -204,20 +161,20 @@ pub struct MapRecommendation {
     /// Exact language identity served by the recommended process.
     pub language: Language,
     /// Folder relative to this map's project. `.` selects the project itself.
-    #[schemars(length(min = 1, max = 1_000))]
+    #[schemars(length(min = 1))]
     pub root: String,
     /// Exact command that installs a missing server, quoted for this server's operating system.
     /// A step for the user to confirm before it runs, never run unasked; it skips package
     /// scripts but still fetches packages into the project. Precedes `commands`. Absent when
     /// the server is installed or embedded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 8_192))]
+    #[schemars(length(min = 1))]
     pub install: Option<String>,
     /// Exact `rift config set` commands, one per property, run in order and quoted for this
     /// server's operating system. A new profile's `root` comes first.
     #[schemars(
         length(min = 1, max = MAP_RECOMMENDATION_COMMANDS_MAX),
-        inner(length(min = 1, max = 8_192))
+        inner(length(min = 1))
     )]
     pub commands: Vec<String>,
 }
@@ -248,11 +205,8 @@ pub struct MapModule {
     /// Declarations under this directory, descendants included.
     #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub symbols: u64,
-    /// Direct child directories, in path order. A directory at
-    /// [`MAP_MODULE_DEPTH_MAX`] lists none; its deeper descendants are already folded into
-    /// its own counts. Absent when empty.
+    /// Direct child directories, in path order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = MAP_MODULES_MAX))]
     pub children: Vec<MapModule>,
 }
 
@@ -261,7 +215,7 @@ pub struct MapModule {
 #[serde(deny_unknown_fields)]
 pub struct MapHub {
     /// The referenced symbol.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// What the symbol is in its provider's vocabulary, such as `trait` or `function`.
     pub kind: ExactKind,
     /// References this symbol's declaration received across the workspace.
@@ -280,7 +234,6 @@ mod tests {
     fn map() -> WorkspaceMap {
         WorkspaceMap {
             revision: TreeRevision("4e1b6c1ab5d6ddbd.1764460800000123".to_owned()),
-            configuration_revision: None,
             languages: vec![MapLanguage::indexed(
                 Language::from_identity_segment("rust").expect("rust language"),
                 214,
@@ -298,15 +251,13 @@ mod tests {
                 }],
             }],
             hubs: vec![MapHub {
-                symbol: SymbolFqdn::parse(
-                    "rift://symbol/local/~/rust/rift_server/read#ReadService",
-                )
-                .expect("canonical symbol FQDN"),
+                symbol: SymbolAddress::parse("rift://symbol/rust/rift_server/read#ReadService")
+                    .expect("canonical symbol FQDN"),
                 kind: ExactKind("struct".to_owned()),
                 references: 87,
             }],
             entry_points: vec![
-                SymbolFqdn::parse("rift://symbol/local/~/rust/rift#main")
+                SymbolAddress::parse("rift://symbol/rust/rift#main")
                     .expect("canonical symbol FQDN"),
             ],
             docs: vec![ProjectPath("README.md".to_owned())],
@@ -379,12 +330,12 @@ mod tests {
         );
         assert_eq!(
             value["hubs"][0]["symbol"],
-            json!("rift://symbol/local/~/rust/rift_server/read#ReadService")
+            json!("rift://symbol/rust/rift_server/read#ReadService")
         );
         assert_eq!(value["hubs"][0]["kind"], json!("struct"));
         assert_eq!(
             value["entry_points"][0],
-            json!("rift://symbol/local/~/rust/rift#main")
+            json!("rift://symbol/rust/rift#main")
         );
         assert_eq!(value["docs"][0], json!("README.md"));
         assert_eq!(
@@ -446,45 +397,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_carries_collection_bounds_matching_the_reused_and_named_constants() {
+    fn schema_bounds_only_the_recommendation_commands() {
         let schema = serde_json::to_value(schema_for!(WorkspaceMap)).expect("map schema");
-        let properties = &schema["properties"];
-        assert_eq!(
-            properties["languages"]["maxItems"],
-            json!(MAP_LANGUAGES_MAX)
-        );
-        assert_eq!(properties["modules"]["maxItems"], json!(MAP_MODULES_MAX));
-        assert_eq!(properties["hubs"]["maxItems"], json!(MAP_HUBS_MAX));
-        assert_eq!(
-            properties["entry_points"]["maxItems"],
-            json!(MAP_ENTRY_POINTS_MAX)
-        );
-        assert_eq!(properties["docs"]["maxItems"], json!(MAP_DOCS_MAX));
-        assert_eq!(
-            properties["module_edges"]["maxItems"],
-            json!(MAP_MODULE_EDGES_MAX)
-        );
-        assert_eq!(properties["packages"]["maxItems"], json!(MAP_PACKAGES_MAX));
-        assert_eq!(
-            properties["recommendations"]["maxItems"],
-            json!(MAP_RECOMMENDATIONS_MAX)
-        );
         let recommendation = &schema["$defs"]["MapRecommendation"]["properties"];
-        assert_eq!(
-            recommendation["root"]["maxLength"],
-            json!(MAP_RECOMMENDATION_ROOT_CHARS_MAX)
-        );
         assert_eq!(
             recommendation["commands"]["maxItems"],
             json!(MAP_RECOMMENDATION_COMMANDS_MAX)
         );
-        assert_eq!(
-            recommendation["commands"]["items"]["maxLength"],
-            json!(MAP_RECOMMENDATION_COMMAND_CHARS_MAX)
-        );
-
-        let module = &schema["$defs"]["MapModule"]["properties"];
-        assert_eq!(module["children"]["maxItems"], json!(MAP_MODULES_MAX));
     }
 
     #[test]

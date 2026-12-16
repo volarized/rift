@@ -1,15 +1,6 @@
 error_namespace! {
     analysis;
 
-    documentation_digest_mismatch {
-        message = "documentation field {field} has a digest mismatch",
-        action = "supply bytes matching the recorded digest and retry",
-        fields = {
-            field: required(string),
-            source: optional(source),
-        },
-    }
-
     documentation_duplicate_source {
         message = "documentation field {field} names a duplicate source",
         action = "send each documentation source once and retry",
@@ -121,15 +112,6 @@ error_namespace! {
         },
     }
 
-    package_declarations_exceeded {
-        message = "package declaration count exceeds its accepted limit",
-        action = "reduce package declarations below the accepted limit and retry",
-        fields = {
-            package: required(string),
-            path: optional(path),
-        },
-    }
-
     package_identity_invalid {
         message = "package identity cannot form a source unit, resolver, or symbol",
         action = "correct package identity and retry",
@@ -154,16 +136,6 @@ error_namespace! {
         fields = {
             cause: optional(cause),
             path: optional(path),
-        },
-    }
-
-    package_input_import_limit_exceeded {
-        message = "package import roots exceed their accepted limit",
-        action = "reduce package import roots below their accepted limit and retry",
-        fields = {
-            bound: required(unsigned),
-            field: required(string),
-            observed: required(unsigned),
         },
     }
 

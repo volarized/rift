@@ -3,22 +3,69 @@ use std::error::Error;
 use std::path::Path;
 
 use rift_error::errors;
-use rift_protocol::read::{CommitAuthor, SymbolVersionKind};
+use rift_protocol::read::CommitAuthor;
 
 use crate::lock::{LIVE_LOCK_ATTEMPTS_MAX, lock_live_checked};
-use crate::{
-    ChangedPath, CommitRecord, DeclarationChange, HistoryStore, MovedDeclaration, RenamedPath,
-    STORE_FOLDER_NAME, StoreLocation,
-};
+use crate::{CommitRecord, ContributionRecord, HistoryStore, STORE_FOLDER_NAME, StoreLocation};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ChangedPath {
-    ChangedPath {
-        path: path.to_owned(),
-        old_blob: old.map(str::to_owned),
-        new_blob: new.map(str::to_owned),
+fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ContributionRecord {
+    use rift_protocol::change::{ChangeIdentity, ChangeKind, ContributionChange};
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SymbolAddress};
+    let owner = SymbolAddress::parse("rift://symbol/rust/app/parse").expect("owner");
+    let identity = |path: &str| ChangeIdentity {
+        fqdn: Some(SymbolAddress::parse("rift://symbol/rust/app#parse").expect("public address")),
+        source: SourceAddress::builder(
+            SourceNamespace::Local,
+            rift_protocol::identity::SourceTarget::Path(path.to_owned()),
+        )
+        .build()
+        .expect("source"),
+        binding: None,
+    };
+    ContributionRecord {
+        before: old.map(|_| owner.clone()),
+        after: new.map(|_| owner.clone()),
+        change: ContributionChange {
+            kind: match (old, new) {
+                (None, _) => ChangeKind::Added,
+                (_, None) => ChangeKind::Removed,
+                _ => ChangeKind::Modified,
+            },
+            before: old.map(|_| identity(path)),
+            after: new.map(|_| identity(path)),
+        },
     }
+}
+
+/// Round-trips every fixture path through the indexed production reader.
+fn assert_captured(
+    reads: &crate::StoreReads,
+    commit: &crate::StoredCommit,
+    expected: &[ContributionRecord],
+) -> TestResult {
+    for record in expected {
+        let owner = record
+            .after
+            .as_ref()
+            .or(record.before.as_ref())
+            .ok_or("captured owner")?;
+        let identity = record
+            .change
+            .after
+            .as_ref()
+            .or(record.change.before.as_ref())
+            .ok_or("captured source")?;
+        let rift_protocol::identity::SourceTarget::Path(path) = identity.source.target() else {
+            return Err("path source".into());
+        };
+        assert_eq!(
+            reads.contribution_changes_for(commit, owner, path)?,
+            std::slice::from_ref(record)
+        );
+    }
+    Ok(())
 }
 
 /// One commit changing `src/lib.rs`'s `parse` and moving `old.rs` to `new.rs`.
@@ -28,11 +75,11 @@ fn commit(id: &str, base: Option<&str>, time: i64, message: &str) -> CommitRecor
         changed("old.rs", Some("bb"), None),
         changed("new.rs", None, Some("bb")),
     ];
-    let renames = ChangedPath::pure_renames(&paths);
     CommitRecord {
         id: id.to_owned(),
         base: base.map(str::to_owned),
         boundary: false,
+        complete: true,
         author: CommitAuthor {
             name: "Rift Fixture".to_owned(),
             email: "fixture@rift.invalid".to_owned(),
@@ -40,18 +87,8 @@ fn commit(id: &str, base: Option<&str>, time: i64, message: &str) -> CommitRecor
         committed_at: format!("2026-01-01T00:00:{time:02}+00:00"),
         time,
         message: message.to_owned(),
-        paths,
-        renames,
-        moves: vec![MovedDeclaration {
-            old_path: "src/old_home.rs".to_owned(),
-            new_path: "src/lib.rs".to_owned(),
-            qualified_name: "helper".to_owned(),
-        }],
-        declarations: vec![DeclarationChange {
-            path: "src/lib.rs".to_owned(),
-            qualified_name: "parse".to_owned(),
-            change: SymbolVersionKind::BodyChanged,
-        }],
+        paths: vec!["src/lib.rs".into(), "old.rs".into(), "new.rs".into()],
+        contributions: paths,
     }
 }
 
@@ -91,20 +128,14 @@ fn sqlite_refusal<'error>(
 }
 
 fn stored_row_counts(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<i64>> {
-    [
-        "commits",
-        "changed_paths",
-        "renamed_paths",
-        "moved_declarations",
-        "changed_declarations",
-    ]
-    .into_iter()
-    .map(|table| {
-        connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
+    ["commits", "contribution_changes"]
+        .into_iter()
+        .map(|table| {
+            connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 #[test]
@@ -114,50 +145,20 @@ fn missing_store_tables_retain_each_read_operation_and_sqlite_source() -> TestRe
     let reads = store.reader().connect()?;
     let head = reads.commit("c3")?.ok_or("c3 is held")?;
     let mut filler = store.filler()?.ok_or("no other filler runs")?;
-    filler.connection().execute_batch(
-        "DROP TABLE changed_declarations; DROP TABLE renamed_paths;
-         DROP TABLE moved_declarations; DROP TABLE changed_paths;",
-    )?;
-    for (error, operation, table) in [
-        (
-            reads
-                .declaration_change(&head, "src/lib.rs", "parse")
-                .expect_err("missing table"),
-            "read declaration change",
-            "changed_declarations",
-        ),
-        (
-            reads
-                .renamed_from(&head, "new.rs")
-                .expect_err("missing table"),
-            "read renamed path",
-            "renamed_paths",
-        ),
-        (
-            reads
-                .moved_from(&head, "src/lib.rs", "helper")
-                .expect_err("missing table"),
-            "read moved declaration",
-            "moved_declarations",
-        ),
-        (
-            reads.changed_paths(&head, 10).expect_err("missing table"),
-            "read changed paths",
-            "changed_paths",
-        ),
-        (
-            reads
-                .changed_declarations(&head, 10)
-                .expect_err("missing table"),
-            "read changed declarations",
-            "changed_declarations",
-        ),
-    ] {
-        assert_eq!(
-            sqlite_refusal(&error, operation).to_string(),
-            format!("no such table: {table}")
-        );
-    }
+    filler
+        .connection()
+        .execute_batch("DROP TABLE contribution_changes")?;
+    let error = reads
+        .contribution_changes_for(
+            &head,
+            &rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/parse")?,
+            "src/lib.rs",
+        )
+        .expect_err("missing table");
+    assert_eq!(
+        sqlite_refusal(&error, "read contribution changes").to_string(),
+        "no such table: contribution_changes"
+    );
     filler.connection().execute_batch("DROP TABLE commits")?;
     for (error, operation) in [
         (
@@ -227,12 +228,8 @@ fn invalid_stored_column_retains_conversion_error_for_commit_and_held_reads() ->
 
 #[test]
 fn refused_child_writes_roll_back_prior_commits_and_message_index_entries() -> TestResult {
-    for (table, operation) in [
-        ("changed_paths", "write changed path"),
-        ("renamed_paths", "write renamed path"),
-        ("moved_declarations", "write moved declaration"),
-        ("changed_declarations", "write changed declaration"),
-    ] {
+    {
+        let (table, operation) = ("contribution_changes", "write contribution change");
         let folder = tempfile::tempdir()?;
         let store = filled(folder.path(), "aa")?;
         let mut filler = store.filler()?.ok_or("no other filler runs")?;
@@ -257,20 +254,16 @@ fn refused_child_writes_roll_back_prior_commits_and_message_index_entries() -> T
         let reads = store.reader().connect()?;
         assert!(reads.commit("c4")?.is_none());
         assert!(reads.commit("c5")?.is_none());
-        assert!(reads.search_messages("Unpublished", 10)?.is_empty());
-        assert_eq!(reads.search_messages("lexical", 10)?, ["c3", "c1"]);
+        assert!(reads.search_messages("Unpublished")?.is_empty());
+        assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
     }
     Ok(())
 }
 
 #[test]
 fn refused_child_deletes_roll_back_trim_and_commit_replacement() -> TestResult {
-    for table in [
-        "changed_paths",
-        "renamed_paths",
-        "moved_declarations",
-        "changed_declarations",
-    ] {
+    {
+        let table = "contribution_changes";
         let folder = tempfile::tempdir()?;
         let store = filled(folder.path(), "aa")?;
         let mut filler = store.filler()?.ok_or("no other filler runs")?;
@@ -300,8 +293,8 @@ fn refused_child_deletes_roll_back_trim_and_commit_replacement() -> TestResult {
         assert_eq!(stored_row_counts(filler.connection())?, before);
         filler.check_message_index()?;
         let reads = store.reader().connect()?;
-        assert_eq!(reads.search_messages("release", 10)?, ["c2"]);
-        assert!(reads.search_messages("Replacement", 10)?.is_empty());
+        assert_eq!(reads.search_messages("release")?, ["c2"]);
+        assert!(reads.search_messages("Replacement")?.is_empty());
     }
     Ok(())
 }
@@ -335,43 +328,23 @@ fn missing_message_index_refuses_batch_and_trim_without_changing_rows() -> TestR
 }
 
 #[test]
-fn incompatible_store_table_refuses_schema_creation_with_sqlite_source() -> TestResult {
+fn incompatible_history_table_is_rebuilt_and_accepts_contributions() -> TestResult {
     let folder = tempfile::tempdir()?;
     let location = StoreLocation::new(folder.path(), "aa");
     std::fs::create_dir_all(location.folder())?;
     let connection = rusqlite::Connection::open(location.database())?;
-    connection.execute_batch("CREATE TABLE changed_paths(unrelated TEXT)")?;
+    connection.execute_batch("CREATE TABLE contribution_changes(unrelated TEXT)")?;
     drop(connection);
-    let error = HistoryStore::open(&location).expect_err("required column is missing");
-    assert!(
-        sqlite_refusal(&error, "create store tables")
-            .to_string()
-            .contains("no such column: commit_row")
-    );
+    let store = HistoryStore::open(&location)?;
+    let record = commit("rebuilt", None, 1, "rebuild history");
+    store
+        .filler()?
+        .ok_or("filler")?
+        .write_batch(std::slice::from_ref(&record))?;
+    let reads = store.reader().connect()?;
+    let held = reads.commit("rebuilt")?.ok_or("rebuilt commit")?;
+    assert_captured(&reads, &held, &record.contributions)?;
     Ok(())
-}
-
-#[test]
-fn pure_renames_pair_one_to_one_blob_ids_only() {
-    let paths = [
-        changed("a.rs", Some("1"), None),
-        changed("b.rs", None, Some("1")),
-        changed("c.rs", Some("2"), Some("3")),
-    ];
-    assert_eq!(
-        ChangedPath::pure_renames(&paths),
-        vec![RenamedPath {
-            old_path: "a.rs".to_owned(),
-            new_path: "b.rs".to_owned()
-        }]
-    );
-    // Two additions carry the deleted blob id, so the id pairs no rename.
-    let ambiguous = [
-        changed("x/__init__.py", Some("0"), None),
-        changed("y/__init__.py", None, Some("0")),
-        changed("z/__init__.py", None, Some("0")),
-    ];
-    assert!(ChangedPath::pure_renames(&ambiguous).is_empty());
 }
 
 #[test]
@@ -386,80 +359,55 @@ fn a_reader_answers_commits_declarations_renames_and_message_terms() -> TestResu
     assert_eq!(head.author.name, "Rift Fixture");
     assert_eq!(head.author.email, "fixture@rift.invalid");
     assert_eq!(head.summary(), Some("Fix lexical ranking"));
-    assert_eq!(
-        reads.declaration_change(&head, "src/lib.rs", "parse")?,
-        Some(SymbolVersionKind::BodyChanged)
-    );
-    assert_eq!(
-        reads.declaration_change(&head, "src/lib.rs", "other")?,
-        None
-    );
-    assert_eq!(
-        reads.renamed_from(&head, "new.rs")?.as_deref(),
-        Some("old.rs")
-    );
-    assert_eq!(reads.renamed_from(&head, "src/lib.rs")?, None);
-    assert_eq!(
-        reads.moved_from(&head, "src/lib.rs", "helper")?.as_deref(),
-        Some("src/old_home.rs")
-    );
-    assert_eq!(reads.moved_from(&head, "src/lib.rs", "parse")?, None);
+    assert_captured(
+        &reads,
+        &head,
+        &commit("c3", Some("c2"), 30, "Fix lexical ranking").contributions,
+    )?;
     assert!(reads.commit("absent")?.is_none());
 
     let root = reads.commit("c1")?.ok_or("c1 is held")?;
     assert_eq!(root.message, "Add lexical search\n\nThe body.");
     assert_eq!(root.summary(), Some("Add lexical search"));
 
-    assert_eq!(reads.search_messages("lexical", 10)?, ["c3", "c1"]);
-    assert_eq!(reads.search_messages("release", 10)?, ["c2"]);
-    assert_eq!(reads.search_messages("lexical", 1)?, ["c3"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
+    assert_eq!(reads.search_messages("release")?, ["c2"]);
     assert_eq!(reads.chain_head()?.as_deref(), Some("c3"));
     Ok(())
 }
 
 #[test]
-fn changed_paths_answer_in_path_order_up_to_the_limit() -> TestResult {
+fn changed_paths_answer_every_path_in_order() -> TestResult {
     let folder = tempfile::tempdir()?;
     let store = filled(folder.path(), "aa")?;
     let reads = store.reader().connect()?;
     let commit = reads.commit("c2")?.ok_or("c2 is held")?;
 
     assert_eq!(
-        reads.changed_paths(&commit, 10)?,
+        reads.changed_paths(&commit)?,
         ["new.rs", "old.rs", "src/lib.rs"]
     );
-    assert_eq!(reads.changed_paths(&commit, 2)?, ["new.rs", "old.rs"]);
-    assert!(reads.changed_paths(&commit, 0)?.is_empty());
     Ok(())
 }
 
 #[test]
-fn changed_declarations_answer_in_key_order_up_to_the_limit() -> TestResult {
+fn changed_declarations_are_selected_by_owner_and_path() -> TestResult {
     let folder = tempfile::tempdir()?;
     let store = HistoryStore::open(&StoreLocation::new(folder.path(), "aa"))?;
     let mut filler = store.filler()?.ok_or("the first filler takes the lock")?;
     let mut record = commit("c1", None, 10, "Change three");
-    record.declarations = [("src/lib.rs", "parse"), ("a.rs", "b"), ("a.rs", "a")]
-        .map(|(path, qualified_name)| DeclarationChange {
-            path: path.to_owned(),
-            qualified_name: qualified_name.to_owned(),
-            change: SymbolVersionKind::BodyChanged,
-        })
+    record.contributions = ["src/lib.rs", "a.rs", "b.rs"]
+        .map(|path| changed(path, Some("a"), Some("b")))
         .to_vec();
     filler.write_batch(&[record])?;
     let reads = store.reader().connect()?;
     let commit = reads.commit("c1")?.ok_or("c1 is held")?;
-    let keys = |limit| -> Result<Vec<String>, rift_error::RiftError> {
-        Ok(reads
-            .changed_declarations(&commit, limit)?
-            .into_iter()
-            .map(|key| format!("{}:{}", key.path, key.qualified_name))
-            .collect())
-    };
-
-    assert_eq!(keys(10)?, ["a.rs:a", "a.rs:b", "src/lib.rs:parse"]);
-    assert_eq!(keys(2)?, ["a.rs:a", "a.rs:b"]);
-    assert!(keys(0)?.is_empty());
+    let records = reads.contribution_changes_for(
+        &commit,
+        &rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/parse")?,
+        "src/lib.rs",
+    )?;
+    assert_eq!(records, vec![changed("src/lib.rs", Some("a"), Some("b"))]);
     Ok(())
 }
 
@@ -481,7 +429,7 @@ fn a_filler_reports_what_it_holds_and_replaces_a_commit_held_under_another_base(
     assert_eq!(held["c2"].base, None);
     assert!(held["c2"].boundary);
     let reads = store.reader().connect()?;
-    assert_eq!(reads.search_messages("again", 10)?, ["c2"]);
+    assert_eq!(reads.search_messages("again")?, ["c2"]);
     filler.check_message_index()?;
     Ok(())
 }
@@ -497,16 +445,16 @@ fn trim_keeps_the_window_union_and_the_message_index_stays_valid() -> TestResult
     assert_eq!(filler.trim(&keep)?, 0, "a second trim deletes nothing");
 
     let reads = store.reader().connect()?;
-    assert_eq!(reads.search_messages("lexical", 10)?, ["c3"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3"]);
     assert!(reads.commit("c1")?.is_none());
     filler.check_message_index()?;
     let rows: i64 =
         filler
             .connection()
-            .query_row("SELECT COUNT(*) FROM changed_declarations", [], |row| {
+            .query_row("SELECT COUNT(*) FROM contribution_changes", [], |row| {
                 row.get(0)
             })?;
-    assert_eq!(rows, 2);
+    assert_eq!(rows, 6);
     Ok(())
 }
 
@@ -537,7 +485,7 @@ fn a_second_filler_is_refused_while_readers_read() -> TestResult {
     let second = HistoryStore::open(&location)?;
     assert!(second.filler()?.is_none(), "one filler at a time");
     let reads = second.reader().connect()?;
-    assert_eq!(reads.search_messages("fix", 10)?.len(), 2);
+    assert_eq!(reads.search_messages("fix")?.len(), 2);
     let refused = reads.connection().execute("DELETE FROM commits", []);
     assert!(refused.is_err(), "a read connection writes nothing");
     Ok(())
@@ -736,7 +684,7 @@ fn a_store_error_names_its_operation_and_the_drivers_text() -> TestResult {
     let reads = store.reader().connect()?;
 
     let refused = reads
-        .search_messages("\"unbalanced", 10)
+        .search_messages("\"unbalanced")
         .expect_err("a malformed full-text query refuses");
 
     let rendered = refused.to_string();
@@ -942,7 +890,7 @@ fn a_failed_batch_records_a_rolled_back_transaction() -> TestResult {
     let mut filler = store.filler()?.ok_or("no other filler runs")?;
     filler
         .connection()
-        .execute_batch("DROP TABLE changed_paths")?;
+        .execute_batch("DROP TABLE contribution_changes")?;
     let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
 
     filler
@@ -988,7 +936,7 @@ fn a_batch_whose_commit_fails_rolls_back_and_names_the_commit() -> TestResult {
     );
     assert_eq!(
         stored_row_counts(filler.connection())?,
-        [0, 0, 0, 0, 0],
+        [0, 0],
         "the failed commit wrote nothing"
     );
     let rolled_back = [
@@ -1052,7 +1000,8 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
     let mut writer = first.filler()?.ok_or("first writer")?;
     let mut other_writer = second.filler()?.ok_or("other writer")?;
     let mut foreign = commit("same", None, 50, "foreign needle");
-    foreign.paths = vec![changed("foreign.rs", None, Some("blob"))];
+    foreign.paths = vec!["foreign.rs".into()];
+    foreign.contributions = vec![changed("foreign.rs", None, Some("blob"))];
     other_writer.write_batch(&[foreign])?;
     writer.write_batch(&[
         commit("same", None, 10, "needle first"),
@@ -1061,15 +1010,15 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
     writer.check_message_index()?;
     other_writer.check_message_index()?;
     let read = first.reader().connect()?;
-    assert_eq!(read.search_messages("needle", 1)?, ["next"]);
-    assert!(read.search_messages("foreign", 10)?.is_empty());
+    assert_eq!(read.search_messages("needle")?, ["next", "same"]);
+    assert!(read.search_messages("foreign")?.is_empty());
     assert_eq!(read.chain_head()?.as_deref(), Some("next"));
     let other = second.reader();
     let other_read = other.connect()?;
-    assert_eq!(other_read.search_messages("needle", 1)?, ["same"]);
+    assert_eq!(other_read.search_messages("needle")?, ["same"]);
     assert_eq!(other_read.chain_head()?.as_deref(), Some("same"));
     let commit = other_read.commit("same")?.ok_or("foreign commit")?;
-    assert_eq!(other_read.changed_paths(&commit, 10)?, ["foreign.rs"]);
+    assert_eq!(other_read.changed_paths(&commit)?, ["foreign.rs"]);
     assert_eq!(writer.trim(&BTreeSet::from(["same".into()]))?, 1);
     assert_eq!(other_read.held()?.len(), 1);
     drop(second);
@@ -1089,7 +1038,7 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
             .get::<_, String>(0))?,
         "keep"
     );
-    assert_eq!(read.search_messages("needle", 10)?, ["same"]);
+    assert_eq!(read.search_messages("needle")?, ["same"]);
     Ok(())
 }
 
@@ -1116,5 +1065,178 @@ fn concurrent_repository_openers_initialize_wal_and_their_history_scopes() -> Te
         assert!(active.location().has_scope()?);
         assert!(active.sweep()?.deleted().is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn a_stale_store_is_rebuilt_and_contribution_bindings_round_trip() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let location = StoreLocation::new(folder.path(), "aa");
+    std::fs::create_dir_all(location.folder())?;
+    let connection = rusqlite::Connection::open(location.database())?;
+    connection.execute_batch("CREATE TABLE commits(row INTEGER PRIMARY KEY)")?;
+    drop(connection);
+    let store = HistoryStore::open(&location)?;
+    let mut record = commit("captured", None, 1, "capture binding");
+    let binding = rift_protocol::symbol_read::SymbolBinding::new(
+        std::collections::BTreeMap::from([("build".to_owned(), "selected".to_owned())]),
+    )?;
+    record.contributions[0]
+        .change
+        .after
+        .as_mut()
+        .ok_or("after identity")?
+        .binding = Some(binding);
+    store
+        .filler()?
+        .ok_or("filler")?
+        .write_batch(std::slice::from_ref(&record))?;
+    let reads = store.reader().connect()?;
+    let captured = reads.commit("captured")?.ok_or("captured commit")?;
+    assert_captured(&reads, &captured, &record.contributions)?;
+    Ok(())
+}
+
+#[test]
+fn indexed_changes_keep_distinct_owners_after_ownerless_and_repeated_rows() -> TestResult {
+    use rift_protocol::identity::SymbolAddress;
+    let folder = tempfile::tempdir()?;
+    let store = HistoryStore::open(&StoreLocation::new(folder.path(), "indexed"))?;
+    let first = SymbolAddress::parse("rift://symbol/rust/app/parse")?;
+    let second = SymbolAddress::parse("rift://symbol/rust/app/other")?;
+    let mut record = commit("c1", None, 1, "capture contribution owners");
+    let mut ownerless = changed("physical.rs", None, Some("new"));
+    ownerless.after = None;
+    ownerless.change.after.as_mut().ok_or("after")?.fqdn = None;
+    record.contributions = vec![ownerless; 300];
+    record
+        .contributions
+        .extend(vec![changed("repeated.rs", None, Some("new")); 300]);
+    let mut partner = changed("partner.rs", None, Some("new"));
+    partner.after = Some(second.clone());
+    record.contributions.push(partner.clone());
+    record.complete = false;
+    store.filler()?.ok_or("filler")?.write_batch(&[record])?;
+    let reads = store.reader().connect()?;
+    let held = reads.commit("c1")?.ok_or("commit")?;
+    assert!(!held.complete);
+    assert!(!held.boundary);
+    assert_eq!(reads.changed_owners(&held)?, vec![second.clone(), first]);
+    assert_eq!(
+        reads.contribution_changes_for(&held, &second, "partner.rs")?,
+        vec![partner]
+    );
+    assert!(
+        reads
+            .contribution_changes_for(&held, &second, "repeated.rs")?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn rebuilding_one_stale_scope_preserves_another_owners_history() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let first = StoreLocation::repository(folder.path(), "first");
+    let second = StoreLocation::repository(folder.path(), "second");
+    let first_store = HistoryStore::open(&first)?;
+    let second_store = HistoryStore::open(&second)?;
+    first_store
+        .filler()?
+        .ok_or("first filler")?
+        .write_batch(&[commit("lost", None, 1, "stale")])?;
+    let kept = commit("kept", None, 2, "other owner");
+    second_store
+        .filler()?
+        .ok_or("second filler")?
+        .write_batch(std::slice::from_ref(&kept))?;
+    let db = rusqlite::Connection::open(first.database())?;
+    let id: i64 = db.query_row(
+        "SELECT id FROM history_scopes WHERE revision='first'",
+        [],
+        |row| row.get(0),
+    )?;
+    db.execute_batch(&format!("DROP TABLE history_{id}_changed_paths; CREATE TABLE history_{id}_changed_paths(commit_row INTEGER,path TEXT,old_blob TEXT,new_blob TEXT)"))?;
+    drop(db);
+    drop(first_store);
+    let rebuilt = HistoryStore::open(&first)?;
+    assert!(rebuilt.reader().connect()?.commit("lost")?.is_none());
+    let reads = second_store.reader().connect()?;
+    let held = reads.commit("kept")?.ok_or("other owner retained")?;
+    assert_captured(&reads, &held, &kept.contributions)?;
+    rebuilt
+        .filler()?
+        .ok_or("rebuilt filler")?
+        .write_batch(&[commit("fresh", None, 3, "fresh")])?;
+    assert!(rebuilt.reader().connect()?.commit("fresh")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_current_store_reopens_while_another_connection_holds_the_write_lock() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let store = filled(folder.path(), "held")?;
+    let writer = rusqlite::Connection::open(store.location().database())?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let reopened = HistoryStore::open(&StoreLocation::new(folder.path(), "held"))?;
+    assert_eq!(
+        reopened.reader().connect()?.commit("c3")?,
+        store.reader().connect()?.commit("c3")?
+    );
+    writer.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn repository_raw_revisions_keep_bounded_lock_names_and_restart_identity() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let revision = serde_json::json!(["owner/path", "λ".repeat(16_384), [0, 255]]).to_string();
+    let location = StoreLocation::repository(root.path(), &revision);
+    let first = HistoryStore::open(&location)?;
+    let lock = first.fill_lock_path();
+    assert!(lock.file_name().ok_or("lock name")?.len() < 64);
+    assert_eq!(lock, HistoryStore::open(&location)?.fill_lock_path());
+    let other = HistoryStore::open(&StoreLocation::repository(root.path(), "other"))?;
+    assert!(other.sweep()?.deleted().is_empty());
+    drop(first);
+    assert_eq!(other.sweep()?.deleted(), [revision.as_str()]);
+    let reopened = HistoryStore::open(&location)?;
+    assert_ne!(lock, reopened.fill_lock_path());
+    assert!(location.has_scope()?);
+    Ok(())
+}
+
+#[test]
+fn repository_open_retries_a_scope_swept_before_its_live_lock() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let active = HistoryStore::open(&StoreLocation::repository(root.path(), "active"))?;
+    let target = StoreLocation::repository(root.path(), "target");
+    let mut attempts = 0;
+    let opened = HistoryStore::open_checked(&target, &mut || {
+        attempts += 1;
+        if attempts == 1 {
+            assert_eq!(
+                active.sweep().expect("sweep selected scope").deleted(),
+                ["target"]
+            );
+        }
+    })?;
+    assert_eq!(attempts, 2);
+    assert!(opened.location().has_scope()?);
+    assert!(active.sweep()?.deleted().is_empty());
+    drop(opened);
+    assert_eq!(active.sweep()?.deleted(), ["target"]);
+    let error = HistoryStore::open_checked(&target, &mut || {
+        assert_eq!(
+            active.sweep().expect("retire selected scope").deleted(),
+            ["target"]
+        );
+    })
+    .expect_err("repeatedly retired scope is refused");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::history_store::lock_unstable::SLUG
+    );
+    assert!(!target.has_scope()?);
     Ok(())
 }

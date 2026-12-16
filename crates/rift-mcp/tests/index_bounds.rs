@@ -1,14 +1,13 @@
 //! The bounds a large workspace meets first, proven through the served surface: the
-//! lexical index's `[search.lexical] units_max` key, the `[source] workspace_size` key,
+//! lexical publication, the `[source] workspace_size` key,
 //! one file a syntax provider refuses under its own bounds, one file the Contribution
 //! contract refuses, and the file bound on `search`'s `paths.force_include`.
 //!
 //! A workspace past `workspace_size` refuses to build naming the key and its maximum, and
 //! the same workspace under the default serves; lowering `workspace_size` on a served
-//! workspace fails the rebuild, and the next request answers from the last snapshot with
-//! `stale_index` naming the key. A workspace past `units_max` serves, and `search` answers
-//! from identifier matching with `lexical_ranking_unavailable` naming the key and its
-//! maximum. A workspace holding one file past the syntax depth bound still answers
+//! workspace fails the rebuild, and a read fails with indexing progress at its readiness
+//! deadline.
+//! A workspace holding one file past the syntax depth bound still answers
 //! `search` from its other file, with the deep file absent, and raising
 //! `[providers.syntax] max_depth` indexes it; a force-included file the
 //! Contribution contract refuses is left out the same way, and the answer names it. A
@@ -20,11 +19,11 @@ use crate::workspace_client;
 
 use std::fs;
 
-use rift_core::constants::{FORCE_INCLUDE_FILES_MAX, READ_RESULTS_MAX_DEFAULT};
+use rift_core::constants::FORCE_INCLUDE_FILES_MAX;
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use serde_json::{Value, json};
 use workspace_client::{
-    ReadDiagnostics, TestResult, failed_call, served_root, served_root_unsettled, served_workspace,
+    ReadDiagnostics, TestResult, failed_call, served_root_unsettled, served_workspace,
     tool_failure, tool_request,
 };
 
@@ -34,11 +33,8 @@ const ANSWER_ATTEMPTS_MAX: usize = 100;
 /// Wait between two polls of a served answer.
 const ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Text files past `units_max = 1000`, one lexical unit each.
+/// Text files contributing one lexical unit each.
 const UNIT_FILE_COUNT: usize = 1_100;
-
-/// The smallest `units_max` acceptance admits, on its own table.
-const UNITS_MAX_CONFIGURATION: &str = "[search.lexical]\nunits_max = 1000\n";
 
 /// Parenthesis nesting past the shipped syntax depth bound of 512.
 const DEEP_NESTING: usize = 600;
@@ -93,14 +89,6 @@ async fn search_page(
         .ok_or_else(|| "search answers with structured content".into())
 }
 
-/// The `detail` of the first logged warning whose code is `code`, when one is.
-fn warning_detail<'a>(warnings: &'a [Value], code: &str) -> Option<&'a str> {
-    warnings
-        .iter()
-        .find(|warning| warning["code"] == code)
-        .and_then(|warning| warning["detail"].as_str())
-}
-
 /// Polls `search` for `query` under a bound until `accept` takes the answer.
 async fn search_until(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
@@ -138,56 +126,30 @@ async fn search_until_under(
 }
 
 #[tokio::test]
-async fn a_workspace_past_units_max_serves_and_search_names_the_key() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    for (name, source) in unit_files() {
-        fs::write(directory.path().join(name), source)?;
-    }
-    let mut configuration = hermetic_search::HERMETIC_TABLES.to_owned();
-    configuration.push_str(UNITS_MAX_CONFIGURATION);
-    fs::write(directory.path().join("rift.toml"), configuration)?;
-    let (client, server_task) = served_root(directory.path()).await?;
-
-    // The lexical commit runs behind the publication, so the store's refusal reaches the
-    // answer once the lane has run it; until then the answer names the commit it waits on.
-    let answer = search_until(
+async fn a_growing_workspace_keeps_its_lexical_units() -> TestResult {
+    let files = unit_files();
+    let (directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
+    let answer = search_page(&client, "beacon").await?;
+    assert!(hit_paths(&answer).contains(&"lib.rs"), "{answer:#}");
+    fs::write(
+        directory.path().join("added.rs"),
+        "pub fn lighthouse() {}\n",
+    )?;
+    let updated = search_until(
         &client,
-        "beacon",
-        "the refused commit never reached search",
-        |_, warnings| {
-            warning_detail(warnings, "lexical_ranking_unavailable").is_some_and(|detail| {
-                detail.ends_with(
-                    "lexical index received more units than its accepted limit of 1000: field units_max, observed 1107; resend the same request after a short delay",
-                )
-            })
-        },
+        "lighthouse",
+        "added source never answered",
+        |answer, _| hit_paths(answer).contains(&"added.rs"),
     )
     .await?;
-    assert!(
-        hit_paths(&answer).contains(&"lib.rs"),
-        "identifier matching still answers: {answer:#}"
-    );
-
-    // Issue #623: removing excess input restores the lexical ranking without a restart.
-    for index in 0..200 {
-        fs::remove_file(directory.path().join(format!("note-{index:04}.txt")))?;
-    }
-    let recovered = search_until(
-        &client,
-        "beacon",
-        "the lexical ranking never recovered after removing excess input",
-        |_, warnings| warning_detail(warnings, "lexical_ranking_unavailable").is_none(),
-    )
-    .await?;
-    assert!(hit_paths(&recovered).contains(&"lib.rs"), "{recovered:#}");
-
+    assert!(hit_paths(&updated).contains(&"added.rs"), "{updated:#}");
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn the_same_workspace_serves_under_the_default_units_max() -> TestResult {
+async fn a_workspace_serves_all_lexical_files() -> TestResult {
     let files = unit_files();
     let (_directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
 
@@ -255,7 +217,7 @@ async fn a_raised_providers_syntax_bound_indexes_the_file_the_default_leaves_out
 
 /// Whether the request logged a `source_unavailable` warning naming `path`.
 fn names_unavailable(warnings: &[Value], path: &str) -> bool {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     warnings
         .iter()
         .any(|warning| warning["code"] == "source_unavailable" && warning["unit"] == unit)
@@ -394,11 +356,6 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
 async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change_rebuilds()
 -> TestResult {
     let files = workspace_files();
-    // One recorder from before the server starts: every span the server opens, and each
-    // close a database connection task runs, reaches the same registry. A recorder
-    // installed while the server holds open spans closes their parents in a registry
-    // that never issued them.
-    let mut diagnostics = ReadDiagnostics::capture()?;
     let (directory, client, server_task) = workspace_size_phase(
         "Waiting for workspace startup under the default workspace_size",
         "workspace file contents prepared",
@@ -419,63 +376,37 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
     let configuration = directory.path().join("rift.toml");
     eprintln!("Lowering workspace_size in rift.toml. Default search returned lib.rs");
     fs::write(&configuration, lowered)?;
-    // The rebuild under the lowered bound fails, and the read answers from the last
-    // snapshot with the failure rather than waiting for a rebuild that cannot land.
-    drop(diagnostics.take()?);
-    let stale = workspace_size_phase(
-        "Waiting for search under the lowered workspace_size",
-        "default search returned lib.rs and rift.toml was lowered",
-        search_page(&client, "beacon"),
-    )
-    .await?;
-    assert!(hit_paths(&stale).contains(&"lib.rs"), "{stale:#}");
-    let warnings = diagnostics.take()?;
-    let detail = warning_detail(&warnings, "stale_index").ok_or_else(|| {
-        format!("Search under the lowered workspace_size must carry stale_index. Last answer {stale:#}. Last warnings {warnings:?}")
-    })?;
-    let failed_path = directory.path().canonicalize()?.join("bulk-15.txt");
-    assert!(
-        detail.ends_with(&format!(
-            "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777289, path {}; reduce workspace source bytes below 16777216 and retry; the next filesystem event retries the rebuild",
-            failed_path.display()
-        )),
-        "the warning must retain the exact bound, path, and recovery: {detail}"
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let refusal = loop {
+        let answer = tokio::time::timeout_at(
+            deadline,
+            client.call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query": "beacon"}),
+            )),
+        )
+        .await??;
+        if answer.is_error == Some(true) {
+            break tool_failure(&answer)?;
+        }
+        tokio::time::sleep(ANSWER_POLL).await;
+    };
+    assert_eq!(
+        refusal.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        refusal.text
     );
+    assert!(refusal.message.contains("index"), "{}", refusal.text);
+    assert!(refusal.message.contains("ms"), "{}", refusal.text);
 
-    // The restored file reaches the server through the filesystem watcher, so the
-    // recovery is polled under a bound rather than asserted on the next request.
-    let lowered_state = format!("search returned lib.rs with stale_index {detail}");
-    eprintln!("Restoring workspace_size in rift.toml. Last observed {lowered_state}");
     fs::write(&configuration, hermetic_search::HERMETIC_TABLES)?;
-    let mut last_reported = String::new();
-    workspace_size_phase(
-        "Waiting for search after restoring workspace_size",
-        &lowered_state,
-        search_until_under(
-            &mut diagnostics,
-            &client,
-            "beacon",
-            "the restored workspace must answer with lib.rs and no stale_index",
-            |answer, warnings| {
-                let paths = hit_paths(answer);
-                let stale = warning_detail(warnings, "stale_index");
-                let recovered = paths.contains(&"lib.rs") && stale.is_none();
-                if !recovered {
-                    let observation = format!("search paths {paths:?}, stale_index {stale:?}");
-                    if observation != last_reported {
-                        eprintln!("Waiting for search after restoring workspace_size. Last observed {observation}");
-                        last_reported = observation;
-                    }
-                }
-                recovered
-            },
-        ),
-    )
-    .await?;
+    let restored = search_page(&client, "beacon").await?;
+    assert!(hit_paths(&restored).contains(&"lib.rs"), "{restored:#}");
 
     workspace_size_phase(
         "Waiting for the workspace client to cancel",
-        "restored search returned lib.rs without stale_index",
+        "restored search returned lib.rs",
         client.cancel(),
     )
     .await?;
@@ -540,15 +471,12 @@ async fn a_force_include_past_its_file_bound_refuses_with_the_match_count_as_evi
     Ok(())
 }
 
-/// The same past-bound `force_include` beside indexed files enough to fill the index's
-/// own result bound on their own: the bound is checked on the request, so the refusal
-/// does not depend on the room the indexed hits leave.
+/// The force-include request guard applies beside a large indexed match set.
 #[tokio::test]
-async fn a_force_include_past_its_file_bound_refuses_when_the_index_fills_the_pool() -> TestResult {
+async fn a_force_include_past_its_file_bound_refuses_beside_indexed_matches() -> TestResult {
     let mut files = force_include_files();
     files.extend(
-        (0..READ_RESULTS_MAX_DEFAULT)
-            .map(|index| (format!("note-{index:04}.txt"), format!("note {index}\n"))),
+        (0..1_000).map(|index| (format!("note-{index:04}.txt"), format!("note {index}\n"))),
     );
     let (_directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
 

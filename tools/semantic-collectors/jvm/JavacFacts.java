@@ -33,15 +33,23 @@ import javax.tools.ToolProvider;
 public final class JavacFacts {
     private JavacFacts() {}
 
-    static void collect(Facts facts, List<Path> paths, List<Path> classpath, Path output,
+    static void collect(Facts facts, List<Path> paths, List<Path> classpath, List<Path> modulepath, List<String> rootModules, Path moduleSources, Path output,
             String patchModule) throws IOException {
         var compiler = ToolProvider.getSystemJavaCompiler();
         try (var files = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
             // A separate source path prevents javac from reading unadmitted neighboring files.
-            files.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
+            if (moduleSources == null) {
+                files.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
+            } else {
+                files.setLocationFromPaths(StandardLocation.MODULE_SOURCE_PATH, List.of(moduleSources));
+            }
             files.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, List.of(output));
             files.setLocationFromPaths(StandardLocation.CLASS_PATH, classpath);
+            files.setLocationFromPaths(StandardLocation.MODULE_PATH, modulepath);
             var options = new ArrayList<>(List.of("-proc:none", "-implicit:none"));
+            if (!rootModules.isEmpty()) {
+                options.addAll(List.of("--add-modules", String.join(",", rootModules)));
+            }
             if (patchModule != null) {
                 options.addAll(List.of("--patch-module", patchModule));
             }
@@ -54,9 +62,10 @@ public final class JavacFacts {
             task.parse().forEach(units::add);
             task.analyze();
             var trees = Trees.instance(task);
+            var binaries = new BinarySources(facts, classpath, modulepath, rootModules);
             for (var unit : units) {
                 if (Integer.valueOf(0).equals(facts.source(Path.of(unit.getSourceFile().toUri())))) {
-                    new Scanner(facts, trees, task.getElements(), unit, unit.getSourceFile().getCharContent(true))
+                    new Scanner(facts, trees, task.getElements(), task.getTypes(), binaries, unit, unit.getSourceFile().getCharContent(true))
                         .scan(unit, null);
                     break;
                 }
@@ -64,6 +73,14 @@ public final class JavacFacts {
         } catch (StackOverflowError error) {
             facts.partial = true;
         }
+    }
+
+    static void declaration(Facts facts, Facts.Anchor anchor, Element element, Elements elements) {
+        var names = new ArrayList<String>();
+        for (Element current = element; current != null && current.getKind() != ElementKind.PACKAGE && current.getKind() != ElementKind.MODULE; current = current.getEnclosingElement()) {
+            names.addFirst(current.getSimpleName().toString());
+        }
+        facts.declaration(anchor, elements.getPackageOf(element).getQualifiedName().toString(), String.join("/", names), elements.getModuleOf(element).getQualifiedName().toString());
     }
 
     private static final class Scanner extends TreePathScanner<Void, Facts.Range> {
@@ -76,13 +93,18 @@ public final class JavacFacts {
         private final Facts facts;
         private final Trees trees;
         private final Elements elements;
+        private final javax.lang.model.util.Types types;
+        private final BinarySources binaries;
         private final CompilationUnitTree unit;
         private final String text;
 
-        Scanner(Facts facts, Trees trees, Elements elements, CompilationUnitTree unit, CharSequence text) {
+        Scanner(Facts facts, Trees trees, Elements elements, javax.lang.model.util.Types types,
+                BinarySources binaries, CompilationUnitTree unit, CharSequence text) {
             this.facts = facts;
             this.trees = trees;
             this.elements = elements;
+            this.types = types;
+            this.binaries = binaries;
             this.unit = unit;
             this.text = text.toString();
         }
@@ -110,7 +132,9 @@ public final class JavacFacts {
             }
             TreePath target = trees.getPath(element);
             if (target == null) {
-                return implicitRecordName(element);
+                var file = elements.getFileObjectOf(element);
+                return file != null && file.getKind() == javax.tools.JavaFileObject.Kind.SOURCE
+                    ? implicitRecordName(element) : binaries.target(element, elements, types);
             }
             if (missingType && !(target.getLeaf() instanceof VariableTree)) {
                 return null;
@@ -121,7 +145,10 @@ public final class JavacFacts {
             if (coordinates == null) {
                 return implicitRecordName(element);
             }
-            return number == null ? null : new Facts.Anchor(number, coordinates);
+            if (number == null) return null;
+            var anchor = new Facts.Anchor(number, coordinates);
+            declaration(facts, anchor, element, elements);
+            return anchor;
         }
 
         private Facts.Anchor implicitRecordName(Element constructor) {
@@ -189,11 +216,13 @@ public final class JavacFacts {
 
         @Override
         public Void visitClass(ClassTree tree, Facts.Range owner) {
+            target(getCurrentPath());
             return super.visitClass(tree, range(unit, tree));
         }
 
         @Override
         public Void visitMethod(MethodTree tree, Facts.Range owner) {
+            target(getCurrentPath());
             return super.visitMethod(tree, range(unit, tree));
         }
 

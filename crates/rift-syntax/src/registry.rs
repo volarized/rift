@@ -211,6 +211,16 @@ mod tests {
 
     #[test]
     fn test_registry_analyzes_through_the_trait_object() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_registry_analyzes_through_the_trait_object"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("valid fixture path");
         let provider = provider_for_extension("rs").expect("the rust provider claims rs");
         let document = provider
@@ -218,6 +228,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn beacon() {}",
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -250,7 +261,7 @@ mod tests {
                 Vec::new(),
                 false,
             )
-            .with_source_witness(source.text))
+            .with_source_witness(source))
         }
 
         fn syntax_element_kinds(&self, _kind: &str) -> Vec<SyntaxKind> {

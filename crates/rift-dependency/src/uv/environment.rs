@@ -69,29 +69,27 @@ impl SitePackages {
     /// The `site-packages` of the environment beside `directory`, the folder holding the
     /// lockfile: below `lib/python<X.Y>`, else below `Lib`. Absent when neither stands.
     ///
-    /// The work is at most three listings, each within `dependencies.collection.directory_entries`.
+    /// The work is at most three listings.
     #[must_use]
     pub fn observe(directory: &Path, inputs: &mut dyn StaticInputs) -> Option<Self> {
-        let entries_max =
-            usize::try_from(inputs.collection().directory_entries).unwrap_or(usize::MAX);
         let environment = directory.join(PROJECT_ENVIRONMENT_DIRECTORY);
         let library = environment.join(LIBRARY_DIRECTORY_NAME);
         let posix = inputs
-            .list_directory(&library, entries_max)
+            .list_directory(&library)
             .into_iter()
             .find(|entry| entry.starts_with(PYTHON_DIRECTORY_PREFIX))
             .map(|python| library.join(python).join(SITE_PACKAGES_DIRECTORY_NAME));
         let windows = || {
             let library = environment.join(WINDOWS_LIBRARY_DIRECTORY_NAME);
             inputs
-                .list_directory(&library, entries_max)
+                .list_directory(&library)
                 .iter()
                 .any(|entry| entry == SITE_PACKAGES_DIRECTORY_NAME)
                 .then(|| library.join(SITE_PACKAGES_DIRECTORY_NAME))
         };
         let directory = posix.or_else(windows)?;
         let by_lowercase = inputs
-            .list_directory(&directory, entries_max)
+            .list_directory(&directory)
             .into_iter()
             .map(|entry| (entry.to_ascii_lowercase(), entry))
             .collect();
@@ -128,7 +126,7 @@ impl SitePackages {
         let record = self.directory.join(dist_info).join(RECORD_FILE_NAME);
         let maximum = inputs.collection().record_size.bytes();
         let text = match inputs.read_file(&record, maximum) {
-            FileObservation::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            FileObservation::Bytes { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
             FileObservation::Absent | FileObservation::OverBound { .. } => return BTreeSet::new(),
         };
         record_import_roots(&text, dist_info)
@@ -313,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_directory_and_record_bounds_reach_installed_distribution_reads() {
+    fn configured_record_bound_reaches_installed_distribution_reads() {
         use rift_protocol::configuration::ByteSize;
         use rift_protocol::dependencies::DependenciesCollectionConfiguration;
 
@@ -326,15 +324,7 @@ mod tests {
                 )
                 .with_directory(format!("{SITE_PACKAGES}/AAA"))
         };
-        let mut low = recorded().with_collection(DependenciesCollectionConfiguration {
-            directory_entries: 1,
-            ..Default::default()
-        });
-        let site = SitePackages::observe(Path::new(ROOT), &mut low).expect("POSIX environment");
-        assert!(site.import_roots("pyjwt", "2.10.1", &mut low).is_empty());
-
         let mut short = recorded().with_collection(DependenciesCollectionConfiguration {
-            directory_entries: 2,
             record_size: ByteSize::from_bytes(
                 u64::try_from(record.len() - 1).expect("fixture size"),
             ),
@@ -344,7 +334,6 @@ mod tests {
         assert!(site.import_roots("pyjwt", "2.10.1", &mut short).is_empty());
 
         let mut exact = recorded().with_collection(DependenciesCollectionConfiguration {
-            directory_entries: 2,
             record_size: ByteSize::from_bytes(u64::try_from(record.len()).expect("fixture size")),
             ..Default::default()
         });

@@ -395,19 +395,12 @@ mode. A clean tracked file therefore keys the same in every worktree. The build 
 timestamp from a temporary file on the workspace filesystem before it reads any file, and
 records whether each file's stat precedes it.
 
-A file with no blob identity whose stat does not precede that timestamp has no record that
-names its bytes, so the build keys it by a digest of the content it read. This keeps the key of
-an unchanged file the same across restarts where no stat is ever proven.
+A file without a proven clean Git index entry keeps its captured path and stat record as its
+identity. A capture compares that identity with the publication's record before reading a path
+again. Unproven or changed metadata requires a fresh capture; content is not hashed or compared
+to establish identity. The before and after stat records must agree for the captured bytes to
+be admitted. A file without an admitted identity cannot reuse stored syntax facts.
 
-A capture stats each file and compares the stat with the publication's record. An unchanged
-stat proves the bytes unchanged only when both recorded change times precede the boundary that
-validated them. Any other file is read and compared byte for byte with the bytes the
-publication holds; equal bytes keep the record, and the capture remembers the stat for the next
-one.
-
-For a visible file the publication holds no record for, a capture uses the stat on a filesystem
-with a verified status change time. Otherwise the capture keys the file by its bytes. Where
-the capture already read the file, it uses those bytes for the key.
 
 This follows [Git's racily-clean check](https://git-scm.com/docs/racy-git), with a status-change
 time check for rewrites that restore modification time. Reused entries retain their original
@@ -573,7 +566,7 @@ context known, and keeps a read under way when the context is pending.
 
 Every read that answers from the context waits for that second publication at most 1 second,
 and at most half of what is left of its request budget: a `search` outside the `local` scope or
-with an outgoing walk, `symbols`, `edges`, `facets` and `flows`, a graph query, and the
+with an outgoing walk, `symbols`, `edges` and `flows`, a graph query, and the
 workspace map. A search that captures again waits again. A read whose wait ends first answers
 from the project files with a `dependency_context_pending` warning; package and runtime facts
 are missing from that answer, and a client that needs them reads again. A read that does not
@@ -586,10 +579,9 @@ is `context`. That context knows none of its inputs, so the next change to any f
 takes as input reads it again: a manifest or lockfile a resolver claims, or a standard library
 pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
-`search` and `symbols` use the declarations already prepared. The server logs
-[`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
-complete, including for an exact read that already found a declaration. A `facets` read refuses
-while source preparation is incomplete.
+Every read waits for the initial preparation to publish the complete index, within
+`[server] readiness_timeout`. When the wait ends first, the read fails with `read_unavailable`
+and reports the indexing progress the CLI shows; no read answers from part of the sources.
 
 Static calls, references, and containment resolve across files. A publication of a part of the
 sources leaves that pass out: it holds no static edge and reports unavailable static call coverage
@@ -597,15 +589,15 @@ for every source unit. The publication that completes preparation runs the pass 
 source. A publication after an edit runs it again.
 
 The index keeps each file's symbols but not its complete syntax element table: a parse shares its syntax elements with
-the path-independent syntax facts, and the index releases them when it takes the facts. A `facets`
-read parses the captured bytes again under the same provider and syntax bounds, once per file per
-answer, and groups the syntax structure by declaration.
+the path-independent syntax facts, and the index releases them when it takes the facts. A syntax read
+parses the captured bytes again under the same provider and syntax bounds. Each syntax page
+reuses one parse per file and groups the syntax structure by declaration.
 
 The [`rift://map`](/docs/mcp#resource-map) resource reads the published map.
 It carries the index revision and the effective language settings and counts from that publication.
 
 The process-owned content cache holds weak references to captured bytes and path-independent
-syntax facts. Its key includes the full content digest, language provider, and parse limits.
+syntax facts. Its key includes the file identity, language provider, and parse limits.
 Path-dependent declarations remain with their workspace placement. Dropping the last publication
 that owns content releases it, while live publications remain readable.
 
@@ -688,31 +680,24 @@ bytes, exact source identities, origins, and existing chunk ranges into that sha
 collector feature enables syntax parsers. Readers can validate stored metadata and project ranked
 identities without linking parsers or storage code.
 
-Documentation adapters record source warnings when selected input is malformed or exceeds the
-selected `documentation.max_file` or remaining `documentation.max_total` bytes. Their defaults
-are 4 MiB per source and 512 MiB per collection. Other accepted sources remain available.
-
-`documentation.max_sources` counts content owners, including notebook cells and omitted sources.
-The default is 100,000, and a selection above the configured bound is refused before publication.
-
 The index database stores the documentation metadata beside the lexical rows, one row per
-source: the source's facts, blocks, links, references, and unresolved spellings, under the digest
-of those bytes. A manifest row carries what describes the whole collection, and each exact
-reference also gets a reverse row filed under its source. Blocks retain byte ranges and digests.
+source: the source's facts, blocks, links, references, and unresolved spellings, under its captured
+file identity and extraction metadata. A manifest row carries what describes the whole collection, and each exact
+reference also gets a reverse row filed under its source. Blocks retain their owner, kind, and byte ranges as structural keys.
 Excerpts come from the captured source after pagination. The transaction that stamps a lexical
 write's tree revision writes its documentation metadata.
 
 The collector keeps parser facts for each selected source in memory. Incremental rebuilds reuse
-facts when source metadata, chunk mappings, extractor revision, and accepted attached symbols match.
-Link and declaration changes invalidate affected blocks. Unchanged notebook bytes reuse decoded
-cells. A restart rebuilds parser facts from source.
+facts when captured file identity, source metadata, extractor revision, and accepted attached symbols match.
+Link and declaration changes invalidate affected blocks. Unchanged source identities reuse decoded
+notebook cells. A restart rebuilds parser facts from source.
 
-A write compares each source's digest with the one its row carries and rewrites only the sources
+A write compares each source's input key with the one its row carries and rewrites only the sources
 that moved, removing a source's row and its reverse references together, so an edit to one
 documented file writes that file's row rather than the whole collection.
 
 The store records, beside each file's rows, the identity key of the bytes they were derived from, and
-its stamp names what else derived them: the analyzer manifest, the corpus shape, and the
+its stamp names what else derived them: the analyzer revision, the corpus shape, and the
 index-owned configuration. Every write compares before it writes. A rebuild that named the files it read
 deletes those paths' rows and inserts their new ones. A rebuild that read the whole workspace,
 startup included, compares every file it holds with the recorded keys and writes only the files
@@ -733,24 +718,22 @@ A write commits in transactions of at most
 `transaction_size` content bytes, one file's rows always in one transaction. Every transaction
 but the last stamps no tree, so a reader meets no publication rather than a mix of two, and only
 the last names the tree the write answers for. A server that stops during a write aborts one
-transaction: the ones already committed recorded their files' digests with their rows, so the next
+transaction: the ones already committed recorded their files' identity keys with their rows, so the next
 start's comparison writes only the files the stopped write did not reach.
 
 Between writes, the lane fills the trigram index behind regex search. Each batch indexes the
 oldest rows the index lacks, under the same `transaction_units` and `transaction_size` bounds, and
-a write handed meanwhile runs before the next batch. A search never waits for a batch: it reads
-the rows the index lacks beside the index.
+a write handed meanwhile runs before the next batch. Reads wait for pending batches within
+their shared readiness deadline.
 
 Each database uses WAL with `synchronous=NORMAL`. Read-only connections use committed WAL
 snapshots. In the index database, `search.busy_timeout` bounds a lock wait caused by
 another process, and a wait for a pooled connection when every one of the `search.pool_slots` is
 checked out.
 
-Past that wait, a `search` ranks by identifier matching. The server logs
-`lexical_ranking_unavailable` with the slot wait in `detail`. A regex search verifies every file
-its `paths` select in place of the rows the trigram index would select.
-Every other checkout refuses, a write among them, with `index.database_failed`, which names the
-database and its path, as a failed open does.
+A read that cannot acquire its connection retries within its original readiness deadline.
+If that deadline expires first, the read fails with indexing progress. Other operations,
+including writes, refuse with `index.database_failed`, naming the database and its path.
 
 Every checkout sets its pragmas again. `mmap_size` comes from
 [`[search.lexical]`](/docs/developer/configuration#search) `mmap_size` on the index database, and
@@ -790,21 +773,21 @@ commit the close leaves in the log survives a process exit and can roll back aft
 as any commit since the last checkpoint can.
 
 A commit that refuses leaves the previous rows and stamp intact and records its cause in the
-server log. The next write compares its whole publication with the recorded digests.
+server log. The next write compares its whole publication with the recorded file identities.
 
 The index database's tables:
 
 - `lexical_documents` - one row per indexed document: a declaration, carrying its names,
   signature, and documentation, or an indexed file's text, the one copy of it the store keeps,
   split into chunks past the [`[search.text]`](/docs/developer/configuration#search) chunk
-  bound. The row carries an integer `id`, the document's identity, path, kind, and content digest
+  bound. The row carries an integer `id`, the document's structural identity, path, and kind
   beside the searchable fields, and a chunk row its `byte_offset` in the file, so a position in
   the chunk maps back to the file without chunking it again.
 - `lexical_files` - one row per file the published index holds, the files it left out
   included, carrying the identity key of the bytes that file's rows were derived from. A change
   writes a path's rows and its key in one transaction.
 - `lexical_index_state` - stamps the set with the tree revision that published it, the corpus
-  revision it was built under, and a digest of what besides the files' bytes derived the rows,
+  revision it was built under, and the analyzer revision and configuration that derived the rows,
   which a later write compares before it keeps any row. One read transaction reads that stamp and runs the query, so a commit landing
   between the two cannot slip another tree's rows into an answer. A store holding another tree
   returns no rows. The server logs the captured revision when its commit is pending. If a newer
@@ -874,10 +857,10 @@ still holds the message the entry was indexed from.
 
 The history task runs on the runtime's blocking threads, outside the `[server] num_workers` pool.
 Its spans time each wait for an idle server (`history.idle_wait`), each
-batch (`history.batch`, `history.analyze`, `history.write`), each plan (`history.plan`), and the
-rename and move pairing (`history.renames`, `history.moves`). A comparison's spans time the
-changed-path listing and each side's index (`search.change_paths`, `search.change_base`,
-`search.change_head`).
+batch (`history.batch`, `history.analyze`, `history.write`), and each plan (`history.plan`).
+The shared comparison times state selection (`change.select`), selected-source reads
+(`change.read`), selected-source analysis (`change.index`), contribution extraction
+(`change.rows`), and contribution pairing (`change.compare`).
 
 ## Server logs
 
@@ -1127,7 +1110,7 @@ boundaries the MCP semantic conventions advise, from 10 ms to 300 s. A series na
 `resources/read`, `skills/list`, or `skills/get`, and on the server also `initialize` and `ping`. A request the server answers
 also names `mcp.protocol.version`, the version rmcp knows or `_OTHER`, and `network.transport`
 `tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `symbols`,
-`facets`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A
+`symbols`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A
 JSON-RPC error records its code as both `error.type` and `rpc.response.status_code`, such as
 `-32602`, or `error.type` `_OTHER` for a code outside the JSON-RPC, MCP, and Rift codes.
 `rift server` serves MCP statelessly through `NeverSessionManager` and records no session
@@ -1382,8 +1365,10 @@ adding a language is one definition plus one list entry.
 
 Java and Kotlin use separate grammars for `.java`, `.kt`, and `.kts` files. Declarations keep their
 names, package and enclosing type, and authored byte ranges. `rift-collect static` records the
-names at call, reference, and import sites. `rift-collect lsp` uses those positions to resolve
-targets in its supplied source inventory.
+names at call, reference, and import sites. The compiler collector resolves
+those occurrences under the selected compilation. JVM semantic publication requires exact
+candidate bindings and retains unmatched physical observations as unresolved. Module-path
+entries remain separate from the classpath, and javac applies the selected root modules' graph.
 
 <VersionBadge version="v0.0.66" languages={["HTML", "CSS", "Vue", "Svelte", "Angular", "C", "C++", "Cython", "JSONC"]} />
 
@@ -1419,24 +1404,8 @@ owns literal inline templates and external templates inside that component's pac
 unrelated HTML file keeps ordinary HTML syntax. Dynamic or escaped templates, missing templates,
 and template sources outside the component package produce `framework_context_unresolved` warnings.
 
-Tailwind context requires an exact supported package version or an npm lockfile version, plus
-applicable configuration or stylesheet evidence. A captured npm lockfile pin takes precedence
-over the declared version. An invalid or unsupported pin leaves context unresolved. Version 3
-uses `tailwind.config.*` or captured
-`@tailwind` syntax. Version 4 uses a captured CSS import of `tailwindcss`. Explicit
-[`providers.syntax.frameworks`](/docs/developer/configuration#providers) entries supply context
-when captured evidence leaves it unresolved.
-
-Under that context, static HTML, JSX, Angular, Vue, and Svelte classes publish authored utility
-and variant names. CSS publishes `@apply` names, version 3 custom utilities inside
-`@layer utilities`, and version 4 `@utility`, `@custom-variant`, and `@theme` names. Configuration,
-stylesheet, and theme references retain their authored ranges. Dynamic class expressions keep
-their original syntax and produce warnings. Rift does not choose a conditional branch or
-construct names from an expression. These facts do not establish whether a compiler generates
-a utility.
-
-Context applies after raw parsing. Raw cached facts keep their parser identity and source
-digest. Changed package, component, configuration, or stylesheet evidence rebuilds framework
+Context applies after raw parsing. Raw cached facts keep their parser identity and captured source
+identity. Changed package or component evidence rebuilds framework
 facts over the current bytes. `SyntaxFacts` records `SyntaxOrigin::Provider` for raw facts and
 `SyntaxOrigin::Framework` for contextual facts. `SyntaxFactsParts` retains that origin through
 checked restoration. Package raw reuse accepts only provider origin, including raw embedded
@@ -1456,7 +1425,7 @@ Cython publishes Python and Cython declarations under the `cython` identity for
 The existing JSON provider retains its behavior.
 
 Stored facts validate each syntax element kind against the host grammar or its supported included
-grammars. Restoration retains the host identity, original source digest, embedded signature
+grammars. Restoration retains the host identity, original source identity, embedded signature
 identity, and configured parsing bounds.
 
 <VersionBadge version="v0.0.46" languages={["JavaScript", "TypeScript"]} />
@@ -1496,7 +1465,7 @@ folders never reach the global API.
 Global resolution retains one latest dependency context and its checked request bytes. The cache
 key compares the published dependency context, requested packages, and advertised entry bound.
 Repeated reads reuse the bounded context even when the global API accepts fewer entries.
-The client compares a full request digest and analyzer and corpus revisions before reusing its answer.
+The client compares the full request metadata and analyzer and corpus revisions before reusing its answer.
 
 The standard library pass runs `rustup --version`, `rustc --version`, `rustc --print sysroot`,
 and `node --version` through the server's bounded command runner, under
@@ -1518,26 +1487,22 @@ starts, as beside a distribution's `rustc`, `rustc --version` runs directly.
 
 One package's source reaches the global index through package analysis in `rift-analysis`, which
 holds no I/O: it takes bytes a caller already read, parses them with the shipped syntax
-providers, places each file under `rift://source/<manager>/<registry>/<name>/<path>`, assembles
+providers, places each file under `rift://source?namespace=<manager>&package=<name>&path=<path>`, assembles
 the declarations, and renders one `PackagePublication` that carries the analyzed release as its
 `revision`. That publication is the logical package
 index global ingestion consumes. The local server runs no package analysis. Its package facts
 come from the global index.
 
-`ExactPackageLimits::with_declarations` sets the declaration bound for semantic assembly.
-Stub and implementation declarations both count.
 `ExactPackageLimits::from_configuration` validates the configuration and uses the file, aggregate
-byte, declaration, and edge bounds from [`[source]`](/docs/developer/configuration#source).
+byte bounds from [`[source]`](/docs/developer/configuration#source).
 
 The adapter also applies per-file parsing bounds from
 [`[providers.syntax]`](/docs/developer/configuration#providers), documentation collection
 bounds from [`[documentation]`](/docs/developer/configuration#documentation), and publication
 bounds from [`[package]`](/docs/developer/configuration#package-collection).
 Callers accept the configuration through `rift_core::acceptance::accept_configuration` to apply
-the same environment overrides as the local server, such as `RIFT_SOURCE_DECLARATIONS`.
-
-`ExactPackageLimits::new` keeps the provider's 100,000-declaration default unless the caller
-sets an override. The configuration adapter leaves file selection to the caller.
+the same environment overrides as the local server, such as `RIFT_SOURCE_FILES`.
+The configuration adapter leaves file selection to the caller.
 
 `package.retained_source` bounds each retained source string. `package.retained_total`, when set,
 bounds their aggregate bytes. Units, symbols, and search documents each count their own source
@@ -1545,7 +1510,7 @@ copy, and the analyzer checks the aggregate before allocation.
 
 `ArchiveLimits::from_configuration` applies `[package.archive]` when the caller decodes an archive
 before constructing package input. Archive admission and package input each enforce their selected
-bounds. Increasing compressed bytes alone does not raise expanded bytes or declaration capacity.
+bounds. Increasing compressed bytes alone does not raise expanded bytes.
 A refused bound returns `ArchiveError::BoundExceeded` with the bound, the observed quantity, the
 maximum, and the member path when the reader decoded one. A regular file over `member_size`
 refuses the archive unless the caller selects `OversizedMembers::Skip` through
@@ -1563,16 +1528,14 @@ the maximum `members`. Extended headers are no members. Directories and links ar
 that changes the path, link target, or size of later members refuses the archive.
 
 The last regular file of one path is kept, in archive order for tar and in central directory order
-for ZIP. `ArchiveFiles::replaced` lists the path when an earlier file of it had different bytes.
+for ZIP. `ArchiveFiles::replaced` lists each path that an earlier regular member also named.
 Every repeated member counts toward the archive bounds. A repeated directory or link, and a path
 that changes its member type, refuse the archive.
 
-`read_archive_from` reads the same archive from a seekable reader and takes a selection by the path
-and size of each file. The reader is read for its digest and then once for tar, or member by member for
-ZIP, so neither the compressed archive nor its container is held whole. A file outside the
-selection is checked, decoded, and counted as a selected one and is an entry of `omissions`. Every block
-read after the digest pass is compared with it before use, so a reader that serves other bytes, or another
-number of them, is refused as `ArchiveError::ReaderChanged`. A failure of the reader is
+`read_archive_from` reads one immutable release capture from a seekable reader and takes a selection
+by the path and size of each file. It visits tar in order and ZIP payloads in local-header order,
+using a bounded block cache. A file outside the selection is decoded, checked against its declared
+size and the container format, and listed in `omissions`. A failure of the reader is
 `ArchiveError::Read`. `read_archive` reads a slice through the same implementation.
 
 NUL bytes that pad the end of a gzip stream count toward `compressed_size` and not toward
@@ -1652,38 +1615,34 @@ answers from the stub alone.
 Two publications are comparable by their own fields. A stored publication that does not decode
 into the current shape, or whose `analyzer_revision` differs from the current analyzer, is
 analyzed again.
-`analyzer_revision` is the digest of the analyzer manifest, which names each shipped grammar's
-version and checksum, or its commit for a forked grammar, and the content digest of every
-source file that decides what a publication holds: all Rust source in `rift-core`,
-`rift-analysis`, `rift-index`, `rift-provider`, `rift-protocol`, `rift-ranking`, and
-`rift-syntax`, plus the history repository, MCP server and validation, and server read
-implementations.
-Every record (a source unit, a declaration, or a search document) carries a digest over its own
-content, and the stored artifact renders as
-[RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON, so two runs over the same
-bytes under the same analyzer revision produce byte-identical output, and an adapter can compute
-added, replaced, and removed records by identity and digest alone. A publication addresses source
-by package-relative path and source unit, so no machine's directory layout reaches a consumer.
+`analyzer_revision` names an incremental build counter under a saved random build origin.
+The build script watches the Rust sources that decide what a publication holds and `Cargo.lock`.
+The local analyzer manifest records their relative paths and raw stat records beside the grammar
+versions and fork commits. A build advances its saved counter; another build origin keeps an
+independent counter. Stored rows from another analyzer revision are rebuilt.
+A publication identifies a file by its package release and package-relative path. Declarations
+carry their symbol address, source unit, and range; search documents carry their stable address.
+The stored artifact renders as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON.
+Unchanged records render identically, and consumers compare the addressed fields directly.
+No machine's directory layout reaches a consumer.
 Edges keep one order: `from`, `to`, `kind`, occurrence, `provider` (static analysis first, then
 an embedded engine, then a language server), `derivation`, `kinds`, `confidence`, and `producer`.
 
-The stored artifact opens with a `header`: the namespace, the release, coverage, documentation, the
+The stored artifact opens with a `header`: the namespace, the release, documentation, the
 count of each record kind, and the retained source bytes, which a reader checks before it decodes
 any record. `records` follows. Each source unit holds the
 declarations, edges, occurrences, and search documents read from it, and writes once what its rows
-share: its identity when the namespace and path spell it, the origin of its declarations, the source a
-complete unit already holds, and `base`, the module whose declaration spans the unit. Objects and
-edges without an occurrence follow the units. A symbol inside a unit is written relative to `base`
-(`.`, `./path`, `.#fragment`), any other symbol of the namespace from its language segment
-(`python/demo#leaf`), and a symbol of another namespace whole.
+share: its source address, the origin of its declarations, the source a complete unit already
+holds, and `base`, the module whose declaration spans the unit. Objects and edges without an
+occurrence follow the units. A symbol inside a unit is written relative to `base`
+(`.`, `./path`, `.#fragment`), and another symbol from its language segment (`python/demo#leaf`).
+The declaration's structured origin supplies its package or runtime context.
 
 The `rift-analysis` build computes `analyzer_revision` from the same inputs as the manifest. The
 publication's own schema is exported to
 [`package-index.schema.json`](https://volar.sh/rift/package-index.schema.json).
 
-`documentation.coverage` always states `fields_omitted`: the headings, languages, links, and
-reference spellings left out of parsed documentation sources, as `limit_exceeded` and
-`omitted_range` counts. Either count is zero when no field was left out for that reason.
+The analyzer logs omitted documentation sources and fields through tracing.
 
 ### External producer facts
 
@@ -1700,17 +1659,9 @@ the publication carries what they write:
   package analysis itself.
 - `occurrences` lists the places a unit's source names a symbol, each with its `symbol`,
   `unit`, and byte `range`.
-- `facts` on each `coverage` entry lists the fact kinds produced for that language,
-  `edges` or `occurrences`, each with its producer. An entry states who emitted facts
-  of a kind and makes no claim that they are complete. A kind no entry names was not produced.
 
-Package analysis covers `edges` for every language it analyzes and no `occurrences`.
-Whether the edges of an edge kind are complete is stated by `coverage[].edges` alone,
-which package analysis writes and an import leaves unchanged.
-
-`PackagePublication::validate_facts` refuses a fact whose language, kind, and producer no
-coverage entry names, and an occurrence outside the units the publication carries. An
-edge keeps its `producer` in the collected edge record.
+`PackagePublication::validate_facts` refuses invalid target evidence and occurrences outside
+the retained source units or stored order. An edge keeps its `producer` in the collected record.
 
 #### Producer input and output
 
@@ -1728,9 +1679,9 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
     {
       "kind": "call",
       "kinds": ["calls"],
-      "to": "rift://symbol/pypi/demo/~/python/demo/core#echo",
+      "to": "rift://symbol/python/demo/core#echo",
       "occurrence": {
-        "unit": "rift://source/pypi/demo/~/demo/core.py",
+        "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
         "range": { "start": 64, "end": 68 }
       },
       "provider": "static",
@@ -1742,8 +1693,8 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
   ],
   "occurrences": [
     {
-      "symbol": "rift://symbol/pypi/demo/~/python/demo/core#echo",
-      "unit": "rift://source/pypi/demo/~/demo/core.py",
+      "symbol": "rift://symbol/python/demo/core#echo",
+      "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
       "range": { "start": 4, "end": 8 }
     }
   ]
@@ -1762,17 +1713,16 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
 A producer's output enters a publication through `rift_index::accept_producer_facts`. Producers
 address source by unit and byte range, the way their own tools do, and the importer resolves
 each range with `PublicationSyntax::syntax_element_at`. That call parses the unit's retained source with
-the shipped provider and answers the syntax element address [`facets`](/docs/mcp#tool-facets) uses: a
+the shipped provider and answers the syntax element address [`search`](/docs/mcp#tool-search) uses: a
 declaration of a symbol, counted in publication order, and a syntax element index inside it, or a syntax element
 index of the unit.
 
 An edge that names only its `occurrence` starts at the symbol whose declaration
 encloses that range. The importer refuses with `producer_fact_invalid`, naming the field:
 
-- a language the publication has no coverage for
-- a kind the same producer already covers
+- a language the publication has no source units for
+- a kind the same producer already recorded
 - a fact of a kind `kinds` does not name
-- more than `PRODUCER_FACTS_MAX` facts in one call
 - an edge naming neither `from` nor `occurrence`, or only an `occurrence` outside every
   declaration
 
@@ -1797,7 +1747,7 @@ language, and answers `ProducerFacts` or the program's own refusal.
 Rift defines the contract and ships no extractor. Implementations live outside this
 repository. `rift_index::accept_extracted_facts` runs one extractor over a publication and
 imports its output with `accept_producer_facts`. It refuses before the extractor runs when the
-publication has no coverage for its language, and refuses an output naming another producer or
+publication has no source units for its language, and refuses an output naming another producer or
 language with `producer_fact_invalid` and the violation `mismatch`.
 
 ## Language engines

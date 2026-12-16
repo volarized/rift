@@ -20,6 +20,7 @@ use workspace_client::{await_workspace_ready, populated_answer, search_after_pop
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 async fn client_for(root: &Path) -> TestResult<RunningService<RoleClient, ()>> {
+    crate::global_api::configure_empty(root)?;
     let server = RiftMcp::build(root, WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
@@ -102,7 +103,7 @@ async fn a_body_term_reaches_its_declaration_and_a_lockfile_answers_nothing() ->
         .ok_or("selecting an excluded lockfile logs a warning")?;
     assert_eq!(
         warning["files"],
-        json!(["rift://source/project/Cargo.lock"]),
+        json!(["rift://source?namespace=local&path=Cargo.lock"]),
         "{warning:#}"
     );
 

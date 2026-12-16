@@ -2,9 +2,8 @@
 //!
 //! The artifact is RFC 8785 canonical JSON, so `header` precedes `records`: a reader checks
 //! the record counts before it decodes a record, then decodes one
-//! unit block or object at a time. Each unit record carries one digest over its stored
-//! content, its rows included, so unit records stay byte-identical across releases that do
-//! not change them. The reader checks it, then computes each restored record's digest once.
+//! unit block or object at a time. The header carries the package release; each unit
+//! carries its package-relative path and the structural addresses of its rows.
 //!
 //! [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
 
@@ -12,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::{RiftError, errors};
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::identity::{
-    SymbolNamespace, parse_source_unit_identity, released_source_identity,
-};
+use rift_protocol::identity::{SourceAddress, SourceTarget, SymbolNamespace};
 use rift_protocol::index::{
     NamespaceSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_SOURCE_BYTES_CEILING,
     PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING, PackageDeclarationRecord, PackageDocument,
@@ -25,34 +22,17 @@ use rift_protocol::index::{
     UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
 };
 use rift_protocol::read::{
-    Digest, PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitId,
-    SourceUnitSpan, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin, TextRange,
+    PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitSpan, Symbol,
+    SymbolAddress, SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_protocol::revision::Revision;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
-
-use crate::FileDigest;
 
 #[cfg(test)]
 mod tests;
 
-/// The digest of one publication record: its canonical JSON without the `digest` member,
-/// in the wire form every publication digest takes.
-///
-/// # Errors
-/// Returns the serializer's error if the record has no canonical JSON form.
-pub fn record_digest<T: Serialize>(record: &T) -> Result<Digest, serde_json::Error> {
-    let mut value = serde_json::to_value(record)?;
-    if let Some(record) = value.as_object_mut() {
-        record.remove("digest");
-    }
-    Ok(FileDigest::of(canonical_json(&value)?.as_bytes()).wire())
-}
-
 /// Writes `publication` as one canonical [`PackageRecordFile`] artifact.
-///
-/// The writer computes one digest per unit record.
 ///
 /// [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
 ///
@@ -105,16 +85,15 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
             analyzer_revision: publication.analyzer_revision.clone(),
             namespace: publication.namespace.clone(),
             revision: publication.revision.clone(),
-            source_digest: publication.source_digest.clone(),
+
             artifact: publication.artifact.clone(),
-            coverage: publication.coverage.clone(),
             documentation: publication.documentation.clone(),
             warnings: publication.warnings.clone(),
             counts,
             source_bytes: blocks.source_bytes,
         },
         records: PackageRecordLists {
-            units: blocks.sealed()?,
+            units: blocks.records,
             objects: publication
                 .objects
                 .iter()
@@ -136,7 +115,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
 ///
 /// # Errors
 /// Refuses a file without a leading header, counts beyond their bounds or other than the records,
-/// a unit record whose content has another digest, and a record whose symbol, unit, range,
+/// and a record whose symbol, unit, range,
 /// or source the publication cannot restore.
 pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, RiftError> {
     if !bytes.starts_with(b"{\"header\":") {
@@ -231,25 +210,10 @@ fn validate_counts(counts: &PackageRecordCounts) -> Result<(), RiftError> {
         || counts.objects > u64::from(PACKAGE_SYMBOLS_CEILING)
         || counts.declarations > u64::from(PACKAGE_SYMBOLS_CEILING)
         || counts.documents > u64::from(PACKAGE_DOCUMENTS_CEILING)
-        || counts.edges > rift_protocol::source::SOURCE_EDGES_MAX
-        || counts.occurrences > rift_protocol::source::SOURCE_EDGES_MAX
     {
         return Err(invalid("publication record counts exceed their bounds"));
     }
     Ok(())
-}
-
-fn digest_of<T: Serialize>(record: &T) -> Result<Digest, RiftError> {
-    record_digest(record).map_err(|error| json_error(&error))
-}
-
-/// Recomputes a stored record's digest and compares it with the one the record carries.
-fn verify<T: Serialize>(record: &T, carried: &Digest) -> Result<(), RiftError> {
-    if digest_of(record)? == *carried {
-        Ok(())
-    } else {
-        Err(invalid("publication record digest differs"))
-    }
 }
 
 /// The publication facts a compact record inherits from its header.
@@ -294,7 +258,7 @@ impl Context {
             _ => return Err(invalid("publication owner is not a release owner")),
         };
         Ok(Self {
-            prefix: owner.symbol_prefix(),
+            prefix: rift_protocol::identity::SYMBOL_URI_PREFIX.to_owned(),
             revision: revision.clone(),
             origin: SymbolOrigin {
                 location: Some(location),
@@ -320,17 +284,17 @@ impl Context {
         }
     }
 
-    fn namespace_path(&self, id: &SymbolFqdn) -> Option<NamespaceSymbolPath> {
+    fn namespace_path(&self, id: &SymbolAddress) -> Option<NamespaceSymbolPath> {
         let path = id.as_str().strip_prefix(&self.prefix)?;
         NamespaceSymbolPath::new(path.to_owned()).ok()
     }
 
-    fn record_symbol(&self, id: &SymbolFqdn) -> RecordSymbol {
+    fn record_symbol(&self, id: &SymbolAddress) -> RecordSymbol {
         self.namespace_path(id)
             .map_or_else(|| RecordSymbol::Full(id.clone()), RecordSymbol::Namespace)
     }
 
-    fn unit_symbol(&self, id: &SymbolFqdn, base: Option<&SymbolFqdn>) -> UnitRecordSymbol {
+    fn unit_symbol(&self, id: &SymbolAddress, base: Option<&SymbolAddress>) -> UnitRecordSymbol {
         if let Some(suffix) = base
             .and_then(|base| id.as_str().strip_prefix(base.as_str()))
             .and_then(|suffix| UnitSymbolSuffix::new(suffix.to_owned()).ok())
@@ -343,11 +307,11 @@ impl Context {
         }
     }
 
-    fn owned(&self, path: &NamespaceSymbolPath) -> Result<SymbolFqdn, RiftError> {
-        SymbolFqdn::parse(&format!("{}{}", self.prefix, path.as_str()))
+    fn owned(&self, path: &NamespaceSymbolPath) -> Result<SymbolAddress, RiftError> {
+        SymbolAddress::parse(&format!("{}{}", self.prefix, path.as_str()))
     }
 
-    fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolFqdn, RiftError> {
+    fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolAddress, RiftError> {
         match symbol {
             RecordSymbol::Namespace(path) => self.owned(path),
             RecordSymbol::Full(id) => Ok(id.clone()),
@@ -357,12 +321,12 @@ impl Context {
     fn unit_symbol_id(
         &self,
         symbol: &UnitRecordSymbol,
-        base: Option<&SymbolFqdn>,
-    ) -> Result<SymbolFqdn, RiftError> {
+        base: Option<&SymbolAddress>,
+    ) -> Result<SymbolAddress, RiftError> {
         match symbol {
             UnitRecordSymbol::Unit(suffix) => {
                 let base = base.ok_or_else(|| invalid("unit-relative symbol has no base"))?;
-                SymbolFqdn::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
+                SymbolAddress::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
             }
             UnitRecordSymbol::Namespace(path) => self.owned(path),
             UnitRecordSymbol::Full(id) => Ok(id.clone()),
@@ -401,9 +365,8 @@ fn add_source_bytes(total: u64, source: &str) -> Result<u64, RiftError> {
         .ok_or_else(|| invalid("publication source byte count exceeds its bound"))
 }
 
-fn validate_unit_path(id: &str, path: &str) -> Result<(), RiftError> {
-    let (_, original) = parse_source_unit_identity(id)?;
-    if path == original {
+fn validate_unit_path(id: &SourceAddress, path: &str) -> Result<(), RiftError> {
+    if matches!(id.target(), SourceTarget::Path(original) if original == path) {
         Ok(())
     } else {
         Err(invalid("source unit path differs from its identity"))
@@ -413,8 +376,8 @@ fn validate_unit_path(id: &str, path: &str) -> Result<(), RiftError> {
 /// The unit blocks an encoder fills, with the context each block's rows share.
 struct UnitBlocks {
     records: Vec<PackageUnitRecord>,
-    by_unit: BTreeMap<String, usize>,
-    bases: Vec<Option<SymbolFqdn>>,
+    by_unit: BTreeMap<SourceAddress, usize>,
+    bases: Vec<Option<SymbolAddress>>,
     origins: Vec<SymbolOrigin>,
     source_bytes: u64,
 }
@@ -435,23 +398,22 @@ impl UnitBlocks {
                 unit: id,
                 path,
                 language,
-                content_digest,
+
                 source,
                 source_complete,
-                digest: _,
             } = unit;
-            let derived = released_source_identity(&publication.namespace, &path.0)
-                .is_ok_and(|derived| derived == id.0);
+            let derived = SourceAddress::released_file(&publication.namespace, &path.0)
+                .is_ok_and(|derived| derived == *id);
             if !derived {
-                validate_unit_path(&id.0, &path.0)?;
+                validate_unit_path(id, &path.0)?;
             }
-            if blocks.by_unit.insert(id.0.clone(), index).is_some() {
+            if blocks.by_unit.insert(id.clone(), index).is_some() {
                 return Err(invalid("publication repeats a source unit"));
             }
             blocks.source_bytes = add_source_bytes(blocks.source_bytes, source)?;
-            let base = bases.get(id.0.as_str()).cloned();
+            let base = bases.get(id).cloned();
             let origin = origins
-                .get(id.0.as_str())
+                .get(id)
                 .cloned()
                 .flatten()
                 .filter(|origin| *origin != context.origin);
@@ -459,7 +421,7 @@ impl UnitBlocks {
                 unit: (!derived).then(|| id.clone()),
                 path: path.clone(),
                 language: language.clone(),
-                content_digest: content_digest.clone(),
+
                 source: source.clone(),
                 source_complete: *source_complete,
                 base: base.as_ref().and_then(|base| context.namespace_path(base)),
@@ -468,7 +430,6 @@ impl UnitBlocks {
                 edges: Vec::new(),
                 occurrences: Vec::new(),
                 documents: Vec::new(),
-                digest: Digest(String::new()),
             });
             blocks.bases.push(base);
             blocks
@@ -478,17 +439,9 @@ impl UnitBlocks {
         Ok(blocks)
     }
 
-    /// The unit records, each with its digest.
-    fn sealed(mut self) -> Result<Vec<PackageUnitRecord>, RiftError> {
-        for record in &mut self.records {
-            record.digest = record_digest(record).map_err(|error| json_error(&error))?;
-        }
-        Ok(self.records)
-    }
-
-    fn slot(&self, unit: &SourceUnitId) -> Result<usize, RiftError> {
+    fn slot(&self, unit: &SourceAddress) -> Result<usize, RiftError> {
         self.by_unit
-            .get(unit.0.as_str())
+            .get(unit)
             .copied()
             .ok_or_else(|| invalid("record source unit is absent"))
     }
@@ -511,7 +464,6 @@ impl UnitBlocks {
             source,
             source_complete,
             public,
-            digest: _,
         } = declaration;
         let index = self.slot(unit)?;
         let block = &self.records[index];
@@ -544,7 +496,7 @@ impl UnitBlocks {
             symbol,
             unit,
             range,
-            target_facet,
+            target_source,
             target_revision,
             producer,
         } = occurrence;
@@ -552,7 +504,7 @@ impl UnitBlocks {
         let record = PackageOccurrenceRecord {
             symbol: context.unit_symbol(symbol, self.bases[index].as_ref()),
             range: record_range(range)?,
-            target_facet: target_facet.clone(),
+            target_source: target_source.clone(),
             target_revision: target_revision
                 .as_ref()
                 .map(|revision| context.record_revision(revision)),
@@ -569,7 +521,7 @@ impl UnitBlocks {
             unit,
             language,
             namespace: owner,
-            content_digest,
+
             name,
             qualified_name,
             identifier_terms,
@@ -577,18 +529,17 @@ impl UnitBlocks {
             documentation,
             declaration_source,
             file_content,
-            digest: _,
         } = document;
         let index = self.slot(unit)?;
         let (identity, from_unit) = match kind {
             PackageDocumentKind::Symbol => {
-                let symbol = SymbolFqdn::parse(identity)
+                let symbol = SymbolAddress::parse(identity)
                     .map_err(|_| invalid("symbol document identity is not a symbol"))?;
                 let base = self.bases[index].as_ref();
                 (Some(context.unit_symbol(&symbol, base).to_string()), false)
             }
             PackageDocumentKind::File => (
-                (*identity != unit.0).then(|| identity.clone()),
+                (*identity != unit.to_string()).then(|| identity.clone()),
                 file_content.as_ref() == Some(&self.records[index].source),
             ),
         };
@@ -597,7 +548,7 @@ impl UnitBlocks {
             kind: *kind,
             language: language.clone(),
             namespace: owner.clone(),
-            content_digest: content_digest.clone(),
+
             name: name.clone(),
             qualified_name: qualified_name.clone(),
             identifier_terms: identifier_terms.clone(),
@@ -620,12 +571,12 @@ impl UnitBlocks {
 fn unit_bases<'publication>(
     publication: &'publication PackagePublication,
     context: &Context,
-) -> BTreeMap<&'publication str, SymbolFqdn> {
+) -> BTreeMap<&'publication SourceAddress, SymbolAddress> {
     let complete: BTreeMap<_, _> = publication
         .units
         .iter()
         .filter(|unit| unit.source_complete)
-        .map(|unit| (unit.unit.0.as_str(), unit.source.len()))
+        .map(|unit| (&unit.unit, unit.source.len()))
         .collect();
     let modules: BTreeSet<_> = publication
         .objects
@@ -633,9 +584,9 @@ fn unit_bases<'publication>(
         .filter(|object| object.kinds.contains(&SymbolKind::Module))
         .filter_map(|object| object.fqdn.as_ref())
         .collect();
-    let mut bases = BTreeMap::<&str, Option<&SymbolFqdn>>::new();
+    let mut bases = BTreeMap::<&SourceAddress, Option<&SymbolAddress>>::new();
     for declaration in &publication.declarations {
-        let unit = declaration.unit.0.as_str();
+        let unit = &declaration.unit;
         if declaration.range.start != 0
             || usize::try_from(declaration.range.end).ok().as_ref() != complete.get(unit)
             || !modules.contains(&declaration.symbol)
@@ -659,11 +610,13 @@ fn unit_bases<'publication>(
 }
 
 /// The origin all declarations of a unit share, or `None` when they differ.
-fn unit_origins(publication: &PackagePublication) -> BTreeMap<&str, Option<SymbolOrigin>> {
-    let mut origins = BTreeMap::<&str, Option<SymbolOrigin>>::new();
+fn unit_origins(
+    publication: &PackagePublication,
+) -> BTreeMap<&SourceAddress, Option<SymbolOrigin>> {
+    let mut origins = BTreeMap::<&SourceAddress, Option<SymbolOrigin>>::new();
     for declaration in &publication.declarations {
         origins
-            .entry(declaration.unit.0.as_str())
+            .entry(&declaration.unit)
             .and_modify(|shared| {
                 if shared.as_ref() != Some(&declaration.origin) {
                     *shared = None;
@@ -751,7 +704,7 @@ fn object(record: PackageObjectRecord, context: &Context) -> Result<Symbol, Rift
 fn edge_record<S>(
     edge: &StoredEdge,
     context: &Context,
-    symbol: impl Fn(&SymbolFqdn) -> S,
+    symbol: impl Fn(&SymbolAddress) -> S,
 ) -> Result<PackageEdgeRecord<S>, RiftError> {
     let StoredEdge {
         from,
@@ -759,7 +712,7 @@ fn edge_record<S>(
         kinds,
         to,
         occurrence,
-        target_facet,
+        target_source,
         target_revision,
         provider,
         derivation,
@@ -776,7 +729,7 @@ fn edge_record<S>(
             .as_ref()
             .map(|span| record_range(&span.range))
             .transpose()?,
-        target_facet: target_facet.clone(),
+        target_source: target_source.clone(),
         target_revision: target_revision
             .as_ref()
             .map(|revision| context.record_revision(revision)),
@@ -790,9 +743,9 @@ fn edge_record<S>(
 
 fn edge<S>(
     record: PackageEdgeRecord<S>,
-    unit: Option<&SourceUnitId>,
+    unit: Option<&SourceAddress>,
     context: &Context,
-    symbol: impl Fn(&S) -> Result<SymbolFqdn, RiftError>,
+    symbol: impl Fn(&S) -> Result<SymbolAddress, RiftError>,
 ) -> Result<StoredEdge, RiftError> {
     let PackageEdgeRecord {
         from,
@@ -800,7 +753,7 @@ fn edge<S>(
         kinds,
         to,
         occurrence,
-        target_facet,
+        target_source,
         target_revision,
         provider,
         derivation,
@@ -823,7 +776,7 @@ fn edge<S>(
         kinds,
         to: symbol(&to)?,
         occurrence,
-        target_facet,
+        target_source,
         target_revision: target_revision.map(|revision| context.target_revision(revision)),
         provider,
         derivation,
@@ -848,7 +801,7 @@ struct Restored {
 /// One decoded unit block's shared context.
 struct Block<'block> {
     unit: &'block PackageSourceUnit,
-    base: Option<&'block SymbolFqdn>,
+    base: Option<&'block SymbolAddress>,
     origin: &'block SymbolOrigin,
 }
 
@@ -858,14 +811,13 @@ impl Restored {
         record: PackageUnitRecord,
         owner: &SymbolNamespace,
         context: &Context,
-        units: &mut BTreeSet<String>,
+        units: &mut BTreeSet<SourceAddress>,
     ) -> Result<(), RiftError> {
-        verify(&record, &record.digest)?;
         let PackageUnitRecord {
             unit,
             path,
             language,
-            content_digest,
+
             source,
             source_complete,
             base,
@@ -874,35 +826,31 @@ impl Restored {
             edges,
             occurrences,
             documents,
-            digest: _,
         } = record;
-        let derived = released_source_identity(owner, &path.0).ok();
+        let derived = SourceAddress::released_file(owner, &path.0).ok();
         let id = match unit {
-            Some(id) if derived.as_ref() == Some(&id.0) => {
+            Some(id) if derived.as_ref() == Some(&id) => {
                 return Err(invalid("source unit writes the identity its path spells"));
             }
             Some(id) => {
-                validate_unit_path(&id.0, &path.0)?;
+                validate_unit_path(&id, &path.0)?;
                 id
             }
-            None => {
-                SourceUnitId(derived.ok_or_else(|| invalid("source unit path spells no identity"))?)
-            }
+            None => derived.ok_or_else(|| invalid("source unit path spells no identity"))?,
         };
-        if !units.insert(id.0.clone()) {
+        if !units.insert(id.clone()) {
             return Err(invalid("publication repeats a source unit"));
         }
         self.source_bytes = add_source_bytes(self.source_bytes, &source)?;
-        let mut unit = PackageSourceUnit {
+        let unit = PackageSourceUnit {
             unit: id,
             path,
             language,
-            content_digest,
+
             source,
             source_complete,
-            digest: Digest(String::new()),
         };
-        unit.digest = digest_of(&unit)?;
+
         let base = base.map(|base| context.owned(&base)).transpose()?;
         let origin = origin.unwrap_or_else(|| context.origin.clone());
         let block = Block {
@@ -924,7 +872,7 @@ impl Restored {
             let PackageOccurrenceRecord {
                 symbol,
                 range,
-                target_facet,
+                target_source,
                 target_revision,
                 producer,
             } = record;
@@ -932,7 +880,7 @@ impl Restored {
                 symbol: context.unit_symbol_id(&symbol, block.base)?,
                 unit: unit.unit.clone(),
                 range: text_range(range)?,
-                target_facet,
+                target_source,
                 target_revision: target_revision.map(|revision| context.target_revision(revision)),
                 producer,
             });
@@ -960,9 +908,8 @@ impl Restored {
             analyzer_revision,
             namespace: owner,
             revision,
-            source_digest,
+
             artifact,
-            coverage,
             documentation,
             warnings,
             counts: _,
@@ -984,14 +931,13 @@ impl Restored {
             analyzer_revision,
             namespace: owner,
             revision,
-            source_digest,
+
             units: self.units,
             objects: self.objects,
             declarations: self.declarations,
             edges: self.edges,
             occurrences: self.occurrences,
             artifact,
-            coverage,
             documents: self.documents,
             documentation,
             warnings,
@@ -1027,7 +973,7 @@ fn declaration(
         }
         None => return Err(invalid("declaration source is missing from a cut unit")),
     };
-    let mut declaration = PackageSymbol {
+    let declaration = PackageSymbol {
         symbol: context.unit_symbol_id(&symbol, block.base)?,
         origin: origin.unwrap_or_else(|| block.origin.clone()),
         unit: block.unit.unit.clone(),
@@ -1040,9 +986,8 @@ fn declaration(
         source,
         source_complete,
         public,
-        digest: Digest(String::new()),
     };
-    declaration.digest = digest_of(&declaration)?;
+
     Ok(declaration)
 }
 
@@ -1056,7 +1001,7 @@ fn document(
         kind,
         language,
         namespace: owner,
-        content_digest,
+
         name,
         qualified_name,
         identifier_terms,
@@ -1080,11 +1025,11 @@ fn document(
         }
         (PackageDocumentKind::File, from_unit) => {
             let identity = match identity {
-                Some(identity) if identity == unit.0 => {
+                Some(identity) if identity == unit.to_string() => {
                     return Err(invalid("file document writes its unit identity"));
                 }
                 Some(identity) => identity,
-                None => unit.0.clone(),
+                None => unit.to_string(),
             };
             let file_content = match (file_content, from_unit) {
                 (Some(_), Some(UnitSourceContent)) => {
@@ -1096,13 +1041,13 @@ fn document(
             (identity, file_content)
         }
     };
-    let mut document = PackageDocument {
+    let document = PackageDocument {
         identity,
         kind,
         unit: unit.clone(),
         language,
         namespace: owner,
-        content_digest,
+
         name,
         qualified_name,
         identifier_terms,
@@ -1110,8 +1055,7 @@ fn document(
         documentation,
         declaration_source,
         file_content,
-        digest: Digest(String::new()),
     };
-    document.digest = digest_of(&document)?;
+
     Ok(document)
 }

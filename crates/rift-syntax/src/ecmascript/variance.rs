@@ -227,6 +227,16 @@ mod tests {
 
     #[test]
     fn exact_variance_prefixes_explain_only_matched_syntax_errors() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::exact_variance_prefixes_explain_only_matched_syntax_errors"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
         let path = ProjectPath::new("probe.ts").expect("fixture path");
         for (text, raw_errors, complete) in [
@@ -243,7 +253,14 @@ mod tests {
             ("interface Kept<out> { value: out }", false, true),
         ] {
             let document = provider
-                .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text,
+                        identity: Some(&fixture_file_key_1),
+                    },
+                    SyntaxLimits::default(),
+                )
                 .expect("fixture capture");
             assert_eq!(document.has_errors(), raw_errors, "{text}");
             assert_eq!(

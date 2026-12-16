@@ -77,7 +77,7 @@ and index rebuilds:
 num_workers = 4
 worker_queue_timeout = "30s"
 idle_timeout = "30m"
-readiness_timeout = "30s"
+readiness_timeout = "10s"
 ```
 
 - `num_workers` caps concurrent blocking operations and sizes the parser worker pool, 1 to 64
@@ -86,10 +86,12 @@ readiness_timeout = "30s"
   stacking another waiter
 - `idle_timeout` stops the server once no request remains active and that span has passed after
   the last response completed, 1s to 1d. The next `rift mcp` or `rift server start` brings it back
-- `readiness_timeout` bounds one request's waiting, 1s to 1h. A read takes the deadline once,
-  where it enters. Workspace index validation and language-engine reference waits spend what is
-  left of that one budget. A search that meets a pending lexical commit uses identifier matching.
-  The server logs `lexical_ranking_unavailable`
+- `readiness_timeout` bounds one request's waiting, 1s to 1h, and defaults to 10s. A read takes
+  the deadline once, where it enters. While the index is still being prepared, a read waits for
+  it; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
+  indexing progress that `rift index info` shows. Workspace index validation and language-engine
+  reference waits, lexical commits, trigram batches and selected history fills spend
+  what is left of that one budget.
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
@@ -100,9 +102,8 @@ requests as soon as the file is accepted.
 
 <VersionBadge version="v0.0.47" />
 
-Initial source preparation runs in the background. A local read can return prepared files. The
-server logs [`local_index_preparing`](/docs/mcp#reads) independently of lexical readiness. A
-`facets` read refuses while source preparation is incomplete.
+Initial source preparation runs in the background. Every read waits for it within
+`readiness_timeout`, then answers from the complete index or fails with the indexing progress.
 
 Three additional keys bound background validation and repository serving:
 
@@ -195,8 +196,6 @@ force_include = []
 respect_gitignore = true
 files = 100000
 workspace_size = "512mb"
-declarations = 1000000
-edges = 10000000
 directory_depth = 64
 ```
 
@@ -229,12 +228,6 @@ rules, spending the same `files` budget as the first walk.
 bytes they hold together, 16mb to 64gb. The server refuses to index a workspace past either bound
 and names the key in the refusal. A change to either key rebuilds the index, as a change to
 `include`, `exclude`, or `force_include` does.
-
-`declarations` bounds how many declarations those files publish together, 10000 to 50000000.
-This one is a capacity, not a refusal: a workspace declaring more indexes the files that fit,
-leaves the rest out, and reports each one as an unavailable source naming this key. The default
-holds a full index in about 5 GiB, which is room for a workspace twice the size of the largest
-Rift is tested against - raise it on a machine with memory to spare, lower it on one without.
 
 `edges` bounds edges retained together, 1 to 500000000. The index keeps the
 edges that fit and counts the omitted edges. `directory_depth` bounds the directory levels scanned
@@ -270,19 +263,6 @@ The table overrides that default:
 enabled = true
 exclude = []
 force_include = []
-max_sources = 100000
-max_file = "4mb"
-max_total = "512mb"
-max_blocks = 250000
-max_references = 250000
-max_text = "4kb"
-max_heading_depth = 512
-max_warnings = 256
-max_syntax_elements = 250000
-max_depth = 512
-max_progress = 131072
-max_layer_blocks = 2000000
-max_mappings = 6000000
 ```
 
 - `enabled` defaults to `true`. `false` collects no documentation file, while the documentation
@@ -299,47 +279,8 @@ whose change log belongs in search adds it back:
 force_include = ["CHANGELOG.md"]
 ```
 
-The collection bounds apply to local documentation and exact-package documentation:
-
-- `max_sources` caps selected sources, 1 to 5000000
-- `max_file` caps one source's bytes, 1b to 64mb. `max_total` caps their bytes together, 1b to 64gb
-- `max_blocks` caps retained blocks, 1 to 50000000
-- `max_references` caps each collection's links, fragments, and reference candidates, 1 to 50000000
-- `max_text` caps one heading, language, destination, or reference spelling, 1b to 1mb
-- `max_heading_depth` caps a block's heading path and heading levels, 1 to 65536
-- `max_warnings` caps retained collection warnings, 1 to 65536
-- `max_syntax_elements` caps a documentation parser's syntax elements, 1 to 100000000. `max_depth` caps its
-  nesting, 1 to 65536
-- `max_progress` caps one reStructuredText parser's progress callbacks, 1 to 4294967295
-- `max_layer_blocks` caps blocks held across a documentation layer's collections, 1 to 100000000
-- `max_mappings` caps the ranking identity mappings that layer holds, 1 to 300000000
-
-The collector leaves out a source whose parsing or facts pass a bound and retains a warning within
-`max_warnings`. A heading, language, destination, or reference spelling past `max_text`, or a
-heading past `max_heading_depth`, is left out on its own: its block and source stay. The collection's
-coverage counts every field left out, also past `max_warnings`, as `fields_omitted.limit_exceeded`,
-and a field its block cannot place as `fields_omitted.omitted_range`. A Markdown heading's name holds the
-names of the headings above it, so `max_text` bounds them together. A selected-source count past `max_sources` refuses collection. Attached comments
-use the declaration syntax pass, whose parsing bounds come from [`[providers.syntax]`](#providers).
-
-A documentation layer maps ranking identities to their documentation blocks. Its block and mapping
-bounds apply when the index builds that layer. An accepted configuration change also changes the
-keys used to reuse cached parser facts.
-
-Collection bounds do not change the exact-symbol response shape: documentation context returns at
-most 32 references and 16kb of excerpts. Notebook cell identity and source-range validation, and
-license metadata validation, retain their protocol bounds.
-
-A change to the table rebuilds the index. Every key has its `RIFT_DOCUMENTATION_*` variable, such
-as `RIFT_DOCUMENTATION_MAX_FILE` and `RIFT_DOCUMENTATION_MAX_SYNTAX_ELEMENTS`, under the
-[environment variable rules](#environment-variables). To raise documentation parser bounds for the
-next server start:
-
-```sh
-RIFT_DOCUMENTATION_MAX_FILE=16mb \
-RIFT_DOCUMENTATION_MAX_SYNTAX_ELEMENTS=5000000 \
-  rift server start
-```
+A change to the table rebuilds the index. Every key has its `RIFT_DOCUMENTATION_*` variable
+under the [environment variable rules](#environment-variables).
 
 ## Dependencies
 
@@ -390,9 +331,7 @@ Dependency manifests, lockfiles, installed environment listings, and version pro
 [dependencies.collection]
 lockfile_size = "16mb"
 toolchain_output = "64kb"
-manifests = 256
 packages = 20000
-directory_entries = 16384
 pin_size = "64kb"
 project_size = "1mb"
 record_size = "4mb"
@@ -401,11 +340,8 @@ nesting_depth = 32
 
 - `lockfile_size` caps one manifest or lockfile read, 1b to 64mb
 - `toolchain_output` caps retained bytes from each version probe stream, 1b to 1mb
-- `manifests` caps manifests read by one resolver, 1 to 4096. Ancestor comparisons take at most
-  `manifests` squared work
 - `packages` caps packages held in one dependency context, 1 to 20000, within the global API's
   package bound
-- `directory_entries` caps entries in one installed environment directory listing, 1 to 5000000
 - `pin_size` caps one toolchain or version pin file, 1b to 64mb
 - `project_size` caps one standard library project file, 1b to 64mb
 - `record_size` caps one installed distribution's `RECORD` file, 1b to 64mb
@@ -418,25 +354,16 @@ the other dependency keys.
 ## Package collection
 
 Exact-package collection separates input and parsing bounds from publication capacity.
-[`[source]`](#source) bounds selected files, source bytes, declarations, and edges.
+[`[source]`](#source) bounds selected files and source bytes.
 [`[providers.syntax]`](#providers) bounds each syntax parse. [`[documentation]`](#documentation)
-bounds collected documentation. `[package]` bounds the records that analysis publishes:
+bounds collected documentation. Analysis publishes every source unit, declaration, and search
+document it collects. `[package]` bounds retained source bytes:
 
 ```toml
 [package]
-units = 100000
-symbols = 1000000
-documents = 1100000
-warnings = 256
-identifier_terms = 1024
 retained_source = "1mb"
 ```
 
-- `units` caps published source units, 1 to 5000000
-- `symbols` caps published declaration records, 1 to 50000000
-- `documents` caps published search documents, 1 to 55000000
-- `warnings` caps retained publication warnings, 1 to 65536
-- `identifier_terms` caps identifier terms retained per search document, 1 to 65536
 - `retained_source` caps source bytes retained per record, 1b to 64mb. Analysis cuts larger source
   at a UTF-8 boundary and reports the dropped bytes
 - `retained_total`, absent by default, caps retained source bytes across units, symbols, and
@@ -462,7 +389,7 @@ bytes, parser input bytes, and retained publication bytes are independent limits
 `retained_source` alone does not raise the parser's `max_file`.
 
 Every package key uses the [environment variable rules](#environment-variables), including
-`RIFT_PACKAGE_SYMBOLS`, `RIFT_PACKAGE_RETAINED_SOURCE`, and `RIFT_PACKAGE_RETAINED_TOTAL`.
+`RIFT_PACKAGE_RETAINED_SOURCE` and `RIFT_PACKAGE_RETAINED_TOTAL`.
 
 ### Archives
 
@@ -583,7 +510,7 @@ failure_ttl = "30s"
   default `1mb`. The client applies the smaller of this value and the source bound the global
   API advertises. Documentation excerpts also keep their separate response bound
 - `max_symbols` and `max_sources` cap original symbol and source records per edge page
-- `max_ids` and `max_kinds` cap the symbol FQDNs and kinds one edge request names
+- `max_ids` and `max_kinds` cap the symbol addresses and kinds one edge request names
 - `max_edges` and `max_occurrences` cap edge and occurrence projections per group.
   The client applies the smaller of each positive count and the bound the global API returns
 - `resolution_ttl` defaults to `"15m"` and accepts `1m` to `24h`. It bounds how long the client
@@ -881,9 +808,9 @@ each source once.
 
 <VersionBadge version="v0.0.72" />
 
-Search selects the profile with `scope: "local:docs"`. Its symbol FQDNs carry the
-`local:docs` namespace, for example `rift://symbol/local:docs/~/typescript/@file/page.ts#beacon`.
-The primary project's symbols keep the `local` namespace. A ranked search with `:scope "all"` in `SERVICE :search`
+Search selects the profile with `scope: "local:docs"`. Its symbols keep their logical
+addresses, for example `rift://symbol/typescript/page#beacon`. An exact symbol read selects
+that profile with `context: { "kind": "profile_local", "name": "docs" }`. A ranked search with `:scope "all"` in `SERVICE :search`
 includes the primary project, profiles, registered [projects](#projects) with their
 profiles, and global facts.
 
@@ -909,7 +836,7 @@ one connection and replaces a saved one with the same name.
 
 To read a linked Git worktree through the same connection, register its checkout directory under
 its own name. For example, `rift mcp --project review=../web-review` serves the linked checkout under
-`local@review`. A `facets` read takes a symbol whose identity names `local@review`.
+`local@review`. A syntax query takes a symbol whose identity names `local@review`.
 `revision` selects a commit in its repository when the read needs committed source.
 
 <VersionBadge version="v0.0.72" />
@@ -947,8 +874,10 @@ The connection then accepts these scopes:
 | `local@web:docs` | `../web/docs`, with the `docs` profile's settings |
 | `all` | Every scope above and global facts |
 
-Symbols carry the same namespace as the scope that serves them, for example
-`rift://symbol/local@web:docs/~/typescript/@file/page.ts#beacon`. A scope naming a project or profile the
+Symbols keep the same logical address across these scopes. For example, an exact read of
+`rift://symbol/typescript/page#beacon` in the registered `web` project's `docs` profile carries
+`context: { "kind": "named_profile_local", "project": "web", "name": "docs" }`.
+A scope naming a project or profile the
 connection did not register, such as `local@web:api`, fails with `parameter_invalid` listing the
 accepted scopes.
 
@@ -1055,8 +984,8 @@ One that crash-loops does: once the budget is spent, requests for its languages 
 The first process a workspace starts is the start, not a replacement, and a refused `command`
 program, empty or an absolute path, is reported at once rather than started again.
 
-A symbol FQDN carries its exact language, including the dialect for a declaration in a
-`.tsx` file. The server looks the language entry up by that exact identity, so the bare language
+The parser records a file's exact language, including the dialect for a `.tsx` file.
+The server looks the language entry up by that recorded language, so the bare language
 and the dialect are two independent
 entries, each selecting its own process, and both may select the same named one. Each dialect needs its own entry.
 
@@ -1115,14 +1044,13 @@ disable them:
 [providers.history]
 enabled = true
 strategy = "everything"
-max_revisions = 100
 batch_commits = 25
 batch_size = "1000000b"
 cpu_share = 0.25
 ```
 
 `enabled = false` turns the history provider off: the server refuses a revision-addressed read -
-a git `revision` on [`symbols`](/docs/mcp#tool-symbols) or `facets`, or a git revision selected by `SERVICE :search` - a
+a git `revision` on [`symbols`](/docs/mcp#tool-symbols) or a syntax query, or a git revision selected by `SERVICE :search` - a
 [change comparison](/docs/mcp#search-change), and a [commit search](/docs/mcp#search-commits)
 with `capability_unavailable`. A workspace without version control cannot serve those reads
 whatever this table says.
@@ -1137,8 +1065,6 @@ background, and the configuration allows you to describe:
 - `releases` - tag names or tag patterns such as `v1.*`, at most 64, which `selective` requires and
   no other strategy accepts. A pattern that does not compile as a glob, such as the unclosed class
   `v[1`, is refused
-- `max_revisions` - how many revisions the store holds, 1 to 100000: commits under `everything`,
-  releases under `selective`
 - `batch_commits` - how many commits one store write holds, 1 to 10000
 - `batch_size` - how many parsed bytes one store write holds past its first commit, 1kb to 1gb
 - `cpu_share` - the share of one core the fill parses at, above 0.0 up to 1.0
@@ -1175,37 +1101,25 @@ every other file still does. The server records each such file under
 `rift server logs --component index`, with the path and the bound it crossed. Raise that key to
 index the file.
 
-<VersionBadge version="v0.0.66" languages={["Angular", "Tailwind"]} />
+<VersionBadge version="v0.0.66" languages={["Angular"]} />
 
-Framework context is separate from language selection. Angular component imports establish
-ownership for literal inline and external templates. Tailwind requires a captured package
-version and applicable configuration or stylesheet evidence. An unresolved version or dynamic
-expression causes the server to log `framework_context_unresolved` with its source and framework.
-
-`providers.syntax.frameworks` supplies explicit context for selected paths:
+Angular component imports establish ownership for literal inline and external templates.
+`providers.syntax.frameworks` supplies explicit Angular context for selected paths:
 
 ```toml
 [[providers.syntax.frameworks]]
 include = ["src/components/**/*.html", "src/components/**/*.ts"]
 angular = true
-
-[[providers.syntax.frameworks]]
-include = ["src/styles/**/*.css", "src/views/**/*.vue", "src/views/**/*.svelte"]
-tailwind = "v4"
 ```
 
 The list defaults empty and holds at most 256 entries. Each `include` list holds at most 256
-patterns. An empty list selects no source. `angular` defaults `false`. `tailwind` is absent by
-default and accepts `"v3"` or `"v4"`. One entry can supply both frameworks. More than one entry
-matching a source leaves context unresolved and records warnings, so combined selections belong
-in one entry.
+patterns. An empty list selects no source. `angular` defaults `false`. More than one entry
+matching a source leaves context unresolved and records warnings.
 
-Explicit Tailwind selection supplies the supported major version without package or stylesheet
-evidence. Explicit Angular selection applies to matched HTML and templates owned by matched
-TypeScript components. It does not change the TypeScript class's parser identity. Paths outside
-selected or established context retain ordinary syntax. Static classes and supported CSS
-directives publish authored names. Dynamic expressions retain source ranges and warnings.
-Compiler resolution remains outside syntax analysis.
+Explicit Angular selection applies to matched HTML and templates owned by matched TypeScript
+components. It does not change the TypeScript class's parser identity. Paths outside selected
+or established context retain ordinary syntax. Tailwind references come from the selected-build
+[semantic collector](https://github.com/volarized/rift/tree/main/tools/semantic-collectors).
 
 Provider configuration does not set merge order or freshness. A provider rebuilding after a file
 change can serve its previous immutable revision. The server logs `stale_index` with the two
@@ -1223,7 +1137,7 @@ lives in the index database at `.rift/index`. `pool_slots`, `busy_timeout`, and
 
 `[search.query] local_symbol_inventory` defaults to `true`. Set it to `false` when the server
 offers package facts and does not serve a local symbol inventory. A graph query that needs the
-local inventory returns `insufficient_coverage`. Use `SERVICE :search` to select package facts.
+local inventory returns `no_results_found`. Use `SERVICE :search` to select package facts.
 
 <VersionBadge version="v0.0.73" />
 
@@ -1255,6 +1169,10 @@ An answer and each later page from its view count as a use. A later page of a re
 evaluates the query again. A new view whose own charge exceeds `retained_size` is refused with
 `read_unavailable`.
 
+A symbol with several candidates makes a graph query evaluate once per combination of them.
+`resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query
+over more is refused with `result_bound`.
+
 
 <VersionBadge version="v0.0.25" />
 
@@ -1269,9 +1187,6 @@ include = ["**/*.md", "**/*.mdx", "**/*.txt"]
 max_chunk = "1mb"
 
 [search]
-results = 1000
-symbol_alternatives_work = 16777216
-symbol_alternatives_lowercase_work = 12
 pool_slots = 4
 busy_timeout = "5s"
 journal_size_limit = "64mb"
@@ -1282,19 +1197,6 @@ journal_size_limit = "64mb"
   empty list leaves only language-selected files and required documentation sources
 - `max_chunk` bounds how large a selected text file may grow before it's split into several
   indexed chunks, 1kb to 16mb
-- `results` caps results collected by one local search or symbol lookup, 1 to 10000, default
-  `1000`. The server logs `results_truncated` when a read reaches the cap
-- `symbol_alternatives_work` bounds one complete closest-declaration ranking where alternatives
-  are requested, 1 to 1073741824,
-  default `16777216`. Every visited file and declaration costs one work unit, including
-  language exclusions. Lowercase allocation reserves the configured weight per input byte.
-  A distance comparison reserves `(Q + 1) * L` units for the lowercase query and candidate
-  character counts. Stable ordering reserves three times the sum of qualified-name bytes,
-  path bytes, and one byte. Exhaustion discards all alternatives
-- `symbol_alternatives_lowercase_work` sets that reservation weight, 12 to 1024, default `12`.
-  Rust lowercase mappings return at most three characters, each at most four UTF-8 bytes.
-  Values below 12 are refused. Larger values reserve more work without changing Unicode
-  mappings. Both keys apply to local project alternatives, including a revision read
 - `pool_slots` bounds SQLite connections the index database may hold open at once, 1 to 16
 - `busy_timeout` bounds how long a read or write waits for one of those connections to come
   free, and how long a connection waits for a database lock held by another process before
@@ -1322,7 +1224,7 @@ default_scope = "global"
 - the server refuses `global` and `all` beside `:rev`, `:change`, and a
   [commit search](/docs/mcp#search-commits), so under either value such a
   service selects `:scope "local"` itself
-- under `global`, `tools/list` serves `search`, `symbols`, `facets`, `edges`, and `flows`
+- under `global`, `tools/list` serves `search`, `symbols`, `edges`, and `flows`
   examples that read a crates.io release in place of the project examples
 
 <VersionBadge version="v0.0.46" />
@@ -1354,29 +1256,13 @@ A lockfile search leaves out answers no search and no symbol lookup, while
 `lockfile_excluded` when a search selects the file through `paths.include`. Naming it in
 `paths.force_include` searches it for one request.
 
-A regex [`pattern`](/docs/mcp#search-pattern) search runs under four `[search]`
-keys:
+A regex [`pattern`](/docs/mcp#search-pattern) search limits the compiled matcher with
+`[search] pattern_compiled_size`, 64kb to 64mb, default `"1mb"`. A pattern whose compiled
+matcher exceeds this guard is refused. Every matching file and range reaches the result set;
+`page` and `max_results` select the displayed page.
 
-```toml
-[search]
-pattern_compiled_size = "1mb"
-pattern_candidate_rows = 10000
-pattern_verified_size = "128mb"
-pattern_matches_per_file = 1000
-```
-
-- `pattern_compiled_size` bounds the bytes one pattern's matcher compiles to, 64kb to 64mb
-- `pattern_candidate_rows` bounds the trigram index rows one search reads to select the files it
-  verifies, 100 to 1000000. A file split into chunks counts once per chunk
-- `pattern_verified_size` bounds the file text one search verifies, 1mb to 64gb
-- `pattern_matches_per_file` bounds the matches one file contributes, 1 to 100000
-
-A search that would pass one of the first three refuses naming the key. The server stops
-collecting matches in a file at `pattern_matches_per_file` and logs `pattern_matches_truncated`.
-
-While the trigram index catches up after a write, the rows it lacks are verified within what the
-selection leaves of `pattern_candidate_rows` and `pattern_verified_size`. Past either, the search
-answers from the rows the index holds. The server logs `pattern_index_preparing`.
+A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
+If the deadline expires first, the read fails with indexing progress.
 
 <VersionBadge
   version="v0.0.16"
@@ -1405,21 +1291,14 @@ history_weight = 0.35
 
 <VersionBadge version="v0.0.32" />
 
-`[search.lexical].units_max` bounds how many units the lexical index holds, one per indexed
-file, text chunk, and declaration, 1000 to 50000000:
+The lexical store commits writes in transactions:
 
 ```toml
 [search.lexical]
-units_max = 1000000
 transaction_units = 5000
 transaction_size = "16mb"
 mmap_size = "1gb"
 ```
-
-A workspace past it publishes its index without lexical ranking. The store refuses the commit,
-and `search` answers from identifier matching. The server logs `lexical_ranking_unavailable`
-with `units_max`, the observed count, and the maximum. Raise the key, or narrow
-[`[source]`](/docs/developer/configuration#source) so fewer files reach the index.
 
 `transaction_units`, 100 to 1000000, and `transaction_size`, 1mb to 1gb, bound one
 transaction of a lexical write. A write past either commits in several transactions, and the

@@ -1,4 +1,4 @@
-use rift_error::errors;
+use rift_error::RiftError;
 use rift_protocol::dependencies::{PackageAvailability, PackageContextEntry, PackageSelector};
 use rift_protocol::read::{CommitAuthor, ProjectPath};
 
@@ -17,76 +17,37 @@ fn commit(path: &str) -> HistoryCommit {
     }
 }
 
-fn symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&(format!("rift://symbol/local/~/rust/app/{name}")))
+fn symbol(name: &str) -> SymbolAddress {
+    SymbolAddress::parse(&(format!("rift://symbol/rust/app/{name}")))
         .expect("canonical symbol FQDN")
 }
 
-fn key(path: &str, qualified_name: &str) -> DeclarationKey {
-    DeclarationKey {
-        path: path.to_owned(),
-        qualified_name: qualified_name.to_owned(),
-    }
+fn key(_path: &str, name: &str) -> SymbolAddress {
+    symbol(name)
 }
-
-/// Binds `<name>.rs:<name>` to the symbol `<name>`; every other key binds nothing.
-fn by_file(key: &DeclarationKey) -> Option<SymbolFqdn> {
-    let bound = key.path.strip_suffix(".rs") == Some(key.qualified_name.as_str());
-    bound.then(|| symbol(&key.qualified_name))
-}
-
-/// `count` keys `n.rs:n` for `n` in `prefix0..`.
-fn keys(prefix: &str, count: usize) -> Vec<DeclarationKey> {
+fn keys(prefix: &str, count: usize) -> Vec<SymbolAddress> {
     (0..count)
-        .map(|index| {
-            let name = format!("{prefix}{index}");
-            key(&format!("{name}.rs"), &name)
-        })
+        .map(|index| symbol(&format!("{prefix}{index}")))
         .collect()
 }
 
 #[test]
 fn every_stored_change_answers_its_commit_edge() {
-    let from = Some(ProjectPath("old.rs".to_owned()));
-    let cases = [
-        (SymbolVersionKind::Introduced, None),
-        (SymbolVersionKind::Removed, None),
-        (SymbolVersionKind::SignatureChanged, None),
-        (SymbolVersionKind::BodyChanged, None),
-        (SymbolVersionKind::DecoratorsChanged, None),
-        (SymbolVersionKind::Moved, from.clone()),
+    let edges = [
+        HistoryEdge::IntroducedIn {
+            commit: commit("a.rs"),
+        },
+        HistoryEdge::RemovedIn {
+            commit: commit("a.rs"),
+        },
+        HistoryEdge::ChangedIn {
+            commit: commit("a.rs"),
+        },
+        HistoryEdge::RenamedFrom {
+            commit: commit("a.rs"),
+            from: ProjectPath("old.rs".to_owned()),
+        },
     ];
-    let edges: Vec<HistoryEdge> = cases
-        .into_iter()
-        .filter_map(|(change, from)| commit_edge(change, commit("a.rs"), from))
-        .collect();
-    assert_eq!(
-        edges,
-        [
-            HistoryEdge::IntroducedIn {
-                commit: commit("a.rs")
-            },
-            HistoryEdge::RemovedIn {
-                commit: commit("a.rs")
-            },
-            HistoryEdge::ChangedIn {
-                commit: commit("a.rs"),
-                change: HistoryChange::SignatureChanged
-            },
-            HistoryEdge::ChangedIn {
-                commit: commit("a.rs"),
-                change: HistoryChange::BodyChanged
-            },
-            HistoryEdge::ChangedIn {
-                commit: commit("a.rs"),
-                change: HistoryChange::DecoratorsChanged
-            },
-            HistoryEdge::RenamedFrom {
-                commit: commit("a.rs"),
-                from: ProjectPath("old.rs".to_owned())
-            },
-        ]
-    );
     assert!(
         edges
             .iter()
@@ -95,11 +56,7 @@ fn every_stored_change_answers_its_commit_edge() {
 }
 
 #[test]
-fn a_move_without_its_old_path_answers_no_edge() {
-    assert_eq!(
-        commit_edge(SymbolVersionKind::Moved, commit("a.rs"), None),
-        None
-    );
+fn partner_and_release_edges_name_no_commit() {
     let co_change = HistoryEdge::CoChanges {
         symbol: symbol("b"),
         commits: 1,
@@ -112,20 +69,12 @@ fn a_move_without_its_old_path_answers_no_edge() {
 }
 
 #[test]
-fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() -> Result<(), RiftError> {
+fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    let first = [
-        key("a.rs", "a"),
-        key("b.rs", "b"),
-        key("b.rs", "b"),
-        key("gone.rs", "c"),
-    ];
-    tally.count_commit(&first, &mut |key: &DeclarationKey| Ok(by_file(key)))?;
-    tally.count_commit(
-        &[key("b.rs", "b"), key("c.rs", "c")],
-        &mut |key: &DeclarationKey| Ok(by_file(key)),
-    )?;
-    let (edges, truncation) = tally.into_edges();
+    let first = [key("a.rs", "a"), key("b.rs", "b"), key("b.rs", "b")];
+    tally.count_commit(&first);
+    tally.count_commit(&[key("b.rs", "b"), key("c.rs", "c")]);
+    let edges = tally.into_edges();
     assert_eq!(
         edges,
         [
@@ -140,52 +89,22 @@ fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() -> Resul
         ],
         "most shared commits first; the symbol itself and unbound keys count toward nothing"
     );
-    assert_eq!(truncation, None);
-    Ok(())
 }
 
 #[test]
-fn a_commit_at_the_declaration_bound_counts_and_one_past_it_does_not() -> Result<(), RiftError> {
+fn a_sweeping_commit_keeps_every_partner() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    tally.count_commit(
-        &keys("at", CO_CHANGE_COMMIT_DECLARATIONS_MAX),
-        &mut |key: &DeclarationKey| Ok(by_file(key)),
-    )?;
-    let mut resolved = 0_usize;
-    let mut counting = |key: &DeclarationKey| {
-        resolved += 1;
-        Ok(by_file(key))
-    };
-    tally.count_commit(
-        &keys("past", CO_CHANGE_COMMIT_DECLARATIONS_MAX + 1),
-        &mut counting,
-    )?;
-    assert_eq!(resolved, 0, "a commit past the bound resolves no key");
-    let (edges, truncation) = tally.into_edges();
-    assert_eq!(edges.len(), CO_CHANGE_SYMBOLS_MAX);
-    assert_eq!(
-        truncation,
-        Some(CoChangeTruncation {
-            commits_past_bound: 1,
-            symbols_past_bound: u64::try_from(
-                CO_CHANGE_COMMIT_DECLARATIONS_MAX - CO_CHANGE_SYMBOLS_MAX
-            )
-            .unwrap_or(u64::MAX),
-        })
-    );
-    Ok(())
+    tally.count_commit(&keys("at", 256));
+    tally.count_commit(&keys("past", 257));
+    assert_eq!(tally.into_edges().len(), 513);
 }
 
 #[test]
-fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() -> Result<(), RiftError> {
+fn a_tally_answers_every_partner_in_symbol_order() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    tally.count_commit(
-        &keys("p", CO_CHANGE_SYMBOLS_MAX),
-        &mut |key: &DeclarationKey| Ok(by_file(key)),
-    )?;
-    let (edges, truncation) = tally.into_edges();
-    assert_eq!(edges.len(), CO_CHANGE_SYMBOLS_MAX);
-    assert_eq!(truncation, None);
+    tally.count_commit(&keys("p", 64));
+    let edges = tally.into_edges();
+    assert_eq!(edges.len(), 64);
     let symbols: Vec<&str> = edges
         .iter()
         .filter_map(|edge| match edge {
@@ -196,22 +115,6 @@ fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() -> Result
     let mut sorted = symbols.clone();
     sorted.sort_unstable();
     assert_eq!(symbols, sorted, "equal counts order by symbol");
-    Ok(())
-}
-
-#[test]
-fn a_binding_failure_ends_the_count() {
-    let mut tally = CoChangeTally::new(symbol("a"));
-    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolFqdn>, RiftError> {
-        Err(errors::history_store::database()
-            .operation("bind")
-            .detail("refused")
-            .error())
-    };
-    let error = tally
-        .count_commit(&[key("b.rs", "b")], &mut failing)
-        .expect_err("the binding failure surfaces");
-    assert_eq!(error.slug(), errors::history_store::database::SLUG);
 }
 
 fn entry(name: &str, registry: Option<&str>, version: Option<&str>) -> PackageContextEntry {

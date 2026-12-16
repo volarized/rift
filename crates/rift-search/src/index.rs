@@ -29,18 +29,13 @@ use rift_ranking::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreRanking {
     inputs: Vec<RankingInput>,
-    lexical_truncated_at: Option<u32>,
 }
 
 impl StoreRanking {
-    /// Names the inputs one phase produced and the bound the full-text ranking
-    /// stopped at.
+    /// Names the inputs one phase produced.
     #[must_use]
-    pub const fn new(inputs: Vec<RankingInput>, lexical_truncated_at: Option<u32>) -> Self {
-        Self {
-            inputs,
-            lexical_truncated_at,
-        }
+    pub const fn new(inputs: Vec<RankingInput>) -> Self {
+        Self { inputs }
     }
 
     /// The inputs, in the order the store ran them.
@@ -53,13 +48,6 @@ impl StoreRanking {
     #[must_use]
     pub fn into_inputs(self) -> Vec<RankingInput> {
         self.inputs
-    }
-
-    /// The bound the full-text ranking stopped at while its store held a
-    /// match past it, or `None` when it ranked every match.
-    #[must_use]
-    pub const fn lexical_truncated_at(&self) -> Option<u32> {
-        self.lexical_truncated_at
     }
 }
 
@@ -175,7 +163,7 @@ impl SearchIndex {
             .await
     }
 
-    /// The content digest each stored file's lexical rows were derived from, when those
+    /// The file identity each stored file's lexical rows were derived from, when those
     /// rows were derived under `derivation_revision`; `None` when no stored row can be
     /// kept.
     ///
@@ -189,7 +177,7 @@ impl SearchIndex {
     pub async fn recorded_lexical_files(
         &self,
         derivation_revision: &str,
-    ) -> Result<Option<rift_index::WorkspaceDigests>, RiftError> {
+    ) -> Result<Option<rift_index::WorkspaceFileKeys>, RiftError> {
         self.lexical.recorded_files(derivation_revision).await
     }
 
@@ -261,10 +249,8 @@ impl SearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
     ) -> Result<RevisionScoped<StoreRanking>, RiftError> {
-        self.rank_with_path(tree_revision, query, phase, limit, None)
-            .await
+        self.rank_with_path(tree_revision, query, phase, None).await
     }
 
     /// Ranks the lexical store within an exact project path when supplied.
@@ -277,13 +263,12 @@ impl SearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
         path: Option<&ProjectPath>,
     ) -> Result<RevisionScoped<StoreRanking>, RiftError> {
         Ok(
             match self
                 .lexical
-                .search_with_path(tree_revision, query, phase, limit, path)
+                .search_with_path(tree_revision, query, phase, path)
                 .await?
             {
                 RevisionScoped::Matched(lexical) => {
@@ -299,10 +284,9 @@ impl SearchIndex {
     #[must_use]
     pub fn rank_with_lexical(query: &ParsedQuery, lexical: LexicalRanking) -> StoreRanking {
         if query.is_empty() {
-            return StoreRanking::new(Vec::new(), None);
+            return StoreRanking::new(Vec::new());
         }
-        let lexical_truncated_at = lexical.truncated_at();
-        StoreRanking::new(vec![lexical.into_input()], lexical_truncated_at)
+        StoreRanking::new(vec![lexical.into_input()])
     }
 
     /// How many file rows the lexical tier holds for `tree_revision`, and how many of them
@@ -341,10 +325,9 @@ impl SearchIndex {
         tree_revision: &str,
         prefilter: &Prefilter,
         line_bound: bool,
-        rows_max: u32,
     ) -> Result<RevisionScoped<PatternCandidates>, RiftError> {
         self.lexical
-            .pattern_candidates(tree_revision, prefilter, line_bound, rows_max)
+            .pattern_candidates(tree_revision, prefilter, line_bound)
             .await
     }
 
@@ -391,8 +374,8 @@ mod store_error_tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// The bound one document crosses, so the refusal carries limit evidence.
-    fn one_unit_limits() -> LexicalIndexLimits {
-        LexicalIndexLimits::new(1, 1 << 20, 32, 4, 1_000)
+    fn content_limits() -> LexicalIndexLimits {
+        LexicalIndexLimits::new(1, 4, 1_000)
     }
 
     /// One symbol document, named and carrying its signature.
@@ -404,15 +387,14 @@ mod store_error_tests {
     ) -> Result<IndexDocument, Box<dyn std::error::Error>> {
         let fields = DocumentFields::empty()
             .with(SearchableField::Name, name)
-            .with(SearchableField::Signature, signature);
-        let digest = fields.digest();
+            .with(SearchableField::Signature, signature)
+            .with(SearchableField::FileContent, signature);
         Ok(IndexDocument::new(
             DocumentIdentity::new(identity)?,
             DocumentLocation::Project(ProjectPath::new(path.to_owned())?),
             DocumentKind::Symbol,
-            digest,
             fields,
-        )?)
+        ))
     }
 
     async fn refusal() -> Result<RiftError, Box<dyn std::error::Error>> {
@@ -423,7 +405,7 @@ mod store_error_tests {
             DatabasePool::new(4, 1_000),
         )
         .await?;
-        let index = LexicalSearchIndex::attached(database, one_unit_limits());
+        let index = LexicalSearchIndex::attached(database, content_limits());
         let documents = [
             symbol(
                 "rift://declaration/rust/a.rs/first",
@@ -441,17 +423,17 @@ mod store_error_tests {
         let refused = index
             .replace_all(&documents, "revision")
             .await
-            .expect_err("two documents must cross a units_max of one");
+            .expect_err("content exceeds one byte");
         Ok(refused)
     }
 
     #[tokio::test]
     async fn a_store_refusal_keeps_its_action_once() -> TestResult {
         let error = refusal().await?;
-        assert_eq!(error.slug(), errors::index::lexical_unit_limit::SLUG);
+        assert_eq!(error.slug(), errors::index::lexical_unit_too_large::SLUG);
         let message = error.to_string();
 
-        let action = "reduce indexed units below 1 and retry";
+        let action = "shorten document content below 1 bytes and retry";
         assert_eq!(error.action(), action);
         assert_eq!(
             message.matches(action).count(),
@@ -465,8 +447,8 @@ mod store_error_tests {
     async fn a_store_refusal_keeps_its_field_and_numbers() -> TestResult {
         let error = refusal().await?;
         let context = error.context().collect::<Vec<_>>();
-        assert!(context.contains(&("field", "units_max".to_owned())));
-        assert!(context.contains(&("observed", "2".to_owned())));
+        assert!(context.contains(&("field", "file_content".to_owned())));
+        assert!(context.contains(&("observed", "13".to_owned())));
         assert!(context.contains(&("maximum", "1".to_owned())));
         Ok(())
     }
@@ -475,7 +457,7 @@ mod store_error_tests {
     async fn a_store_refusal_renders_its_explanation_once() -> TestResult {
         let message = refusal().await?.to_string();
 
-        let explanation = "lexical index received more units";
+        let explanation = "document content exceeds its accepted byte limit";
         assert_eq!(
             message.matches(explanation).count(),
             1,

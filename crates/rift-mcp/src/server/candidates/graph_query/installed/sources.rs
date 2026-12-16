@@ -1,5 +1,6 @@
 //! Bounded original sources used to place an engine target.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,7 +63,7 @@ impl Sources {
             .ok_or_else(coverage_failure)?;
         let provider = target_language(&owner, extension)?;
         let mut import_roots = Vec::new();
-        if provider == "python" {
+        if provider == ShippedLanguage::Python {
             import_roots.push(match &owner {
                 SymbolNamespace::Runtime { .. } => PackageImportRoot::runtime(owner.clone(), None)?,
                 _ => python_import_root(import_root.as_ref().ok_or_else(coverage_failure)?)?,
@@ -73,10 +74,7 @@ impl Sources {
             context: BTreeMap::new(),
             owner,
             origin,
-            language: Language {
-                name: provider.to_owned(),
-                dialect: None,
-            },
+            language: provider.language(),
             import_roots,
             root,
             limits,
@@ -87,7 +85,7 @@ impl Sources {
                 .context
                 .insert(ProjectPath::new("package.json")?, metadata);
         }
-        if provider == "rust" {
+        if provider == ShippedLanguage::Rust {
             let manifest = match &captured.owner {
                 SymbolNamespace::Runtime { .. } => {
                     let directory = callee
@@ -132,7 +130,7 @@ impl Sources {
         #[cfg(test)]
         super::runs::record(tree, callee);
         let mut parsed = BTreeMap::<ProjectPath, IndexedFile>::new();
-        if self.language.name == "rust" {
+        if ShippedLanguage::of(&self.language) == Some(ShippedLanguage::Rust) {
             self.capture_modules(callee, roots, tree, &mut parsed)?;
         }
         let files = sources(&self.files);
@@ -142,10 +140,10 @@ impl Sources {
             let file = parsed.get(source.path())?;
             Some(PackageSyntax::new(
                 PackageSyntaxIdentity {
-                    source_digest: file.digest(),
+                    source_identity: file.file_key().clone(),
                     language: file.syntax().language().clone(),
                     limits: self.limits.syntax(),
-                    analyzer_digest: rift_analysis::analyzer_digest(),
+                    analyzer_revision: rift_analysis::analyzer_revision().0,
                 },
                 Arc::clone(file.syntax_facts()),
             ))
@@ -162,8 +160,10 @@ impl Sources {
         let selected = BTreeSet::from([callee.path().clone()]);
         let root = self.root.as_ref().ok_or_else(coverage_failure)?.clone();
         loop {
-            self.input(&sources(&self.files), &context_sources(&self.context))?;
-            for (path, source) in &self.files {
+            let files = sources(&self.files);
+            let context = context_sources(&self.context);
+            let input = self.input(&files, &context)?;
+            for (file, (path, source)) in files.iter().zip(&self.files) {
                 if parsed.contains_key(path) {
                     continue;
                 }
@@ -171,22 +171,25 @@ impl Sources {
                     SyntaxSource {
                         path,
                         text: source.as_str(),
+                        identity: Some(&input.source_identity(*file)),
                     },
                     self.limits.syntax(),
                 )?;
-                let digest = *document.source_digest().ok_or_else(coverage_failure)?;
+                let digest = document
+                    .source_identity()
+                    .ok_or_else(coverage_failure)?
+                    .clone();
                 parsed.insert(
                     path.clone(),
                     IndexedFile::new(path.clone(), Arc::clone(source), digest, false, document),
                 );
             }
-            let files = sources(&self.files);
-            let context = context_sources(&self.context);
             let documents = parsed.values().collect::<Vec<_>>();
-            let requested = self
-                .input(&files, &context)?
-                .module_placement_input()
-                .module_source_paths(&documents, &|path| root.join(path).is_file(), &selected)?;
+            let requested = input.module_placement_input().module_source_paths(
+                &documents,
+                &|path| root.join(path).is_file(),
+                &selected,
+            )?;
             let missing = requested
                 .into_iter()
                 .filter(|path| !self.files.contains_key(path))
@@ -333,33 +336,39 @@ fn target_owner(
     ))
 }
 
-fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<&'static str, RiftError> {
+fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<ShippedLanguage, RiftError> {
     match (owner, extension) {
         (SymbolNamespace::Package { manager, .. }, "py" | "pyi") if manager == "pypi" => {
-            Ok("python")
+            Ok(ShippedLanguage::Python)
         }
-        (SymbolNamespace::Package { manager, .. }, "rs") if manager == "cargo" => Ok("rust"),
+        (SymbolNamespace::Package { manager, .. }, "rs") if manager == "cargo" => {
+            Ok(ShippedLanguage::Rust)
+        }
         (SymbolNamespace::Runtime { runtime }, "py" | "pyi")
             if matches!(runtime.as_str(), "cpython" | "python") =>
         {
-            Ok("python")
+            Ok(ShippedLanguage::Python)
         }
-        (SymbolNamespace::Runtime { runtime }, "rs") if runtime == "rust" => Ok("rust"),
+        (SymbolNamespace::Runtime { runtime }, "rs")
+            if ShippedLanguage::from_identity_segment(runtime) == Some(ShippedLanguage::Rust) =>
+        {
+            Ok(ShippedLanguage::Rust)
+        }
         (SymbolNamespace::Package { manager, .. }, "ts" | "mts" | "cts" | "tsx")
             if manager == "npm" =>
         {
-            Ok("typescript")
+            Ok(ShippedLanguage::TypeScript)
         }
         (SymbolNamespace::Package { manager, .. }, "js" | "mjs" | "cjs" | "jsx")
             if manager == "npm" =>
         {
-            Ok("javascript")
+            Ok(ShippedLanguage::JavaScript)
         }
         (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts") if runtime == "node" => {
-            Ok("typescript")
+            Ok(ShippedLanguage::TypeScript)
         }
         (SymbolNamespace::Runtime { runtime }, "js" | "mjs" | "cjs") if runtime == "node" => {
-            Ok("javascript")
+            Ok(ShippedLanguage::JavaScript)
         }
         _ => Err(coverage_failure()),
     }
@@ -367,7 +376,7 @@ fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<&'static 
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
 
     use super::*;
 
@@ -412,7 +421,7 @@ mod tests {
         ["native", "other"].map(|callee| {
             analysis.publication().edges.iter().any(|edge| {
                 edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
-                    && SymbolFqdn::parse(edge.to.as_str()).is_ok_and(|identity| {
+                    && SymbolAddress::parse(edge.to.as_str()).is_ok_and(|identity| {
                         identity.path().declarations().last().map(String::as_str) == Some(callee)
                     })
             })

@@ -39,10 +39,9 @@ impl RepositoryView {
         query: &ParsedQuery,
         phase: QueryPhase,
         path: Option<&ProjectPath>,
-        limit: u32,
     ) -> Result<LexicalRanking, RiftError> {
         self.pin_generation(generation)?
-            .search_lexical(query, phase, path, limit)
+            .search_lexical(query, phase, path)
     }
 
     /// Counts visible file rows and their exact vocabulary entries in a historical generation.
@@ -68,7 +67,6 @@ impl RepositoryRead {
         query: &ParsedQuery,
         phase: QueryPhase,
         path: Option<&ProjectPath>,
-        limit: u32,
     ) -> Result<LexicalRanking, RiftError> {
         let rows = self.read("search generation lexical rows", |db| {
             if query.is_empty() {
@@ -85,13 +83,13 @@ impl RepositoryRead {
                 )?
                 .exists([query.render(phase)])?;
             }
-            ranked(db, self.generation(), query, phase, path, limit)
+            ranked(db, self.generation(), query, phase, path)
         })?;
         let matches = rows
             .into_iter()
             .map(|hit| repository_lexical_match(&hit.record, hit.rank, hit.fields))
             .collect::<Result<_, _>>()?;
-        Ok(LexicalRanking::from_probe(matches, limit))
+        Ok(LexicalRanking::from_matches(matches))
     }
 
     /// Counts file rows and exact vocabulary entries in this snapshot.
@@ -242,8 +240,7 @@ static HISTORY_QUERY: OnceLock<String> = OnceLock::new();
 /// The history query. Matching rows are scored by the history index alone, and the newest
 /// row of each identity stands for it. The served check then runs once per identity: the
 /// served file of each matched path is found through the path index, so no tree is
-/// scanned, and a query that matches no history row reads nothing else. The best `?4`
-/// rows are kept.
+/// scanned, and a query that matches no history row reads nothing else.
 ///
 /// For each kept row the query then walks the retained commits that wrote its path, from
 /// the row's own commit on. The newest of them whose version holds the identity is the
@@ -294,7 +291,7 @@ fn history_query() -> String {
                 SELECT 1 FROM served s
                 JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
                 WHERE s.path=n.path)
-            ORDER BY n.rank,n.identity LIMIT ?4
+            ORDER BY n.rank,n.identity
         ), written AS MATERIALIZED (
             SELECT k.identity,w.position,EXISTS(
                 SELECT 1 FROM repo_history_versions v
@@ -319,14 +316,12 @@ fn history_query() -> String {
 
 impl RepositoryRead {
     /// Ranks symbol rows that retained commit generations hold and this snapshot does not
-    /// serve, best first, at most `limit` of them.
+    /// serve, best first.
     ///
     /// Matching rows group by identity, and the row of the newest generation that
     /// published one stands for the group. An identity this snapshot serves is left out.
     /// Each answer names the newest retained commit whose tree still held the
-    /// declaration, whether or not that version matches the query. The grouping, the limit
-    /// and the last revision run in the store, so a search reads at most `limit` rows out
-    /// of it.
+    /// declaration, whether or not that version matches the query.
     ///
     /// # Errors
     /// Returns an error for an unreadable index or invalid full-text expression.
@@ -335,7 +330,6 @@ impl RepositoryRead {
         query: &ParsedQuery,
         phase: QueryPhase,
         path: Option<&ProjectPath>,
-        limit: u32,
     ) -> Result<Vec<HistoryMatch>, RiftError> {
         if query.is_empty() {
             return Ok(Vec::new());
@@ -348,8 +342,7 @@ impl RepositoryRead {
                     params![
                         self.generation(),
                         query.render(phase),
-                        path.map(ProjectPath::as_str),
-                        i64::from(limit)
+                        path.map(ProjectPath::as_str)
                     ],
                     |row| {
                         let mut fields = FieldSet::EMPTY;
@@ -422,7 +415,7 @@ impl RepositoryRead {
         let bytes = self.read("read history declaration text", |db| {
             db.prepare_cached(
                 "SELECT substr(CAST(s.bytes AS BLOB),?3+1,?4-?3) FROM repo_paths p
-                 JOIN repo_payloads s ON s.digest=p.source
+                 JOIN repo_payloads s ON s.source_key=p.source
                  WHERE p.generation=?1 AND p.path=?2",
             )?
             .query_row(
@@ -490,7 +483,6 @@ fn ranked(
     query: &ParsedQuery,
     phase: QueryPhase,
     path: Option<&ProjectPath>,
-    limit: u32,
 ) -> rusqlite::Result<Vec<Hit>> {
     let (documents, tokens, complete): (i64, i64, bool) = tx.query_row(
         &format!(
@@ -508,7 +500,7 @@ fn ranked(
     if complete {
         // A posting belongs to one path and identity. Only one projection is live per
         // path, so equal posting and document counts prove the entire corpus is live.
-        return native_ranking(tx, generation, query, phase, path, limit);
+        return native_ranking(tx, generation, query, phase, path);
     }
     let documents = u64::try_from(documents).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let tokens = u64::try_from(tokens).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -578,13 +570,6 @@ fn ranked(
             .total_cmp(&b.rank)
             .then_with(|| a.record.identity.cmp(&b.record.identity))
     };
-    let probe = usize::try_from(limit)
-        .unwrap_or(usize::MAX)
-        .saturating_add(1);
-    if results.len() > probe {
-        results.select_nth_unstable_by(probe, order);
-        results.truncate(probe);
-    }
     results.sort_unstable_by(order);
     Ok(results)
 }
@@ -625,7 +610,6 @@ fn native_ranking(
     query: &ParsedQuery,
     phase: QueryPhase,
     path: Option<&ProjectPath>,
-    limit: u32,
 ) -> rusqlite::Result<Vec<Hit>> {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
@@ -642,15 +626,14 @@ fn native_ranking(
         CROSS JOIN repo_lexical_documents d
         CROSS JOIN live
         WHERE repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid AND live.lexical=d.projection
-        AND (?3 IS NULL OR live.path=?3) ORDER BY rank,d.identity LIMIT ?4",
+        AND (?3 IS NULL OR live.path=?3) ORDER BY rank,d.identity",
     );
     let mut stmt = tx.prepare_cached(&sql)?;
     stmt.query_map(
         params![
             generation,
             query.render(phase),
-            path.map(ProjectPath::as_str),
-            i64::from(limit) + 1
+            path.map(ProjectPath::as_str)
         ],
         |row| {
             let mut fields = FieldSet::EMPTY;
@@ -677,7 +660,6 @@ fn metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<LexicalDocumentRecord> 
         kind: row.get(3)?,
         byte_offset: row.get(4)?,
         byte_length: row.get(5)?,
-        digest: String::new(),
         name: None,
         qualified_name: None,
         identifier_terms: None,

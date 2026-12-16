@@ -53,6 +53,22 @@ pub fn git(root: &Path, arguments: &[&str]) {
     assert!(status.success(), "git {arguments:?} must succeed");
 }
 
+/// Merges `branch` and requires an unresolved content conflict.
+///
+/// # Panics
+/// Panics when git cannot run or fails without producing a conflict.
+pub fn merge_conflict(root: &Path, branch: &str) {
+    let output = command(root)
+        .args(["merge", branch])
+        .output()
+        .expect("git must run");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("CONFLICT"),
+        "merge must produce a conflict: {output:?}"
+    );
+}
+
 /// Runs one git plumbing command in `root` with `stdin` bytes, returning its
 /// trimmed stdout.
 ///
@@ -90,13 +106,17 @@ pub fn hash_object(root: &Path, path: &str) -> String {
     plumb(root, &["hash-object", path], b"")
 }
 
-/// Initializes a repository in `root` on branch `main`.
+/// Initializes a repository in `root` on branch `main`, with line-ending conversion off
+/// in its own configuration: Rift reads that configuration, so it converts bytes as the
+/// fixture's commands do whatever the machine's Git configuration sets, such as the
+/// `core.autocrlf = true` Git for Windows installs.
 ///
 /// # Panics
 ///
 /// Panics when git cannot run or exits nonzero.
 pub fn init(root: &Path) {
     git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "core.autocrlf", "false"]);
 }
 
 /// Stages everything in `root` and commits it with `message`.
@@ -107,6 +127,30 @@ pub fn init(root: &Path) {
 pub fn commit_all(root: &Path, message: &str) {
     git(root, &["add", "--all"]);
     git(root, &["commit", "-q", "-m", message]);
+}
+
+/// Moves the modification time of each of `paths` below `root` a minute back, then stages
+/// everything and commits it with `message`. The index Git writes is then never in the
+/// same timestamp tick as a file, so Git's racy rule keeps each clean file's entry even
+/// where the racy comparison counts whole seconds.
+///
+/// # Panics
+///
+/// Panics when a path cannot be opened or timed, or git cannot run or exits nonzero.
+pub fn commit_settled(
+    root: &Path,
+    message: &str,
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) {
+    let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for path in paths {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(path))
+            .and_then(|file| file.set_modified(settled))
+            .expect("a fixture file takes a settled modification time");
+    }
+    commit_all(root, message);
 }
 
 /// Stages everything in `root` and commits it with `message`, authored and committed at

@@ -16,26 +16,25 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
+        ("change", json!({"from":{"revision":"HEAD"},"to":{}})),
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
-        // The fixture global API's collected package answers these: a package hit
-        // carries `unit` in place of `path`.
+        // Explicit metadata selection is preserved in each candidate source.
         (
             "symbols",
-            json!({ "name": "helper_beacon", "scope": "global" }),
+            json!({ "name": "beacon_one", "include":["signatures"] }),
         ),
-        // The fixture global API answers a package symbol's history with release edges.
+        // Requested signatures and documentation share the candidate source.
         (
             "symbols",
-            json!({ "name": "helper_beacon", "scope": "global", "include": ["history"] }),
+            json!({ "name": "beacon_one", "include":["signatures","documentation"] }),
         ),
         ("search", json!({ "query": "beacon", "scope": "all" })),
-        // The fixture's committed baseline serves the timeline: one
-        // `introduced` version from the walk's first commit.
+        // Documentation remains available independently of source bytes.
         (
             "symbols",
-            json!({ "name": "beacon_one", "include": ["history"] }),
+            json!({ "name": "beacon_one", "include":["documentation"] }),
         ),
         ("search", json!({ "query": "beacon" })),
         (
@@ -74,13 +73,13 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
                 "paths": { "force_include": ["hidden.rs"] }
             }),
         ),
-        ("facets", json!({ "symbol_name": "beacon_one" })),
+        ("symbols", json!({ "symbol_name": "beacon_one" })),
         (
-            "facets",
+            "symbols",
             json!({ "symbol_name": "literal_at_source", "symbol_path": "packages/@scope/name/shape.rs" }),
         ),
         (
-            "facets",
+            "symbols",
             json!({ "symbol_name": "escaped_source", "symbol_path": "notes for café.rs" }),
         ),
     ];
@@ -123,7 +122,7 @@ pub(crate) async fn prepared_corpus(
 ) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     let mut requests = corpus();
     for (tool, request) in &mut requests {
-        if matches!(*tool, "symbols" | "edges") {
+        if matches!(*tool, "symbols" | "edges") && request.get("symbol_name").is_none() {
             let name = request["name"]
                 .as_str()
                 .ok_or("corpus declaration name")?
@@ -145,13 +144,19 @@ pub(crate) async fn prepared_corpus(
             } else {
                 discovered_id(client, &discovery, &name, None).await?
             };
+            let context = (request["scope"] == "global").then(
+                || json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}),
+            );
             let object = request.as_object_mut().ok_or("corpus request object")?;
             for field in ["name", "scope", "packages"] {
                 object.remove(field);
             }
             object.insert("fqdn".to_owned(), json!(id));
+            if let Some(context) = context {
+                object.insert("context".to_owned(), context);
+            }
         }
-        if *tool == "facets"
+        if *tool == "symbols"
             && let Some(name) = request["symbol_name"].as_str()
         {
             let path = request["symbol_path"].as_str().unwrap_or("lib.rs");
@@ -161,13 +166,17 @@ pub(crate) async fn prepared_corpus(
             object.remove("symbol_path");
             object.insert("fqdn".to_owned(), json!(id));
         }
+        if matches!(*tool, "symbols" | "edges") {
+            let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
+            request["fqdn"] = crate::workspace_client::symbol_request(id)?["fqdn"].clone();
+        }
         if *tool == "flows" {
             for (field, name, path) in [
                 ("from", "calls_callee", "traversal_caller.py"),
                 ("to", "callee", "traversal_callee.py"),
             ] {
-                request[field] =
-                    json!(crate::workspace_client::captured_seed(client, name, path).await?);
+                let id = crate::workspace_client::captured_seed(client, name, path).await?;
+                request[field] = crate::workspace_client::symbol_request(&id)?["fqdn"].clone();
             }
         }
         if *tool == "search" {
@@ -244,7 +253,7 @@ async fn discovered_id(
         "original range: {row}"
     );
     let id = crate::workspace_client::query::iri(row, "symbol")?;
-    let _ = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let _ = rift_protocol::identity::SymbolAddress::parse(id)?;
     Ok(id.to_owned())
 }
 
@@ -379,20 +388,15 @@ fn traversal_search_corpus() -> Vec<(&'static str, Value)> {
 }
 
 /// The declaration every walk in this corpus starts at.
-pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/~/python/traversal_callee#callee";
+pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/python/traversal_callee#callee";
 /// The one declaration referencing it, and the seed of every outgoing walk.
-pub(crate) const TRAVERSAL_CALLER: &str =
-    "rift://symbol/local/~/python/traversal_caller#calls_callee";
+pub(crate) const TRAVERSAL_CALLER: &str = "rift://symbol/python/traversal_caller#calls_callee";
 
-/// Edge and flow reads: a project symbol, a collected package symbol, and a pair the
-/// traversal fixture joins by one call edge.
+/// Edge and flow reads: a project symbol and a pair the traversal fixture joins by one call
+/// edge.
 fn edge_read_corpus() -> Vec<(&'static str, Value)> {
     vec![
         ("edges", json!({ "name": "beacon_one" })),
-        (
-            "edges",
-            json!({ "name": "helper_beacon", "scope": "global" }),
-        ),
         (
             "flows",
             json!({ "from": TRAVERSAL_CALLER, "to": TRAVERSAL_CALLEE }),
@@ -428,7 +432,7 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
             json!({ "query": "beacon", "revision": "rift://revision/git/main" }),
         ),
         (
-            "facets",
+            "symbols",
             json!({ "symbol_name": "beacon_one", "revision": "rift://revision/git/main" }),
         ),
         (
@@ -453,20 +457,20 @@ fn change_search_corpus() -> Vec<(&'static str, Value)> {
         (
             "search",
             json!({
-                "change": { "base": "baseline", "head": "HEAD" },
+                "change": { "from": {"revision": "baseline"}, "to": {"revision": "HEAD"} },
                 "include": {"source": true}
             }),
         ),
         (
             "search",
             json!({
-                "change": { "base": "baseline", "head": { "kind": "working_tree" } },
+                "change": { "from": {"revision": "baseline"}, "to": {} },
                 "include": {"source": true}
             }),
         ),
         (
             "search",
-            json!({ "change": { "base": "HEAD~1", "head": "HEAD" } }),
+            json!({ "change": { "from": {"revision": "HEAD~1"}, "to": {"revision": "HEAD"} } }),
         ),
     ]
 }
@@ -492,7 +496,7 @@ version = \"0.1.0\"
 /// The workspace and global API used by the surface corpus.
 pub(crate) struct SurfaceFixture {
     workspace: tempfile::TempDir,
-    _global: GlobalFixture,
+    pub(crate) global: GlobalFixture,
 }
 
 impl SurfaceFixture {
@@ -501,11 +505,14 @@ impl SurfaceFixture {
         edit: impl FnOnce(String) -> Result<String, Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let global = GlobalFixture::start_with(crate::global_api::FixtureOptions {
-            query_narrowed: false,
             ..crate::global_api::FixtureOptions::default()
         })
         .await?;
-        let directory = tempfile::tempdir()?;
+        let fixture = Self {
+            workspace: tempfile::tempdir()?,
+            global,
+        };
+        let directory = &fixture.workspace;
         // The manifest names the helper by a path outside the workspace, which no index
         // serves, so every package-scoped answer names it `package_unavailable`.
         fs::write(
@@ -596,7 +603,7 @@ impl SurfaceFixture {
              [providers.history]\ncpu_share = 1.0\n\n\
              {ENGINE}",
             hermetic_search::HERMETIC_TABLES,
-            global.endpoint
+            fixture.global.endpoint
         );
         fs::write(directory.path().join("rift.toml"), edit(configuration)?)?;
         rift_history::fixture::init(directory.path());
@@ -611,10 +618,7 @@ impl SurfaceFixture {
             "pub fn change_witness() {}\npub fn calls_change_witness() {\n    change_witness();\n}\n",
         )?;
         rift_history::fixture::commit_all(directory.path(), "introduce the change witness");
-        Ok(Self {
-            workspace: directory,
-            _global: global,
-        })
+        Ok(fixture)
     }
 
     /// Returns workspace root used by direct and proxy clients.

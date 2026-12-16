@@ -671,9 +671,22 @@ mod tests {
 
     /// The names the export bindings of `text` spell, the assigned `__all__` first.
     fn listed(text: &str) -> Vec<String> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::listed").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("mod.py").expect("path");
         let document = crate::PythonSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("source");
         let facts = document.facts();
         assert_retained(text, facts);

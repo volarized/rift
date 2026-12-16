@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use rift_protocol::read::ReadWarning;
-use rift_search::sparql::GraphLimits;
 use rift_server::EngineInventorySelection;
 use tokio::time::Instant;
 
 use super::InventoryRead;
+
+/// Most inventory records the cache retains across selections, each answer charged one more.
+/// An answer past it is not retained and is read from the engine again on the next request.
+const RETAINED_RECORDS_MAX: usize = 200_000;
 
 /// Engine answers owned by one published source and configuration.
 #[derive(Debug, Default)]
@@ -68,9 +71,8 @@ impl InventoryEntries {
         {
             return;
         }
-        let maximum = GraphLimits::default().triples_max();
         let charged = read.records.saturating_add(1);
-        if charged > maximum {
+        if charged > RETAINED_RECORDS_MAX {
             return;
         }
         self.reads.retain(|held| held.selection != selection);
@@ -81,7 +83,7 @@ impl InventoryEntries {
                 .map(|held| held.read.records.saturating_add(1))
                 .sum::<usize>()
                 .saturating_add(charged)
-                > maximum
+                > RETAINED_RECORDS_MAX
         {
             self.reads.remove(0);
         }
@@ -110,7 +112,6 @@ mod tests {
             enclosing: false,
             occurrences: None,
             batch_inputs: 4,
-            records_max: GraphLimits::default().triples_max(),
         }
     }
 
@@ -179,7 +180,7 @@ mod tests {
         entries.remember(
             selection(),
             Arc::new(InventoryRead {
-                records: GraphLimits::default().triples_max() - 1,
+                records: RETAINED_RECORDS_MAX - 1,
                 ..InventoryRead::default()
             }),
             now,

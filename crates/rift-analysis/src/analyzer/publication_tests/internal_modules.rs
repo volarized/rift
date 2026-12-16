@@ -1,7 +1,7 @@
 //! Identities and visibility of npm package files that no entry names.
 
 use super::*;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +23,7 @@ pub(super) fn analyze(manifest: &str, files: &[(&str, &str)]) -> PackageAnalysis
 }
 
 fn spelled(identity: &str) -> Vec<String> {
-    let identity = SymbolFqdn::parse(identity).expect("published identity");
+    let identity = SymbolAddress::parse(identity).expect("published identity");
     let path = identity.path();
     std::iter::once(path.specifier())
         .chain(path.declarations().iter().cloned())
@@ -122,8 +122,7 @@ fn secondary_typescript_overload_properties_keep_their_physical_owners() {
             .declarations
             .iter()
             .filter(|row| {
-                row.symbol.as_str()
-                    == format!("rift://symbol/npm/beacon/~/typescript/{module}#choose")
+                row.symbol.as_str() == format!("rift://symbol/typescript/{module}#choose")
             })
             .collect::<Vec<_>>();
         assert_eq!(overloads.len(), 2);
@@ -549,7 +548,6 @@ fn an_entry_keeps_the_name_another_file_would_take() {
         "{:?}",
         declared(&analysis)
     );
-    assert!(!analysis.publication().coverage[0].identity_complete);
 }
 
 #[test]
@@ -637,12 +635,6 @@ fn the_ambient_modules_of_an_internal_file_keep_their_identity_and_visibility() 
                 declared(&analysis)
             );
         }
-        if manifest == MAIN {
-            // The exports map names no declaration file, which leaves TypeScript's entry open.
-            for coverage in &analysis.publication().coverage {
-                assert!(coverage.identity_complete, "{coverage:?}");
-            }
-        }
     }
 }
 
@@ -713,35 +705,6 @@ fn a_typescript_script_names_no_module_by_its_path() {
 }
 
 #[test]
-fn typescript_exports_null_branches_leave_fallthrough_unresolved() {
-    for target in [
-        r#"[null,{"types":"./dist/*.d.ts"}]"#,
-        r#"[[],{"types":"./dist/*.d.ts"}]"#,
-        r#"{"types":null,"default":"./dist/*.js"}"#,
-        r#"{"node":null,"default":"./dist/*.js"}"#,
-        r#"{"import":null,"require":null,"default":"./dist/*.js"}"#,
-    ] {
-        let manifest =
-            format!(r#"{{"name":"beacon","version":"1.0.0","exports":{{"./*":{target}}}}}"#);
-        let analysis = fixture::package_result_with_metadata(
-            ShippedLanguage::TypeScript,
-            vec![("dist/a.d.ts", "export declare function a(): void;\n")],
-            None,
-            Some(("package.json", &manifest)),
-        )
-        .expect("TypeScript null fallthrough");
-        assert!(
-            analysis
-                .publication()
-                .coverage
-                .iter()
-                .any(|coverage| !coverage.identity_complete),
-            "{manifest}"
-        );
-    }
-}
-
-#[test]
 fn javascript_exports_null_branches_without_runtime_fallthrough_are_excluded() {
     for target in [
         r#"[null,{"types":"./dist/*.d.ts"}]"#,
@@ -752,10 +715,7 @@ fn javascript_exports_null_branches_without_runtime_fallthrough_are_excluded() {
         let manifest =
             format!(r#"{{"name":"beacon","version":"1.0.0","exports":{{"./*":{target}}}}}"#);
         let analysis = analyze(&manifest, &[("dist/a.js", "export function a() {}\n")]);
-        assert!(
-            analysis.publication().coverage[0].identity_complete,
-            "{manifest}"
-        );
+
         assert_eq!(public(&analysis, &["beacon/a", "a"], "dist/a.js"), None);
         assert_eq!(
             public(&analysis, &["beacon/dist/a.js", "a"], "dist/a.js"),
@@ -778,7 +738,6 @@ fn an_excluded_expansion_cannot_keep_a_name_claimed_by_a_more_specific_pattern()
         ),
         None
     );
-    assert!(!analysis.publication().coverage[0].identity_complete);
 }
 
 #[test]
@@ -807,11 +766,7 @@ fn javascript_exports_null_subpaths_are_resolved_exclusions() {
                     ("src/internal/b.js", "export function b() {}\n"),
                 ],
             );
-            assert_eq!(
-                analysis.publication().coverage[0].identity_complete,
-                complete,
-                "{manifest}"
-            );
+
             assert_eq!(
                 public(&analysis, &["beacon/a", "a"], "src/a.js"),
                 Some(true)
@@ -877,13 +832,7 @@ fn typescript_exports_patterns_map_runtime_targets_to_declarations() {
             declared(&analysis)
         );
         assert_eq!(public(&analysis, &["beacon/a", "a"], runtime), Some(true));
-        assert!(
-            analysis
-                .publication()
-                .coverage
-                .iter()
-                .all(|coverage| coverage.identity_complete)
-        );
+
         analysis
             .publication()
             .validate_facts()
@@ -914,82 +863,63 @@ fn javascript_exports_patterns_name_their_matching_files() {
 
 #[test]
 fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
-    for (exports, module, identity_complete) in [
-        (r#"{"./*":"./src/*.js","./feature":null}"#, None, false),
-        (r#"{"./feature":null,"./*":"./src/*.js"}"#, None, false),
-        (
-            r#"{"./*":"./src/*.js","./feature":"./other.js"}"#,
-            None,
-            false,
-        ),
+    for (exports, module) in [
+        (r#"{"./*":"./src/*.js","./feature":null}"#, None),
+        (r#"{"./feature":null,"./*":"./src/*.js"}"#, None),
+        (r#"{"./*":"./src/*.js","./feature":"./other.js"}"#, None),
         (
             r#"{"./*":"./src/*.js","./feature":"./src/feature.js"}"#,
             Some("beacon/feature"),
-            false,
         ),
         (
             r#"{"./*":"./other/*.js","./f*":"./src/f*.js"}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (r#"{"./*":"./src/*.js","./f*":null}"#, None, false),
-        (r#"{"./f*":"./src/f*.js","./f*ure":null}"#, None, true),
+        (r#"{"./*":"./src/*.js","./f*":null}"#, None),
+        (r#"{"./f*":"./src/f*.js","./f*ure":null}"#, None),
         (
             r#"{"./*":{"browser":"./other/*.js","types":"./types/*.d.ts","import":"./src/*.js","require":"./other/*.js"}}"#,
             Some("beacon/feature"),
-            false,
         ),
         (
             r#"{"./*":{"default":"./other/*.js","import":"./src/*.js"}}"#,
             None,
-            false,
         ),
-        (r#"{"./*":{"browser":"./src/*.js"}}"#, None, false),
+        (r#"{"./*":{"browser":"./src/*.js"}}"#, None),
         (
             r#"{"./*":{"import":null,"require":"./src/*.js"}}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (
-            r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#,
-            None,
-            false,
-        ),
+        (r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#, None),
         (
             r#"{".":"./src/feature.js","./*":"./src/*.js"}"#,
             Some("beacon"),
-            false,
         ),
         (
             r#"{"./a/*":{"import":"./src/*.js"},"./b/*":{"import":"./src/*.js"}}"#,
             Some("beacon/a/feature"),
-            true,
         ),
         (
             r#"{"./*":{"import":"./src/*.js"},"./named":"./src/feature.js"}"#,
             Some("beacon/named"),
-            false,
         ),
         (
             r#"{"./*":["./src/*.js","./other/*.js"]}"#,
             Some("beacon/feature"),
-            false,
         ),
         (
             r#"{"./*":[{"browser":"./other/*.js"},"./src/*.js"]}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (r#"{"./*":[null,"./src/*.js"]}"#, None, false),
-        (r#"{"./*":[[],"./src/*.js"]}"#, None, false),
+        (r#"{"./*":[null,"./src/*.js"]}"#, None),
+        (r#"{"./*":[[],"./src/*.js"]}"#, None),
         (
             r#"{"./*":[{"import":null},"./src/*.js"]}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (r#"{"./*":["./missing/*.js","./src/*.js"]}"#, None, false),
-        (r#"{"./*":["../bad/*.js","./src/*.js"]}"#, None, false),
-        (r#"{"./*":[]}"#, None, true),
+        (r#"{"./*":["./missing/*.js","./src/*.js"]}"#, None),
+        (r#"{"./*":["../bad/*.js","./src/*.js"]}"#, None),
+        (r#"{"./*":[]}"#, None),
     ] {
         let manifest =
             format!(r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{exports}}}"#);
@@ -1000,11 +930,7 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
                 ("other.js", "export function other() {}\n"),
             ],
         );
-        assert_eq!(
-            analysis.publication().coverage[0].identity_complete,
-            identity_complete,
-            "{exports}"
-        );
+
         let declared = declared(&analysis);
         if module.is_none() {
             assert!(
@@ -1047,18 +973,14 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
 
 #[test]
 fn javascript_exports_patterns_leave_nonmatching_and_empty_captures_unnamed() {
-    for (exports, file, identity_complete) in [
-        (r#"{"./*":"./src/*.js"}"#, "other.js", false),
-        (r#"{"./f*":"./src/f*.js"}"#, "src/f.js", true),
+    for (exports, file) in [
+        (r#"{"./*":"./src/*.js"}"#, "other.js"),
+        (r#"{"./f*":"./src/f*.js"}"#, "src/f.js"),
     ] {
         let manifest =
             format!(r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{exports}}}"#);
         let analysis = analyze(&manifest, &[(file, "export function feature() {}\n")]);
-        assert_eq!(
-            analysis.publication().coverage[0].identity_complete,
-            identity_complete,
-            "{exports} {file}"
-        );
+
         let declared = declared(&analysis);
         assert!(
             declared.keys().all(|(path, declared_file)| {
@@ -1158,9 +1080,6 @@ fn an_exports_subpath_keeps_the_name_of_another_file() {
             visibility,
             "{exports}"
         );
-        if visibility.is_none() {
-            assert!(!analysis.publication().coverage[0].identity_complete);
-        }
     }
 }
 
@@ -1239,9 +1158,7 @@ fn expected_helper_rows(module: &str) -> Vec<CallbackLocalRow> {
             "helper#0".into(),
             false,
             true,
-            Some(format!(
-                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%230"
-            )),
+            Some(format!("rift://symbol/javascript/{module}#$callback%230")),
             17,
             37,
             "function helper() {}".into(),
@@ -1250,9 +1167,7 @@ fn expected_helper_rows(module: &str) -> Vec<CallbackLocalRow> {
             "helper#1".into(),
             false,
             true,
-            Some(format!(
-                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%231"
-            )),
+            Some(format!("rift://symbol/javascript/{module}#$callback%231")),
             63,
             73,
             "helper = 1".into(),
@@ -1836,7 +1751,7 @@ fn restored_esm_callable_keeps_its_exact_argument_members_and_local_binding() {
         .iter()
         .find(|row| row.source.starts_with("function visit(") && row.source_complete)
         .expect("checked visit owner");
-    let container = |symbol: &rift_protocol::read::SymbolFqdn| {
+    let container = |symbol: &rift_protocol::read::SymbolAddress| {
         graph
             .objects
             .iter()
@@ -2128,7 +2043,7 @@ fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
             .declarations
             .iter()
             .find(|row| Some(&row.symbol) == object.fqdn.as_ref())
-            .expect("written binding facet");
+            .expect("written binding contribution");
         assert_eq!(
             binding.range.start,
             u64::try_from(start).expect("source offset")
@@ -2198,13 +2113,13 @@ suite(() => {
             .iter()
             .find(|(_, id)| spelled(id.as_str()).last() == Some(&expected))
             .expect("separate private binding");
-        let facets = publication
+        let contributions = publication
             .declarations
             .iter()
             .filter(|row| &row.symbol == *id)
             .collect::<Vec<_>>();
-        assert_eq!(facets.len(), 1);
-        let binding = facets[0];
+        assert_eq!(contributions.len(), 1);
+        let binding = contributions[0];
         let start = source.find(&written).expect("written binding");
         assert_eq!(
             binding.range.start,
@@ -2230,15 +2145,15 @@ suite(() => {
     let mut expected_formal_path = spelled(shadow_owner.expect("shadowing callback").as_str());
     expected_formal_path.push("marker".to_owned());
     assert_eq!(spelled(formal.1.as_str()), expected_formal_path);
-    let facets = publication
+    let contributions = publication
         .declarations
         .iter()
         .filter(|row| &row.symbol == formal.1)
         .collect::<Vec<_>>();
-    assert_eq!(facets.len(), 1);
-    assert_eq!(facets[0].source, "marker");
+    assert_eq!(contributions.len(), 1);
+    assert_eq!(contributions[0].source, "marker");
     assert_eq!(
-        facets[0].range.start,
+        contributions[0].range.start,
         u64::try_from(source.find("marker:").expect("written parameter")).expect("source offset")
     );
 }
@@ -2274,7 +2189,7 @@ fn repeated_typescript_bindings_take_entry_identities_in_every_callback_group() 
                         false,
                         true,
                         Some(format!(
-                            "rift://symbol/npm/beacon/~/typescript/{module}#$callback%23{}",
+                            "rift://symbol/typescript/{module}#$callback%23{}",
                             ordinal + 1
                         )),
                         start,
@@ -2649,7 +2564,7 @@ fn entry_callback_locals_1666(extension: &str, language: &str) {
     let result = analyze(&manifest, &[(&file, SOURCE)]);
     let graph = result.publication();
     graph.validate_facts().expect("valid callback locals");
-    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let module = format!("rift://symbol/{language}/beacon");
     let mut actual = graph
         .objects
         .iter()
@@ -2754,7 +2669,7 @@ fn typescript_entry_callback_locals_1666() {
 
 #[test]
 fn tsx_entry_callback_locals_1666() {
-    entry_callback_locals_1666("tsx", "typescript:tsx");
+    entry_callback_locals_1666("tsx", "typescript");
 }
 
 #[test]

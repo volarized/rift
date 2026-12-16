@@ -24,6 +24,7 @@ get-size2.workspace = true
 lsp-types.workspace = true
 globset.workspace = true
 rapidfuzz.workspace = true
+rift-analysis.workspace = true
 rift-core.workspace = true
 rift-error.workspace = true
 rift-dependency.workspace = true
@@ -38,7 +39,6 @@ rift-search.workspace = true
 rift-syntax.workspace = true
 rift-tracing.workspace = true
 semver.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 rayon.workspace = true
@@ -72,3 +72,7 @@ toml_edit.workspace = true
 [[test]]
 name = "it"
 path = "tests/it.rs"
+
+[[bench]]
+name = "change"
+harness = false

@@ -29,6 +29,100 @@ pub(crate) type ServedWorkspace = (
     tokio::task::JoinHandle<()>,
 );
 
+/// Reads a discovered symbol address.
+pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
+    Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(id)?}))
+}
+
+/// Selects a captured source of `id` in the project or profile `context` names.
+pub(crate) fn symbol_source_request(
+    id: &str,
+    context: &rift_protocol::identity::SymbolNamespace,
+    path: &str,
+) -> TestResult<Value> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolNamespace};
+    let mut request = symbol_request(id)?;
+    request["context"] = json!(context);
+    let (project, profile) = match context.clone() {
+        SymbolNamespace::Local => ("local".into(), None),
+        SymbolNamespace::NamedLocal { name } => (name, None),
+        SymbolNamespace::ProfileLocal { name } => ("local".into(), Some(name)),
+        SymbolNamespace::NamedProfileLocal { project, name } => (project, Some(name)),
+        _ => return Err("a local source owner is required".into()),
+    };
+    let mut uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.into()))
+        .selector("project", project)
+        .selector("worktree", "local");
+    if let Some(profile) = profile {
+        uri = uri.selector("profile", profile);
+    }
+    request["source"] = json!(uri.build()?);
+    Ok(request)
+}
+
+/// Follows a collected package or runtime declaration `id` through `symbols`: its public
+/// address with the collected `requested` source. Asserts the one candidate it answers names
+/// `id`'s declaration at exactly `range` of the `answered` source, and that `resources/read`
+/// returns `text` at that source. Returns the answered candidate.
+pub(crate) async fn follow_release_symbol(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    id: &str,
+    requested: &rift_protocol::identity::SourceAddress,
+    answered: &rift_protocol::identity::SourceAddress,
+    range: std::ops::Range<u64>,
+    text: &str,
+) -> TestResult<Value> {
+    let fqdn = symbol_request(id)?["fqdn"].clone();
+    let read = call_retrying_acceptance(
+        client,
+        tool_request("symbols", &json!({"fqdn": fqdn, "source": requested})),
+    )
+    .await?;
+    let answer = &read["symbols"][0];
+    assert_eq!(answer["fqdn"], fqdn, "{read}");
+    assert_eq!(
+        answer["pagination"],
+        json!({"page": 1, "pages": 1, "max_results": 10, "total": 1}),
+        "{read}"
+    );
+    let [candidate] = answer["candidates"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(format!("one candidate: {read}").into());
+    };
+    assert_eq!(candidate["symbol"]["fqdn"], fqdn, "{read}");
+    let exact = answered.with_range(rift_protocol::read::TextRange {
+        start: range.start,
+        end: range.end,
+    })?;
+    assert_eq!(
+        candidate["sources"],
+        json!([{
+            "uri": exact,
+            "language": candidate["sources"][0]["language"],
+            "origin": candidate["sources"][0]["origin"],
+        }]),
+        "{read}"
+    );
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            exact.to_string(),
+        ))
+        .await?;
+    let [
+        ResourceContents::TextResourceContents {
+            text: read_text, ..
+        },
+    ] = resource.contents.as_slice()
+    else {
+        return Err(format!("text bytes at {exact}").into());
+    };
+    assert_eq!(read_text, text, "{exact}");
+    Ok(candidate.clone())
+}
+
 /// Builds one workspace of `files`, optionally with LSP configuration, and
 /// serves it to one client.
 pub(crate) async fn served_workspace(
@@ -157,6 +251,7 @@ pub(crate) async fn served_root_unsettled(
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<()>,
 )> {
+    crate::global_api::configure_empty(root)?;
     let server = RiftMcp::build(root, WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
@@ -241,38 +336,17 @@ pub(crate) fn resource_text<'a>(answer: &'a ReadResourceResult, uri: &str) -> Te
 pub(crate) async fn await_workspace_ready(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    let probe = tool_request("search", &json!({"query": "ASK {}"}));
-    loop {
-        let body =
-            tokio::time::timeout_at(deadline, call_retrying_acceptance(client, probe.clone()))
-                .await??;
-        if body["reason"] != "index_preparing" {
-            assert!(
-                body["answer"]["value"] == true,
-                "graph readiness probe: {body}"
-            );
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("workspace graph remained in preparation: {body}").into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let body =
+        call_retrying_acceptance(client, tool_request("search", &json!({"query": "ASK {}"})))
+            .await?;
+    assert!(
+        body["answer"]["value"] == true,
+        "graph readiness probe: {body}"
+    );
+    Ok(())
 }
 
-/// Calls `search` until the lexical population pass has landed.
-///
-/// Workspace map readiness covers local file preparation. The lexical lane commits its
-/// initial write behind that publication, so a search can still return identifier matches
-/// with `lexical_ranking_unavailable` or `stale_index` while the store catches up.
-///
-/// # Errors
-///
-/// Returns an error containing the last answer after 60 polling delays and up to 60
-/// follow-up requests if the store does not rank the answer. The 50 ms delays total at
-/// most three seconds; request time is additional. Each request allows up to eight
-/// attempts for acceptance refusals and has no elapsed-time deadline.
+/// Calls the public search route after the shared readiness gate admits the read.
 pub(crate) async fn search_after_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     arguments: &Value,
@@ -294,9 +368,7 @@ pub(crate) async fn query_after_population(
 
 /// The settled answer and its request warnings from the server log.
 ///
-/// Retries while the answer reports `index_preparing` or the request logs a warning of a
-/// store still catching up: the lexical lane, the pattern index, or the background
-/// history store fill that commit search reads.
+/// Retries a stale captured index while readiness waits remain inside each request.
 pub(crate) async fn populated_answer(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tool: &'static str,
@@ -309,14 +381,11 @@ pub(crate) async fn populated_answer(
     let mut warnings = diagnostics.take()?;
     for _attempt in 0..ATTEMPTS {
         assert!(answer.get("warnings").is_none(), "{answer:#}");
-        let mut pending = answer["reason"] == "index_preparing";
+        let mut pending = false;
         for warning in &warnings {
             pending |= matches!(
                 serde_json::from_value::<ReadWarning>(warning.clone())?,
-                ReadWarning::LexicalRankingUnavailable { .. }
-                    | ReadWarning::StaleIndex { .. }
-                    | ReadWarning::PatternIndexPreparing { .. }
-                    | ReadWarning::HistoryStoreFilling { .. }
+                ReadWarning::StaleIndex { .. }
             );
         }
         if !pending {
@@ -550,15 +619,100 @@ pub(crate) async fn captured_seed(
     let end = query::literal(row, "end")?.parse::<u64>()?;
     assert!(start < end, "original byte range: {row}");
     let identity = query::iri(row, "symbol")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "original owner: {row}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
+    assert_eq!(parsed.as_str(), identity);
     assert!(
         answer["view"]["id"].is_string(),
         "captured query selection: {answer}"
     );
     Ok(identity.to_owned())
+}
+
+/// Selects the internal local owner used by the legacy traversal producer.
+pub(crate) async fn captured_owner(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &str,
+    path: &str,
+) -> TestResult<String> {
+    let answer = call_retrying_acceptance(
+        client,
+        tool_request(
+            "search_retrieval",
+            &json!({"query": name, "target": "symbol", "paths": {"include": [path]}}),
+        ),
+    )
+    .await?;
+    let rows = answer["results"]
+        .as_array()
+        .ok_or("captured producer results")?;
+    let identity = rows
+        .iter()
+        .find(|row| row["hit"]["symbol"]["name"] == name && row["path"] == path)
+        .and_then(|row| row["hit"]["symbol"]["fqdn"].as_str())
+        .ok_or_else(|| format!("captured owner {name} at {path}: {answer}"))?;
+    Ok(rift_protocol::identity::SymbolAddress::parse(identity)?
+        .as_str()
+        .to_owned())
+}
+
+/// Reads syntax metadata and exact source text through the supported query surface.
+pub(crate) async fn syntax_rows(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    id: &str,
+    revision: Option<&str>,
+) -> TestResult<Vec<Value>> {
+    let mut params = rift_protocol::query::QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: format!(
+            "SELECT (<{id}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }} ORDER BY ?unit ?start ?index"
+        ),
+        max_results: rift_protocol::query::QUERY_MAX_RESULTS,
+        ..Default::default()
+    };
+    params.revision = revision
+        .map(rift_protocol::revision::Revision::parse)
+        .transpose()?;
+    if let Some(owner) = params
+        .revision
+        .as_ref()
+        .and_then(rift_protocol::revision::Revision::owner)
+    {
+        use rift_protocol::identity::SymbolNamespace;
+        params.context = match &owner {
+            SymbolNamespace::Package { manager, name, .. } => SymbolNamespace::registry_package(
+                manager,
+                SymbolNamespace::default_registry(manager).ok_or("fixture package registry")?,
+                name,
+            )?,
+            _ => owner.with_registry(None)?,
+        };
+    }
+    let mut rows = Vec::new();
+    let mut pages = None;
+    loop {
+        let answer = query_after_population(client, &params).await?;
+        let page = answer["pagination"]["page"].as_u64().ok_or("syntax page")?;
+        let total_pages = answer["pagination"]["pages"]
+            .as_u64()
+            .ok_or("syntax pages")?;
+        assert_eq!(page, params.page, "syntax page preserves selection");
+        if let Some(expected) = pages {
+            assert_eq!(total_pages, expected, "syntax page count is stable");
+        }
+        pages = Some(total_pages);
+        rows.extend_from_slice(query::rows(&answer)?);
+        if page >= total_pages {
+            return Ok(rows);
+        }
+        params.page += 1;
+        let revision = answer["revision"].as_str().ok_or("syntax revision")?;
+        if let Some(selected) = &params.revision {
+            assert_eq!(
+                selected.to_string(),
+                revision,
+                "syntax pages preserve state"
+            );
+        }
+        params.revision = Some(rift_protocol::revision::Revision::parse(revision)?);
+    }
 }

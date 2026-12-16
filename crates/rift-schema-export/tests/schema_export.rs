@@ -68,10 +68,22 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         identities.len() >= 4,
         "the served document advertises one pattern per identity: {identities:?}"
     );
+    let canonical_source = serde_json::to_value(schemars::schema_for!(
+        rift_protocol::identity::SourceAddress
+    ))?;
+    let mut source_patterns = Vec::new();
+    patterns(&canonical_source, &mut source_patterns);
     for pattern in identities {
+        if pattern.starts_with(r"^rift://source\?namespace=") {
+            assert!(
+                source_patterns.contains(pattern),
+                "source addresses use the canonical namespace grammar: {pattern}"
+            );
+            continue;
+        }
         // A revision carries a commit, release, or tree digest in place of a path.
         if pattern.starts_with("^rift://symbol/")
-            || pattern.starts_with("^rift://source/")
+            || pattern.starts_with("^rift://source\\?")
             || pattern.starts_with("^rift://revision/")
         {
             continue;
@@ -83,16 +95,16 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
     }
     let package_schema: Value =
         serde_json::from_str(&rift_protocol::schema::package_index_schema_document())?;
-    let source_schema = &package_schema["$defs"]["SourceUnitId"];
+    let source_schema = &package_schema["$defs"]["SourceAddress"];
     assert!(
         source_schema.is_object(),
-        "the publication defines source units"
+        "the publication defines source addresses"
     );
     let source_validator = jsonschema::validator_for(source_schema)?;
     for source in [
-        "rift://source/project/packages/@scope/core.ts",
-        "rift://source/npm/@scope/core/~/src/core.ts",
-        "rift://source/stdlib/python/~/sys/__init__.pyi",
+        "rift://source?namespace=local&path=packages/@scope/core.ts",
+        "rift://source?namespace=npm&package=@scope/core&path=src/core.ts",
+        "rift://source?namespace=stdlib&runtime=python&path=sys/__init__.pyi",
     ] {
         assert!(
             source_validator.is_valid(&serde_json::json!(source)),
@@ -100,27 +112,25 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         );
     }
     for source in [
-        "rift://source/cargo/core@1.0.0/src/lib.rs",
-        "rift://source/project/src/../lib.rs",
-        "rift://source/project/src%2Flib.rs",
+        "rift://source?namespace=cargo&package=core&path=/src/lib.rs",
+        "rift://source?namespace=local&path=src/../lib.rs",
+        "rift://source?namespace=local&path=src%5Clib.rs",
     ] {
         assert!(
             !source_validator.is_valid(&serde_json::json!(source)),
             "{source}"
         );
     }
-    let symbol_schema = &package_schema["$defs"]["SymbolFqdn"];
+    let symbol_schema = &package_schema["$defs"]["SymbolAddress"];
     assert!(
         symbol_schema.is_object(),
         "the publication defines symbol FQDNs"
     );
     let symbol_validator = jsonschema::validator_for(symbol_schema)?;
     assert!(symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope%40name/member"
+        "rift://symbol/python/scope%40name/member"
     )));
-    assert!(!symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope//member"
-    )));
+    assert!(!symbol_validator.is_valid(&serde_json::json!("rift://symbol/python/scope//member")));
     Ok(())
 }
 
@@ -220,7 +230,7 @@ fn global_contract_write_restores_shared_models_and_keeps_route_examples() -> Te
     let path = public.join("global-api.openapi.json");
     let mut document = rift_cloud_client::contract::document();
     let routes = document["paths"].clone();
-    document["components"]["schemas"]["FacetsParams"] = serde_json::json!({});
+    document["components"]["schemas"]["ReadSourceParams"] = serde_json::json!({});
     fs::write(&path, serde_json::to_vec(&document)?)?;
     let request = export::parse_arguments([
         "--global-contract".to_owned(),
@@ -230,8 +240,8 @@ fn global_contract_write_restores_shared_models_and_keeps_route_examples() -> Te
     let generated: Value = serde_json::from_slice(&fs::read(&path)?)?;
     assert_eq!(generated["paths"], routes);
     assert_eq!(
-        generated["components"]["schemas"]["FacetsParams"]["required"],
-        serde_json::json!(["fqdn"])
+        generated["components"]["schemas"]["ReadSourceParams"]["required"],
+        serde_json::json!(["uri"])
     );
     Ok(())
 }
@@ -714,13 +724,13 @@ fn dereference<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
     }
 }
 
-/// Every `include` or `exclude` list property under `schema`, with its parent's `required`.
+/// Every `include` or `exclude` list property under `schema`.
 fn selection_lists<'a>(
     schema: &'a Value,
     root: &'a Value,
     path: &str,
     seen: &mut Vec<String>,
-    found: &mut Vec<(String, &'a Value, bool)>,
+    found: &mut Vec<(String, &'a Value)>,
 ) {
     if let Some(reference) = schema["$ref"].as_str() {
         if seen.iter().any(|visited| visited == reference) {
@@ -729,14 +739,11 @@ fn selection_lists<'a>(
         seen.push(reference.to_owned());
     }
     let schema = dereference(schema, root);
-    let required = schema["required"].as_array();
     if let Some(properties) = schema["properties"].as_object() {
         for (name, property) in properties {
             let path = format!("{path}.{name}");
             if matches!(name.as_str(), "include" | "exclude") {
-                let optional =
-                    !required.is_some_and(|names| names.iter().any(|entry| entry == name));
-                found.push((path.clone(), property, optional));
+                found.push((path.clone(), property));
             }
             selection_lists(property, root, &path, seen, found);
         }
@@ -753,7 +760,7 @@ fn selection_lists<'a>(
 
 /// The problems of one `include` or `exclude` list schema; none for an object of flags or a
 /// path-glob list, whose items are free strings by nature.
-fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Vec<&'static str> {
+fn selection_list_problems(property: &Value, root: &Value) -> Vec<&'static str> {
     let property = dereference(property, root);
     let variants: Vec<&Value> = match property["anyOf"].as_array() {
         Some(variants) => variants.iter().map(|v| dereference(v, root)).collect(),
@@ -772,9 +779,6 @@ fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Ve
     let items = dereference(&array["items"], root);
     if items["enum"].as_array().is_none_or(Vec::is_empty) {
         problems.push("items carry no enum");
-    }
-    if optional && !variants.iter().any(|variant| variant["type"] == "null") {
-        problems.push("optional list is not anyOf [array, null]");
     }
     problems
 }
@@ -855,7 +859,7 @@ fn every_mcp_registry_parameter_is_an_enum() {
 }
 
 /// Every `include` and `exclude` list on an MCP tool input or a global API request body names
-/// its allowed values as an `enum`, and an optional one admits `null`.
+/// its allowed values as an `enum`.
 #[test]
 fn every_include_and_exclude_list_is_a_typed_enum() {
     let mut problems = Vec::new();
@@ -863,8 +867,8 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
         let mut found = Vec::new();
         selection_lists(&schema, &schema, &tool.name, &mut Vec::new(), &mut found);
-        for (path, property, optional) in found {
-            for problem in selection_list_problems(property, &schema, optional) {
+        for (path, property) in found {
+            for problem in selection_list_problems(property, &schema) {
                 problems.push(format!("MCP {path}: {problem}"));
             }
         }
@@ -880,8 +884,8 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
             let body = &operation["requestBody"]["content"]["application/json"]["schema"];
             let mut found = Vec::new();
             selection_lists(body, &contract, route, &mut Vec::new(), &mut found);
-            for (path, property, optional) in found {
-                for problem in selection_list_problems(property, &contract, optional) {
+            for (path, property) in found {
+                for problem in selection_list_problems(property, &contract) {
                     problems.push(format!("REST {path}: {problem}"));
                 }
             }
@@ -893,42 +897,67 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
     );
 }
 
-/// Package selectors advertise exactly the supported registry endpoints and admit null.
+/// Package source selectors accept canonical registry endpoints, including mirrors.
 #[test]
-fn symbols_and_edges_registry_is_a_known_enum() {
-    for tool in rift_mcp::schema::tool_listing()
-        .into_iter()
-        .filter(|tool| matches!(tool.name.as_ref(), "symbols" | "edges"))
-    {
-        let schema = Value::Object(tool.input_schema.as_ref().clone());
-        let registry = dereference(&schema["properties"]["registry"], &schema);
-        let variants = registry["anyOf"]
-            .as_array()
-            .expect("optional registry variants");
-        assert!(variants.iter().any(|variant| variant["type"] == "null"));
-        let endpoint = variants
-            .iter()
-            .map(|variant| dereference(variant, &schema))
-            .find(|variant| variant["type"] == "string")
-            .expect("registry string");
-        assert_eq!(
-            endpoint["enum"],
-            serde_json::json!(["crates.io", "npmjs.org", "pypi.org"]),
-            "{} registry",
-            tool.name
+fn edges_source_registry_accepts_canonical_endpoints() {
+    for (namespace, registry) in [
+        ("cargo", "crates.io"),
+        ("npm", "npmjs.org"),
+        ("pypi", "pypi.org"),
+        ("npm", "registry.example/npm"),
+    ] {
+        let request = |registry: &str| {
+            serde_json::json!({
+                "fqdn": "rift://symbol/python/example#parse",
+                "source": format!("rift://source?namespace={namespace}&registry={registry}&package=example&path=main.py")
+            })
+        };
+        assert!(
+            serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request(registry))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request("INVALID/"))
+                .is_err()
         );
     }
 }
 
+/// Edge sources use the shared address schema and retain each selected registry.
 #[test]
-fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
-    let request = serde_json::json!({
-        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
-        "registry": "registry.example/team"
-    });
-    assert!(
-        serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(request.clone())
-            .is_err()
-    );
-    assert!(serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request).is_err());
+fn edges_source_uses_the_shared_source_address_contract() {
+    let schema = serde_json::to_value(schemars::schema_for!(rift_protocol::mcp_edges::EdgesParams))
+        .expect("edge request schema");
+    let source = dereference(&schema["properties"]["source"], &schema);
+    let address = source["anyOf"]
+        .as_array()
+        .expect("optional source")
+        .iter()
+        .map(|variant| dereference(variant, &schema))
+        .find(|variant| variant["type"] == "string")
+        .expect("source address");
+    let shared = serde_json::to_value(schemars::schema_for!(
+        rift_protocol::identity::SourceAddress
+    ))
+    .expect("shared source schema");
+    for key in ["type", "maxLength", "oneOf", "not"] {
+        assert_eq!(address[key], shared[key], "source {key}");
+    }
+    for (namespace, registry, language) in [
+        ("cargo", "crates.io", "rust"),
+        ("npm", "npmjs.org", "typescript"),
+        ("pypi", "pypi.org", "python"),
+    ] {
+        let request: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/{language}/demo#run"),
+            "source": format!("rift://source?namespace={namespace}&registry={registry}&package=demo&revision=1.0.0&path=src/main")
+        })).expect("source-selected registry");
+        assert_eq!(
+            request
+                .source
+                .as_ref()
+                .and_then(|source| source.selector("registry")),
+            Some(registry)
+        );
+    }
 }

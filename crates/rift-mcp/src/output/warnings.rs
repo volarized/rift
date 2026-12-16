@@ -1,6 +1,5 @@
 //! Operator diagnostics removed from served tool answers.
 
-use rift_protocol::documentation::DocumentationContext;
 use rift_protocol::read::ReadWarning;
 
 pub(crate) fn log_warnings(warnings: &[ReadWarning]) {
@@ -27,12 +26,4 @@ fn log_warning(warning: &ReadWarning) {
 pub(crate) fn record_warnings(warnings: &mut Vec<ReadWarning>) {
     log_warnings(warnings);
     warnings.clear();
-}
-
-pub(super) fn record_documentation(context: &mut Option<DocumentationContext>) {
-    if let Some(context) = context {
-        for warning in context.warnings.drain(..) {
-            log_warning(&ReadWarning::Documentation { warning });
-        }
-    }
 }

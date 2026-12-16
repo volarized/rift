@@ -52,7 +52,9 @@ mod property;
 mod scoped_aliases;
 mod text;
 
-pub use text::{PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonNodeKind};
+pub use text::{
+    PythonBuiltin, PythonExtension, PythonKeyword, PythonModule, PythonName, PythonNodeKind,
+};
 mod variable_scopes;
 
 pub(crate) use assignment_expressions::{
@@ -1521,7 +1523,7 @@ impl SyntaxProvider for PythonSyntaxProvider {
             tree.root_node().has_error() || invalid_default,
         )
         .with_export_bindings(export_bindings)
-        .with_source_witness(source.text)
+        .with_source_witness(source)
         .with_static_facts(Some(static_facts))
         .with_syntax_limits(limits))
     }
@@ -1836,9 +1838,22 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/service.py").expect("valid fixture path");
         PythonSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("Python fixture must parse")
     }
 
@@ -2100,6 +2115,16 @@ mod tests {
 
     #[test]
     fn test_a_source_past_the_byte_bound_refuses() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_a_source_past_the_byte_bound_refuses"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/service.py").expect("valid fixture path");
         let text = "x = 1\n".repeat(1024);
         let limits = SyntaxLimits::new(16, 250_000, 512).expect("positive fixture bounds");
@@ -2108,6 +2133,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )

@@ -13,8 +13,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::read::{
-    EdgeDerivation, EdgeKind, ExactKind, Extensions, Language, SourceUnitId, SourceUnitSpan,
-    SymbolFqdn, TextRange,
+    EdgeDerivation, EdgeKind, ExactKind, Extensions, Language, SourceAddress, SourceUnitSpan,
+    SymbolAddress, TextRange,
 };
 
 /// Longest producer name, in bytes.
@@ -230,29 +230,11 @@ pub enum FactKind {
     Occurrences,
 }
 
-/// One fact kind a publication carries for one language, and the producer of those facts.
-///
-/// An entry states that its producer emitted facts of this kind for this language. It makes
-/// no claim that the producer found every fact of the kind, for any producer: whether a
-/// language's edges are complete is stated by the coverage entry's `edges`
-/// alone. A kind no entry names was not produced. Two producers of one kind take two entries.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FactCoverage {
-    /// The fact kind covered.
-    pub kind: FactKind,
-    /// The external producer of the facts this entry covers. Absent for the facts the
-    /// built-in analyzer produced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub producer: Option<FactProducer>,
-}
-
 /// Facts one external producer emitted for one language of one publication.
 ///
 /// An importer resolves each fact against the publication's source units, names the
-/// producer on every fact it adds, and records the covered kinds in the language's
-/// coverage. A fact may name a source range in place of the symbol it starts at; the
-/// importer resolves the range to the declaration enclosing it.
+/// producer on every fact it adds. A fact may name a source range in place of the symbol
+/// it starts at; the importer resolves the range to the declaration enclosing it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProducerFacts {
@@ -277,13 +259,13 @@ pub struct ProducerEdge {
     /// The symbol the edge starts at. Absent when the producer named only `occurrence`:
     /// the importer then starts the edge at the declaration enclosing it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<SymbolFqdn>,
+    pub from: Option<SymbolAddress>,
     /// What the edge is in the producer's vocabulary, such as `call`.
     pub kind: ExactKind,
     /// Portable classification of the edge.
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at.
-    pub to: SymbolFqdn,
+    pub to: SymbolAddress,
     /// Where the edge was read from. Required when `from` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<SourceUnitSpan>,
@@ -305,9 +287,9 @@ pub struct ProducerEdge {
 #[serde(deny_unknown_fields)]
 pub struct ProducerOccurrence {
     /// The symbol the source names.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The unit carrying the occurrence.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The occurrence's byte range inside `unit`.
     pub range: TextRange,
 }

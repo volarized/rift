@@ -35,7 +35,7 @@ heap_fields!(ContributionKey; reference);
 heap_fields!(DeclarationBinding; unit);
 heap_fields!(ContributionOrigin; location);
 heap_fields!(SemanticReference; source, targets);
-heap_fields!(ContributionEdge; target, occurrence, target_facet);
+heap_fields!(ContributionEdge; target, occurrence, target_source);
 heap_fields!(SymbolRecord; identity, contributions);
 
 impl GetSize for ContributionLocation {
@@ -74,6 +74,9 @@ impl GetSize for Contribution {
                 let (source, tracker) = material.source.get_heap_size_with_tracker(tracker);
                 let (identity, tracker) =
                     material.identity_anchor.get_heap_size_with_tracker(tracker);
+                let (binding, tracker) = material
+                    .candidate_binding
+                    .get_heap_size_with_tracker(tracker);
                 let (equivalence, tracker) =
                     material.equivalence.get_heap_size_with_tracker(tracker);
                 let (references, tracker) = material.references.get_heap_size_with_tracker(tracker);
@@ -83,6 +86,7 @@ impl GetSize for Contribution {
                     origin,
                     source,
                     identity,
+                    binding,
                     equivalence,
                     references,
                     edges,

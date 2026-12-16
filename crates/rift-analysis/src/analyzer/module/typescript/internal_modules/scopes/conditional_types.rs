@@ -1,12 +1,13 @@
 //! Separate property identities in the written constraints and results of a type alias.
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptKeyword;
-use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource, TypeScriptDialect};
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_syntax::EcmaScriptNodeKind;
+use rift_syntax::{ByteRange, SyntaxLimits, TypeScriptDialect};
 
 use super::{
-    BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolFqdn, SyntaxSymbol,
-    conflicting_assignment_name, local_group_identity, unique_declarations,
+    BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolAddress,
+    SyntaxSymbol, conflicting_assignment_name, local_group_identity, unique_declarations,
 };
 
 impl<'source> FileScopes<'source> {
@@ -14,11 +15,11 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         earlier: &ScopedIdentityAnchors,
         limits: SyntaxLimits,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str()
+        if !ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_typescript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
             || withheld.is_empty()
@@ -26,8 +27,8 @@ impl<'source> FileScopes<'source> {
         {
             return BTreeMap::new();
         }
-        let dialect = if file.syntax.language().dialect.as_deref()
-            == Some(EcmaScriptLanguage::Tsx.as_str())
+        let dialect = if ShippedLanguage::of(file.syntax.language())
+            == Some(ShippedLanguage::TypeScriptTsx)
         {
             TypeScriptDialect::Tsx
         } else {
@@ -67,10 +68,7 @@ impl<'source> FileScopes<'source> {
                 })
             })
             .collect::<Vec<_>>();
-        let source = SyntaxSource {
-            path: file.path,
-            text: file.source,
-        };
+        let source = file.syntax_source();
         let Ok(checked) =
             dialect
                 .provider()

@@ -1,161 +1,309 @@
-//! The MCP request and result of a flow read: paths of call edges between a pair of symbols.
+//! The requests and results of a flow read: paths of edges between two endpoints.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{KnownRegistry, Registry, SymbolFqdn};
-use crate::read::{EdgeKind, ReadWarning};
+use crate::identity::{SourceAddress, SymbolAddress};
+use crate::mcp_edges::CandidateEdge;
+use crate::read::{ExactKind, ReadWarning};
 use crate::revision::Revision;
+use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
 /// Most flows one answer lists.
 pub const FLOWS_MAX_RESULTS: u64 = 32;
 /// Flows one answer lists when the request names no `max_results`.
 pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
-/// Most steps one flow lists: the call hops a flow walk follows, plus its first symbol.
-pub const FLOW_STEPS_MAX: u64 = 9;
-/// Kind of the edges a flow walk follows: each step calls the next.
-pub const FLOW_EDGE_KIND: EdgeKind = EdgeKind::Calls;
 
-/// Reads the paths of call edges that lead from one symbol to another at a selected revision.
+/// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("rift:since" = "v0.0.109"))]
-#[schemars(extend("examples" = [
-    {"from": "rift://symbol/local/~/rust/app#main", "to": "rift://symbol/local/~/rust/app/parser#parse"}
-]))]
-pub struct FlowsToolParams {
-    /// The symbol each flow starts at: the first caller.
-    pub from: SymbolFqdn,
-    /// The symbol each flow ends at: the last callee. It belongs to the owner of `from`.
-    pub to: SymbolFqdn,
-    /// Selects the defining registry of a package pair.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<KnownRegistry>,
-    /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
-    /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<Revision>,
-    /// Flows to return, at most 32.
-    #[serde(default = "default_max_results")]
-    #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
-    pub max_results: u64,
+#[serde(untagged)]
+pub enum FlowEndpoint {
+    /// Every selected candidate of a public symbol address.
+    Symbol(SymbolAddress),
+    /// The contribution at this source, or the callable scope it selects by range or fileless
+    /// key.
+    Source(SourceAddress),
+    /// A symbol address narrowed by a source and a candidate binding.
+    Selection(FlowSelection),
 }
 
-impl From<FlowsToolParams> for FlowsParams {
-    fn from(params: FlowsToolParams) -> Self {
-        Self {
-            from: params.from,
-            to: params.to,
-            registry: params.registry.map(Registry::from),
-            revision: params.revision,
-            max_results: params.max_results,
+impl FlowEndpoint {
+    /// The source this endpoint selects, when it names one.
+    #[must_use]
+    pub const fn source(&self) -> Option<&SourceAddress> {
+        match self {
+            Self::Symbol(_) => None,
+            Self::Source(source) => Some(source),
+            Self::Selection(selection) => selection.source.as_ref(),
+        }
+    }
+
+    /// The source this endpoint selects, for rewriting to another connection's selectors.
+    pub const fn source_mut(&mut self) -> Option<&mut SourceAddress> {
+        match self {
+            Self::Symbol(_) => None,
+            Self::Source(source) => Some(source),
+            Self::Selection(selection) => selection.source.as_mut(),
         }
     }
 }
 
-// The global API request of a flow read: `registry` also names a configured registry
-// endpoint, which the MCP `flows` tool (`FlowsToolParams`) does not accept.
-/// Reads the paths of call edges that lead from one symbol to another at a selected revision.
+/// A symbol address with the `symbols` candidate selectors.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [
+    {"fqdn": "rift://symbol/typescript/@acme/ui/src/Button#Button", "source": "rift://source?namespace=local&path=src/Button.tsx#37-127"}
+]))]
+pub struct FlowSelection {
+    /// Public symbol address.
+    pub fqdn: SymbolAddress,
+    /// Selects one contribution, or a callable scope inside it by range or fileless key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAddress>,
+    /// Complete resolver binding of one candidate. Partial bindings do not match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SymbolBinding>,
+}
+
+/// Reads the paths of edges that lead from one endpoint to another in one read context.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
-    {"from": "rift://symbol/local/~/rust/app#main", "to": "rift://symbol/local/~/rust/app/parser#parse"}
+    {"from": "rift://source?namespace=local&path=src/Button.tsx#37-127", "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel"},
+    {"from": {"fqdn": "rift://symbol/typescript/@acme/ui/src/Button#Button"}, "to": "rift://symbol/tailwind/src/theme#beacon"}
 ]))]
-pub struct FlowsParams {
-    /// The symbol each flow starts at: the first caller.
-    pub from: SymbolFqdn,
-    /// The symbol each flow ends at: the last callee. It belongs to the owner of `from`.
-    pub to: SymbolFqdn,
+pub struct FlowsToolParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(
+        default,
+        deserialize_with = "crate::identity::deserialize_mcp_context",
+        skip_serializing_if = "crate::identity::SymbolNamespace::is_local"
+    )]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    #[schemars(extend("default" = {"kind": "local"}))]
+    pub context: crate::identity::SymbolNamespace,
+
     /// Selects the defining registry of a package pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<Registry>,
-    /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
-    /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
+    pub registry: Option<crate::identity::KnownRegistry>,
+    /// Where each flow starts: a symbol address, a source address, or an endpoint object.
+    pub from: FlowEndpoint,
+    /// Where each flow ends. An exact source filters established paths.
+    pub to: FlowEndpoint,
+    /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
     /// Flows to return, at most 32.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
     pub max_results: u64,
+    /// Opaque continuation from the preceding page with the same endpoints and revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One step of a candidate flow: the symbol it reaches and the exact kind that reached it.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateFlowStep {
+    /// Public address of the step's symbol.
+    pub symbol: SymbolAddress,
+    /// Exact kind of the edge from the step before. Absent on the first step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ExactKind>,
+    /// Contribution or callable scope of the step, when the address leaves several choices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAddress>,
+    /// Candidate binding of the step, when several candidates share the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SymbolBinding>,
+}
+
+/// One path of edges between two endpoints.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateFlow {
+    /// Steps in order: the start first, the end last.
+    #[schemars(length(min = 2))]
+    pub steps: Vec<CandidateFlowStep>,
+}
+
+/// The flows between two endpoints, or a typed cause of unavailability.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = crate::schema::require_result_object)]
+#[schemars(extend("examples" = [
+    {
+        "from": "rift://symbol/typescript/@acme/ui/src/Button#Button",
+        "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
+        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "flows": [{"steps": [
+            {"symbol": "rift://symbol/typescript/@acme/ui/src/Button#Button"},
+            {"symbol": "rift://symbol/typescript/@acme/ui/src/label#formatLabel", "kind": "calls"}
+        ]}]
+    },
+    {
+        "outcome": "unavailable",
+        "from": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
+        "to": "rift://symbol/typescript/@acme/ui/src/Button#Button",
+        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "reason": "no_results_found"
+    }
+]))]
+pub enum FlowsToolResult {
+    /// An endpoint selection failed, or the read found no flow.
+    Unavailable {
+        /// The requested start.
+        from: FlowEndpoint,
+        /// The requested end.
+        to: FlowEndpoint,
+        /// Publication the selection was attempted in.
+        revision: Revision,
+        /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
+        /// selection or read failure.
+        reason: SymbolUnavailableReason,
+        /// Competing claims where a branch stopped, one edge per claim.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unresolved: Vec<CandidateEdge>,
+        /// Read conditions recorded in the server log.
+        #[serde(skip)]
+        warnings: Vec<ReadWarning>,
+    },
+    /// Both endpoints are selected and the walk ran.
+    #[serde(untagged)]
+    Flows {
+        /// The requested start.
+        from: FlowEndpoint,
+        /// The requested end.
+        to: FlowEndpoint,
+        /// Publication the walk read.
+        revision: Revision,
+        /// Distinct flows, shortest first.
+        #[schemars(length(max = FLOWS_MAX_RESULTS))]
+        flows: Vec<CandidateFlow>,
+        /// Opaque continuation for the next page. Absence means enumeration ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+
+        /// Competing claims where a branch stopped, one edge per claim.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unresolved: Vec<CandidateEdge>,
+        /// Read conditions recorded in the server log.
+        #[serde(skip)]
+        warnings: Vec<ReadWarning>,
+    },
+}
+
+impl FlowsToolResult {
+    /// The answer for `request` when an endpoint selection failed or the read found nothing.
+    #[must_use]
+    pub fn unavailable(
+        request: &FlowsToolParams,
+        revision: Revision,
+        reason: SymbolUnavailableReason,
+    ) -> Self {
+        Self::Unavailable {
+            from: request.from.clone(),
+            to: request.to.clone(),
+            revision,
+            reason,
+            unresolved: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Restores the endpoints exactly as `request` spelled them.
+    pub fn echo(&mut self, request: &FlowsToolParams) {
+        let (Self::Unavailable { from, to, .. } | Self::Flows { from, to, .. }) = self;
+        from.clone_from(&request.from);
+        to.clone_from(&request.to);
+    }
+
+    /// The requested start and end.
+    #[must_use]
+    pub const fn endpoints(&self) -> (&FlowEndpoint, &FlowEndpoint) {
+        match self {
+            Self::Unavailable { from, to, .. } | Self::Flows { from, to, .. } => (from, to),
+        }
+    }
+
+    /// Competing claims where a branch stopped, one edge per claim.
+    #[must_use]
+    pub fn unresolved(&self) -> &[CandidateEdge] {
+        match self {
+            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
+        }
+    }
+
+    /// Competing claims where a branch stopped, for rewriting their sources.
+    pub const fn unresolved_mut(&mut self) -> &mut Vec<CandidateEdge> {
+        match self {
+            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
+        }
+    }
+
+    /// Read conditions recorded in the server log.
+    pub const fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
+        match self {
+            Self::Unavailable { warnings, .. } | Self::Flows { warnings, .. } => warnings,
+        }
+    }
+
+    /// Checks that an answer echoes the requested endpoints and lists flows within its bounds.
+    #[must_use]
+    pub fn is_valid_for_request(&self, request: &FlowsToolParams) -> bool {
+        let (Self::Unavailable { revision, .. } | Self::Flows { revision, .. }) = self;
+        let echoed = self.endpoints() == (&request.from, &request.to)
+            && (revision.answers_for(&request.context)
+                || (request.context.is_local()
+                    && request.from.source().is_some_and(|source| {
+                        source.namespace() != crate::identity::SourceNamespace::Local
+                    })))
+            && request.revision.as_ref().is_none_or(|requested| {
+                requested == revision
+                    || matches!(
+                        (requested.point(), revision.point()),
+                        (
+                            crate::revision::RevisionPoint::Reference(_),
+                            crate::revision::RevisionPoint::Commit(_)
+                        )
+                    )
+            });
+        let Self::Flows { flows, .. } = self else {
+            return echoed;
+        };
+        let endpoint_matches = |endpoint: &FlowEndpoint, step: &CandidateFlowStep| match endpoint {
+            FlowEndpoint::Symbol(symbol) => step.symbol == *symbol,
+            FlowEndpoint::Selection(selection) => step.symbol == selection.fqdn,
+            FlowEndpoint::Source(_) => true,
+        };
+        let steps = |flow: &CandidateFlow| {
+            flow.steps
+                .first()
+                .is_some_and(|step| endpoint_matches(&request.from, step))
+                && flow
+                    .steps
+                    .last()
+                    .is_some_and(|step| endpoint_matches(&request.to, step))
+                && u64::try_from(flow.steps.len()).is_ok_and(|steps| steps >= 2)
+                && flow
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .all(|(index, step)| step.kind.is_some() == (index > 0))
+        };
+        echoed
+            && u64::try_from(flows.len()).is_ok_and(|count| count <= request.max_results)
+            && flows.iter().all(steps)
+            && flows
+                .windows(2)
+                .all(|pair| pair[0].steps.len() <= pair[1].steps.len())
+    }
 }
 
 fn default_max_results() -> u64 {
     FLOWS_MAX_RESULTS_DEFAULT
-}
-
-/// One path of call edges from `from` to `to`.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Flow {
-    /// The steps of the path in call order: `from` first, `to` last, each calling the next.
-    #[schemars(length(min = 2, max = FLOW_STEPS_MAX))]
-    pub steps: Vec<FlowStep>,
-}
-
-/// One step of a flow: a symbol, and the kind of the edge that reaches it from the step before.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FlowStep {
-    /// The symbol of this step.
-    pub symbol: SymbolFqdn,
-    /// The kind of the edge from the step before to this one. Absent on the first step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<EdgeKind>,
-}
-
-/// The flows between a pair of symbols, shortest first.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("examples" = [
-    {
-        "from": "rift://symbol/local/~/rust/app#main",
-        "to": "rift://symbol/local/~/rust/app/parser#parse",
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
-        "flows": [{"steps": [
-            {"symbol": "rift://symbol/local/~/rust/app#main"},
-            {"symbol": "rift://symbol/local/~/rust/app/config#load", "kind": "calls"},
-            {"symbol": "rift://symbol/local/~/rust/app/parser#parse", "kind": "calls"}
-        ]}]
-    }
-]))]
-pub struct FlowsResult {
-    /// The requested first caller.
-    pub from: SymbolFqdn,
-    /// The requested last callee.
-    pub to: SymbolFqdn,
-    /// The revision the flows were read at.
-    pub revision: Revision,
-    /// Distinct flows, shortest first, then in step order.
-    #[schemars(length(max = FLOWS_MAX_RESULTS))]
-    pub flows: Vec<Flow>,
-    /// Read conditions sent to the server log.
-    #[serde(skip)]
-    pub warnings: Vec<ReadWarning>,
-}
-
-impl FlowsResult {
-    /// Checks that an answer names the requested pair and only flows that join it.
-    #[must_use]
-    pub fn is_valid_for_request(&self, request: &FlowsParams) -> bool {
-        self.from == request.from
-            && self.to == request.to
-            && u64::try_from(self.flows.len()).is_ok_and(|count| count <= request.max_results)
-            && self.flows.iter().all(|flow| {
-                flow.steps.first().map(|step| &step.symbol) == Some(&request.from)
-                    && flow.steps.last().map(|step| &step.symbol) == Some(&request.to)
-                    && flow
-                        .steps
-                        .iter()
-                        .enumerate()
-                        .all(|(index, step)| step.kind.is_some() == (index > 0))
-                    && u64::try_from(flow.steps.len())
-                        .is_ok_and(|steps| (2..=FLOW_STEPS_MAX).contains(&steps))
-            })
-            && self.flows.windows(2).all(|pair| {
-                (pair[0].steps.len(), &pair[0].steps) < (pair[1].steps.len(), &pair[1].steps)
-            })
-    }
 }
 
 #[cfg(test)]
@@ -163,16 +311,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const FROM: &str = "rift://symbol/local/~/rust/app#main";
-    const TO: &str = "rift://symbol/local/~/rust/app/parser#parse";
+    const FROM: &str = "rift://symbol/rust/app#main";
+    const TO: &str = "rift://symbol/rust/app/parser#parse";
     const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
+    fn selected_context_and_revision_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let owner =
+            crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "demo")?;
+        let revision = crate::revision::Revision::release(&owner, "1.0.0")?;
+        let mut request: FlowsToolParams = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "context": owner, "revision": revision
+        }))?;
+        let answer: FlowsToolResult = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": revision,
+            "flows": [{"steps": [{"symbol":FROM},{"symbol":TO,"kind":"calls"}]}]
+        }))?;
+        assert!(answer.is_valid_for_request(&request));
+        request.context =
+            crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "other")?;
+        assert!(!answer.is_valid_for_request(&request));
+        assert_eq!(answer.endpoints(), (&request.from, &request.to));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_requests_accept_resolved_commits() -> Result<(), Box<dyn std::error::Error>> {
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": "rift://revision/git/main"
+        }))?;
+        let mut answer: FlowsToolResult = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": format!("rift://revision/git/{}", "a".repeat(40)), "flows": []
+        }))?;
+        assert!(answer.is_valid_for_request(&request));
+        let FlowsToolResult::Flows { revision, .. } = &mut answer else {
+            return Err("flow answer".into());
+        };
+        *revision = Revision::parse(TREE)?;
+        assert!(!answer.is_valid_for_request(&request));
+        Ok(())
+    }
+
+    #[test]
     fn flows_join_the_requested_pair_shortest_first() -> Result<(), Box<dyn std::error::Error>> {
-        let request: FlowsParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
+        let request: FlowsToolParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
         assert_eq!(request.max_results, FLOWS_MAX_RESULTS_DEFAULT);
-        let middle = "rift://symbol/local/~/rust/app/config#load";
-        let answer: FlowsResult = serde_json::from_value(json!({
+        let middle = "rift://symbol/rust/app/config#load";
+        let answer: FlowsToolResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
             "flows": [
                 {"steps": [{"symbol": FROM}, {"symbol": TO, "kind": "calls"}]},
@@ -184,12 +370,17 @@ mod tests {
             ]
         }))?;
         assert!(answer.is_valid_for_request(&request));
-        let unlabeled: FlowsResult = serde_json::from_value(json!({
+        let mut unrelated = serde_json::to_value(&answer)?;
+        unrelated["flows"][0]["steps"][1]["symbol"] = json!(FROM);
+        assert!(
+            !serde_json::from_value::<FlowsToolResult>(unrelated)?.is_valid_for_request(&request)
+        );
+        let unlabeled: FlowsToolResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
             "flows": [{"steps": [{"symbol": FROM}, {"symbol": TO}]}]
         }))?;
         assert!(!unlabeled.is_valid_for_request(&request));
-        let reversed: FlowsResult = serde_json::from_value(json!({
+        let reversed: FlowsToolResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
             "flows": [
                 {"steps": [
@@ -201,11 +392,86 @@ mod tests {
             ]
         }))?;
         assert!(!reversed.is_valid_for_request(&request));
-        let schema = serde_json::to_value(schemars::schema_for!(FlowsParams))?;
+        let schema = serde_json::to_value(schemars::schema_for!(FlowsToolParams))?;
         let validator = jsonschema::validator_for(&schema)?;
         assert!(validator.is_valid(&json!({"from": FROM, "to": TO, "max_results": 32})));
         assert!(!validator.is_valid(&json!({"from": FROM, "to": TO, "max_results": 33})));
         assert!(!validator.is_valid(&json!({"from": FROM})));
+        Ok(())
+    }
+
+    #[test]
+    fn selected_flow_pages_retain_sources_bindings_and_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-20";
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": {"fqdn": FROM, "source": source, "binding": {"resolver":"selected"}},
+            "to": source, "cursor":"page-one"
+        }))?;
+        let answer = json!({"from":request.from,"to":request.to,"revision":"rift://revision/cargo/demo@1.0.0",
+            "flows":[{"steps":[{"symbol":FROM,"source":source,"binding":{"resolver":"selected"}}, {"symbol":TO,"kind":"calls","source":source}]}],
+            "next_cursor":"page-two"});
+        let decoded: FlowsToolResult = serde_json::from_value(answer.clone())?;
+        assert!(decoded.is_valid_for_request(&request));
+        assert_eq!(serde_json::to_value(decoded)?, answer);
+        assert_eq!(serde_json::to_value(request)?["cursor"], "page-one");
+        Ok(())
+    }
+
+    #[test]
+    fn local_flow_endpoints_parse_by_shape_and_answers_echo_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let from = "rift://symbol/typescript/app#main";
+        let to = "rift://source?namespace=local&path=src/app.ts#40-90";
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": from,
+            "to": {"fqdn": "rift://symbol/typescript/app#parse", "source": to}
+        }))?;
+        assert!(matches!(request.from, FlowEndpoint::Symbol(_)));
+        assert_eq!(
+            request.to.source().map(ToString::to_string).as_deref(),
+            Some(to)
+        );
+        let source: FlowsToolParams =
+            serde_json::from_value(json!({"from": to, "to": from, "max_results": 2}))?;
+        assert!(matches!(source.from, FlowEndpoint::Source(_)));
+        let walked: FlowsToolResult = serde_json::from_value(json!({
+            "from": source.from, "to": source.to, "revision": TREE,
+            "flows": [
+                {"steps": [{"symbol": from}, {"symbol": from, "kind": "calls"}]},
+                {"steps": [
+                    {"symbol": from},
+                    {"symbol": "rift://symbol/typescript/app#load", "kind": "aliases"},
+                    {"symbol": from, "kind": "calls"}
+                ]}
+            ]
+        }))?;
+        assert!(walked.is_valid_for_request(&source));
+        assert!(!walked.is_valid_for_request(&request), "another pair");
+        let mut unavailable = FlowsToolResult::unavailable(
+            &request,
+            Revision::parse(TREE)?,
+            SymbolUnavailableReason::Selection,
+        );
+        assert_eq!(
+            serde_json::to_value(&unavailable)?["outcome"],
+            json!("unavailable")
+        );
+        unavailable.echo(&source);
+        assert!(unavailable.is_valid_for_request(&source));
+        let schema = serde_json::to_value(schemars::schema_for!(FlowsToolParams))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        for example in schema["examples"].as_array().ok_or("examples")? {
+            assert!(validator.is_valid(example), "{example}");
+            serde_json::from_value::<FlowsToolParams>(example.clone())?;
+        }
+        assert!(!validator.is_valid(&json!({"from": from, "to": from, "max_results": 33})));
+        let output = serde_json::to_value(schemars::schema_for!(FlowsToolResult))?;
+        let validator = jsonschema::validator_for(&output)?;
+        for example in output["examples"].as_array().ok_or("examples")? {
+            assert!(validator.is_valid(example), "{example}");
+            serde_json::from_value::<FlowsToolResult>(example.clone())?;
+        }
         Ok(())
     }
 }

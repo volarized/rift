@@ -1,18 +1,17 @@
-use rift_protocol::documentation::{DocumentationContext, DocumentationHit};
+use rift_protocol::documentation::DocumentationHit;
 use rift_protocol::error::{
     ErrorCause, ErrorCode, ErrorData, ErrorPhase, LimitEvidence, RetryDirective,
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
-    Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
-    ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
-    Symbol, SymbolFacets, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit,
-    SymbolLookupResult, SymbolOrigin, SymbolVersionKind, TextRange,
+    Extensions, Language, PackageIdentity, Pagination, ProjectPath, ReadWarning, RevisionId,
+    Signature, SourceAddress, SourceKind, SourceLocationKind, Symbol, SymbolAddress, SymbolKind,
+    SymbolOrigin, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
-    CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SearchResult, SymbolChange,
+    CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SearchResult,
 };
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
@@ -20,9 +19,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use strum::VariantArray;
 
-use super::facts::{cut_hash, date_of, moment_of, spaced_name, wire_name, wire_names};
+use super::facts::{cut_hash, moment_of, spaced_name, wire_name, wire_names};
 use super::{Render, text_of};
-use crate::output::text::{INDENT_UNIT, OutputOverflow, TextError, TextWriter};
+use crate::output::text::{INDENT_UNIT, TextError, TextWriter};
 
 fn rendered<T: Render>(answer: &T) -> String {
     text_of(answer).expect("answer renders")
@@ -102,7 +101,7 @@ fn pagination(page: u64, pages: u64) -> Pagination {
 
 fn symbol(id: Option<&str>, name: &str) -> Symbol {
     Symbol {
-        fqdn: id.map(|id| SymbolFqdn::parse(id).expect("canonical symbol FQDN")),
+        fqdn: id.map(|id| SymbolAddress::parse(id).expect("canonical symbol FQDN")),
         registry: None,
         language: rust(),
         name: name.to_owned(),
@@ -188,8 +187,8 @@ fn project_path(path: &str) -> ProjectPath {
     ProjectPath(path.to_owned())
 }
 
-fn source_unit(unit: &str) -> SourceUnitId {
-    SourceUnitId(unit.to_owned())
+fn source_unit(unit: &str) -> SourceAddress {
+    SourceAddress::parse(unit).expect("source address")
 }
 
 fn search_result(
@@ -222,11 +221,9 @@ fn commit_hit() -> CommitHit {
     CommitHit {
         revision: RevisionId("1f2080e49da12fee4431e6872630509355cd62d1".to_owned()),
         message: "Fix the cache\n\nBody line".to_owned(),
-        message_truncated: false,
         author: author(),
         timestamp: "2026-08-21T14:03:22+00:00".to_owned(),
         paths: vec![project_path("src/a.rs"), project_path("src/b.rs")],
-        paths_truncated: false,
     }
 }
 
@@ -263,9 +260,8 @@ fn documentation_hit_at(
         .map(|name| json!({"level": 1, "name": name}))
         .collect();
     let mut block = json!({
-        "identity": "a".repeat(64),
+        "identity": r#"["block","README.md",0,40]"#,
         "source": {"source": {"kind": "project", "path": place}},
-        "content_digest": "b".repeat(64),
         "heading_path": heading_path,
         "range": {"start": 0, "end": 40},
         "line": line,
@@ -278,15 +274,14 @@ fn documentation_hit_at(
         "block": block,
         "source": {
             "identity": {"source": {"kind": "project", "path": place}},
-            "revision": "c".repeat(64),
-            "content_digest": "d".repeat(64),
+
             "origin": {"location": "project", "source_kind": "authored"},
             "format": "markdown",
             "media_type": "text/markdown",
             "selection": "workspace",
             "byte_length": 40
         },
-        "documentation_revision": "3f9a1c2e"
+        "documentation_revision": "0000000000000001.1"
     }))
     .expect("documentation hit deserializes")
 }
@@ -298,10 +293,10 @@ fn documentation_hit() -> DocumentationHit {
 /// A hop from `a.rs/A` to `b.rs/B` of the given direction, derivation, and confidence.
 fn hop(direction: &str, derivation: &str, confidence: Option<f64>) -> GraphHop {
     let mut edge = json!({
-        "from": "rift://symbol/local/~/rust/app/a#A",
+        "from": "rift://symbol/rust/app/a#A",
         "kind": "calls",
         "kinds": ["calls"],
-        "to": "rift://symbol/local/~/rust/app/b#B",
+        "to": "rift://symbol/rust/app/b#B",
         "providers": ["static"], "derivation": derivation
     });
     if let Some(confidence) = confidence {
@@ -315,27 +310,7 @@ fn graph_hop() -> GraphHop {
     hop("out", "resolution", None)
 }
 
-fn symbol_hit() -> SymbolLookupHit {
-    SymbolLookupHit {
-        symbol: symbol(Some("rift://symbol/local/~/rust/app/a#A"), "A"),
-        path: Some(project_path("a.rs")),
-        unit: None,
-        range: range(0, 9),
-        line: 1,
-        history: None,
-        documentation: None,
-    }
-}
-
-fn symbol_result(hits: Vec<SymbolLookupHit>, page: Pagination) -> SymbolLookupResult {
-    SymbolLookupResult {
-        hits,
-        pagination: page,
-        warnings: Vec::new(),
-    }
-}
-
-/// A `facets` answer whose facets carry `source`, one text per syntax element in order.
+/// One operating failure rendered by the tool boundary.
 fn error_data(code: ErrorCode, message: &str) -> ErrorData {
     ErrorData {
         code,
@@ -350,7 +325,7 @@ fn error_data(code: ErrorCode, message: &str) -> ErrorData {
 
 // Owner examples.
 
-const A_ID: &str = "rift://symbol/local/~/rust/app/a#A";
+const A_ID: &str = "rift://symbol/rust/app/a#A";
 
 /// The first authored search example with the source of its symbol hit cut to the declaration, as
 /// the owner's example shows it. The authored example keeps the doc comment line in that source.
@@ -364,13 +339,13 @@ fn owner_search_page() -> SearchResult {
 }
 
 /// The second authored search example with the message body the owner's example shows, which
-/// quotes `change_truncated` in backticks where the authored message does not.
+/// quotes `results` in backticks where the authored message does not.
 fn owner_commit_answer() -> SearchResult {
     let mut answer = example::<SearchResult>(1);
     let SearchHitTarget::Commit { commit } = &mut answer.results[0].hit else {
         panic!("the second authored example is a commit hit");
     };
-    commit.message = "Bound comparisons at 512 changed paths\n\nA comparison that reaches the bound answers from the paths that fit and warns `change_truncated`.\n".to_owned();
+    commit.message = "Page comparisons over every changed path\n\nA comparison keeps every changed path and pages the `results`.\n".to_owned();
     answer
 }
 
@@ -382,7 +357,7 @@ fn the_owner_search_example_with_two_hits_on_the_first_of_three_pages() {
             "2 results",
             "\t[1] pub fn load_config(path: &Path) -> Result<Config, ConfigError>",
             "\t\tsrc/config.rs:10 | name",
-            "\t\trift://symbol/local/~/rust/app/config#load_config",
+            "\t\trift://symbol/rust/app/config#load_config",
             "\t\tLoads the workspace configuration from `rift.toml`.",
             "",
             "\t\tpub fn load_config(path: &Path) -> Result<Config, ConfigError> {",
@@ -402,9 +377,9 @@ fn the_owner_search_example_with_one_commit_hit() {
         &[
             "1 result",
             "\t9c1d4e7a | Alice <alice@example.com> | 2026-09-22 14:03 +02:00",
-            "\tBound comparisons at 512 changed paths",
+            "\tPage comparisons over every changed path",
             "",
-            "\tA comparison that reaches the bound answers from the paths that fit and warns `change_truncated`.",
+            "\tA comparison keeps every changed path and pages the `results`.",
             "",
             "\t2 paths:",
             "\t\tcrates/rift-protocol/src/search.rs",
@@ -421,7 +396,7 @@ fn the_authored_search_examples_render_as_the_layout_shows() {
             "2 results",
             "\t[1] pub fn load_config(path: &Path) -> Result<Config, ConfigError>",
             "\t\tsrc/config.rs:10 | name",
-            "\t\trift://symbol/local/~/rust/app/config#load_config",
+            "\t\trift://symbol/rust/app/config#load_config",
             "\t\tLoads the workspace configuration from `rift.toml`.",
             "",
             "\t\t/// Loads the workspace configuration from `rift.toml`.",
@@ -438,9 +413,9 @@ fn the_authored_search_examples_render_as_the_layout_shows() {
         &[
             "1 result",
             "\t9c1d4e7a | Alice <alice@example.com> | 2026-09-22 14:03 +02:00",
-            "\tBound comparisons at 512 changed paths",
+            "\tPage comparisons over every changed path",
             "",
-            "\tA comparison that reaches the bound answers from the paths that fit and warns change_truncated.",
+            "\tA comparison keeps every changed path and pages the results.",
             "",
             "\t2 paths:",
             "\t\tcrates/rift-protocol/src/search.rs",
@@ -469,7 +444,7 @@ fn one_result_has_no_marker_and_an_indent_of_two_spaces() {
             "1 result",
             "\tstruct A",
             "\ta.rs:1 | name",
-            "\trift://symbol/local/~/rust/app/a#A",
+            "\trift://symbol/rust/app/a#A",
             "",
             "\tstruct A;",
         ],
@@ -492,7 +467,7 @@ fn a_history_hit_names_the_last_revision_that_held_it() {
             "1 result",
             "\tstruct A",
             "\ta.rs:1 | history",
-            "\trift://symbol/local/~/rust/app/a#A",
+            "\trift://symbol/rust/app/a#A",
             "\tlast revision 1f2080e4",
         ],
     );
@@ -504,14 +479,14 @@ fn several_results_on_one_page_have_markers_and_indent_and_no_page() {
         source: Some("struct A {\n\n    x: u8,\n}".to_owned()),
         ..placed_symbol_hit(symbol(Some(A_ID), "A"))
     };
-    let second = placed_symbol_hit(symbol(Some("rift://symbol/local/~/rust/app/a#B"), "B"));
+    let second = placed_symbol_hit(symbol(Some("rift://symbol/rust/app/a#B"), "B"));
     golden(
         &only_page(vec![first, second]),
         &[
             "2 results",
             "\t[1] struct A",
             "\t\ta.rs:1 | name",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
             "",
             "\t\tstruct A {",
             "",
@@ -519,7 +494,7 @@ fn several_results_on_one_page_have_markers_and_indent_and_no_page() {
             "\t\t}",
             "\t[2] struct B",
             "\t\ta.rs:1 | name",
-            "\t\trift://symbol/local/~/rust/app/a#B",
+            "\t\trift://symbol/rust/app/a#B",
         ],
     );
 }
@@ -530,7 +505,7 @@ fn the_page_follows_the_page() {
     let body = [
         "\tstruct A",
         "\ta.rs:1 | name",
-        "\trift://symbol/local/~/rust/app/a#A",
+        "\trift://symbol/rust/app/a#A",
     ];
     let page =
         |index: u64, total: u64| search_result(vec![item()], pagination(index, total), Vec::new());
@@ -589,7 +564,7 @@ fn the_largest_page_renders_without_overflow() {
 #[test]
 fn a_symbol_hit_names_its_declaration_place_identity_and_summary() {
     let mut symbol = signed_symbol(
-        Some("rift://symbol/local/~/rust/app/config#load_config"),
+        Some("rift://symbol/rust/app/config#load_config"),
         "load_config",
         "pub fn load_config(path: &Path)",
     );
@@ -611,7 +586,7 @@ fn a_symbol_hit_names_its_declaration_place_identity_and_summary() {
             "1 result",
             "\tpub fn load_config(path: &Path)",
             "\tsrc/config.rs:10 | name, signature",
-            "\trift://symbol/local/~/rust/app/config#load_config",
+            "\trift://symbol/rust/app/config#load_config",
             "\tLoads the configuration.",
         ],
     );
@@ -655,17 +630,17 @@ fn the_visibility_is_written_once_before_a_declaration_that_lacks_it() {
 fn a_symbol_without_a_signature_is_visibility_kind_and_name() {
     let mut visible = symbol(Some(A_ID), "A");
     visible.visibility = Some("pub".to_owned());
-    let hidden = symbol(Some("rift://symbol/local/~/rust/app/a#B"), "B");
+    let hidden = symbol(Some("rift://symbol/rust/app/a#B"), "B");
     golden(
         &only_page(vec![placed_symbol_hit(visible), placed_symbol_hit(hidden)]),
         &[
             "2 results",
             "\t[1] pub struct A",
             "\t\ta.rs:1 | name",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
             "\t[2] struct B",
             "\t\ta.rs:1 | name",
-            "\t\trift://symbol/local/~/rust/app/a#B",
+            "\t\trift://symbol/rust/app/a#B",
         ],
     );
 }
@@ -705,17 +680,13 @@ fn a_hit_without_a_place_or_matched_field_writes_no_facts_line() {
     let hit = search_hit(symbol_target(Some(A_ID), "A"));
     golden(
         &only_page(vec![hit]),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\trift://symbol/local/~/rust/app/a#A",
-        ],
+        &["1 result", "\tstruct A", "\trift://symbol/rust/app/a#A"],
     );
 }
 
 #[test]
 fn a_dependency_hit_is_placed_by_its_unit() {
-    let unit = "rift://source/cargo/serde/~/lib.rs";
+    let unit = "rift://source?namespace=cargo&package=serde&path=lib.rs";
     let with_line = SearchHit {
         unit: Some(source_unit(unit)),
         line: Some(3),
@@ -724,21 +695,18 @@ fn a_dependency_hit_is_placed_by_its_unit() {
     };
     let without_line = SearchHit {
         unit: Some(source_unit(unit)),
-        ..search_hit(symbol_target(
-            Some("rift://symbol/local/~/rust/app/a#B"),
-            "B",
-        ))
+        ..search_hit(symbol_target(Some("rift://symbol/rust/app/a#B"), "B"))
     };
     golden(
         &only_page(vec![with_line, without_line]),
         &[
             "2 results",
             "\t[1] struct A",
-            "\t\trift://source/cargo/serde/~/lib.rs:3 | name",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | name",
+            "\t\trift://symbol/rust/app/a#A",
             "\t[2] struct B",
-            "\t\trift://source/cargo/serde/~/lib.rs",
-            "\t\trift://symbol/local/~/rust/app/a#B",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs",
+            "\t\trift://symbol/rust/app/a#B",
         ],
     );
 }
@@ -760,10 +728,10 @@ fn the_score_follows_the_matched_fields_and_the_distance_is_not_written() {
             "2 results",
             "\t[1] struct A",
             "\t\ta.rs:1 | name | score 0.8125",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
             "\t[2] struct A",
             "\t\ta.rs:1 | name | score 2",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
         ],
     );
 }
@@ -818,7 +786,9 @@ fn every_exceptional_fact_is_written_in_order() {
     let hit = SearchHit {
         score: Some(1.5),
         distance: Some(1),
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         line: Some(3),
         matched_by: vec![MatchedField::Edge],
         ..search_hit(SearchHitTarget::Symbol {
@@ -830,8 +800,8 @@ fn every_exceptional_fact_is_written_in_order() {
         &[
             "1 result",
             "\tstruct A",
-            "\trift://source/cargo/serde/~/lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
-            "\trift://symbol/local/~/rust/app/a#A",
+            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\trift://symbol/rust/app/a#A",
         ],
     );
 }
@@ -846,7 +816,7 @@ fn the_origin_is_written_only_when_it_is_not_the_project_default() {
     let project = Some(SourceLocationKind::Project);
     assert_eq!(
         facts(origin(project, None, SourceKind::Authored)),
-        "rift://symbol/local/~/rust/app/a#A"
+        "rift://symbol/rust/app/a#A"
     );
     assert_eq!(
         facts(origin(
@@ -935,10 +905,7 @@ fn the_origin_is_written_only_when_it_is_not_the_project_default() {
 fn deprecated_test_and_document_local_are_written_only_when_they_hold() {
     let mut symbol = symbol(Some(A_ID), "A");
     symbol.kinds = vec![SymbolKind::Type, SymbolKind::Public];
-    assert_eq!(
-        facts_line(symbol.clone()),
-        "rift://symbol/local/~/rust/app/a#A"
-    );
+    assert_eq!(facts_line(symbol.clone()), "rift://symbol/rust/app/a#A");
     symbol.kinds.push(SymbolKind::Test);
     assert_eq!(facts_line(symbol.clone()), "test");
     symbol.kinds.push(SymbolKind::Deprecated);
@@ -948,31 +915,20 @@ fn deprecated_test_and_document_local_are_written_only_when_they_hold() {
 }
 
 fn fixture_symbol_fqdn(at: &str) -> String {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+    use rift_protocol::identity::SymbolAddress;
 
-    let (owner, path) = match at {
-        LOAD_CONFIG => (SymbolNamespace::Local, vec!["app", "config", "load_config"]),
-        RUN => (SymbolNamespace::Local, vec!["app", "app", "run"]),
-        MAIN => (SymbolNamespace::Local, vec!["app", "main", "main"]),
-        RELOAD_CONFIG => (
-            SymbolNamespace::Local,
-            vec!["app", "watch", "reload_config"],
-        ),
-        "src/serve.rs/serve" => (SymbolNamespace::Local, vec!["app", "serve", "serve"]),
-        "src/serve.rs/handle" => (SymbolNamespace::Local, vec!["app", "serve", "handle"]),
-        "src/lib.rs/Config" => (
-            SymbolNamespace::Package {
-                manager: "cargo".to_owned(),
-                registry: "crates.io".to_owned(),
-                name: "serde".to_owned(),
-            },
-            vec!["serde", "Config"],
-        ),
+    let path = match at {
+        LOAD_CONFIG => vec!["app", "config", "load_config"],
+        RUN => vec!["app", "app", "run"],
+        MAIN => vec!["app", "main", "main"],
+        RELOAD_CONFIG => vec!["app", "watch", "reload_config"],
+        "src/serve.rs/serve" => vec!["app", "serve", "serve"],
+        "src/serve.rs/handle" => vec!["app", "serve", "handle"],
+        "src/lib.rs/Config" => vec!["serde", "Config"],
         _ => panic!("the fixture supplies no canonical identity for {at}"),
     };
     let (&name, namespace) = path.split_last().expect("fixture declaration");
-    SymbolFqdn::new(
-        owner,
+    SymbolAddress::new(
         &rust(),
         &rift_protocol::identity::SymbolPath::declaration(
             namespace.iter().map(|name| (*name).to_owned()).collect(),
@@ -1065,7 +1021,7 @@ fn load_config_hit() -> SearchHit {
         path: Some(project_path("src/config.rs")),
         ..search_hit(SearchHitTarget::Symbol {
             symbol: Box::new(signed_symbol(
-                Some("rift://symbol/local/~/rust/app/config#load_config"),
+                Some("rift://symbol/rust/app/config#load_config"),
                 "load_config",
                 "pub fn load_config()",
             )),
@@ -1093,12 +1049,12 @@ fn a_walk_hit_is_one_symbol_under_a_root_that_writes_its_identity() {
         &only_page(vec![run_hit()]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1109,22 +1065,22 @@ fn paths_that_share_a_prefix_share_its_kinds_and_children_follow_answer_order() 
         &only_page(vec![reload_hit(), main_hit(), run_hit()]),
         &[
             "3 results",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ called (providers: static)",
             "\t\t\tby fn reload_config()",
             "\t\t\tin src/watch.rs:41",
-            "\t\t\tat rift://symbol/local/~/rust/app/watch#reload_config",
+            "\t\t\tat rift://symbol/rust/app/watch#reload_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t\t↳ referenced (providers: static)",
             "\t\t\t\tby async fn main()",
             "\t\t\t\tin src/main.rs:9",
-            "\t\t\t\tat rift://symbol/local/~/rust/app/main#main",
+            "\t\t\t\tat rift://symbol/rust/app/main#main",
         ],
     );
 }
@@ -1135,15 +1091,15 @@ fn a_middle_symbol_without_a_hit_writes_its_identity_alone() {
         &only_page(vec![main_hit()]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t\t↳ referenced (providers: static)",
             "\t\t\t\tby async fn main()",
             "\t\t\t\tin src/main.rs:9",
-            "\t\t\t\tat rift://symbol/local/~/rust/app/main#main",
+            "\t\t\t\tat rift://symbol/rust/app/main#main",
         ],
     );
 }
@@ -1165,24 +1121,24 @@ fn walk_hits_from_two_starting_symbols_make_two_trees_with_a_blank_line_between(
         &only_page(vec![run_hit(), serve, reload_hit()]),
         &[
             "3 results",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t↳ called (providers: static)",
             "\t\t\tby fn reload_config()",
             "\t\t\tin src/watch.rs:41",
-            "\t\t\tat rift://symbol/local/~/rust/app/watch#reload_config",
+            "\t\t\tat rift://symbol/rust/app/watch#reload_config",
             "",
-            "\tat rift://symbol/local/~/rust/app/serve#serve",
+            "\tat rift://symbol/rust/app/serve#serve",
             "",
             "\t\t↳ calls (providers: static)",
             "\t\t\tfn handle()",
             "\t\t\tin src/serve.rs:5",
-            "\t\t\tat rift://symbol/local/~/rust/app/serve#handle",
+            "\t\t\tat rift://symbol/rust/app/serve#handle",
         ],
     );
 }
@@ -1196,12 +1152,12 @@ fn one_hit_outside_the_walk_has_no_marker_and_a_blank_line_separates_it_from_the
             "\tREADME.md:3 | content",
             "\tReads configuration",
             "",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1217,19 +1173,19 @@ fn several_hits_outside_the_walk_have_markers_that_count_only_them() {
             "\t\tReads configuration",
             "\t[2] struct A",
             "\t\ta.rs:1 | name",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
             "",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t\t↳ referenced (providers: static)",
             "\t\t\t\tby async fn main()",
             "\t\t\t\tin src/main.rs:9",
-            "\t\t\t\tat rift://symbol/local/~/rust/app/main#main",
+            "\t\t\t\tat rift://symbol/rust/app/main#main",
         ],
     );
 }
@@ -1242,12 +1198,12 @@ fn a_hit_outside_the_walk_that_is_the_starting_symbol_becomes_the_root_and_is_no
             "2 results",
             "\tpub fn load_config()",
             "\tin src/config.rs:10 | name",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
     golden(
@@ -1259,12 +1215,12 @@ fn a_hit_outside_the_walk_that_is_the_starting_symbol_becomes_the_root_and_is_no
             "",
             "\tpub fn load_config()",
             "\tin src/config.rs:10 | name",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1278,16 +1234,16 @@ fn a_root_that_is_a_hit_carries_in_and_at_and_an_item_symbol_hit_carries_neither
             "3 results",
             "\tstruct A",
             "\ta.rs:1 | name",
-            "\trift://symbol/local/~/rust/app/a#A",
+            "\trift://symbol/rust/app/a#A",
             "",
             "\tpub fn load_config()",
             "\tin src/config.rs:10 | name",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1305,12 +1261,12 @@ fn a_root_that_is_a_hit_without_a_location_writes_its_facts_without_in() {
             "2 results",
             "\tpub fn load_config()",
             "\tname",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1321,23 +1277,23 @@ fn a_root_that_is_no_hit_is_one_line_at_its_identity() {
         &only_page(vec![run_hit()]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
 
 #[test]
 fn a_walk_symbol_whose_hit_is_not_a_symbol_writes_nothing() {
-    let mut out = TextWriter::new(1 << 10);
+    let mut out = TextWriter::new();
     let mut lines = super::layout::Lines::walk_symbol(&mut out, 0, None);
     super::search::walk_symbol(&mut lines, &readme_hit(), super::walk::Labels::Root)
         .expect("a hit that is not a symbol writes nothing");
-    assert_eq!(out.finish(), Ok(String::new()));
+    assert_eq!(out.finish(), String::new());
 }
 
 #[test]
@@ -1350,17 +1306,17 @@ fn two_walk_hits_that_reach_one_symbol_under_one_parent_each_get_a_symbol() {
         &only_page(vec![run_hit(), again]),
         &[
             "2 results",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:21",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1377,12 +1333,12 @@ fn an_outgoing_hop_writes_each_kind_as_its_wire_name_with_spaces() {
         &only_page(vec![walked_hit(RUN, "fn run()", 20, vec![hop])]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/main#main",
+            "\tat rift://symbol/rust/app/main#main",
             "",
             "\t\t↳ calls, has type, depends on (providers: static)",
             "\t\t\tfn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1403,12 +1359,12 @@ fn an_incoming_hop_writes_each_kind_read_from_its_target_back_and_the_distance_i
         &only_page(vec![hit]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ called by, referenced by, type of (providers: static)",
             "\t\t\tfn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1427,24 +1383,24 @@ fn a_heuristic_hop_starts_with_probably_whatever_its_confidence_and_direction() 
         ]),
         &[
             "3 results",
-            "\tat rift://symbol/local/~/rust/app/main#main",
+            "\tat rift://symbol/rust/app/main#main",
             "",
             "\t\t↳ probably implements (providers: static)",
             "\t\t\tfn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
-            "",
-            "\t\t↳ probably implemented (providers: static)",
-            "\t\t\tby fn run()",
-            "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ probably implemented (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
+            "",
+            "\t\t↳ probably implemented (providers: static)",
+            "\t\t\tby fn run()",
+            "\t\t\tin src/app.rs:20",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1460,12 +1416,12 @@ fn a_hop_an_external_producer_emitted_names_that_producer_after_its_edge() {
         &only_page(vec![walked_hit(RUN, "fn run()", 20, vec![hop])]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ called (providers: static) | demo-indexer 0.6.1",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1513,10 +1469,10 @@ fn the_by_word_moves_to_the_declaration_line_only_when_every_kind_phrase_ends_in
             vec![edge("in", (RUN, LOAD_CONFIG), kinds, derivation)],
         )
     };
-    let root = "\tat rift://symbol/local/~/rust/app/config#load_config";
+    let root = "\tat rift://symbol/rust/app/config#load_config";
     let tail = [
         "\t\t\tin src/app.rs:20",
-        "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+        "\t\t\tat rift://symbol/rust/app/app#run",
     ];
     let written = |head: &str, declaration: &str, hit: SearchHit| {
         let mut expected = vec!["1 result", root, "", head, declaration];
@@ -1557,11 +1513,11 @@ fn an_outgoing_hop_moves_by_for_annotated_by_and_writes_calls_whole() {
     };
     let tail = [
         "\t\t\tin src/app.rs:20",
-        "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+        "\t\t\tat rift://symbol/rust/app/app#run",
     ];
     let mut calls = vec![
         "1 result",
-        "\tat rift://symbol/local/~/rust/app/main#main",
+        "\tat rift://symbol/rust/app/main#main",
         "",
         "\t\t↳ calls (providers: static)",
         "\t\t\tfn run()",
@@ -1570,7 +1526,7 @@ fn an_outgoing_hop_moves_by_for_annotated_by_and_writes_calls_whole() {
     golden(&only_page(vec![walked("calls")]), &calls);
     let mut annotated = vec![
         "1 result",
-        "\tat rift://symbol/local/~/rust/app/main#main",
+        "\tat rift://symbol/rust/app/main#main",
         "",
         "\t\t↳ annotated (providers: static)",
         "\t\t\tby fn run()",
@@ -1591,12 +1547,12 @@ fn a_symbol_without_a_location_writes_its_facts_without_in() {
         &only_page(vec![hit]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tname",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1612,12 +1568,12 @@ fn copied_source_keeps_its_own_leading_spaces_and_empty_lines_after_the_indent()
         &only_page(vec![walk_hit]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t\t  two spaces",
             "",
@@ -1635,7 +1591,7 @@ fn copied_source_keeps_its_own_leading_spaces_and_empty_lines_after_the_indent()
             "1 result",
             "\tstruct A",
             "\ta.rs:1 | name",
-            "\trift://symbol/local/~/rust/app/a#A",
+            "\trift://symbol/rust/app/a#A",
             "",
             "\t  two spaces",
             "",
@@ -1654,8 +1610,7 @@ fn the_indent_unit_is_one_tab() {
 fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
-        rendered(&example::<SymbolLookupResult>(0)),
-        rendered(&example::<SymbolFacets>(0)),
+        rendered(&source_symbols(&syntax_fixture())),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -1698,12 +1653,12 @@ fn an_incoming_hop_reads_every_kind_as_the_table_says() {
             &only_page(vec![hit]),
             &[
                 "1 result",
-                "\tat rift://symbol/local/~/rust/app/config#load_config",
+                "\tat rift://symbol/rust/app/config#load_config",
                 "",
                 &head,
                 declaration,
                 "\t\t\tin src/app.rs:20",
-                "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+                "\t\t\tat rift://symbol/rust/app/app#run",
             ],
         );
     }
@@ -1712,7 +1667,7 @@ fn an_incoming_hop_reads_every_kind_as_the_table_says() {
 #[test]
 fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
     let mut everything = signed_symbol(
-        Some("rift://symbol/cargo/serde/~/rust/serde#Config"),
+        Some("rift://symbol/rust/serde#Config"),
         "Config",
         "struct Config",
     );
@@ -1729,14 +1684,16 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
     let hit = SearchHit {
         score: Some(1.5),
         matched_by: vec![MatchedField::Edge, MatchedField::Name],
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         line: Some(3),
         source: Some("struct Config {\n\n    a: u8,\n}".to_owned()),
-        change: Some(SymbolChange {
-            kind: SymbolVersionKind::Moved,
-            base_path: Some(project_path("old/lib.rs")),
-            head_path: Some(project_path("new/lib.rs")),
-        }),
+        change: Some(change_record(
+            rift_protocol::change::ChangeKind::Modified,
+            Some("old/lib.rs"),
+            Some("new/lib.rs"),
+        )),
         traversal_path: Some(vec![edge(
             "out",
             (RUN, "src/lib.rs/Config"),
@@ -1751,14 +1708,14 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
         &only_page(vec![hit]),
         &[
             "1 result",
-            "\tat rift://symbol/local/~/rust/app/app#run",
+            "\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t↳ constructs (providers: static)",
             "\t\t\tstruct Config",
-            "\t\t\tin rift://source/cargo/serde/~/lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
-            "\t\t\tat rift://symbol/cargo/serde/~/rust/serde#Config",
+            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\t\t\tat rift://symbol/rust/serde#Config",
             "\t\t\tSettings of a run.",
-            "\t\t\tmoved | old/lib.rs → new/lib.rs",
+            "\t\t\tmodified | rift://source?namespace=local&path=old/lib.rs | rift://source?namespace=local&path=new/lib.rs",
             "",
             "\t\t\tstruct Config {",
             "",
@@ -1787,21 +1744,21 @@ fn the_edge_field_is_left_out_of_a_symbol_and_every_other_field_stays() {
         &only_page(vec![only, named, bare]),
         &[
             "3 results",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20 | score 2",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t\t↳ referenced (providers: static)",
             "\t\t\t\tby async fn main()",
-            "\t\t\t\tat rift://symbol/local/~/rust/app/main#main",
+            "\t\t\t\tat rift://symbol/rust/app/main#main",
             "",
             "\t\t↳ called (providers: static)",
             "\t\t\tby fn reload_config()",
             "\t\t\tin src/watch.rs:41 | name",
-            "\t\t\tat rift://symbol/local/~/rust/app/watch#reload_config",
+            "\t\t\tat rift://symbol/rust/app/watch#reload_config",
         ],
     );
 }
@@ -1818,7 +1775,7 @@ fn an_item_keeps_the_edge_field_among_its_matched_fields() {
             "1 result",
             "\tfn run()",
             "\tsrc/app.rs:20 | edge",
-            "\trift://symbol/local/~/rust/app/app#run",
+            "\trift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1836,12 +1793,12 @@ fn a_hit_of_another_target_with_a_traversal_path_stays_an_item() {
             "\tREADME.md:3 | content",
             "\tReads configuration",
             "",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
             "\t\t\tby fn run()",
             "\t\t\tin src/app.rs:20",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
         ],
     );
 }
@@ -1858,7 +1815,7 @@ fn a_traversal_without_hops_is_an_item() {
             "1 result",
             "\tstruct A",
             "\ta.rs:1 | name",
-            "\trift://symbol/local/~/rust/app/a#A",
+            "\trift://symbol/rust/app/a#A",
         ],
     );
 }
@@ -1877,26 +1834,49 @@ fn warnings_leave_the_edge_tree_text_unchanged() {
             "\tREADME.md:3 | content",
             "\tReads configuration",
             "",
-            "\tat rift://symbol/local/~/rust/app/config#load_config",
+            "\tat rift://symbol/rust/app/config#load_config",
             "",
             "\t\t↳ referenced (providers: static)",
-            "\t\t\tat rift://symbol/local/~/rust/app/app#run",
+            "\t\t\tat rift://symbol/rust/app/app#run",
             "",
             "\t\t\t↳ referenced (providers: static)",
             "\t\t\t\tby async fn main()",
             "\t\t\t\tin src/main.rs:9",
-            "\t\t\t\tat rift://symbol/local/~/rust/app/main#main",
+            "\t\t\t\tat rift://symbol/rust/app/main#main",
         ],
     );
 }
 
-fn changed(kind: SymbolVersionKind, base: Option<&str>, head: Option<&str>) -> SearchHit {
+fn change_record(
+    kind: rift_protocol::change::ChangeKind,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> rift_protocol::change::ContributionChange {
+    use rift_protocol::{
+        change::{ChangeIdentity, ContributionChange},
+        identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress},
+    };
+    let identity = |path: &str| ChangeIdentity {
+        fqdn: Some(SymbolAddress::parse("rift://symbol/rust/app#A").expect("public address")),
+        source: SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
+            .build()
+            .expect("source"),
+        binding: None,
+    };
+    ContributionChange {
+        kind,
+        before: before.map(identity),
+        after: after.map(identity),
+    }
+}
+
+fn changed(
+    kind: rift_protocol::change::ChangeKind,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> SearchHit {
     SearchHit {
-        change: Some(SymbolChange {
-            kind,
-            base_path: base.map(project_path),
-            head_path: head.map(project_path),
-        }),
+        change: Some(change_record(kind, base, head)),
         ..placed_symbol_hit(symbol(Some(A_ID), "A"))
     }
 }
@@ -1904,32 +1884,48 @@ fn changed(kind: SymbolVersionKind, base: Option<&str>, head: Option<&str>) -> S
 #[test]
 fn a_change_writes_its_kind_and_the_path_when_the_declaration_moved() {
     let hits = vec![
-        changed(SymbolVersionKind::Moved, Some("old/a.rs"), Some("new/a.rs")),
         changed(
-            SymbolVersionKind::SignatureChanged,
+            rift_protocol::change::ChangeKind::Modified,
+            Some("old/a.rs"),
+            Some("new/a.rs"),
+        ),
+        changed(
+            rift_protocol::change::ChangeKind::Modified,
             Some("a.rs"),
             Some("a.rs"),
         ),
-        changed(SymbolVersionKind::Introduced, None, Some("a.rs")),
-        changed(SymbolVersionKind::Removed, Some("gone/a.rs"), None),
-        changed(SymbolVersionKind::BodyChanged, None, None),
-        changed(SymbolVersionKind::Introduced, None, Some("new/a.rs")),
+        changed(rift_protocol::change::ChangeKind::Added, None, Some("a.rs")),
+        changed(
+            rift_protocol::change::ChangeKind::Removed,
+            Some("gone/a.rs"),
+            None,
+        ),
+        changed(rift_protocol::change::ChangeKind::Modified, None, None),
+        changed(
+            rift_protocol::change::ChangeKind::Added,
+            None,
+            Some("new/a.rs"),
+        ),
     ];
     let output = rendered(&only_page(hits));
     assert_no_trailing_space(&output);
     let changes: Vec<&str> = output
         .lines()
-        .filter(|line| line.starts_with("\t\t") && !line.contains(':'))
+        .filter(|line| {
+            ["\t\tmodified", "\t\tadded", "\t\tremoved"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
         .collect();
     assert_eq!(
         changes,
         [
-            "\t\tmoved | old/a.rs → new/a.rs",
-            "\t\tsignature changed",
-            "\t\tintroduced",
-            "\t\tremoved | gone/a.rs",
-            "\t\tbody changed",
-            "\t\tintroduced | new/a.rs",
+            "\t\tmodified | rift://source?namespace=local&path=old/a.rs | rift://source?namespace=local&path=new/a.rs",
+            "\t\tmodified | rift://source?namespace=local&path=a.rs | rift://source?namespace=local&path=a.rs",
+            "\t\tadded | rift://source?namespace=local&path=a.rs",
+            "\t\tremoved | rift://source?namespace=local&path=gone/a.rs",
+            "\t\tmodified",
+            "\t\tadded | rift://source?namespace=local&path=new/a.rs",
         ]
     );
 }
@@ -1938,7 +1934,11 @@ fn a_change_writes_its_kind_and_the_path_when_the_declaration_moved() {
 fn source_follows_a_blank_line_after_the_last_fact_of_a_symbol_hit() {
     let hit = SearchHit {
         source: Some("struct A;".to_owned()),
-        ..changed(SymbolVersionKind::Moved, Some("old/a.rs"), Some("a.rs"))
+        ..changed(
+            rift_protocol::change::ChangeKind::Modified,
+            Some("old/a.rs"),
+            Some("a.rs"),
+        )
     };
     golden(
         &only_page(vec![hit]),
@@ -1946,8 +1946,8 @@ fn source_follows_a_blank_line_after_the_last_fact_of_a_symbol_hit() {
             "1 result",
             "\tstruct A",
             "\ta.rs:1 | name",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "\tmoved | old/a.rs → a.rs",
+            "\trift://symbol/rust/app/a#A",
+            "\tmodified | rift://source?namespace=local&path=old/a.rs | rift://source?namespace=local&path=a.rs",
             "",
             "\tstruct A;",
         ],
@@ -1964,7 +1964,7 @@ fn an_empty_source_of_a_symbol_hit_is_one_empty_line_after_the_blank_line() {
     let with_empty = rendered(&only_page(vec![present]));
     let without = rendered(&only_page(vec![missing]));
     assert_eq!(with_empty, format!("{without}\n\n"));
-    assert!(with_empty.ends_with("rift://symbol/local/~/rust/app/a#A\n\n\n"));
+    assert!(with_empty.ends_with("rift://symbol/rust/app/a#A\n\n\n"));
 }
 
 // File, syntax element, and documentation hits.
@@ -1984,7 +1984,9 @@ fn a_file_hit_writes_its_place_and_the_source_directly_under_it() {
     };
     let by_unit = SearchHit {
         matched_by: vec![MatchedField::Path],
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         ..search_hit(SearchHitTarget::File {
             size: 0,
             languages: Vec::new(),
@@ -2001,7 +2003,7 @@ fn a_file_hit_writes_its_place_and_the_source_directly_under_it() {
             "\t[1] src/lib.rs:7 | content | score 3",
             "\t\tline one",
             "\t\tline two",
-            "\t[2] rift://source/cargo/serde/~/lib.rs | path",
+            "\t[2] rift://source?namespace=cargo&package=serde&path=lib.rs | path",
             "\t[3]",
         ],
     );
@@ -2034,7 +2036,7 @@ fn a_documentation_hit_is_headed_by_its_heading_path() {
             "2 results",
             "\t[1] Guide > Install > Linux",
             "\t\tdocs/guide.md:12 | documentation | score 1.5",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
             "\t\tbody",
             "",
             "\t\tmore",
@@ -2048,7 +2050,7 @@ fn a_documentation_hit_is_headed_by_its_heading_path() {
 fn a_documentation_hit_in_a_package_is_placed_by_its_source_unit() {
     let mut hit = documentation_hit();
     hit.block.source.source = rift_protocol::documentation::DocumentationSourceIdentity::Package {
-        unit: source_unit("rift://source/cargo/serde/~/README.md"),
+        unit: source_unit("rift://source?namespace=cargo&package=serde&path=README.md"),
     };
     let answer = only_page(vec![SearchHit {
         matched_by: vec![MatchedField::Documentation],
@@ -2061,7 +2063,7 @@ fn a_documentation_hit_in_a_package_is_placed_by_its_source_unit() {
         &[
             "1 result",
             "\tGuide",
-            "\trift://source/cargo/serde/~/README.md:1 | documentation",
+            "\trift://source?namespace=cargo&package=serde&path=README.md:1 | documentation",
         ],
     );
 }
@@ -2141,15 +2143,13 @@ fn a_commit_among_several_hits_has_marker_indent_and_empty_blank_lines() {
 }
 
 #[test]
-fn a_truncated_message_ends_with_the_truncation_line_directly_after_it() {
+fn a_full_commit_message_ends_directly_after_its_body() {
     let with_body = CommitHit {
-        message_truncated: true,
         paths: Vec::new(),
         ..commit_hit()
     };
     let subject_only = CommitHit {
         message: "Fix the cache".to_owned(),
-        message_truncated: true,
         paths: Vec::new(),
         ..commit_hit()
     };
@@ -2161,19 +2161,16 @@ fn a_truncated_message_ends_with_the_truncation_line_directly_after_it() {
             "\t\tFix the cache",
             "",
             "\t\tBody line",
-            "\t\tmessage truncated",
             "\t[2] 1f2080e4 | Alice <alice@example.com> | 2026-08-21 14:03 +00:00",
             "\t\tFix the cache",
-            "\t\tmessage truncated",
         ],
     );
 }
 
 #[test]
-fn truncated_paths_are_labelled_and_missing_paths_write_no_label() {
+fn all_commit_paths_are_labelled_and_missing_paths_write_no_label() {
     let truncated = CommitHit {
         message: "Fix".to_owned(),
-        paths_truncated: true,
         ..commit_hit()
     };
     golden(
@@ -2183,20 +2180,24 @@ fn truncated_paths_are_labelled_and_missing_paths_write_no_label() {
             "\t1f2080e4 | Alice <alice@example.com> | 2026-08-21 14:03 +00:00",
             "\tFix",
             "",
-            "\t2+ paths | truncated",
+            "\t2 paths:",
             "\t\tsrc/a.rs",
             "\t\tsrc/b.rs",
-            "\t\t...",
         ],
     );
     let none = CommitHit {
         message: "Fix".to_owned(),
         paths: Vec::new(),
-        paths_truncated: true,
         ..commit_hit()
     };
-    let output = rendered(&commit_answer(none));
-    assert!(!output.contains("paths"), "{output}");
+    golden(
+        &commit_answer(none),
+        &[
+            "1 result",
+            "\t1f2080e4 | Alice <alice@example.com> | 2026-08-21 14:03 +00:00",
+            "\tFix",
+        ],
+    );
 }
 
 #[test]
@@ -2210,8 +2211,6 @@ fn the_timestamp_is_cut_to_date_hour_minute_and_offset_when_it_has_the_rfc_3339_
         moment_of("2026-09-22T14:03:11.250-05:30"),
         "2026-09-22 14:03 -05:30"
     );
-    assert_eq!(date_of("2026-09-22T14:03:11Z"), "2026-09-22");
-    assert_eq!(date_of("2026-09-22T14:03:11.5+01:00"), "2026-09-22");
     for malformed in [
         "",
         "yesterday",
@@ -2226,7 +2225,6 @@ fn the_timestamp_is_cut_to_date_hour_minute_and_offset_when_it_has_the_rfc_3339_
         "2026-09-22T14:03:1é+02:00",
     ] {
         assert_eq!(moment_of(malformed), malformed);
-        assert_eq!(date_of(malformed), malformed);
     }
 }
 
@@ -2267,8 +2265,8 @@ fn only_a_lowercase_hex_value_of_eight_characters_or_more_is_cut_to_eight() {
     assert_eq!(cut_hash("1F2080E49DA1"), "1F2080E49DA1");
     assert_eq!(cut_hash("1f2080e49dag"), "1f2080e49dag");
     assert_eq!(
-        cut_hash("rift://symbol/local/~/rust/app/a#A"),
-        "rift://symbol/local/~/rust/app/a#A"
+        cut_hash("rift://symbol/rust/app/a#A"),
+        "rift://symbol/rust/app/a#A"
     );
     assert_eq!(cut_hash(""), "");
 }
@@ -2315,7 +2313,7 @@ fn the_score_of_a_commit_hit_ends_its_first_line() {
 #[test]
 fn control_characters_in_single_line_facts_are_written_as_escapes() {
     let mut symbol = signed_symbol(
-        Some("rift://symbol/local/~/rust/app/a#A"),
+        Some("rift://symbol/rust/app/a#A"),
         "A",
         "fn a(\n\tx: u8)\r\u{1b}\u{7f}",
     );
@@ -2361,7 +2359,7 @@ fn multi_line_source_keeps_its_bytes() {
         ..placed_symbol_hit(symbol(Some(A_ID), "A"))
     };
     let output = rendered(&only_page(vec![hit]));
-    let prefix = "1 result\n\tstruct A\n\ta.rs:1 | name\n\trift://symbol/local/~/rust/app/a#A\n\n";
+    let prefix = "1 result\n\tstruct A\n\ta.rs:1 | name\n\trift://symbol/rust/app/a#A\n\n";
     let written = output
         .strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix('\n'))
@@ -2434,10 +2432,7 @@ fn wire_names_are_the_serde_spellings_of_unit_variants() {
         Ok("name, signature, documentation, content, ranked, path, edge, change")
     );
     assert_eq!(wire_names::<MatchedField>(&[]).as_deref(), Ok(""));
-    assert_eq!(
-        spaced_name(&SymbolVersionKind::DecoratorsChanged).as_deref(),
-        Ok("decorators changed")
-    );
+    assert_eq!(spaced_name(&EdgeKind::HasType).as_deref(), Ok("has type"));
     assert_eq!(
         wire_name(&SourceLocationKind::Stdlib).as_deref(),
         Ok("stdlib")
@@ -2473,304 +2468,9 @@ fn one_path_is_counted_in_the_singular() {
 // symbols answers.
 
 #[test]
-fn an_empty_symbol_lookup_answer_writes_the_header_alone() {
-    golden(&symbol_result(Vec::new(), pagination(0, 0)), &["0 results"]);
-}
-
-/// The authored `symbols` example, which the owner's example matches.
-#[test]
-fn the_owner_symbol_lookup_example_with_documentation_and_history() {
-    golden(
-        &example::<SymbolLookupResult>(0),
-        &[
-            "1 result",
-            "\tpub fn load_config(path: &Path) -> Result<Config, ConfigError>",
-            "\tsrc/config.rs:10",
-            "\trift://symbol/local/~/rust/app/config#load_config",
-            "",
-            "\tLoads the workspace configuration from `rift.toml`.",
-            "",
-            "\thistory:",
-            "\t\t2026-08-21 | 1f2080e4 | changed in | signature changed | Alice <alice@example.com>",
-            "\t\t\tReturn ConfigError from load_config",
-            "\t\t2026-08-17 | 82590265 | introduced in | Alice <alice@example.com>",
-            "\t\t\tAdd workspace configuration loading",
-            "\t\tco changes | rift://symbol/local/~/rust/app/config#Config | 2 commits",
-        ],
-    );
-}
-
-#[test]
-fn a_hit_ends_after_its_last_section() {
-    golden(
-        &symbol_result(vec![symbol_hit()], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-        ],
-    );
-}
-
-#[test]
-fn warnings_leave_symbol_page_text_unchanged() {
-    let mut answer = symbol_result(vec![symbol_hit()], pagination(1, 4));
-    answer.warnings = vec![ReadWarning::GlobalAccessDisabled];
-    golden(
-        &answer,
-        &[
-            "1 result | page 2/4, total 40 results",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-        ],
-    );
-}
-
-#[test]
-fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() {
-    let mut anonymous = symbol_hit();
-    anonymous.symbol.fqdn = None;
-    let mut dependency = symbol_hit();
-    dependency.path = None;
-    dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
-    dependency.line = 3;
-    golden(
-        &symbol_result(vec![anonymous, dependency], pagination(0, 1)),
-        &[
-            "2 results",
-            "\t[1] struct A",
-            "\t\ta.rs:1",
-            "\t\t0..9",
-            "\t[2] struct A",
-            "\t\trift://source/cargo/serde/~/lib.rs:3",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-        ],
-    );
-}
-
-#[test]
-fn exceptional_facts_of_a_symbol_lookup_hit_share_one_line_without_score_and_distance() {
-    let mut hit = symbol_hit();
-    hit.symbol.origin = origin(
-        Some(SourceLocationKind::Dependency),
-        Some(package("serde", "1.0.0")),
-        SourceKind::Generated,
-    );
-    hit.symbol.kinds = vec![SymbolKind::Deprecated, SymbolKind::Test];
-    hit.symbol.document_local = true;
-    hit.symbol.visibility = Some("pub".to_owned());
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tpub struct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "\tdependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
-        ],
-    );
-}
-
-#[test]
-fn every_documentation_text_follows_in_order_and_blank_texts_are_skipped() {
-    let mut hit = symbol_hit();
-    hit.symbol.documentation = vec![
-        documentation_text("First line.\nSecond line."),
-        documentation_text(" \n"),
-        documentation_text(""),
-        documentation_text("Other text."),
-    ];
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tFirst line.",
-            "\tSecond line.",
-            "",
-            "\tOther text.",
-        ],
-    );
-}
-
-fn context(references: &serde_json::Value, truncated: bool) -> DocumentationContext {
-    serde_json::from_value(json!({
-        "documentation_revision": "3f9a1c2e",
-        "references": references,
-        "truncated": truncated
-    }))
-    .expect("documentation context deserializes")
-}
-
-fn reference(hit: &DocumentationHit, excerpt: Option<&str>) -> serde_json::Value {
-    let mut value = json!({
-        "reference": {
-            "identity": "e".repeat(64),
-            "block": "a".repeat(64),
-            "target": A_ID,
-            "range": {"start": 0, "end": 1},
-            "authored": "A",
-            "evidence": "provider"
-        },
-        "documentation": hit
-    });
-    if let Some(excerpt) = excerpt {
-        value["excerpt"] = json!(excerpt);
-    }
-    value
-}
-
-#[test]
-fn the_documentation_context_lists_each_reference_with_its_excerpt() {
-    let guide = documentation_hit_at("docs/guide.md", 12, &["Guide", "Install"], None);
-    let readme = documentation_hit_at("README.md", 3, &[], None);
-    let references = json!([
-        reference(&guide, Some("Use `A`.\n\nThen run it.")),
-        reference(&readme, None),
-        reference(&readme, Some("")),
-    ]);
-    let mut hit = symbol_hit();
-    hit.documentation = Some(context(&references, false));
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tdocumentation:",
-            "\t\tdocs/guide.md:12 | Guide > Install",
-            "\t\t\tUse `A`.",
-            "",
-            "\t\t\tThen run it.",
-            "\t\tREADME.md:3",
-            "\t\tREADME.md:3",
-        ],
-    );
-}
-
-#[test]
-fn only_truncated_empty_documentation_keeps_its_label() {
-    let mut truncated = symbol_hit();
-    truncated.documentation = Some(context(&json!([]), true));
-    let mut empty = symbol_hit();
-    empty.documentation = Some(context(&json!([]), false));
-    golden(
-        &symbol_result(vec![truncated, empty], pagination(0, 1)),
-        &[
-            "2 results",
-            "\t[1] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\t\tdocumentation (truncated):",
-            "\t[2] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-        ],
-    );
-}
-
-#[test]
-fn documentation_context_warnings_leave_reference_text_unchanged() {
-    let guide = documentation_hit_at("docs/guide.md", 2, &["Guide"], None);
-    let mut context = context(&json!([reference(&guide, None)]), false);
-    let warning = json!({
-        "source": {"source": {"kind": "project", "path": "docs/a.md"}},
-        "stage": "extract", "kind": "malformed_source", "count": 3});
-    let truncated = json!({
-        "source": {"source": {"kind": "project", "path": "docs/b.md"}},
-        "stage": "source", "kind": "source_truncated", "count": 1});
-    context.warnings = vec![
-        serde_json::from_value(warning).expect("documentation warning deserializes"),
-        serde_json::from_value(truncated).expect("documentation warning deserializes"),
-    ];
-    let mut hit = symbol_hit();
-    hit.documentation = Some(context);
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tdocumentation:",
-            "\t\tdocs/guide.md:2 | Guide",
-        ],
-    );
-}
-
-#[test]
-fn an_empty_documentation_context_with_a_warning_preserves_its_truncation_label() {
-    let mut context = context(&json!([]), true);
-    context.warnings = vec![
-        serde_json::from_value(json!({
-            "source": {"source": {"kind": "project", "path": "docs/a.md"}},
-            "stage": "source", "kind": "source_unavailable", "count": 2}))
-        .expect("documentation warning deserializes"),
-    ];
-    let mut hit = symbol_hit();
-    hit.documentation = Some(context);
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tdocumentation (truncated):",
-        ],
-    );
-}
-
-#[test]
-fn a_symbol_lookup_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
-    let guide = documentation_hit_at("docs/guide.md", 2, &["Step 1: Install", "a | b"], None);
-    let mut hit = symbol_hit();
-    hit.documentation = Some(context(&json!([reference(&guide, None)]), false));
-    let mut moved = history_commit("aaaaaaaa11", "src/a | b.rs", None);
-    moved.author = CommitAuthor {
-        name: "Ops: \"bot\" \\ team".to_owned(),
-        email: "ops@example.com".to_owned(),
-    };
-    let moved = HistoryEdge::RenamedFrom {
-        commit: moved,
-        from: project_path("old: a.rs"),
-    };
-    let mut odd_time = history_commit("bbbbbbbb22", "a.rs", None);
-    odd_time.timestamp = "day 1: noon".to_owned();
-    let odd_time = HistoryEdge::IntroducedIn { commit: odd_time };
-    hit.history = Some(history(vec![moved, odd_time], true));
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tdocumentation:",
-            "\t\tdocs/guide.md:2 | \"Step 1: Install > a | b\"",
-            "",
-            "\thistory:",
-            "\t\t2026-08-21 | aaaaaaaa | renamed from | \"old: a.rs\" | \"Ops: \\\"bot\\\" \\\\ team <ops@example.com>\" | \"src/a | b.rs\"",
-            "\t\t\"day 1: noon\" | bbbbbbbb | introduced in | Alice <alice@example.com>",
-        ],
-    );
-}
-
-#[test]
 fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     let mut moved = changed(
-        SymbolVersionKind::Moved,
+        rift_protocol::change::ChangeKind::Modified,
         Some("old: a.rs"),
         Some("new | a.rs"),
     );
@@ -2793,26 +2493,14 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
             "3 results",
             "\t[1] struct A",
             "\t\t\"src/a | b.rs:1\" | name",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-            "\t\tmoved | \"old: a.rs\" → \"new | a.rs\"",
+            "\t\trift://symbol/rust/app/a#A",
+            "\t\tmodified | rift://source?namespace=local&path=old:%20a.rs | rift://source?namespace=local&path=new%20%7C%20a.rs",
             "\t[2] struct A",
             "\t\tsrc/a:b|c.rs:1 | name",
-            "\t\trift://symbol/local/~/rust/app/a#A",
+            "\t\trift://symbol/rust/app/a#A",
             "\t[3] 1f2080e4 | \"Ops: bot <ops@example.com>\" | \"day 1 | noon\"",
             "\t\tFix",
         ],
-    );
-}
-
-#[test]
-fn a_facets_read_keeps_syntax_details_in_json() {
-    let mut answer = example::<SymbolFacets>(0);
-    answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
-    let text = rendered(&answer);
-    assert!(!text.contains("a | b"), "{text}");
-    assert_eq!(
-        serde_json::to_value(&answer).expect("facets JSON")["declarations"][0]["syntax"][0]["kind"],
-        "a | b"
     );
 }
 
@@ -2840,421 +2528,195 @@ fn a_map_pattern_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     );
 }
 
-/// One history commit at the full commit id `revision` pads with zeros.
-fn history_commit(revision: &str, path: &str, summary: Option<&str>) -> HistoryCommit {
-    HistoryCommit {
-        revision: Revision::commit(&format!("{revision:0<40}")).expect("a hex commit id"),
-        path: project_path(path),
-        timestamp: "2026-08-21T14:03:22+00:00".to_owned(),
-        summary: summary.map(str::to_owned),
-        author: author(),
-    }
+/// One symbol's declarations and the source read that places their syntax.
+struct SyntaxFixture {
+    fqdn: SymbolAddress,
+    revision: Revision,
+    declarations: Vec<rift_protocol::read::SourceExcerpt>,
+    read: rift_protocol::source_bytes::SourceRead,
+    pagination: Pagination,
+    warnings: Vec<ReadWarning>,
 }
 
-/// The commit edge `kind` names at one history commit; a `moved` declaration came from
-/// `old.rs`.
-fn version(
-    revision: &str,
-    path: &str,
-    kind: SymbolVersionKind,
-    summary: Option<&str>,
-) -> HistoryEdge {
-    let commit = history_commit(revision, path, summary);
-    let changed = |change| HistoryEdge::ChangedIn {
-        commit: commit.clone(),
-        change,
+/// A struct declaration of `src/config.rs` with its source read.
+fn syntax_fixture() -> SyntaxFixture {
+    const TEXT: &str = "pub struct Config {\n    pub root: std::path::PathBuf,\n}";
+    const UNIT: &str = "rift://source?namespace=local&path=src/config.rs";
+    let element = |index: u64, parent: Option<u64>, kind: &str, start: u64, end: u64| {
+        json!({
+            "unit": UNIT, "contribution": format!("{UNIT}#105-160"), "index": index,
+            "parent": parent, "kind": kind, "language": "rust",
+            "range": {"start": start, "end": end},
+        })
     };
-    match kind {
-        SymbolVersionKind::Introduced => HistoryEdge::IntroducedIn { commit },
-        SymbolVersionKind::Removed => HistoryEdge::RemovedIn { commit },
-        SymbolVersionKind::Moved => HistoryEdge::RenamedFrom {
-            commit,
-            from: project_path("old.rs"),
-        },
-        SymbolVersionKind::BodyChanged => changed(HistoryChange::BodyChanged),
-        SymbolVersionKind::SignatureChanged => changed(HistoryChange::SignatureChanged),
-        SymbolVersionKind::DecoratorsChanged => changed(HistoryChange::DecoratorsChanged),
-    }
-}
-
-fn history(edges: Vec<HistoryEdge>, complete: bool) -> SymbolHistory {
-    SymbolHistory {
-        symbol: SymbolFqdn::parse(A_ID).expect("canonical symbol FQDN"),
-        edges,
-        complete,
-        co_changes_truncated: None,
-    }
-}
-
-#[test]
-fn history_lists_edges_and_marks_an_incomplete_history() {
-    let mut complete = symbol_hit();
-    complete.history = Some(history(
-        vec![
-            version(
-                "1f2080e49da12fee",
-                "a.rs",
-                SymbolVersionKind::BodyChanged,
-                Some("Fix\nit"),
-            ),
-            version("2b", "a.rs", SymbolVersionKind::Introduced, None),
+    let read = serde_json::from_value(json!({
+        "contents": [{"uri": format!("{UNIT}#105-160"), "mimeType": "text/plain", "text": TEXT}],
+        "syntax": [
+            element(40, None, "struct_item", 105, 160),
+            element(41, Some(40), "visibility_modifier", 105, 108),
+            element(42, Some(40), "type_identifier", 116, 122),
+            element(43, Some(40), "field_declaration_list", 123, 160),
+            element(44, Some(43), "field_declaration", 129, 157),
+            element(45, Some(44), "visibility_modifier", 129, 132),
+            element(46, Some(44), "field_identifier", 133, 137),
+            element(47, Some(44), "scoped_type_identifier", 139, 157),
+            element(48, Some(47), "scoped_identifier", 139, 148),
+            element(49, Some(48), "identifier", 139, 142),
+            element(50, Some(48), "identifier", 144, 148),
+            element(51, Some(47), "type_identifier", 150, 157),
         ],
-        true,
-    ));
-    let mut incomplete = symbol_hit();
-    incomplete.history = Some(history(Vec::new(), false));
-    golden(
-        &symbol_result(vec![complete, incomplete], pagination(0, 1)),
-        &[
-            "2 results",
-            "\t[1] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\t\thistory:",
-            "\t\t\t2026-08-21 | 1f2080e4 | changed in | body changed | Alice <alice@example.com>",
-            "\t\t\t\tFix\\nit",
-            "\t\t\t2026-08-21 | 2b000000 | introduced in | Alice <alice@example.com>",
-            "\t[2] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\t\thistory (incomplete):",
-        ],
-    );
-}
-
-#[test]
-fn a_release_history_lists_each_release_version_with_its_edge() {
-    let release = |version: &str| {
-        Revision::parse(&format!("rift://revision/cargo/demo@{version}"))
-            .expect("a release revision")
-    };
-    let mut hit = symbol_hit();
-    hit.history = Some(history(
-        vec![
-            HistoryEdge::RemovedInRelease {
-                revision: release("2.0.0"),
+    }))
+    .expect("source read fixture");
+    SyntaxFixture {
+        fqdn: SymbolAddress::parse("rift://symbol/rust/app/config#Config")
+            .expect("canonical symbol FQDN"),
+        revision: Revision::parse("rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123")
+            .expect("tree revision"),
+        declarations: vec![rift_protocol::read::SourceExcerpt {
+            span: rift_protocol::read::SourceUnitSpan {
+                unit: SourceAddress::local_file("src/config.rs").expect("local file"),
+                range: range(105, 160),
             },
-            HistoryEdge::ChangedInRelease {
-                revision: release("1.1.0"),
-                change: HistoryChange::SignatureChanged,
-            },
-            HistoryEdge::IntroducedInRelease {
-                revision: release("1.0.0"),
-            },
-        ],
-        false,
-    ));
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\thistory (incomplete):",
-            "\t\t2.0.0 | removed in release",
-            "\t\t1.1.0 | changed in release | signature changed",
-            "\t\t1.0.0 | introduced in release",
-        ],
-    );
-}
-
-#[test]
-fn a_truncated_co_change_count_writes_one_line_after_the_edges() {
-    let mut hit = symbol_hit();
-    let mut truncated = history(
-        vec![HistoryEdge::CoChanges {
-            symbol: SymbolFqdn::parse("rift://symbol/local/~/rust/app/b#B")
-                .expect("canonical symbol FQDN"),
-            commits: 3,
+            text: TEXT.to_owned(),
         }],
-        true,
-    );
-    truncated.co_changes_truncated = Some(rift_protocol::read::CoChangeTruncation {
-        commits_past_bound: 1,
-        symbols_past_bound: 4,
-    });
-    hit.history = Some(truncated);
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\thistory:",
-            "\t\tco changes | rift://symbol/local/~/rust/app/b#B | 3 commits",
-            "\t\tco-changes truncated: 1 commits past bound, 4 symbols past bound",
-        ],
-    );
+        read,
+        pagination: Pagination::new(1, 10, 1),
+        warnings: Vec::new(),
+    }
 }
 
-#[test]
-fn a_commit_edge_names_its_path_only_when_it_differs_from_the_hit() {
-    let mut hit = symbol_hit();
-    hit.history = Some(history(
-        vec![
-            version("aaaaaaaa11", "b/a.rs", SymbolVersionKind::Moved, None),
-            version("bbbbbbbb22", "a.rs", SymbolVersionKind::Introduced, None),
-        ],
-        true,
-    ));
-    let mut dependency = symbol_hit();
-    dependency.path = None;
-    dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
-    dependency.history = Some(history(
-        vec![version(
-            "cccccccc33",
-            "a.rs",
-            SymbolVersionKind::Removed,
-            None,
-        )],
-        true,
-    ));
-    let output = rendered(&symbol_result(vec![hit, dependency], pagination(0, 1)));
-    assert_no_trailing_space(&output);
-    assert!(
-        output.contains("aaaaaaaa | renamed from | old.rs | Alice <alice@example.com> | b/a.rs\n"),
-        "{output}"
-    );
-    assert!(
-        output.contains("bbbbbbbb | introduced in | Alice <alice@example.com>\n"),
-        "{output}"
-    );
-    assert!(
-        output.contains("cccccccc | removed in | Alice <alice@example.com> | a.rs\n"),
-        "{output}"
-    );
-}
-
-#[test]
-fn sections_come_in_order_documentation_text_context_history() {
-    let guide = documentation_hit_at("docs/guide.md", 2, &["Guide"], None);
-    let mut hit = symbol_hit();
-    hit.symbol.documentation = vec![documentation_text("Text.")];
-    hit.documentation = Some(context(&json!([reference(&guide, None)]), false));
-    hit.history = Some(history(
-        vec![version(
-            "1f2080e49d",
-            "a.rs",
-            SymbolVersionKind::Introduced,
-            None,
-        )],
-        true,
-    ));
-    let output = rendered(&symbol_result(vec![hit], pagination(0, 1)));
-    assert_no_trailing_space(&output);
+fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
+    use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
+    use rift_search::sparql::{
+        GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri, SyntaxLocation,
+    };
+    let limits = GraphLimits::default();
+    let mut dataset = GraphDataset::builder(limits);
+    let revision = RevisionIri::parse(&fixture.revision.to_string()).expect("syntax revision");
+    let count = fixture.read.syntax.as_ref().map_or(0, Vec::len);
+    for declaration in &fixture.declarations {
+        dataset
+            .insert_contribution_syntax(
+                &fixture.fqdn,
+                &revision,
+                SyntaxLocation {
+                    unit: &declaration.span.unit,
+                    range: &declaration.span.range,
+                },
+                &fixture.read,
+                true,
+            )
+            .expect("syntax facts");
+    }
+    let query = GraphQuery::parse(
+        "SELECT ?symbol ?contribution ?index ?kind ?language ?source ?unit ?start ?end ?parent { ?element a :SyntaxElement; :of ?symbol; :contribution ?contribution; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL { ?element :parent ?parent_element . ?parent_element :index ?parent } } ORDER BY ?unit ?start ?index", &limits
+    ).expect("syntax output query");
+    let answer: QueryAnswer = dataset
+        .build()
+        .evaluate(&query, &QueryCancellation::new())
+        .expect("syntax query answer")
+        .expect("one resolution")
+        .into();
+    let QueryAnswer::Bindings { bindings, .. } = &answer else {
+        panic!("syntax rows")
+    };
     assert_eq!(
-        output,
-        text(&[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tText.",
-            "",
-            "\tdocumentation:",
-            "\t\tdocs/guide.md:2 | Guide",
-            "",
-            "\thistory:",
-            "\t\t2026-08-21 | 1f2080e4 | introduced in | Alice <alice@example.com>",
-        ])
+        bindings.len(),
+        count,
+        "measurement retains every syntax element"
     );
+    assert!(bindings.iter().all(|row| row.contains_key("source")));
+    QueryReadResult::Results(Box::new(QueryResult {
+        answer,
+        view: None,
+        pagination: Some(Pagination::new(1, count as u64, count as u64)),
+        revision: Some(fixture.revision.clone()),
+        warnings: fixture.warnings.clone(),
+    }))
+    .into()
 }
 
-#[test]
-fn several_symbol_lookup_hits_have_markers_and_indent() {
-    let mut first = symbol_hit();
-    first.symbol.documentation = vec![documentation_text("Doc.")];
-    let mut second = symbol_hit();
-    second.symbol = signed_symbol(Some("rift://symbol/local/~/rust/app/b#B"), "B", "struct B;");
-    second.path = Some(project_path("b.rs"));
-    golden(
-        &symbol_result(vec![first, second], pagination(0, 1)),
-        &[
-            "2 results",
-            "\t[1] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\t\tDoc.",
-            "\t[2] struct B;",
-            "\t\tb.rs:1",
-            "\t\trift://symbol/local/~/rust/app/b#B",
-        ],
-    );
+fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::SymbolsResult {
+    use rift_protocol::symbol_read::{
+        CandidateSymbol, SymbolCandidate, SymbolCandidatesResult, SymbolSource,
+    };
+    let logical = symbol(Some(fixture.fqdn.as_str()), "load_config");
+    let sources = fixture
+        .declarations
+        .iter()
+        .map(|declaration| SymbolSource {
+            uri: declaration
+                .span
+                .unit
+                .with_range(declaration.span.range.clone())
+                .expect("source address"),
+            language: logical.language.clone(),
+            origin: logical.origin.clone(),
+            signatures: vec![
+                serde_json::from_value(
+                    serde_json::json!({"display":declaration.text,"language":logical.language}),
+                )
+                .expect("source signature"),
+            ],
+            documentation: logical.documentation.clone(),
+        })
+        .collect();
+    rift_protocol::mcp_symbol::SymbolsResult {
+        revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
+        symbols: vec![SymbolCandidatesResult {
+            fqdn: fixture.fqdn.clone(),
+            candidates: vec![SymbolCandidate {
+                symbol: CandidateSymbol {
+                    fqdn: fixture.fqdn.clone(),
+                    name: logical.name,
+                    kind: logical.kind,
+                    kinds: logical.kinds,
+                },
+                binding: None,
+                sources,
+            }],
+            pagination: fixture.pagination.clone(),
+        }],
+        warnings: fixture.warnings.clone(),
+    }
 }
 
-#[test]
-fn control_characters_in_symbol_lookup_facts_are_escaped() {
-    let mut hit = symbol_hit();
-    hit.symbol = signed_symbol(Some(A_ID), "A", "fn a()\n\u{1b}");
-    hit.history = Some(history(
-        vec![version(
-            "1f2080e49d",
-            "a.rs",
-            SymbolVersionKind::Introduced,
-            Some("a\tb"),
-        )],
-        true,
-    ));
-    let output = rendered(&symbol_result(vec![hit], pagination(0, 1)));
-    assert!(output.contains("\n\tfn a()\\n\\u{1b}\n"), "{output}");
-    assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
-}
-
-// Facets answers.
+// Symbol source answers.
 
 #[test]
-fn facets_render_declaration_location_and_source_without_an_empty_edges_heading() {
-    let answer = example::<SymbolFacets>(0);
-    let text = rendered(&answer);
+fn contributions_render_declaration_location_and_source_without_an_empty_edges_heading() {
+    let answer = syntax_fixture();
+    let text = rendered(&source_symbols(&answer));
     let declaration = &answer.declarations[0];
-    assert!(text.contains("facet of "), "{text}");
+    assert!(text.contains("candidate:"), "{text}");
     assert!(
-        text.contains("declared in src/config.rs | bytes "),
+        text.contains(&format!(
+            "path=src/config.rs#{}-{}",
+            declaration.span.range.start, declaration.span.range.end
+        )),
         "{text}"
     );
-    for line in declaration.source.text.lines() {
+    for line in declaration.text.lines() {
         assert!(text.contains(line), "{text}");
     }
-    assert!(text.contains("code:\n"), "{text}");
+    assert!(text.contains("rift://source?namespace=local&"), "{text}");
     assert!(!text.contains("edges:"), "{text}");
     assert!(!text.contains("index "), "{text}");
 }
 
-/// A `symbols` answer of one symbol with one declaration listing `edges`.
-fn symbol_with_edges(
-    edges: Vec<rift_protocol::mcp_symbol::FacetEdges>,
-) -> rift_protocol::mcp_symbol::SymbolsResult {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult};
-    SymbolsResult {
-        symbols: vec![SymbolResult::Found(Box::new(FoundSymbol {
-            declarations: vec![SymbolFacet {
-                binding: rift_protocol::symbol_read::SymbolFacet {
-                    origin: symbol(Some(A_ID), "A").origin,
-                    path: Some(project_path("src/config.rs")),
-                    unit: None,
-                    range: range(218, 361),
-                    line: 11,
-                    signature_indices: Vec::new(),
-                    type_indices: Vec::new(),
-                    documentation_indices: Vec::new(),
-                },
-                source: None,
-                edges,
-            }],
-            symbol: Box::new(symbol(Some(A_ID), "A")),
-            revision: tree_revision(),
-            pagination: Pagination::new(1, 10, 1),
-            history: None,
-            documentation: None,
-            warnings: Vec::new(),
-        }))],
-    }
-}
-
 #[test]
-fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
-    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::mcp_symbol::{FacetEdge, FacetEdges};
-    use rift_protocol::read::TraversalDirection;
-    let module = "rift://symbol/local/~/rust/app/config";
-    let parse = "rift://symbol/local/~/rust/app/config#parse_config";
-    let read = "rift://symbol/stdlib/rust/~/rust/std/fs#read_to_string";
-    let fqdn = |symbol: &str| SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
-
-    // Without details: the facets and edges answers list each direction uncounted and unplaced.
-    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
-        direction,
-        kind: ExactKind(kind.to_owned()),
-        symbol: fqdn(symbol),
-    };
-    let edges = vec![
-        edge(TraversalDirection::Out, "calls", parse),
-        edge(TraversalDirection::In, "contains", module),
-        edge(TraversalDirection::Out, "calls", read),
-    ];
-    let bare = format!(
-        "\nedges:\n\tin:\n\t\tcontains | {module}\n\tout:\n\t\tcalls | {parse}\n\t\tcalls | {read}\n"
-    );
-    let mut facets = rift_protocol::mcp_facets::SymbolFacets::from(example::<SymbolFacets>(0));
-    facets.declarations.truncate(1);
-    facets.declarations[0].edges.clone_from(&edges);
-    let facets_text = rendered(&facets);
-    assert_no_trailing_space(&facets_text);
-    assert!(facets_text.contains(&bare), "{facets_text}");
-    assert!(!facets_text.contains("note:"), "{facets_text}");
-    let edges_text = rendered(&EdgesResult {
-        symbols: vec![SymbolEdges::Found {
-            origin: None,
-            fqdn: facets.fqdn.clone(),
-            revision: tree_revision(),
-            edges,
-            warnings: Vec::new(),
-        }],
-    });
-    assert!(edges_text.contains(&bare), "{edges_text}");
-
-    // With details: a symbols declaration counts each direction and places each symbol it can.
-    let placed = |kind: &str, symbol: &str, place: Option<(&str, u64)>| FacetEdge {
-        kind: ExactKind(kind.to_owned()),
-        fqdn: fqdn(symbol),
-        path: place.map(|(path, _)| project_path(path)),
-        unit: None,
-        line: place.map(|(_, line)| line),
-    };
-    let symbols = symbol_with_edges(vec![
-        FacetEdges {
-            direction: TraversalDirection::In,
-            total: 1,
-            shown: 1,
-            edges: vec![placed("contains", module, Some(("src/lib.rs", 1)))],
-        },
-        FacetEdges {
-            direction: TraversalDirection::Out,
-            total: 6,
-            shown: 2,
-            edges: vec![
-                placed("calls", parse, Some(("src/config.rs", 21))),
-                placed("calls", read, None),
-            ],
-        },
-    ]);
-    let symbols_text = rendered(&symbols);
-    assert!(
-        symbols_text.contains(&format!(
-            "\tin: 1/1\n\t\tcontains | {module} | src/lib.rs:1\n\
-             \tout: 2/6\n\t\tcalls | {parse} | src/config.rs:21\n\t\tcalls | {read}\n"
-        )),
-        "{symbols_text}"
-    );
-    assert!(
-        symbols_text.ends_with("\nnote: to show more edges, use search or edges tool.\n"),
-        "{symbols_text}"
-    );
-
-    facets.declarations[0].edges.clear();
-    let empty = rendered(&facets);
-    assert!(
-        !empty.contains("edges:") && !empty.contains("in:"),
-        "{empty}"
-    );
-}
-
-#[test]
-fn facets_render_empty_declarations_and_continuation() {
-    let mut answer = example::<SymbolFacets>(0);
+fn contributions_render_empty_declarations_and_continuation() {
+    let mut answer = syntax_fixture();
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
-    let text = rendered(&answer);
-    assert!(text.contains("No declaration source available."));
-    assert!(text.contains("page 2/2, total 20 results"));
+    let response = source_symbols(&answer);
+    assert_eq!(
+        serde_json::to_value(&response).expect("source response")["symbols"][0]["pagination"],
+        json!({"page":2,"pages":2,"max_results":10,"total":20})
+    );
+    let text = rendered(&response);
+    assert!(!text.contains("source:"));
+    assert!(text.contains("sources 2/2:"));
 }
 
 #[test]
@@ -3406,19 +2868,19 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
         diagnostic(
             "error",
             Some("E0308"),
-            Some("rift://source/project/src/lib.rs"),
+            Some("rift://source?namespace=local&path=src/lib.rs"),
             (3, 9),
         ),
         diagnostic(
             "warning",
             None,
-            Some("rift://source/project/src/a%20b.rs"),
+            Some("rift://source?namespace=local&path=src/a%20b.rs"),
             (7, 0),
         ),
         diagnostic(
             "hint",
             None,
-            Some("rift://source/project/src/lib.rs"),
+            Some("rift://source?namespace=local&path=src/lib.rs"),
             (0, 0),
         ),
         diagnostic("info", Some("W1"), None, (0, 0)),
@@ -3430,7 +2892,7 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
             "the provider reported findings",
             "limit diagnostics: 5 over 4",
             "error[E0308] src/lib.rs:3:9: mismatched types\\nexpected `u8`",
-            "warning src/a%20b.rs:7: mismatched types\\nexpected `u8`",
+            "warning src/a b.rs:7: mismatched types\\nexpected `u8`",
             "hint src/lib.rs: mismatched types\\nexpected `u8`",
             "info[W1]: mismatched types\\nexpected `u8`",
             "cause - capability unavailable",
@@ -3443,8 +2905,8 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
 
 #[test]
 fn identities_are_written_whole_and_hashes_are_cut() {
-    let symbol_fqdn = "rift://symbol/local/~/rust/rift_server/read#ReadService/facets";
-    let unit = "rift://source/project/packages/@scope/name/package.json";
+    let symbol_fqdn = "rift://symbol/rust/rift_server/read#ReadService/read_source";
+    let unit = "rift://source?namespace=local&path=packages/@scope/name/package.json";
     let mut hit = search_hit(symbol_target(Some(symbol_fqdn), "ReadService"));
     hit.unit = Some(source_unit(unit));
     let search = rendered(&only_page(vec![hit]));
@@ -3454,22 +2916,14 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         "{search}"
     );
     assert!(search.lines().any(|line| line == entry(unit)), "{search}");
-    let mut symbols = symbol_hit();
-    symbols.symbol.fqdn = Some(SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN"));
-    let symbols = rendered(&symbol_result(vec![symbols], pagination(0, 1)));
+    let mut answer = syntax_fixture();
+    answer.fqdn = SymbolAddress::parse(symbol_fqdn).expect("canonical symbol FQDN");
+    let contributions = rendered(&source_symbols(&answer));
     assert!(
-        symbols.lines().any(|line| line == entry(symbol_fqdn)),
-        "{symbols}"
-    );
-    let mut answer = example::<SymbolFacets>(0);
-    answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
-    let facets = rendered(&answer);
-    assert!(
-        facets
-            .lines()
-            .next()
-            .is_some_and(|title| title.ends_with(symbol_fqdn)),
-        "{facets}"
+        contributions.lines().next().is_some_and(
+            |title| title == "rift://symbol/rust/rift_server/read#ReadService/read_source"
+        ),
+        "{contributions}"
     );
     let mut commit = commit_hit();
     commit.revision = RevisionId("main^2".to_owned());
@@ -3477,33 +2931,13 @@ fn identities_are_written_whole_and_hashes_are_cut() {
     assert!(by_branch.contains("\n\tmain^2 | "), "{by_branch}");
 }
 
-// Limits.
-
-#[test]
-fn an_answer_over_the_byte_limit_yields_no_text() {
-    let answer = example::<SearchResult>(0);
-    let full = rendered(&answer);
-    let mut exact = TextWriter::new(full.len());
-    answer.render(&mut exact).expect("exact fit renders");
-    assert_eq!(exact.finish(), Ok(full.clone()));
-    let mut tight = TextWriter::new(full.len() - 1);
-    let failure = answer.render(&mut tight).expect_err("one byte over");
-    assert_eq!(
-        failure,
-        TextError::Overflow(OutputOverflow {
-            limit: full.len() - 1
-        })
-    );
-    assert_eq!(tight.finish(), Err(failure));
-}
-
 /// Byte length stands in for model tokens: the repository carries no tokenizer, so this checks
 /// bytes only, and the token measurement lives in the change report.
 #[test]
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
-    assert_text_shorter_than_json::<SymbolLookupResult>();
-    assert_text_shorter_than_json::<SymbolFacets>();
+    let answer = source_symbols(&syntax_fixture());
+    assert!(rendered(&answer).len() < serde_json::to_string(&answer).expect("source answer").len());
 }
 
 // StatsAlloc is used only by this ignored measurement; run it alone in a release build.
@@ -3563,10 +2997,12 @@ fn measure_allocations<T>(answer_name: &'static str)
 where
     T: Render + Serialize + DeserializeOwned + JsonSchema + Clone,
 {
+    measure_answers(answer_name, examples_of::<T>());
+}
+
+fn measure_answers<T: Render + Serialize + Clone>(answer_name: &'static str, answers: Vec<T>) {
     use rmcp::handler::server::tool::IntoCallToolResult as _;
     use rmcp::model::CallToolResponse;
-
-    let answers = examples_of::<T>();
     let mut samples = Vec::with_capacity(answers.len() * 4);
     for (index, answer) in answers.into_iter().enumerate() {
         let example = u64::try_from(index).expect("example index fits u64");
@@ -3669,306 +3105,209 @@ fn output_allocation_cost() {
     );
 
     measure_allocations::<SearchResult>("search");
-    measure_allocations::<SymbolLookupResult>("symbols");
-    measure_allocations::<SymbolFacets>("facets");
+    measure_answers("symbols_sources", vec![source_symbols(&syntax_fixture())]);
+    measure_answers("search_syntax", vec![syntax_query(&syntax_fixture())]);
 }
 
 #[test]
 fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolResult};
-    let id =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/app/a#A").expect("modeled local identity");
-    let answer = SymbolResult::Found(Box::new(FoundSymbol {
-        symbol: Box::new(symbol(Some(id.as_str()), "A")),
-        revision: tree_revision(),
-        declarations: Vec::new(),
-        pagination: Pagination::new(1, 10, 0),
-        history: None,
-        documentation: None,
-        warnings: Vec::new(),
-    }));
-    assert_eq!(rendered(&answer), format!("{}\n", id.as_str()));
+    let answer =
+        candidate_example("rift://source?namespace=stdlib&runtime=rust&revision=1.98&key=A");
+    let text = rendered(&answer);
+    assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
+    assert!(text.contains("key=A"), "{text}");
+    assert!(!text.contains("path="), "{text}");
+}
+
+fn candidate_example(uri: &str) -> rift_protocol::symbol_read::SymbolCandidatesResult {
+    serde_json::from_value(serde_json::json!({
+        "fqdn":"rift://symbol/rust/app/a#A",
+        "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app/a#A","name":"A","kind":"struct"},
+            "binding":{"module":"app"}, "sources":[{"uri":uri,"language":"rust","origin":{"location":"project","source_kind":"authored"},
+                "signatures":[{"display":"struct A;","language":"rust"}],"documentation":[{"format":"plain","text":"A source."}]}]}],
+        "pagination":{"page":2,"pages":2,"max_results":1,"total":2}
+    })).expect("candidate fixture")
 }
 
 #[test]
 fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult};
-    use rift_protocol::read::{SourceExcerpt, SourceUnitSpan};
-    let id = "rift://symbol/local/~/rust/app/a#A";
-    let mut logical = symbol(Some(id), "A");
-    logical.documentation.push(Documentation {
-        format: DocumentationFormat::Plain,
-        text: "A declaration.".to_owned(),
-    });
-    let source = "// original\nstruct A;";
-    let span = range(0, source.len() as u64);
-    let answer = SymbolResult::Found(Box::new(FoundSymbol {
-        declarations: vec![SymbolFacet {
-            binding: rift_protocol::symbol_read::SymbolFacet {
-                origin: logical.origin.clone(),
-                path: Some(project_path("a.rs")),
-                unit: None,
-                range: span.clone(),
-                line: 1,
-                signature_indices: Vec::new(),
-                type_indices: Vec::new(),
-                documentation_indices: vec![0],
-            },
-            source: Some(SourceExcerpt {
-                span: SourceUnitSpan {
-                    unit: SourceUnitId::project("a.rs"),
-                    range: span,
-                },
-                text: source.to_owned(),
-            }),
-            edges: Vec::new(),
-        }],
-        symbol: Box::new(logical),
-        revision: tree_revision(),
-        pagination: Pagination::new(2, 1, 2),
-        history: None,
-        documentation: None,
-        warnings: Vec::new(),
-    }));
-    assert_eq!(
-        rendered(&answer),
-        format!(
-            "{id}\npage 2/2, total 2 results\nfacet:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\n",
-            source.len()
-        )
+    let answer = candidate_example(
+        "rift://source?namespace=local&project=local&worktree=local&path=a.rs#0-9",
     );
+    let text = rendered(&answer);
+    assert_eq!(text.lines().nth(1), Some("sources 2/2:"), "{text}");
+    assert!(text.contains("module: app"), "{text}");
+    assert!(text.contains("path=a.rs#0-9"), "{text}");
+    assert!(text.contains("struct A;"), "{text}");
+    assert!(text.contains("A source."), "{text}");
+    assert_no_trailing_space(&text);
 }
 
-/// Asserts that `text` holds each edge direction and edge line the JSON of `answer` carries.
-fn assert_text_carries_each_json_edge(
-    text: &str,
-    answer: &rift_protocol::mcp_symbol::SymbolsResult,
-) {
-    let json = serde_json::to_value(answer).expect("answer serializes");
-    for direction in json["symbols"][0]["declarations"][0]["edges"]
-        .as_array()
-        .expect("edge directions")
-    {
-        let name = direction["direction"].as_str().expect("direction");
-        assert!(text.contains(&format!(
-            "\t{name}: {}/{}\n",
-            direction["shown"], direction["total"]
-        )));
-        for edge in direction["edges"].as_array().expect("edges") {
-            let line = format!(
-                "\t\t{} | {} | {}:{}\n",
-                edge["kind"].as_str().expect("kind"),
-                edge["fqdn"].as_str().expect("fqdn"),
-                edge["path"].as_str().expect("path"),
-                edge["line"]
-            );
-            assert!(text.contains(&line), "{line}");
-        }
+#[test]
+fn local_symbols_render_plural_sources_with_one_based_pages() {
+    let uri = "rift://source?namespace=local&path=a.rs#0-9";
+    for page in [1, 2] {
+        let mut candidate = candidate_example(uri);
+        let rift_protocol::symbol_read::SymbolCandidatesResult { pagination, .. } = &mut candidate;
+        pagination.page = page;
+        let answer = rift_protocol::mcp_symbol::SymbolsResult {
+            revision: tree_revision(),
+            symbols: vec![candidate],
+            warnings: Vec::new(),
+        };
+        let wire = serde_json::to_value(&answer).expect("candidate response");
+        golden(
+            &answer,
+            &[
+                "rift://symbol/rust/app/a#A",
+                &format!("sources {page}/2:"),
+                "candidate:",
+                "\tmodule: app",
+                &format!("\t{uri}"),
+                "\t\trust",
+                "\t\tstruct A;",
+                "\t\tA source.",
+            ],
+        );
+        assert_eq!(
+            serde_json::to_value(&answer).expect("unchanged response"),
+            wire
+        );
+        assert_eq!(wire["symbols"][0]["pagination"]["max_results"], 1);
+        assert_eq!(wire["symbols"][0]["pagination"]["total"], 2);
     }
 }
 
 #[test]
-fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
-    use rift_protocol::mcp_symbol::{
-        FacetEdge, FacetEdges, FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult,
+fn symbols_render_each_source_with_requested_metadata() {
+    let mut answer = candidate_example("rift://source?namespace=local&path=a.rs#0-9");
+    let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } = &mut answer;
+    let mut source = candidates[0].sources[0].clone();
+    source.uri = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=local&path=b.rs#0-9",
+    )
+    .expect("second source");
+    candidates[0].sources.push(source);
+    let uris = candidates[0]
+        .sources
+        .iter()
+        .map(|source| source.uri.to_string())
+        .collect::<Vec<_>>();
+    let text = rendered(&answer);
+    assert_eq!(text.matches("struct A;").count(), 2);
+    assert_eq!(text.matches("A source.").count(), 2);
+    for uri in uris {
+        assert!(text.contains(&uri), "{text}");
+    }
+    assert_no_trailing_space(&text);
+}
+
+#[test]
+fn edges_render_each_candidate_with_its_edges_and_occurrences() {
+    use rift_protocol::{
+        identity::{SourceAddress, SymbolAddress},
+        mcp_edges::{CandidateEdge, CandidateEdges, EdgeEntry, EdgesResult, SymbolEdgesResult},
+        read::{EdgeDerivation, EdgeKind, EdgeProvider, TextRange},
     };
-    use rift_protocol::read::TraversalDirection;
-    let id = "rift://symbol/local/~/rust/example_project/config#load_config";
-    let main = "rift://symbol/local/~/rust/example_project#main";
-    let init = "rift://symbol/local/~/rust/example_project#init";
-    let parse = "rift://symbol/local/~/rust/example_project/config#parse_config";
-    let edge = |fqdn: &str, path: &str, line| FacetEdge {
-        kind: ExactKind("calls".to_owned()),
-        fqdn: SymbolFqdn::parse(fqdn).expect("canonical symbol FQDN"),
-        path: Some(project_path(path)),
-        unit: None,
-        line: Some(line),
-    };
-    let mut logical = symbol(Some(id), "load_config");
-    logical.documentation.push(Documentation {
-        format: DocumentationFormat::Plain,
-        text: "Loads the workspace configuration from `rift.toml`.".to_owned(),
-    });
-    let facet = |edges| SymbolFacet {
-        binding: rift_protocol::symbol_read::SymbolFacet {
-            origin: logical.origin.clone(),
-            path: Some(project_path("src/config.rs")),
-            unit: None,
-            range: range(218, 361),
-            line: 11,
-            signature_indices: Vec::new(),
-            type_indices: Vec::new(),
-            documentation_indices: vec![0],
-        },
-        source: None,
-        edges,
-    };
-    let found = |edges| {
-        SymbolResult::Found(Box::new(FoundSymbol {
-            declarations: vec![facet(edges)],
-            symbol: Box::new(logical.clone()),
-            revision: tree_revision(),
-            pagination: Pagination::new(1, 10, 1),
-            history: None,
-            documentation: None,
-            warnings: Vec::new(),
-        }))
-    };
-    let answer = SymbolsResult {
-        symbols: vec![found(vec![
-            FacetEdges {
-                direction: TraversalDirection::In,
-                total: 5,
-                shown: 2,
-                edges: vec![edge(main, "src/main.rs", 18), edge(init, "src/lib.rs", 32)],
+    let id = "rift://symbol/rust/app/a#A";
+    let lonely = "rift://symbol/rust/app/d#D";
+    let from = "rift://source?namespace=local&path=src/a.rs#0-40";
+    let target = "rift://source?namespace=local&path=src/b.rs#0-20";
+    let address = |value: &str| SymbolAddress::parse(value).expect("public address");
+    let source = |value: &str| SourceAddress::parse(value).expect("source address");
+    let answer = EdgesResult {
+        revision: tree_revision(),
+        symbols: vec![
+            SymbolEdgesResult {
+                fqdn: address(id),
+                candidates: vec![CandidateEdges {
+                    binding: None,
+                    sources: vec![source(from)],
+                    edges: vec![CandidateEdge {
+                        from: source(from),
+                        from_symbol: None,
+                        from_binding: None,
+                        to: address("rift://symbol/rust/app/b#B"),
+                        providers: std::collections::BTreeSet::from([EdgeProvider::Static]),
+                        kind: ExactKind("calls".to_owned()),
+                        kinds: vec![EdgeKind::Calls],
+                        entries: vec![EdgeEntry {
+                            range: Some(TextRange { start: 20, end: 23 }),
+                            source: None,
+                            derivation: EdgeDerivation::Resolution,
+                            confidence: None,
+                            target_source: Some(source(target)),
+                            target_binding: None,
+                            producer: None,
+                        }],
+                    }],
+                }],
+                pagination: Pagination::new(1, 10, 1),
+                next_cursor: Some("second-page".to_owned()),
             },
-            FacetEdges {
-                direction: TraversalDirection::Out,
-                total: 1,
-                shown: 1,
-                edges: vec![edge(parse, "src/config.rs", 24)],
+            serde_json::from_value(serde_json::json!({
+                "fqdn": "rift://symbol/rust/app/c#C",
+                "candidates": [{"sources": [target], "edges": [{
+                    "from": from,
+                    "from_symbol": id,
+                    "from_binding": {"cfg": "unix"},
+                    "to": "rift://symbol/rust/app/c#C",
+                    "kind": "calls", "kinds": ["calls"],
+                    "entries": [
+                        {"range": {"start": 20, "end": 23}, "derivation": "resolution",
+                         "target_source": target, "target_binding": {"range": {"start": 4, "end": 9}}},
+                        {"range": {"start": 20, "end": 23}, "derivation": "heuristic",
+                         "confidence": 0.5, "target_source": target,
+                         "target_binding": {"facts": {"cfg": "unix"}, "range": {"start": 11, "end": 19}},
+                         "producer": {"name": "demo-indexer", "revision": "0.6.1"}}
+                    ]
+                }]}],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            }))
+            .expect("incoming edges"),
+            SymbolEdgesResult {
+                fqdn: address(lonely),
+                candidates: vec![CandidateEdges {
+                    binding: None,
+                    sources: vec![source(from)],
+                    edges: Vec::new(),
+                }],
+                pagination: Pagination::new(1, 10, 1),
+                next_cursor: None,
             },
-        ])],
+        ],
+        warnings: Vec::new(),
     };
     let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    assert!(
+        text.contains("\n\tcalls | ") && text.contains("\n\t\t20-23 | "),
+        "{text:?}"
+    );
+    let text = text
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
     assert_eq!(
         text,
         format!(
-            "{id}\nfacet:\n\tsrc/config.rs:11 | bytes 218..361\n\tdoc:\n\t\tLoads the workspace configuration from `rift.toml`.\n\
-             \tin: 2/5\n\t\tcalls | {main} | src/main.rs:18\n\t\tcalls | {init} | src/lib.rs:32\n\
-             \tout: 1/1\n\t\tcalls | {parse} | src/config.rs:24\n\
-             \nnote: to show more edges, use search or edges tool.\n"
-        )
-    );
-    assert_no_trailing_space(&text);
-    assert_text_carries_each_json_edge(&text, &answer);
-
-    let complete = SymbolsResult {
-        symbols: vec![found(vec![FacetEdges {
-            direction: TraversalDirection::Out,
-            total: 1,
-            shown: 1,
-            edges: vec![edge(parse, "src/config.rs", 24)],
-        }])],
-    };
-    let text = rendered(&complete);
-    assert!(
-        text.ends_with(&format!(
-            "\tout: 1/1\n\t\tcalls | {parse} | src/config.rs:24\n"
-        )),
-        "{text}"
-    );
-    assert!(!text.contains("in:") && !text.contains("note:"), "{text}");
-    let bare = rendered(&SymbolsResult {
-        symbols: vec![found(Vec::new())],
-    });
-    assert!(!bare.contains("in:") && !bare.contains("out:"), "{bare}");
-}
-
-#[test]
-fn edges_render_groups_each_symbol_under_in_and_out() {
-    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::read::TraversalDirection;
-    let id = "rift://symbol/local/~/rust/app/a#A";
-    let other = "rift://symbol/local/~/rust/app/d#D";
-    let first = "rift://symbol/local/~/rust/app/b#B";
-    let second = "rift://symbol/local/~/rust/app/c#C";
-    let missing = "rift://symbol/local/~/rust/app/e#E";
-    let unread = "rift://symbol/local/~/rust/app/f#F";
-    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
-        direction,
-        kind: ExactKind(kind.to_owned()),
-        symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
-    };
-    let answer = EdgesResult {
-        symbols: vec![
-            SymbolEdges::Found {
-                origin: None,
-                fqdn: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                edges: vec![
-                    edge(TraversalDirection::In, "references", second),
-                    edge(TraversalDirection::Out, "calls", first),
-                    edge(TraversalDirection::Out, "calls", second),
-                ],
-                warnings: Vec::new(),
-            },
-            SymbolEdges::Found {
-                origin: None,
-                fqdn: SymbolFqdn::parse(other).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                edges: Vec::new(),
-                warnings: Vec::new(),
-            },
-            SymbolEdges::Missing {
-                fqdn: SymbolFqdn::parse(missing).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                origin: None,
-                warnings: Vec::new(),
-            },
-            SymbolEdges::unavailable(
-                SymbolFqdn::parse(unread).expect("canonical symbol FQDN"),
-                rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
-            ),
-        ],
-    };
-    assert_eq!(
-        rendered(&answer),
-        format!(
-            "{id}\nedges:\n\tin:\n\t\treferences | {second}\n\tout:\n\t\tcalls | {first}\n\t\tcalls | {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
+            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n"
         )
     );
 }
 
 #[test]
-fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
-    use rift_protocol::mcp_symbol::SymbolResult;
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let id =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/app/a#A").expect("modeled local identity");
-    let missing = SymbolResult::Missing {
-        symbol_not_found: rift_protocol::mcp_symbol::MissingSymbol {
-            message: format!("Symbol {} not found.", id.as_str()),
-            fqdn: id.clone(),
-            alternatives: Vec::new(),
-        },
-        revision: tree_revision(),
-        origin: None,
-        warnings: Vec::new(),
+fn canonical_read_render_keeps_an_empty_selection() {
+    use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
+    let fqdn = SymbolAddress::parse("rift://symbol/rust/app/a#A").expect("public address");
+    let missing = SymbolCandidatesResult {
+        fqdn: fqdn.clone(),
+        candidates: Vec::new(),
+        pagination: Pagination::new(1, 10, 0),
     };
-    let unavailable = SymbolResult::Unavailable {
-        fqdn: id,
-        revision: None,
-        reason: SymbolUnavailableReason::IndexPreparing,
-        warnings: Vec::new(),
-    };
-    assert_eq!(
-        rendered(&missing),
-        format!(
-            "Symbol {} not found.\nPlease check you're passing the symbol name correctly.\n",
-            "rift://symbol/local/~/rust/app/a#A",
-        )
-    );
-    let text = rendered(&unavailable);
-    assert!(text.contains("Indexing in progress, please try again in several seconds."));
-    assert!(!text.contains("revision "));
-}
-
-fn local_preparation(prepared: u64, total: Option<u64>) -> ReadWarning {
-    ReadWarning::LocalIndexPreparing {
-        prepared,
-        total,
-        ready_in: None,
-        detail: "selected local files are still being prepared".to_owned(),
-    }
-}
-
-fn pattern_preparation(prepared: u64, total: u64) -> ReadWarning {
-    ReadWarning::PatternIndexPreparing {
-        prepared,
-        total,
-        detail: "rows of file text are still entering the trigram index".to_owned(),
-    }
+    assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
 }
 
 fn unavailable_search(
@@ -3983,201 +3322,229 @@ fn unavailable_search(
 }
 
 #[test]
-fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
-    use rift_protocol::mcp_symbol::SymbolResult;
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let progress = local_preparation(2048, Some(3951));
-    let mut unavailable = SymbolResult::Unavailable {
-        fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/app/a#A")
-            .expect("modeled local identity"),
-        revision: None,
-        reason: SymbolUnavailableReason::IndexPreparing,
-        warnings: vec![ReadWarning::GlobalAccessDisabled, progress],
+fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
+    let mut answer = rift_protocol::mcp_symbol::SymbolsResult {
+        revision: tree_revision(),
+        symbols: vec![candidate_example(
+            "rift://source?namespace=local&path=a.rs#0-9",
+        )],
+        warnings: vec![ReadWarning::GlobalAccessDisabled],
     };
-    unavailable.log_warnings();
-    let text = rendered(&unavailable);
-    let first = text.lines().next();
-    assert_eq!(
-        first,
-        Some("\tIndexing in progress, please try again in several seconds.")
-    );
-    let SymbolResult::Unavailable { warnings, .. } = unavailable else {
-        unreachable!("the answer stays unavailable");
-    };
-    assert!(warnings.is_empty());
+    answer.log_warnings();
+    assert!(rendered(&answer).contains("struct A;"));
 }
 
 #[test]
-fn a_preparing_search_renders_the_typed_outcome() {
+fn a_search_renders_no_results_found() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::IndexPreparing;
-    let mut unavailable = unavailable_search(reason, vec![local_preparation(17, None)]);
+    let reason = SymbolUnavailableReason::NoResultsFound;
+    let mut unavailable = unavailable_search(reason, vec![ReadWarning::DependencyContextPending]);
     unavailable.log_warnings();
     let text = rendered(&unavailable);
-    assert_eq!(
-        text,
-        "Indexing in progress, please try again in several seconds.\n"
-    );
+    assert_eq!(text, "unavailable | no_results_found\n");
 }
 
 #[test]
-fn a_preparing_query_leaves_progress_in_the_logs() {
+fn a_query_renders_no_results_found_with_operator_diagnostics() {
     use rift_protocol::query::QueryReadResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::IndexPreparing;
-    let warnings = vec![
-        local_preparation(9, Some(12)),
-        pattern_preparation(12_000, 17_500),
-    ];
+    let reason = SymbolUnavailableReason::NoResultsFound;
+    let warnings = vec![ReadWarning::DependencyContextPending];
     let answer = QueryReadResult::Unavailable(unavailable_search(reason, warnings));
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();
     let text = rendered(&output);
-    let expected = "Indexing in progress, please try again in several seconds.\n";
+    let expected = "unavailable | no_results_found\n";
     assert_eq!(text, expected);
 }
 
 #[test]
-fn a_preparing_read_without_counts_still_says_indexing_is_in_progress() {
+fn a_read_renders_no_results_found_with_a_global_diagnostic() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::IndexPreparing;
+    let reason = SymbolUnavailableReason::NoResultsFound;
     let mut unavailable = unavailable_search(reason, vec![ReadWarning::GlobalAccessDisabled]);
     unavailable.log_warnings();
-    assert_eq!(
-        rendered(&unavailable),
-        "Indexing in progress, please try again in several seconds.\n"
-    );
-}
-
-#[test]
-fn another_unavailable_reason_keeps_its_name_and_no_progress() {
-    use rift_protocol::search_read::SearchUnavailable;
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::InsufficientCoverage;
-    let mut unavailable = unavailable_search(reason, vec![local_preparation(1, Some(2))]);
-    unavailable.log_warnings();
-    assert_eq!(
-        rendered(&unavailable),
-        "unavailable | InsufficientCoverage\n"
-    );
-    let SearchUnavailable::Unavailable { warnings, .. } = unavailable;
-    assert!(
-        warnings.is_empty(),
-        "no progress warning survives: {warnings:?}"
-    );
+    assert_eq!(rendered(&unavailable), "unavailable | no_results_found\n");
 }
 
 fn tree_revision() -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
 }
 
-const FLOW_CONFIG: &str = "rift://symbol/local/~/rust/example_project/config";
-
-/// The symbol `name` of the example project's `config` module.
-fn config_symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&format!("{FLOW_CONFIG}#{name}")).expect("a symbol of the example project")
-}
-
 #[test]
 fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
-    let mut out = TextWriter::new(1 << 10);
+    let mut out = TextWriter::new();
     let hops = [
-        (Some(EdgeKind::Calls), "rift://symbol/local/~/rust/app#run"),
-        (
-            Some(EdgeKind::HasType),
-            "rift://symbol/local/~/rust/app#Config",
-        ),
-        (
-            Some(EdgeKind::Extends),
-            "rift://symbol/local/~/rust/app#Base",
-        ),
-        (
-            Some(EdgeKind::Imports),
-            "rift://symbol/local/~/rust/app/io#read",
-        ),
-        (None, "rift://symbol/local/~/rust/app/io#close"),
+        (Some("calls"), "rift://symbol/rust/app#run"),
+        (Some("has_type"), "rift://symbol/rust/app#Config"),
+        (Some("extends"), "rift://symbol/rust/app#Base"),
+        (Some("imports"), "rift://symbol/rust/app/io#read"),
+        (None, "rift://symbol/rust/app/io#close"),
     ];
-    super::flow::chain(
-        &mut out,
-        3,
-        "rift://symbol/local/~/rust/app#main",
-        hops.into_iter(),
-    )
-    .expect("flow renders");
+    super::flow::chain(&mut out, 3, "rift://symbol/rust/app#main", hops.into_iter())
+        .expect("flow renders");
     assert_eq!(
-        out.finish().expect("flow text"),
+        out.finish(),
         text(&[
             "flow 3 (5 hops):",
-            "\trift://symbol/local/~/rust/app#main",
-            "\t↳ [calls] rift://symbol/local/~/rust/app#run",
-            "\t↳ [has_type] rift://symbol/local/~/rust/app#Config",
-            "\t↳ [extends] rift://symbol/local/~/rust/app#Base",
-            "\t↳ [imports] rift://symbol/local/~/rust/app/io#read",
-            "\t↳ [edge] rift://symbol/local/~/rust/app/io#close",
+            "\trift://symbol/rust/app#main",
+            "\t↳ [calls] rift://symbol/rust/app#run",
+            "\t↳ [has_type] rift://symbol/rust/app#Config",
+            "\t↳ [extends] rift://symbol/rust/app#Base",
+            "\t↳ [imports] rift://symbol/rust/app/io#read",
+            "\t↳ [edge] rift://symbol/rust/app/io#close",
         ])
     );
 }
 
+/// A walked flows answer from `load_default_config` to `parse_config` over `flows`.
+fn walked_flows(
+    flows: Vec<rift_protocol::mcp_flows::CandidateFlow>,
+) -> rift_protocol::mcp_flows::FlowsToolResult {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
+
+    FlowsToolResult::Flows {
+        next_cursor: None,
+        from: FlowEndpoint::Symbol(config_address("load_default_config")),
+        to: FlowEndpoint::Symbol(config_address("parse_config")),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        flows,
+        unresolved: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn config_address(name: &str) -> rift_protocol::identity::SymbolAddress {
+    rift_protocol::identity::SymbolAddress::parse(&format!(
+        "rift://symbol/rust/example_project/config#{name}"
+    ))
+    .expect("a symbol address")
+}
+
 #[test]
 fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
-    use rift_protocol::mcp_flows::{Flow, FlowStep, FlowsResult};
+    use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep};
+    use rift_protocol::read::ExactKind;
 
-    let step = |symbol: SymbolFqdn, kind: Option<EdgeKind>| FlowStep { symbol, kind };
-    let from = config_symbol("load_default_config");
-    let to = config_symbol("parse_config");
-    let answer = FlowsResult {
-        from: from.clone(),
-        to: to.clone(),
-        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
-        flows: vec![
-            Flow {
-                steps: vec![
-                    step(from.clone(), None),
-                    step(to.clone(), Some(EdgeKind::Calls)),
-                ],
-            },
-            Flow {
-                steps: vec![
-                    step(from, None),
-                    step(config_symbol("load_config"), Some(EdgeKind::References)),
-                    step(to, Some(EdgeKind::Calls)),
-                ],
-            },
-        ],
-        warnings: Vec::new(),
+    let step = |name: &str, kind: Option<&str>| CandidateFlowStep {
+        symbol: config_address(name),
+        kind: kind.map(|kind| ExactKind(kind.to_owned())),
+        source: None,
+        binding: None,
     };
+    let answer = walked_flows(vec![
+        CandidateFlow {
+            steps: vec![
+                step("load_default_config", None),
+                step("parse_config", Some("calls")),
+            ],
+        },
+        CandidateFlow {
+            steps: vec![
+                step("load_default_config", None),
+                step("load_config", Some("references")),
+                step("parse_config", Some("calls")),
+            ],
+        },
+    ]);
     golden(
         &answer,
         &[
             "flow 1 (1 hop):",
-            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
-            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "\trift://symbol/rust/example_project/config#load_default_config",
+            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
             "",
             "flow 2 (2 hops):",
-            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
-            "\t↳ [references] rift://symbol/local/~/rust/example_project/config#load_config",
-            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "\trift://symbol/rust/example_project/config#load_default_config",
+            "\t↳ [references] rift://symbol/rust/example_project/config#load_config",
+            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "commit 1f2080e4",
+        ],
+    );
+}
+
+/// An unavailable flows answer from `load_default_config` to `parse_config`.
+fn unavailable_flows(
+    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+) -> rift_protocol::mcp_flows::FlowsToolResult {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
+
+    FlowsToolResult::Unavailable {
+        from: FlowEndpoint::Symbol(config_address("load_default_config")),
+        to: FlowEndpoint::Symbol(config_address("parse_config")),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        reason,
+        unresolved: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn no_flow_names_the_requested_pair() {
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+    golden(
+        &unavailable_flows(SymbolUnavailableReason::NoResultsFound),
+        &[
+            "no flow from rift://symbol/rust/example_project/config#load_default_config \
+             to rift://symbol/rust/example_project/config#parse_config",
             "commit 1f2080e4",
         ],
     );
 }
 
 #[test]
-fn no_flow_names_the_requested_pair() {
-    use rift_protocol::mcp_flows::FlowsResult;
+fn an_unavailable_flow_walk_names_its_reason() {
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
 
-    let answer = FlowsResult {
-        from: config_symbol("load_default_config"),
-        to: config_symbol("parse_config"),
-        revision: tree_revision(),
-        flows: Vec::new(),
-        warnings: Vec::new(),
-    };
     golden(
-        &answer,
+        &unavailable_flows(SymbolUnavailableReason::Selection),
         &[
-            "no flow from rift://symbol/local/~/rust/example_project/config#load_default_config \
-             to rift://symbol/local/~/rust/example_project/config#parse_config",
+            "flows from rift://symbol/rust/example_project/config#load_default_config \
+             to rift://symbol/rust/example_project/config#parse_config",
+            "unavailable | Selection",
+            "commit 1f2080e4",
         ],
     );
+}
+
+#[test]
+fn syntax_allocation_fixture_keeps_every_element_and_source() {
+    let fixture = syntax_fixture();
+    let answer = syntax_query(&fixture);
+    let text = rendered(&answer);
+    let structured = serde_json::to_value(&answer).expect("syntax output JSON");
+    let declaration = &fixture.declarations[0];
+    for element in fixture.read.syntax.iter().flatten() {
+        assert!(
+            text.contains(&element.kind.0),
+            "syntax kind remains measured"
+        );
+        let start = usize::try_from(element.range.start - declaration.span.range.start)
+            .expect("element start");
+        let end =
+            usize::try_from(element.range.end - declaration.span.range.start).expect("element end");
+        assert!(
+            structured["answer"]["bindings"]
+                .as_array()
+                .expect("syntax rows")
+                .iter()
+                .any(|row| row["source"]["value"] == declaration.text[start..end])
+        );
+    }
+}
+
+#[test]
+fn empty_documentation_keeps_the_candidate_symbol_label() {
+    let mut candidate = candidate_example("rift://source?namespace=local&path=a.rs#0-9");
+    for source in candidate
+        .candidates
+        .iter_mut()
+        .flat_map(|candidate| &mut candidate.sources)
+    {
+        source.documentation.clear();
+    }
+    let text = rendered(&candidate);
+    assert!(text.contains("struct A;"), "{text}");
+    assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
 }

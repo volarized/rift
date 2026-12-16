@@ -92,6 +92,60 @@ pub struct ServerIndexStatus {
     pub edges: Option<u64>,
 }
 
+impl ServerIndexStatus {
+    /// The index work as an operator reads it, with `number` spelling the counts: the phase
+    /// with its file progress, the recent rate, the time left at that rate, and the last
+    /// completed sync step, as in `preparing 512/2,944 files, 38 files/s, ~1m 04s`.
+    #[must_use]
+    pub fn progress_text(&self, number: fn(u64) -> String) -> String {
+        let phase = self.phase.map_or("indexing", |phase| match phase {
+            IndexPhase::Discovering => "discovering",
+            IndexPhase::Preparing => "preparing",
+            IndexPhase::Assembling => "assembling",
+            IndexPhase::Publishing => "publishing",
+        });
+        let mut parts = vec![match (self.prepared, self.total) {
+            (Some(prepared), Some(total)) => {
+                format!("{phase} {}/{} files", number(prepared), number(total))
+            }
+            (Some(prepared), None) => format!("{phase} {} files", number(prepared)),
+            (None, _) => phase.to_owned(),
+        }];
+        match self.files_per_second {
+            Some(0) => parts.push("<1 files/s".to_owned()),
+            Some(rate) => parts.push(format!("{} files/s", number(rate))),
+            None => {}
+        }
+        if let Some(seconds) = self.remaining_seconds {
+            parts.push(format!("~{}", time_left(seconds)));
+        }
+        if let Some(step) = self.step {
+            parts.push(
+                match step {
+                    IndexSyncStep::SourcePrepared => "source prepared",
+                    IndexSyncStep::DocumentationWritten => "documentation written",
+                    IndexSyncStep::SourceIndexed => "source indexed",
+                }
+                .to_owned(),
+            );
+        }
+        parts.join(", ")
+    }
+}
+
+/// `seconds` as `42s`, `1m 04s`, or `2h 05m`.
+fn time_left(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    if seconds >= HOUR {
+        format!("{}h {:02}m", seconds / HOUR, seconds % HOUR / MINUTE)
+    } else if seconds >= MINUTE {
+        format!("{}m {:02}s", seconds / MINUTE, seconds % MINUTE)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
 /// What a server's index work does now.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,8 +190,6 @@ pub enum IndexSyncMode {
 pub struct IndexSyncRequest {
     /// Which rows the sync refreshes.
     pub mode: IndexSyncMode,
-    /// Most Git revisions the sync selects from the default branch or release window.
-    pub max_revisions: u64,
 }
 
 /// Where a server's index job, a sync or a compaction, stands.
@@ -341,9 +393,6 @@ pub struct ProductIdentity {
         pattern = "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
     ))]
     pub version: String,
-    /// SHA-256 digest of the canonical served tool document.
-    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
-    pub schema_digest: String,
 }
 
 /// One workspace's serving `rift server`, as `.rift/server.json` records it.
@@ -419,11 +468,6 @@ impl ServerLock {
                     version: lock.identity.version.clone(),
                 })
             }
-            lock if !digest_well_formed(&lock.identity.schema_digest) => {
-                Some(ServerLockViolation::SchemaDigestMalformed {
-                    digest: lock.identity.schema_digest.clone(),
-                })
-            }
             _ => None,
         }
     }
@@ -452,14 +496,6 @@ fn version_well_formed(version: &str) -> bool {
     without_prerelease && names_its_build
 }
 
-/// Whether a digest spells one SHA-256 value as lowercase hex.
-fn digest_well_formed(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 /// First contract a lock file breaks. A reader treats any violation as
 /// a stale lock, because writer is gone or speaks another shape.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -483,11 +519,6 @@ pub enum ServerLockViolation {
         /// Rejected version.
         version: String,
     },
-    /// Schema digest does not spell lowercase SHA-256.
-    SchemaDigestMalformed {
-        /// Rejected digest.
-        digest: String,
-    },
 }
 
 impl ServerLockViolation {
@@ -505,7 +536,6 @@ impl ServerLockViolation {
             )],
             Self::ProcessIdZero => vec![("pid", "0".to_owned())],
             Self::VersionMalformed { version } => vec![("version", version.clone())],
-            Self::SchemaDigestMalformed { digest } => vec![("schema_digest", digest.clone())],
         }
     }
 }
@@ -523,7 +553,6 @@ mod tests {
     fn valid_identity() -> ProductIdentity {
         ProductIdentity {
             version: "0.0.11".to_owned(),
-            schema_digest: "b".repeat(64),
         }
     }
 
@@ -677,16 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_digests_are_refused() {
-        let mut schema = valid_lock();
-        schema.identity.schema_digest = "a".repeat(63);
-        assert!(matches!(
-            schema.validate(),
-            Err(ServerLockViolation::SchemaDigestMalformed { .. })
-        ));
-    }
-
-    #[test]
     fn every_violation_carries_its_evidence() {
         let port = ServerLockViolation::PortOutOfRange {
             port: 80,
@@ -787,10 +806,6 @@ mod tests {
         assert_eq!(
             identity_properties["version"]["pattern"],
             json!(SERVER_VERSION_PATTERN)
-        );
-        assert_eq!(
-            identity_properties["schema_digest"]["pattern"],
-            json!("^[0-9a-f]{64}$")
         );
     }
 }

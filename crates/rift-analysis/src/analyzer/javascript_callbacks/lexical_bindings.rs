@@ -1,33 +1,33 @@
 //! Private ECMAScript bindings in physically admitted callback bodies.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
-use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceUnitId, SymbolKind, TextRange};
+use rift_protocol::read::{EdgeKind, ExactKind, SourceAddress, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
 use rift_syntax::{
     ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
 };
 
-use crate::ExactPackageLimits;
-use crate::analyzer::{AnalyzedFile, Records, bound, digest_of, line_of, truncation, wire_path};
+use crate::analyzer::{AnalyzedFile, Records, line_of, wire_path};
 
 use super::{CallbackFile, source_text};
 
 struct Local<'source> {
     symbol: &'source SyntaxSymbol,
     source: &'source str,
-    identity: SymbolFqdn,
-    callback: SymbolFqdn,
+    identity: SymbolAddress,
+    callback: SymbolAddress,
 }
 
 #[derive(Default)]
 struct PlacedDeclarations {
-    by_range: BTreeMap<(SourceUnitId, ByteRange), Vec<usize>>,
-    identity_counts: BTreeMap<SymbolFqdn, usize>,
+    by_range: BTreeMap<(SourceAddress, ByteRange), Vec<usize>>,
+    identity_counts: BTreeMap<SymbolAddress, usize>,
 }
 
 impl Records {
@@ -36,11 +36,8 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
-        limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let mut occupied = self
@@ -68,7 +65,7 @@ impl Records {
         }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
         for file in files.values() {
-            self.own_placed_callback_bindings(owner, file, limits, &mut occupied, &declarations)?;
+            self.own_placed_callback_bindings(owner, file, &mut occupied, &declarations)?;
         }
         let placed = self
             .declarations
@@ -84,7 +81,8 @@ impl Records {
                 by_unit
             });
         for file in files.values().filter(|file| {
-            file.file.file.syntax().language().name == "typescript"
+            ShippedLanguage::of(file.file.file.syntax().language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && !crate::static_resolution::is_declaration_file(file.file.file.path().as_str())
         }) {
             let Some(ranges) = placed.get(&file.unit) else {
@@ -94,15 +92,12 @@ impl Records {
                 if group.iter().any(|local| occupied.contains(&local.identity)) {
                     continue;
                 }
-                if !self.callback_binding_group_fits(file, &group, limits) {
-                    if self.symbols_truncated {
-                        return Ok(());
-                    }
+                if !self.callback_binding_group_fits(file, &group) {
                     continue;
                 }
                 for local in group {
                     occupied.insert(local.identity.clone());
-                    self.publish_typescript_callback_binding(owner, file, local)?;
+                    self.publish_typescript_callback_binding(file, local)?;
                 }
             }
         }
@@ -114,8 +109,7 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
-        limits: ExactPackageLimits,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
         declarations: &PlacedDeclarations,
     ) -> Result<(), RiftError> {
         let syntax = file.file.file.syntax();
@@ -174,16 +168,8 @@ impl Records {
             if declarations.identity_counts.get(&identity) != Some(&1) {
                 continue;
             }
-            let Some(callback) = self.publish_ecmascript_callback(
-                owner,
-                file,
-                callback,
-                occupied,
-                limits
-                    .declarations_max()
-                    .min(bound(self.publication.symbols)),
-                true,
-            )?
+            let Some(callback) =
+                self.publish_ecmascript_callback(owner, file, callback, occupied, true)?
             else {
                 continue;
             };
@@ -198,7 +184,6 @@ impl Records {
             }
             let row = &mut self.declarations[index];
             row.public = false;
-            row.digest = digest_of(row, owner)?;
         }
         Ok(())
     }
@@ -207,13 +192,13 @@ impl Records {
         &self,
         file: &CallbackFile<'source>,
         placed: &BTreeSet<ByteRange>,
-        occupied: &BTreeSet<SymbolFqdn>,
+        occupied: &BTreeSet<SymbolAddress>,
     ) -> Vec<Vec<Local<'source>>> {
         let syntax = file.file.file.syntax();
         let Some(facts) = syntax.static_facts() else {
             return Vec::new();
         };
-        let Ok(module) = SymbolFqdn::parse(file.module.as_str()) else {
+        let Ok(module) = SymbolAddress::parse(file.module.as_str()) else {
             return Vec::new();
         };
         let source = file.file.file.source();
@@ -296,20 +281,7 @@ impl Records {
         &mut self,
         file: &CallbackFile<'_>,
         group: &[Local<'_>],
-        limits: ExactPackageLimits,
     ) -> bool {
-        let symbols = bound(self.publication.symbols);
-        let declarations = limits.declarations_max().min(symbols);
-        if self.objects.len().saturating_add(group.len()) > symbols
-            || self.declarations.len().saturating_add(group.len()) > declarations
-        {
-            self.symbols_truncated = true;
-            self.warn(truncation(
-                "declarations",
-                u64::try_from(declarations).unwrap_or(u64::MAX),
-            ));
-            return false;
-        }
         let sizes = group
             .iter()
             .map(|local| local.symbol.range.end - local.symbol.range.start);
@@ -333,7 +305,6 @@ impl Records {
 
     fn publish_typescript_callback_binding(
         &mut self,
-        owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         local: Local<'_>,
     ) -> Result<(), RiftError> {
@@ -355,7 +326,7 @@ impl Records {
         object.container = Some(callback);
         object.document_local = true;
         let retained = self.retained(source, &wire_path(file.file.file.path()), 1)?;
-        let mut declaration = PackageSymbol {
+        let declaration = PackageSymbol {
             symbol: identity,
             origin: object.origin.clone(),
             unit: file.unit.clone(),
@@ -371,16 +342,15 @@ impl Records {
             source: retained.text,
             source_complete: retained.complete,
             public: false,
-            digest: Digest(String::new()),
         };
-        declaration.digest = digest_of(&declaration, owner)?;
+
         self.objects.push(object);
         self.declarations.push(declaration);
         Ok(())
     }
 }
 
-fn local_identity(module: &SymbolFqdn, name: String) -> Option<SymbolFqdn> {
+fn local_identity(module: &SymbolAddress, name: String) -> Option<SymbolAddress> {
     let identity = module.with_path(&module.path().clone().child(name)).ok()?;
     Some(identity.clone())
 }

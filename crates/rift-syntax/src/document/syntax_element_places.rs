@@ -111,6 +111,12 @@ mod tests {
     const NESTED: &str = "/// Lamp.\npub mod lamp {\n    /// Light.\n    pub fn light() -> u8 {\n        1\n    }\n}\n\npub fn dim() {}\n";
 
     fn document(source: &str) -> crate::SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::document").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
         registry::provider_for_extension("rs")
             .expect("the Rust provider claims rs")
@@ -118,6 +124,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )

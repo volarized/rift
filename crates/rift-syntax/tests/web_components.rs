@@ -1,6 +1,6 @@
 //! Public component providers preserve host bytes and bound combined parsing.
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_syntax::{
     AngularSyntaxProvider, ByteRange, SvelteSyntaxProvider, SyntaxDocument, SyntaxLimits,
     SyntaxNames, SyntaxProvider, SyntaxSource, TypeScriptDialect, VueSyntaxProvider,
@@ -8,23 +8,109 @@ use rift_syntax::{
 };
 
 fn analyze(provider: &dyn SyntaxProvider, text: &str) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    analyze_with_key(provider, text, &fixture_file_key_1)
+}
+
+fn analyze_with_key(
+    provider: &dyn SyntaxProvider,
+    text: &str,
+    key: &rift_core::FileKey,
+) -> SyntaxDocument {
     let path = ProjectPath::new("src/Beacon.component").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(key),
+    };
     provider
         .analyze(source, SyntaxLimits::default())
         .expect("component syntax")
 }
 
 #[test]
+fn component_module_and_instance_names_keep_distinct_scopes() {
+    for (provider, text) in [
+        (
+            &VueSyntaxProvider::default() as &dyn SyntaxProvider,
+            "<script>export function label() { return 'module'; }</script><script setup lang=\"ts\">function label() { return '灯'; } function outer() { function inner() {} }</script>",
+        ),
+        (
+            &SvelteSyntaxProvider::default() as &dyn SyntaxProvider,
+            "<script module>export function label() { return 'module'; }</script><script lang=\"ts\">function label() { return '灯'; } function outer() { function inner() {} }</script>",
+        ),
+        (
+            &SvelteSyntaxProvider::default() as &dyn SyntaxProvider,
+            "<script context=\"module\">export function label() { return 'module'; }</script><script>function label() { return '灯'; } function outer() { function inner() {} }</script>",
+        ),
+    ] {
+        let document = analyze(provider, text);
+        assert!(!document.has_errors());
+        let names = document
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "label",
+                "<instance>.label",
+                "<instance>.outer",
+                "<instance>.outer.inner"
+            ]
+        );
+        let encoded = document.facts().encode().expect("component facts");
+        let identity = document
+            .source_identity()
+            .expect("captured identity")
+            .clone();
+        let restored =
+            rift_syntax::SyntaxFacts::decode(text, identity, SyntaxLimits::default(), &encoded)
+                .expect("component scopes restore");
+        assert_eq!(restored.symbols(), document.symbols());
+        for symbol in document.symbols().iter().skip(1) {
+            assert!(
+                symbol
+                    .container
+                    .as_deref()
+                    .is_some_and(|scope| scope.starts_with("<instance>"))
+            );
+            assert!(
+                !symbol
+                    .kinds
+                    .contains(&rift_protocol::read::SymbolKind::Public)
+            );
+            let range = symbol.name_range.expect("authored identifier");
+            let start = usize::try_from(range.start).expect("bounded source offset");
+            let end = usize::try_from(range.end).expect("bounded source offset");
+            assert_eq!(&text[start..end], symbol.name);
+        }
+    }
+}
+
+#[test]
 fn vue_setup_and_ordinary_scripts_keep_original_unicode_offsets_and_styles() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::vue_setup_and_ordinary_scripts_keep_original_unicode_offsets_and_styles"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "<template><section>λ {{ title }}</section></template>\n<script setup lang=\"ts\">\nexport function beam(value: number): number { return value; }\n</script>\n<script>const title = '灯';</script>\n<style>.beacon { --color: red; color: var(--color); }</style>";
-    let document = analyze(&VueSyntaxProvider::default(), text);
+    let document = analyze_with_key(&VueSyntaxProvider::default(), text, &fixture_file_key_1);
     assert!(!document.has_errors());
     assert_eq!(document.language().name, "vue");
-    assert_eq!(
-        document.source_digest(),
-        Some(&FileDigest::of(text.as_bytes()))
-    );
+    assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
     let beam = document
         .symbols()
         .iter()
@@ -152,11 +238,25 @@ fn component_malformed_source_reports_errors_and_unknown_embedded_languages_stay
 
 #[test]
 fn combined_component_syntax_elements_cross_one_aggregate_bound() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::combined_component_syntax_elements_cross_one_aggregate_bound"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "<script>export const beam = 1;</script><script>export const light = 2;</script><style>.beam { color:red; }</style>";
     let provider = VueSyntaxProvider::default();
     let complete = analyze(&provider, text);
     let path = ProjectPath::new("src/Beacon.vue").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let limits = SyntaxLimits::new(text.len(), complete.syntax_elements().len() - 1, 128)
         .expect("positive bounds");
     let error = provider
@@ -211,9 +311,23 @@ fn angular_external_template_parses_bindings_pipes_and_control_flow() {
 
 #[test]
 fn angular_inline_template_preserves_typescript_identity_and_unicode_offsets() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::angular_inline_template_preserves_typescript_identity_and_unicode_offsets"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "const heading = '灯';\n@Component({ template: `@if (ready) { <section>{{ title | uppercase }}</section> }` })\nexport class Beacon {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let start = text.find('`').expect("opening template") + 1;
     let end = text.rfind('`').expect("closing template");
     let range = ByteRange {
@@ -262,9 +376,23 @@ fn angular_inline_template_preserves_typescript_identity_and_unicode_offsets() {
 #[test]
 fn angular_component_ownership_requires_runtime_import_and_class_decorator() {
     use rift_syntax::{AngularTemplate, angular_components};
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::angular_component_ownership_requires_runtime_import_and_class_decorator"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "import { Component as Panel } from '@angular/core';\nimport * as ng from '@angular/core';\n@Panel({ template: `<section>灯 {{ title }}</section>`, templateUrl: './beacon.html' }) export class Beacon {}\n@ng . Component({ template: makeTemplate() }) class Dynamic {}\n@Panel(settings) class Settings {}\n@Other({ template: '<section />' }) class Unrelated {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let document = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -304,7 +432,11 @@ fn angular_component_ownership_requires_runtime_import_and_class_decorator() {
         "import type { Component } from '@angular/core'; @Component({template:'x'}) class Beacon {}",
         "import { type Component } from '@angular/core'; @Component({template:'x'}) class Beacon {}",
     ] {
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(&fixture_file_key_1),
+        };
         let document = TypeScriptDialect::TypeScript
             .provider()
             .analyze(source, SyntaxLimits::default())
@@ -319,9 +451,23 @@ fn angular_component_ownership_requires_runtime_import_and_class_decorator() {
 #[test]
 fn angular_dynamic_and_escaped_template_bytes_remain_unresolved() {
     use rift_syntax::{AngularTemplate, angular_components};
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::angular_dynamic_and_escaped_template_bytes_remain_unresolved"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "import { Component } from '@angular/core'; @Component({ template: `<span>${title}</span>`, templateUrl: './beacon\\x2ehtml' }) class Beacon {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let document = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -338,9 +484,23 @@ fn angular_dynamic_and_escaped_template_bytes_remain_unresolved() {
 
 #[test]
 fn angular_inline_ranges_reject_duplicates_overlap_and_invalid_utf8() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::angular_inline_ranges_reject_duplicates_overlap_and_invalid_utf8"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "const title = '灯'; const template = `<section>{{ title }}</section>`;";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let host = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -370,10 +530,24 @@ fn angular_inline_ranges_reject_duplicates_overlap_and_invalid_utf8() {
 
 #[test]
 fn component_host_and_embedded_depth_share_exact_configured_bound() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::component_host_and_embedded_depth_share_exact_configured_bound"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "<template><section><div>{{title}}</div></section></template><script>function beam(){ return () => ({value:1}); }</script>";
     let provider = VueSyntaxProvider::default();
     let path = ProjectPath::new("src/beacon.vue").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let document = provider
         .analyze(source, SyntaxLimits::default())
         .expect("Vue syntax");
@@ -403,21 +577,32 @@ fn component_host_and_embedded_depth_share_exact_configured_bound() {
 }
 
 #[test]
-fn component_embedded_omitted_declarations_retain_admission_count() {
-    let text = format!(
-        "<script>const {}=1;</script>",
-        "b".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1)
-    );
+fn component_embedded_long_declarations_are_retained() {
+    let text = format!("<script>const {}=1;</script>", "b".repeat(8_192 + 1));
     let document = analyze(&VueSyntaxProvider::default(), &text);
-    assert!(document.symbols().is_empty());
-    assert_eq!(document.left_out_declaration_count(), 1);
+    assert_eq!(document.symbols().len(), 1);
+    assert_eq!(document.left_out_declaration_count(), 0);
 }
 
 #[test]
 fn angular_empty_inline_template_retains_existing_typescript_facts() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::angular_empty_inline_template_retains_existing_typescript_facts"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "import {Component} from '@angular/core'; @Component({template:''}) class Beacon {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let host = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -436,7 +621,7 @@ fn angular_empty_inline_template_retains_existing_typescript_facts() {
     assert_eq!(combined.syntax_elements(), host.syntax_elements());
     assert_eq!(combined.symbols(), host.symbols());
     assert_eq!(combined.language(), host.language());
-    assert_eq!(combined.source_digest(), host.source_digest());
+    assert_eq!(combined.source_identity(), host.source_identity());
     assert_eq!(
         combined.facts().syntax_limits(),
         host.facts().syntax_limits()

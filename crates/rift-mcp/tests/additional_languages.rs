@@ -207,8 +207,7 @@ async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str)
 }
 
 #[tokio::test]
-async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another_selector()
--> TestResult {
+async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selector() -> TestResult {
     use workspace_client::served_workspace;
 
     let (_directory, client, task) = served_workspace(
@@ -232,76 +231,124 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         None,
     )
     .await?;
-    let symbol = "rift://symbol/local/~/javascript/beacon#open";
-    let default = call_retrying_acceptance(
+    let id = "rift://symbol/javascript/beacon#open";
+    let symbol = id;
+    let read = call_retrying_acceptance(
         &client,
-        tool_request("facets", &json!({"fqdn":symbol,"max_results":4})),
+        tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),
     )
     .await?;
-    let default = default["symbols"][0].clone();
-    let revision = &default["revision"];
+    let revision = &read["revision"];
+    let first = &read["symbols"][0];
     let next = call_retrying_acceptance(
         &client,
         tool_request(
-            "facets",
-            &json!({"fqdn":symbol, "page":2,"max_results":4,"revision":revision}),
+            "symbols",
+            &json!({"fqdn":symbol, "page":2, "max_results":4, "revision":revision}),
         ),
     )
     .await?;
-    let next = next["symbols"][0].clone();
-    let spans = |value: &Value| -> TestResult<Vec<(String, u64)>> {
-        value["declarations"]
-            .as_array()
-            .ok_or("declarations")?
-            .iter()
-            .map(|facet| {
-                assert!(facet.get("declaration").is_none());
-                assert_eq!(facet["syntax"][0]["facet"], facet["span"]);
-                let unit = facet["span"]["unit"].as_str().ok_or("facet unit")?;
-                let start = facet["span"]["range"]["start"]
-                    .as_u64()
-                    .ok_or("facet start")?;
-                Ok((unit.to_owned(), start))
-            })
-            .collect()
-    };
+    let next = &next["symbols"][0];
+    assert_eq!(
+        first["pagination"],
+        json!({"page":1,"pages":2,"max_results":4,"total":6}),
+        "{first}"
+    );
     assert_eq!(
         next["pagination"],
-        json!({"page":2,"pages":2,"max_results":4,"total":6})
+        json!({"page":2,"pages":2,"max_results":4,"total":6}),
+        "{next}"
     );
-    let (first, second) = (spans(&default)?, spans(&next)?);
-    assert_eq!((first.len(), second.len()), (4, 2));
-    let facets = first.into_iter().chain(second).collect::<Vec<_>>();
+    assert_eq!(
+        (
+            first["candidates"].as_array().map(Vec::len),
+            next["candidates"].as_array().map(Vec::len)
+        ),
+        (Some(1), Some(1)),
+        "one candidate continues over both source pages"
+    );
+    assert_eq!(
+        first["candidates"][0]["symbol"],
+        next["candidates"][0]["symbol"]
+    );
+    let syntax = workspace_client::syntax_rows(&client, symbol, revision.as_str()).await?;
+    let (head, tail) = (
+        syntax_source_spans(&first["candidates"][0], &syntax)?,
+        syntax_source_spans(&next["candidates"][0], &syntax)?,
+    );
+    assert_eq!((head.len(), tail.len()), (4, 2));
+    let contributions = head.into_iter().chain(tail).collect::<Vec<_>>();
     assert!(
-        facets.windows(2).all(|pair| pair[0] < pair[1]),
-        "{facets:?}"
+        contributions.windows(2).all(|pair| pair[0] < pair[1]),
+        "source pages continue without overlap: {contributions:?}"
     );
     assert_eq!(
-        facets.first().map(|(unit, start)| (unit.as_str(), *start)),
-        Some((
-            "rift://source/project/index.d.ts",
-            "export declare ".len() as u64
-        ))
+        contributions
+            .first()
+            .map(|(unit, start)| (unit.as_str(), *start)),
+        Some(("index.d.ts", "export declare ".len() as u64))
     );
     assert_eq!(
-        facets.last().map(|(unit, _)| unit.as_str()),
-        Some("rift://source/project/index.js")
+        contributions.last().map(|(unit, _)| unit.as_str()),
+        Some("index.js")
     );
     let refused = client
         .call_tool(tool_request(
-            "facets",
-            &json!({"fqdn":symbol, "page":2,"max_results":4,"revision":revision, "syntax":true}),
+            "symbols",
+            &json!({"fqdn":symbol, "max_results":4,"revision":revision, "syntax":true}),
         ))
         .await?;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
     let refused = client
         .call_tool(tool_request(
-            "facets",
-            &json!({"path":"index.js", "position":17, "page":2,"max_results":4,"revision":revision}),
+            "symbols",
+            &json!({"path":"index.js", "position":17, "max_results":4,"revision":revision}),
         ))
         .await?;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
     client.cancel().await?;
     task.await?;
     Ok(())
+}
+
+/// The path and start of each source of `candidate`, each matched to the syntax root that
+/// starts and ends at its range.
+fn syntax_source_spans(candidate: &Value, syntax: &[Value]) -> TestResult<Vec<(String, u64)>> {
+    candidate["sources"]
+        .as_array()
+        .ok_or("candidate sources")?
+        .iter()
+        .map(|source| {
+            let uri = rift_protocol::identity::SourceAddress::parse(
+                source["uri"].as_str().ok_or("source address")?,
+            )?;
+            let rift_protocol::identity::SourceTarget::Path(path) = uri.target() else {
+                return Err("a file source".into());
+            };
+            let range = uri.range().ok_or("source range")?;
+            let root = syntax
+                .iter()
+                .find(|row| {
+                    row["index"]["value"] == "0"
+                        && row["unit"]["value"]
+                            .as_str()
+                            .and_then(|unit| {
+                                rift_protocol::identity::SourceAddress::parse(unit).ok()
+                            })
+                            .is_some_and(|unit| unit.local_path() == Some(path.as_str()))
+                        && row["start"]["value"]
+                            .as_str()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            == Some(range.start)
+                })
+                .ok_or("each source retains its syntax root")?;
+            assert_eq!(
+                root["end"]["value"]
+                    .as_str()
+                    .and_then(|value| value.parse::<u64>().ok()),
+                Some(range.end)
+            );
+            Ok((path.clone(), range.start))
+        })
+        .collect()
 }

@@ -36,7 +36,7 @@ use std::ops::Range;
 use rift_core::ProjectPath;
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_protocol::configuration::{
-    LEXICAL_TRANSACTION_BYTES_DEFAULT, LEXICAL_TRANSACTION_UNITS_DEFAULT, LEXICAL_UNITS_MAX_DEFAULT,
+    LEXICAL_TRANSACTION_BYTES_DEFAULT, LEXICAL_TRANSACTION_UNITS_DEFAULT,
 };
 use rift_ranking::{
     BodyTerms, CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation,
@@ -50,7 +50,7 @@ use toasty::Executor;
 use toasty::db::Connection;
 use toasty::stmt::{IntoInsert, Type, Value};
 
-use crate::change_set::{FileDigest, WorkspaceDigests};
+use crate::change_set::{FileKey, WorkspaceFileKeys};
 use crate::database::{DatabaseName, WorkspaceDatabase};
 use crate::trigram_store::{PatternCandidates, TrigramBatch};
 
@@ -78,20 +78,11 @@ pub fn is_connection_unavailable(error: &RiftError) -> bool {
 )]
 const LEXICAL_UNIT_BYTES_MAX_DEFAULT: u32 =
     rift_protocol::configuration::LEXICAL_CONTENT_BYTES_DEFAULT as u32;
-/// Default maximum search results returned per query.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the shared default is 1000 and fits u32"
-)]
-const LEXICAL_MATCHES_MAX_DEFAULT: u32 =
-    rift_protocol::configuration::LEXICAL_MATCHES_DEFAULT as u32;
 /// Default pooled `SQLite` connection slots.
 const LEXICAL_POOL_SLOTS_DEFAULT: u32 = 4;
 /// Default busy-wait budget, in milliseconds, `SQLite` grants a connection
 /// before returning `SQLITE_BUSY`.
 const LEXICAL_BUSY_TIMEOUT_MS_DEFAULT: u32 = 5_000;
-/// The byte width of one recorded file digest, a SHA-256.
-const RECORDED_DIGEST_BYTES: usize = 32;
 /// Typed rows inserted per statement. Each row binds at most 12 values, so one statement
 /// uses at most 768 variables, below bundled SQLite's 32,766-variable limit.
 const LEXICAL_INSERT_ROWS_MAX: usize = 64;
@@ -114,7 +105,6 @@ pub(crate) const INDEX_LAYOUT: &[&str] = &[
         identity TEXT NOT NULL UNIQUE,
         path TEXT NOT NULL,
         kind TEXT NOT NULL,
-        digest TEXT NOT NULL,
         byte_length INTEGER NOT NULL,
         byte_offset INTEGER,
         name TEXT,
@@ -134,7 +124,7 @@ tokenize='unicode61 remove_diacritics 0')",
 content='lexical_documents', content_rowid='id', tokenize='trigram', detail='none', \
 columnsize=0)",
     "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY) STRICT",
-    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL) STRICT",
+    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, file_key BLOB NOT NULL) STRICT",
     "CREATE TABLE lexical_index_state(
         id INTEGER PRIMARY KEY NOT NULL,
         tree_revision TEXT,
@@ -142,7 +132,7 @@ columnsize=0)",
         derivation_revision TEXT NOT NULL
     ) STRICT",
     "CREATE TABLE documentation_manifest(id INTEGER PRIMARY KEY NOT NULL, payload TEXT NOT NULL) STRICT",
-    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL) STRICT",
+    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, input_key TEXT, payload TEXT NOT NULL) STRICT",
     "CREATE TABLE documentation_references(identity TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, block TEXT NOT NULL) STRICT",
     "CREATE INDEX documentation_references_target ON documentation_references(target)",
     "CREATE INDEX documentation_references_source ON documentation_references(source)",
@@ -164,29 +154,15 @@ pub enum RevisionScoped<T> {
     NoRevision,
 }
 
-/// What one lexical search ranked, and whether the store held a match past its bound.
-///
-/// A ranking stops at `limit` capped by `matches_max`. The query reads one row past that
-/// bound, so a store holding more than the bound reports it here and a caller never has
-/// to compare the answer's length with a bound it may not know: a query with exactly as
-/// many matches as the bound is not truncated.
+/// Every lexical match in rank order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LexicalRanking {
     matches: Vec<LexicalMatch>,
-    truncated_at: Option<u32>,
 }
 
 impl LexicalRanking {
-    /// Keeps `bound` rows of a probe that read one row past it: a row past the bound
-    /// proves the store held a match the bound cut.
-    pub(crate) fn from_probe(mut matches: Vec<LexicalMatch>, bound: u32) -> Self {
-        let kept = bound_as_usize(bound);
-        let truncated_at = (matches.len() > kept).then_some(bound);
-        matches.truncate(kept);
-        Self {
-            matches,
-            truncated_at,
-        }
+    pub(crate) fn from_matches(matches: Vec<LexicalMatch>) -> Self {
+        Self { matches }
     }
 
     /// The ranked matches, best first.
@@ -199,13 +175,6 @@ impl LexicalRanking {
     #[must_use]
     pub fn into_matches(self) -> Vec<LexicalMatch> {
         self.matches
-    }
-
-    /// The bound the ranking stopped at while the store held a match past it, or `None`
-    /// when every match was ranked.
-    #[must_use]
-    pub const fn truncated_at(&self) -> Option<u32> {
-        self.truncated_at
     }
 
     /// This ranking as one fusion input: the identities in rank order, each
@@ -312,12 +281,9 @@ impl LexicalMatch {
 /// Resource bounds for one [`LexicalSearchIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LexicalIndexLimits {
-    units_max: u32,
     unit_bytes_max: u32,
-    matches_max: u32,
     pool_slots: u32,
     busy_timeout_ms: u32,
-    documentation_bytes_max: usize,
     transaction_units_max: usize,
     transaction_bytes_max: usize,
 }
@@ -325,20 +291,11 @@ pub struct LexicalIndexLimits {
 impl LexicalIndexLimits {
     /// Constructs explicit lexical index bounds.
     #[must_use]
-    pub fn new(
-        units_max: u32,
-        unit_bytes_max: u32,
-        matches_max: u32,
-        pool_slots: u32,
-        busy_timeout_ms: u32,
-    ) -> Self {
+    pub fn new(unit_bytes_max: u32, pool_slots: u32, busy_timeout_ms: u32) -> Self {
         Self {
-            units_max,
             unit_bytes_max,
-            matches_max,
             pool_slots,
             busy_timeout_ms,
-            documentation_bytes_max: crate::documentation_store::METADATA_BYTES_MAX,
             transaction_units_max: bound_u64_as_usize(LEXICAL_TRANSACTION_UNITS_DEFAULT),
             transaction_bytes_max: bound_u64_as_usize(LEXICAL_TRANSACTION_BYTES_DEFAULT),
         }
@@ -371,38 +328,10 @@ impl LexicalIndexLimits {
         self.transaction_bytes_max
     }
 
-    /// Bounds the encoded documentation metadata one commit stores. A commit whose
-    /// metadata encodes past it stores its lexical documents without the metadata.
-    #[must_use]
-    pub const fn with_documentation_bytes_max(self, documentation_bytes_max: usize) -> Self {
-        Self {
-            documentation_bytes_max,
-            ..self
-        }
-    }
-
-    /// Returns the encoded documentation metadata bytes one commit stores, at most.
-    #[must_use]
-    pub const fn documentation_bytes_max(self) -> usize {
-        self.documentation_bytes_max
-    }
-
-    /// Returns maximum indexed documents accepted per `replace_all`.
-    #[must_use]
-    pub const fn units_max(self) -> u32 {
-        self.units_max
-    }
-
     /// Returns maximum content bytes accepted for one document field.
     #[must_use]
     pub const fn unit_bytes_max(self) -> u32 {
         self.unit_bytes_max
-    }
-
-    /// Returns maximum search results returned per query.
-    #[must_use]
-    pub const fn matches_max(self) -> u32 {
-        self.matches_max
     }
 
     /// Returns the pooled `SQLite` connection slot count.
@@ -417,17 +346,6 @@ impl LexicalIndexLimits {
     pub const fn busy_timeout_ms(self) -> u32 {
         self.busy_timeout_ms
     }
-
-    /// Narrows one accepted `[search.lexical] units_max` value to this
-    /// adapter's width.
-    ///
-    /// Acceptance caps the key at `LEXICAL_UNITS_MAX_MAX`, which `u32` holds,
-    /// so the refusal arm cannot be reached by an accepted value; it answers
-    /// the width's ceiling.
-    #[must_use]
-    pub fn accepted_units_max(units_max: u64) -> u32 {
-        u32::try_from(units_max).unwrap_or(u32::MAX)
-    }
 }
 
 impl Default for LexicalIndexLimits {
@@ -439,9 +357,7 @@ impl Default for LexicalIndexLimits {
     /// sees an expression.
     fn default() -> Self {
         Self::new(
-            Self::accepted_units_max(LEXICAL_UNITS_MAX_DEFAULT),
             LEXICAL_UNIT_BYTES_MAX_DEFAULT,
-            LEXICAL_MATCHES_MAX_DEFAULT,
             LEXICAL_POOL_SLOTS_DEFAULT,
             LEXICAL_BUSY_TIMEOUT_MS_DEFAULT,
         )
@@ -466,22 +382,6 @@ pub(crate) fn bound_as_usize(bound: u32) -> usize {
     usize::try_from(bound).unwrap_or_else(|_| {
         unreachable!("u32 bound must fit usize on supported platforms: bound={bound}")
     })
-}
-
-/// Refuses an indexed set larger than `units_max`.
-///
-/// A whole replacement knows its resulting size before it opens a transaction. An
-/// incremental apply knows it only after its deletions have run, so it counts the table
-/// inside the transaction and checks the same bound here.
-fn validate_indexed_count(units: usize, limits: LexicalIndexLimits) -> Result<(), RiftError> {
-    if units > bound_as_usize(limits.units_max()) {
-        return errors::index::lexical_unit_limit()
-            .field("units_max")
-            .observed(limit_count(units))
-            .maximum(u64::from(limits.units_max()))
-            .fail();
-    }
-    Ok(())
 }
 
 /// Refuses a document whose content field breaks the configured bound, one
@@ -535,7 +435,6 @@ pub(crate) struct LexicalDocumentRecord {
     pub(crate) identity: String,
     pub(crate) path: String,
     pub(crate) kind: String,
-    pub(crate) digest: String,
     pub(crate) byte_length: i64,
     pub(crate) byte_offset: Option<i64>,
     pub(crate) name: Option<String>,
@@ -556,7 +455,7 @@ pub(crate) struct LexicalIndexStateRecord {
     derivation_revision: String,
 }
 
-/// One indexed file's content digest: the bytes its stored rows were derived from.
+/// The captured file identity its stored rows were derived from.
 ///
 /// The key field is named for what it holds rather than for its column: a key field named
 /// `path` collides with a name the model derive generates for its own key filter.
@@ -566,7 +465,7 @@ pub(crate) struct LexicalFileRecord {
     #[key]
     #[column("path")]
     project_path: String,
-    digest: Vec<u8>,
+    file_key: Vec<u8>,
 }
 
 /// Converts a content byte length already bounded by `unit_bytes_max` (a
@@ -782,12 +681,6 @@ async fn stamp(executor: &mut dyn Executor, stamp: &LexicalStamp) -> Result<(), 
     Ok(())
 }
 
-/// How many documents the typed table holds right now.
-async fn indexed_unit_count(executor: &mut dyn Executor) -> Result<usize, RiftError> {
-    let counted = single_i64(executor, "SELECT count(*) FROM lexical_documents", "count").await?;
-    Ok(usize::try_from(counted).unwrap_or(usize::MAX))
-}
-
 /// How many typed rows hold file text: whole files and the chunks of large ones. A
 /// partial index over those rows alone answers the count without reading a symbol row.
 pub(crate) async fn file_row_count(executor: &mut dyn Executor) -> Result<u64, RiftError> {
@@ -904,7 +797,6 @@ fn insert_document(
         identity: record.identity,
         path: record.path,
         kind: record.kind,
-        digest: record.digest,
         byte_length: record.byte_length,
         byte_offset: record.byte_offset,
         name: record.name,
@@ -924,7 +816,6 @@ fn projected_record(document: &IndexDocument, path: &ProjectPath) -> LexicalDocu
         identity: document.identity().as_str().to_owned(),
         path: path.as_str().to_owned(),
         kind: document.kind().stored_value().to_owned(),
-        digest: document.digest().to_owned(),
         byte_length: checked_byte_length(content.len()),
         byte_offset: document.byte_offset().map(checked_byte_offset),
         name: field(SearchableField::Name),
@@ -995,14 +886,15 @@ pub(crate) fn repository_lexical_projections(
 /// batches the typed rows are written in.
 async fn record_files(
     executor: &mut dyn Executor,
-    recorded: &[(ProjectPath, FileDigest)],
+    recorded: &[(ProjectPath, FileKey)],
 ) -> Result<(), RiftError> {
     for recorded in recorded.chunks(LEXICAL_INSERT_ROWS_MAX) {
         let mut insert = LexicalFileRecord::create_many();
         for (path, digest) in recorded {
             insert = insert.item(toasty::create!(LexicalFileRecord {
                 project_path: path.as_str().to_owned(),
-                digest: digest.as_bytes().to_vec(),
+                file_key: serde_json::to_vec(digest)
+                    .map_err(|error| errors::index::lexical_storage().source(error).error())?,
             }));
         }
         insert
@@ -1014,25 +906,15 @@ async fn record_files(
 }
 
 /// Reads one recorded row back as the path and digest it was written from.
-fn decode_recorded(record: LexicalFileRecord) -> Result<(ProjectPath, FileDigest), RiftError> {
+fn decode_recorded(record: LexicalFileRecord) -> Result<(ProjectPath, FileKey), RiftError> {
     let path = ProjectPath::new(record.project_path).map_err(|source| {
         errors::index::lexical_stored_path_invalid()
             .source(source)
             .error()
     })?;
-    let observed = record.digest.len();
-    let bytes: [u8; RECORDED_DIGEST_BYTES] = record.digest.try_into().map_err(|_| {
-        errors::index::lexical_storage()
-            .with(ErrorContext::new(
-                "recorded digest",
-                format!(
-                    "path {path} records a {observed}-byte digest; a file digest holds \
-                 {RECORDED_DIGEST_BYTES} bytes"
-                ),
-            ))
-            .error()
-    })?;
-    Ok((path, FileDigest::from_bytes(bytes)))
+    let key = serde_json::from_slice(&record.file_key)
+        .map_err(|error| errors::index::lexical_storage().source(error).error())?;
+    Ok((path, key))
 }
 
 /// Rebuilds one published document from its typed row.
@@ -1068,18 +950,7 @@ fn decode_document(record: LexicalDocumentRecord) -> Result<IndexDocument, RiftE
         .fold(DocumentFields::empty(), |held, (field, value)| {
             held.with_optional(field, value)
         });
-    let document = IndexDocument::new(
-        identity,
-        DocumentLocation::Project(path),
-        kind,
-        record.digest,
-        fields,
-    )
-    .map_err(|source| {
-        errors::index::lexical_stored_kind_invalid()
-            .source(source)
-            .error()
-    })?;
+    let document = IndexDocument::new(identity, DocumentLocation::Project(path), kind, fields);
     Ok(match record.byte_offset {
         Some(offset) => document.at_byte_offset(stored_byte_offset(offset)?),
         None => document,
@@ -1247,16 +1118,13 @@ pub(crate) fn fts5_arithmetic() -> rusqlite::Result<rift_ranking::Bm25Arithmetic
 }
 
 /// Runs the ranked full-text statement for one rendered `MATCH` expression and decodes
-/// every row it answers, at most `probe_limit`.
+/// every row it answers.
 async fn ranked_rows(
     transaction: &mut dyn Executor,
     expression: String,
-    probe_limit: i64,
     path: Option<&ProjectPath>,
 ) -> Result<Vec<LexicalMatch>, RiftError> {
-    let statement = toasty::sql::query(lexical_search_sql(path.is_some()))
-        .bind(expression)
-        .bind(probe_limit);
+    let statement = toasty::sql::query(lexical_search_sql(path.is_some())).bind(expression);
     let statement = match path {
         Some(path) => statement.bind(path.as_str()),
         None => statement,
@@ -1278,8 +1146,7 @@ async fn ranked_rows(
 /// One `bm25` call ranks the row and one more per column proves which columns
 /// carried a member. FTS5 evaluates an auxiliary function per candidate row,
 /// so each candidate row costs one `bm25` evaluation for its rank and one per
-/// column of `SearchableField::ALL`; the `matches_max` bound keeps that
-/// bounded, and what it buys is a `matched_by` a reader can act on.
+/// column of `SearchableField::ALL`; the isolated scores identify every matched field.
 fn lexical_search_sql(exact_path: bool) -> String {
     let ranked = rank_weights();
     let mut isolated = String::new();
@@ -1292,7 +1159,7 @@ fn lexical_search_sql(exact_path: bool) -> String {
         );
     }
     let path_predicate = if exact_path {
-        " AND lexical_documents.path = ?3"
+        " AND lexical_documents.path = ?2"
     } else {
         ""
     };
@@ -1305,7 +1172,7 @@ fn lexical_search_sql(exact_path: bool) -> String {
          JOIN lexical_documents \
          ON lexical_documents.id = lexical_documents_fts.rowid \
          WHERE lexical_documents_fts MATCH ?1{path_predicate} \
-         ORDER BY rank, lexical_documents.identity LIMIT ?2"
+         ORDER BY rank, lexical_documents.identity"
     )
 }
 
@@ -1328,14 +1195,14 @@ fn lexical_search_column_types() -> Vec<Type> {
 /// A rebuild writes what it read under each path it named and nothing else, so `replaced`
 /// names every one of those paths and `inserted` carries the units the rebuilt index
 /// derived for them. A path the rebuild read appears in both halves; a path it found gone
-/// appears only in the first. `recorded` carries the content digest of every replaced path
+/// appears only in the first. `recorded` carries the file identity of every replaced path
 /// the rebuild still holds, which is what a later process compares its own tree against
 /// before it writes anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LexicalChange {
     replaced: Vec<ProjectPath>,
     inserted: Vec<IndexDocument>,
-    recorded: Vec<(ProjectPath, FileDigest)>,
+    recorded: Vec<(ProjectPath, FileKey)>,
 }
 
 impl LexicalChange {
@@ -1350,10 +1217,10 @@ impl LexicalChange {
         }
     }
 
-    /// This change, recording the content digest each replaced path's units were derived
+    /// This change, recording the file identity each replaced path's units were derived
     /// from.
     #[must_use]
-    pub fn with_recorded(self, recorded: Vec<(ProjectPath, FileDigest)>) -> Self {
+    pub fn with_recorded(self, recorded: Vec<(ProjectPath, FileKey)>) -> Self {
         Self { recorded, ..self }
     }
 
@@ -1369,9 +1236,9 @@ impl LexicalChange {
         &self.inserted
     }
 
-    /// The content digests this change records, one per replaced path the rebuild holds.
+    /// The file identities this change records, one per replaced path the rebuild holds.
     #[must_use]
-    pub fn recorded(&self) -> &[(ProjectPath, FileDigest)] {
+    pub fn recorded(&self) -> &[(ProjectPath, FileKey)] {
         &self.recorded
     }
 
@@ -1413,7 +1280,7 @@ impl LexicalChange {
                 unfiled.push(unit);
             }
         }
-        let mut digests: BTreeMap<ProjectPath, FileDigest> = recorded.into_iter().collect();
+        let mut digests: BTreeMap<ProjectPath, FileKey> = recorded.into_iter().collect();
         let mut parts = vec![Self::default()];
         let mut room = PartRoom::new(units_max, bytes_max);
         for path in replaced {
@@ -1444,7 +1311,7 @@ impl LexicalChange {
     ) -> (
         Vec<ProjectPath>,
         Vec<IndexDocument>,
-        Vec<(ProjectPath, FileDigest)>,
+        Vec<(ProjectPath, FileKey)>,
     ) {
         (self.replaced, self.inserted, self.recorded)
     }
@@ -1575,11 +1442,7 @@ impl<'a> StoredUnits<'a> {
 
     /// Deletes what this write replaces and inserts what it carries, inside the caller's
     /// transaction.
-    async fn write(
-        self,
-        executor: &mut dyn Executor,
-        limits: LexicalIndexLimits,
-    ) -> Result<(), RiftError> {
+    async fn write(self, executor: &mut dyn Executor) -> Result<(), RiftError> {
         match self {
             Self::Every(inserted) => {
                 delete_every_unit(&mut *executor).await?;
@@ -1587,8 +1450,6 @@ impl<'a> StoredUnits<'a> {
             }
             Self::Named(change) => {
                 delete_units_under(&mut *executor, change.replaced()).await?;
-                let stored = indexed_unit_count(&mut *executor).await?;
-                validate_indexed_count(stored.saturating_add(change.inserted().len()), limits)?;
                 insert_documents(&mut *executor, change.inserted()).await?;
                 record_files(executor, change.recorded()).await
             }
@@ -1633,8 +1494,8 @@ impl LexicalSearchIndex {
 
     /// Atomically replaces every indexed unit and stamps `tree_revision`.
     ///
-    /// Refuses before opening any transaction when `units` exceeds
-    /// `units_max`, when one unit's content exceeds `unit_bytes_max`, or when
+    /// Refuses before opening any transaction when one unit's content exceeds
+    /// `unit_bytes_max`, or when
     /// two units share one identity: the previously indexed state stays
     /// fully intact in every refusal case.
     ///
@@ -1657,7 +1518,6 @@ impl LexicalSearchIndex {
         documents: &[IndexDocument],
         tree_revision: &str,
     ) -> Result<(), RiftError> {
-        validate_indexed_count(documents.len(), self.limits)?;
         validate_lexical_units(documents, self.limits)?;
         self.write(
             StoredUnits::Every(documents),
@@ -1671,20 +1531,15 @@ impl LexicalSearchIndex {
     ///
     /// # Errors
     ///
-    /// Refuses invalid document batches or storage failure. Metadata that encodes past
-    /// [`LexicalIndexLimits::documentation_bytes_max`] is left out of the commit instead.
+    /// Refuses invalid document batches or storage failure.
     pub async fn replace_all_with_documentation(
         &self,
         documents: &[IndexDocument],
         tree_revision: &str,
         documentation: &rift_analysis::documentation::DocumentationCollection,
     ) -> Result<(), RiftError> {
-        validate_indexed_count(documents.len(), self.limits)?;
         validate_lexical_units(documents, self.limits)?;
-        let metadata = crate::documentation_store::encode_within(
-            Some(documentation),
-            self.limits.documentation_bytes_max(),
-        )?;
+        let metadata = Some(crate::documentation_store::encode(documentation)?);
         self.write(
             StoredUnits::Every(documents),
             &LexicalStamp::published(tree_revision, ""),
@@ -1723,14 +1578,10 @@ impl LexicalSearchIndex {
     /// path is what makes this incremental: a text file split into chunks files every chunk
     /// under its own path, so one delete reaches all of them.
     ///
-    /// The resulting set is counted inside the transaction, after the deletions and before
-    /// the inserts, because an incremental apply cannot know its own resulting size any
-    /// earlier - and `units_max` binds the indexed set, not one batch.
-    ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when one unit breaks a field bound, when two units
-    /// share one identity, when the resulting set would exceed `units_max`, or on storage
+    /// share one identity, or on storage
     /// failure.
     ///
     /// # Cancel safety
@@ -1751,8 +1602,7 @@ impl LexicalSearchIndex {
     ///
     /// # Errors
     ///
-    /// Refuses invalid document batches or storage failure. Metadata that encodes past
-    /// [`LexicalIndexLimits::documentation_bytes_max`] is left out of the commit instead.
+    /// Refuses invalid document batches or storage failure.
     pub async fn apply_with_documentation(
         &self,
         change: &LexicalChange,
@@ -1760,10 +1610,7 @@ impl LexicalSearchIndex {
         documentation: &rift_analysis::documentation::DocumentationCollection,
     ) -> Result<(), RiftError> {
         validate_lexical_units(change.inserted(), self.limits)?;
-        let metadata = crate::documentation_store::encode_within(
-            Some(documentation),
-            self.limits.documentation_bytes_max(),
-        )?;
+        let metadata = Some(crate::documentation_store::encode(documentation)?);
         self.write(
             StoredUnits::Named(change),
             stamp,
@@ -1772,7 +1619,7 @@ impl LexicalSearchIndex {
         .await
     }
 
-    /// The content digest each stored file's rows were derived from, when those rows were
+    /// The file identity each stored file's rows were derived from, when those rows were
     /// derived under `derivation_revision` and this build's corpus revision.
     ///
     /// `None` means no stored row can be kept: the store holds no stamp, or rows another
@@ -1782,8 +1629,7 @@ impl LexicalSearchIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the store records more files than `units_max`,
-    /// when a recorded row fails to decode, or on storage failure.
+    /// Returns [`RiftError`] when a recorded row fails to decode or on storage failure.
     ///
     /// # Cancel safety
     ///
@@ -1791,7 +1637,7 @@ impl LexicalSearchIndex {
     pub async fn recorded_files(
         &self,
         derivation_revision: &str,
-    ) -> Result<Option<WorkspaceDigests>, RiftError> {
+    ) -> Result<Option<WorkspaceFileKeys>, RiftError> {
         let mut connection = self.database.connection().await?;
         let mut transaction = connection
             .transaction()
@@ -1805,24 +1651,15 @@ impl LexicalSearchIndex {
         if !(corpus_matches && derivation_matches) {
             return Ok(None);
         }
-        let bound = bound_as_usize(self.limits.units_max());
         let records = LexicalFileRecord::all()
-            .limit(bound.saturating_add(1))
             .exec(&mut transaction)
             .await
             .map_err(|source| errors::index::lexical_storage().source(source).error())?;
-        if records.len() > bound {
-            return errors::index::lexical_record_limit()
-                .field("lexical.files")
-                .observed(limit_count(records.len()))
-                .maximum(u64::from(self.limits.units_max()))
-                .fail();
-        }
         let recorded = records
             .into_iter()
             .map(decode_recorded)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(WorkspaceDigests::new(recorded)))
+        Ok(Some(WorkspaceFileKeys::new(recorded)))
     }
 
     /// Runs one write as one transaction: the units, then the documentation metadata the
@@ -1833,7 +1670,6 @@ impl LexicalSearchIndex {
         stamp_with: &LexicalStamp,
         documentation: DocumentationWrite,
     ) -> Result<(), RiftError> {
-        let limits = self.limits;
         let mode = units.mode();
         let documents = units.inserted().len();
         rift_tracing::traced!(
@@ -1855,7 +1691,7 @@ impl LexicalSearchIndex {
                     component = "lexical",
                     operation = "lexical.documents",
                     documents = documents,
-                    async move { units.write(executor, limits).await }
+                    async move { units.write(executor).await }
                 )
                 .await?;
 
@@ -1902,7 +1738,7 @@ impl LexicalSearchIndex {
         if let Some(scoped) = stamp_scope(stored, tree_revision) {
             return Ok(scoped);
         }
-        crate::documentation_store::read(&mut transaction, self.limits.documentation_bytes_max())
+        crate::documentation_store::read(&mut transaction)
             .await
             .map(RevisionScoped::Matched)
     }
@@ -1920,9 +1756,7 @@ impl LexicalSearchIndex {
     /// tokenizer, or weights are not this build's, so it holds no publication
     /// this build can read, and the next publication replaces it.
     ///
-    /// A query carrying no member matches nothing. The effective result count is
-    /// `limit` capped by `matches_max`; the ranking says when the store held a match past
-    /// that count, so a caller can tell a full answer from a cut one.
+    /// A query carrying no member matches nothing.
     ///
     /// # Errors
     ///
@@ -1939,13 +1773,12 @@ impl LexicalSearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
     ) -> Result<RevisionScoped<LexicalRanking>, RiftError> {
-        self.search_with_path(tree_revision, query, phase, limit, None)
+        self.search_with_path(tree_revision, query, phase, None)
             .await
     }
 
-    /// Applies an exact project path before bounding the lexical matches.
+    /// Ranks every lexical match within an exact project path.
     ///
     /// # Errors
     ///
@@ -1955,13 +1788,9 @@ impl LexicalSearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
         path: Option<&ProjectPath>,
     ) -> Result<RevisionScoped<LexicalRanking>, RiftError> {
         let expression = query.render(phase);
-        let bound = limit.min(self.limits.matches_max());
-        // One row past the bound tells whether the store holds a match the bound cuts.
-        let probe_limit = i64::from(bound) + 1;
 
         let phase_label = phase.label();
         rift_tracing::traced!(
@@ -1990,20 +1819,19 @@ impl LexicalSearchIndex {
                     return Ok(scoped);
                 }
                 let Some(expression) = expression else {
-                    return Ok(RevisionScoped::Matched(LexicalRanking::from_probe(
+                    return Ok(RevisionScoped::Matched(LexicalRanking::from_matches(
                         Vec::new(),
-                        bound,
                     )));
                 };
                 let query_reader = &mut transaction;
                 let matches = rift_tracing::traced!(
                     component = "lexical",
                     operation = "lexical.query",
-                    async move { ranked_rows(query_reader, expression, probe_limit, path).await }
+                    async move { ranked_rows(query_reader, expression, path).await }
                 )
                 .await?;
-                Ok(RevisionScoped::Matched(LexicalRanking::from_probe(
-                    matches, bound,
+                Ok(RevisionScoped::Matched(LexicalRanking::from_matches(
+                    matches,
                 )))
             }
         )
@@ -2057,13 +1885,11 @@ impl LexicalSearchIndex {
     /// and each candidate carries the spans of its selected rows. A formula nested past
     /// [`rift_ranking::ROW_EXPRESSION_DEPTH_MAX`], and any pattern that may cross a line,
     /// runs one `MATCH` per literal and combines their files instead, each file a whole
-    /// candidate. At most `rows_max` rows are read, counted over every `MATCH` the formula
-    /// runs; past it the answer says so and carries no candidate.
+    /// candidate. Every matching row is retained.
     ///
     /// The index holds the rows [`Self::index_trigrams`] has reached, so a row a write
-    /// stored since then selects nothing. The answer names those rows in
-    /// [`PatternCandidates::unindexed`], merged into the selection when they fit the rows
-    /// `rows_max` leaves, and counted for the caller to report when they do not.
+    /// stored since then selects nothing. The answer counts those rows in
+    /// [`PatternCandidates::unindexed`] so the caller waits for readiness before answering.
     ///
     /// # Errors
     ///
@@ -2078,7 +1904,6 @@ impl LexicalSearchIndex {
         tree_revision: &str,
         prefilter: &Prefilter,
         line_bound: bool,
-        rows_max: u32,
     ) -> Result<RevisionScoped<PatternCandidates>, RiftError> {
         let mut connection = self.database.connection().await?;
         let mut transaction = connection
@@ -2089,7 +1914,7 @@ impl LexicalSearchIndex {
         if let Some(scoped) = stamp_scope(stored, tree_revision) {
             return Ok(scoped);
         }
-        crate::trigram_store::candidates(&mut transaction, prefilter, line_bound, rows_max)
+        crate::trigram_store::candidates(&mut transaction, prefilter, line_bound)
             .await
             .map(RevisionScoped::Matched)
     }
@@ -2152,15 +1977,12 @@ impl LexicalSearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
     ) -> Result<RevisionScoped<RankingInput>, RiftError> {
-        Ok(
-            match self.search(tree_revision, query, phase, limit).await? {
-                RevisionScoped::Matched(ranking) => RevisionScoped::Matched(ranking.into_input()),
-                RevisionScoped::OtherRevision(stored) => RevisionScoped::OtherRevision(stored),
-                RevisionScoped::NoRevision => RevisionScoped::NoRevision,
-            },
-        )
+        Ok(match self.search(tree_revision, query, phase).await? {
+            RevisionScoped::Matched(ranking) => RevisionScoped::Matched(ranking.into_input()),
+            RevisionScoped::OtherRevision(stored) => RevisionScoped::OtherRevision(stored),
+            RevisionScoped::NoRevision => RevisionScoped::NoRevision,
+        })
     }
 
     /// Returns one document's indexed content by its identity, or `None` when
@@ -2281,10 +2103,9 @@ impl IndexReader for PublishedIndex<'_> {
                 // it is not this store's to answer.
                 return Ok(RankingInput::unanswered(request.input()));
             }
-            let bound = u32::try_from(request.bound()).unwrap_or(u32::MAX);
             match self
                 .store
-                .rank(self.tree_revision, request.query(), request.phase(), bound)
+                .rank(self.tree_revision, request.query(), request.phase())
                 .await
             {
                 Ok(RevisionScoped::Matched(input)) => Ok(input),
@@ -2317,7 +2138,7 @@ mod tests {
         checked_byte_length, checked_byte_offset, decode_document, decode_lexical_match,
         decode_recorded, is_connection_unavailable, isolated_weights, lexical_search_column_types,
         lexical_search_sql, matched_fields, project_location, rank_weights, require_pragma_row,
-        searchable_columns, validate_indexed_count, validate_lexical_units,
+        searchable_columns, validate_lexical_units,
     };
     use crate::trigram_store::TRIGRAM_ROWS;
     use rift_core::{ProjectPath, SourceUnitId};
@@ -2353,19 +2174,22 @@ mod tests {
         let fields = DocumentFields::empty()
             .with(SearchableField::Name, name)
             .with(SearchableField::FileContent, "x".repeat(bytes));
-        let digest = fields.digest();
         IndexDocument::new(
             identity(&format!("{path}#{name}")),
             DocumentLocation::Project(ProjectPath::new(path).expect("fixture path must be valid")),
             DocumentKind::TextFile,
-            digest,
             fields,
         )
-        .expect("fixture document must construct")
         .at_byte_offset(0)
     }
 
     fn fixture_change(paths: &[(&str, usize)], unit_bytes: usize) -> LexicalChange {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::fixture_change").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let replaced = paths
             .iter()
             .map(|(path, _)| ProjectPath::new(*path).expect("fixture path must be valid"))
@@ -2378,12 +2202,7 @@ mod tests {
             .collect();
         let recorded = replaced
             .iter()
-            .map(|path| {
-                (
-                    path.clone(),
-                    crate::FileDigest::of(path.as_str().as_bytes()),
-                )
-            })
+            .map(|path| (path.clone(), fixture_file_key_1.clone()))
             .collect();
         LexicalChange::new(replaced, inserted).with_recorded(recorded)
     }
@@ -2406,49 +2225,43 @@ mod tests {
         let fields = DocumentFields::empty()
             .with(SearchableField::Name, name)
             .with(SearchableField::FileContent, content);
-        let digest = fields.digest();
         IndexDocument::new(
             identity(&format!("src/a.rs#{name}")),
             DocumentLocation::Project(path),
             DocumentKind::TextFile,
-            digest,
             fields,
         )
-        .expect("fixture document must construct")
     }
 
     #[test]
-    fn test_lexical_ranking_below_the_bound_is_not_truncated() {
-        let ranking = LexicalRanking::from_probe(vec![ranked("a")], 2);
+    fn test_lexical_ranking_retains_one_match() {
+        let ranking = LexicalRanking::from_matches(vec![ranked("a")]);
         assert_eq!(ranking.matches().len(), 1);
-        assert_eq!(ranking.truncated_at(), None);
     }
 
     #[test]
-    fn test_lexical_ranking_at_exactly_the_bound_is_not_truncated() {
-        let ranking = LexicalRanking::from_probe(vec![ranked("a"), ranked("b")], 2);
+    fn test_lexical_ranking_retains_two_matches() {
+        let ranking = LexicalRanking::from_matches(vec![ranked("a"), ranked("b")]);
         assert_eq!(ranking.matches().len(), 2);
-        assert_eq!(ranking.truncated_at(), None);
     }
 
     #[test]
-    fn test_lexical_ranking_one_past_the_bound_keeps_the_bound_and_names_it() {
+    fn test_lexical_ranking_retains_every_match() {
         let probe = vec![ranked("a"), ranked("b"), ranked("c")];
-        let ranking = LexicalRanking::from_probe(probe, 2);
+        let ranking = LexicalRanking::from_matches(probe);
         assert_eq!(
             ranking
                 .matches()
                 .iter()
                 .map(|matched| matched.identity().as_str())
                 .collect::<Vec<_>>(),
-            vec!["a", "b"]
+            vec!["a", "b", "c"]
         );
-        assert_eq!(ranking.truncated_at(), Some(2));
     }
 
     #[test]
     fn test_a_ranking_becomes_one_fusion_input_in_rank_order() {
-        let ranking = LexicalRanking::from_probe(vec![ranked("a"), ranked("b")], 8);
+        let ranking = LexicalRanking::from_matches(vec![ranked("a"), ranked("b")]);
         let input = ranking.into_input();
         assert_eq!(input.kind(), RankingInputKind::Lexical);
         assert_eq!(
@@ -2478,10 +2291,8 @@ mod tests {
     #[test]
     fn test_lexical_index_limits_default_accepts_documented_pool_and_timeout() {
         let limits = LexicalIndexLimits::default();
-        assert_eq!(limits.units_max(), 1_000_000);
         assert_eq!(limits.pool_slots(), 4);
         assert_eq!(limits.busy_timeout_ms(), 5_000);
-        assert_eq!(limits.matches_max(), 1_000);
         assert_eq!(
             u64::from(limits.unit_bytes_max()),
             rift_protocol::configuration::TEXT_CHUNK_BYTES_MAX
@@ -2489,25 +2300,10 @@ mod tests {
     }
 
     #[test]
-    fn test_accepted_units_max_keeps_the_accepted_range_and_answers_the_ceiling_past_it() {
-        use rift_protocol::configuration::{LEXICAL_UNITS_MAX_MAX, LEXICAL_UNITS_MAX_MIN};
-
-        assert_eq!(
-            LexicalIndexLimits::accepted_units_max(LEXICAL_UNITS_MAX_MIN),
-            1_000
-        );
-        assert_eq!(
-            LexicalIndexLimits::accepted_units_max(LEXICAL_UNITS_MAX_MAX),
-            50_000_000
-        );
-        assert_eq!(LexicalIndexLimits::accepted_units_max(u64::MAX), u32::MAX);
-    }
-
-    #[test]
     fn test_a_content_field_at_the_configured_bound_passes() {
         let document = file_document("a", "12345678");
-        let limits = LexicalIndexLimits::new(100, 8, 100, 4, 1_000);
-        validate_indexed_count(1, limits).expect("one unit must fit configured count");
+        let limits = LexicalIndexLimits::new(8, 4, 1_000);
+
         validate_lexical_units(&[document], limits)
             .expect("content at the exact bound must not refuse");
     }
@@ -2515,8 +2311,8 @@ mod tests {
     #[test]
     fn test_a_content_field_over_the_configured_bound_refuses_naming_the_column() {
         let document = file_document("a", "way too much body content");
-        let limits = LexicalIndexLimits::new(100, 8, 100, 4, 1_000);
-        validate_indexed_count(1, limits).expect("one unit must fit configured count");
+        let limits = LexicalIndexLimits::new(8, 4, 1_000);
+
         let error = validate_lexical_units(&[document], limits)
             .expect_err("content one over the bound must refuse");
         assert_eq!(
@@ -2534,8 +2330,7 @@ mod tests {
     #[test]
     fn test_a_batch_repeating_one_identity_refuses() {
         let documents = vec![file_document("a", "body"), file_document("a", "other")];
-        validate_indexed_count(documents.len(), LexicalIndexLimits::default())
-            .expect("two units must fit default count");
+
         let error = validate_lexical_units(&documents, LexicalIndexLimits::default())
             .expect_err("a repeated identity must refuse");
         assert_eq!(
@@ -2546,35 +2341,21 @@ mod tests {
 
     #[test]
     fn test_a_package_document_is_refused_by_the_project_store() {
-        let unit = SourceUnitId::parse("rift://source/cargo/helper/~/src/lib.rs")
-            .expect("fixture unit must parse");
+        let unit =
+            SourceUnitId::parse("rift://source?namespace=cargo&package=helper&path=src/lib.rs")
+                .expect("fixture unit must parse");
         let fields = DocumentFields::empty().with(SearchableField::Name, "helper");
-        let digest = fields.digest();
         let document = IndexDocument::new(
-            identity("rift://source/cargo/helper/~/src/lib.rs"),
+            identity("rift://source?namespace=cargo&package=helper&path=src/lib.rs"),
             DocumentLocation::Unit(unit),
             DocumentKind::Symbol,
-            digest,
             fields,
-        )
-        .expect("fixture document must construct");
+        );
         let error = project_location(&document).expect_err("a unit location must refuse");
         assert_eq!(
             error.slug(),
             ErrorSlug::new("rift.index.lexical_document_location_unsupported")
         );
-    }
-
-    #[test]
-    fn test_unit_limit_exposes_typed_limit_evidence() {
-        let documents = [file_document("a", "body"), file_document("b", "body")];
-        let limits = LexicalIndexLimits::new(1, 1_048_576, 1_000, 4, 1_000);
-        let error = validate_indexed_count(documents.len(), limits)
-            .expect_err("a batch over units_max must refuse");
-        let context = error.context().collect::<Vec<_>>();
-        assert!(context.contains(&("field", "units_max".to_owned())));
-        assert!(context.contains(&("observed", "2".to_owned())));
-        assert!(context.contains(&("maximum", "1".to_owned())));
     }
 
     #[test]
@@ -2841,7 +2622,6 @@ mod tests {
             identity: "docs/a.md#1".to_owned(),
             path: "docs/a.md".to_owned(),
             kind: "text_file".to_owned(),
-            digest: "0f1e2d3c".to_owned(),
             byte_length: 5,
             byte_offset: Some(byte_offset),
             name: Some(symbol_name),
@@ -2876,23 +2656,11 @@ mod tests {
     }
 
     #[test]
-    fn test_a_stored_row_with_a_field_past_its_bound_refuses() {
-        let overlong = "n".repeat(rift_ranking::NAME_BYTES_MAX + 1);
-        let error = decode_document(chunk_record(overlong, 0))
-            .expect_err("a name past its bound is no document");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.index.lexical_stored_kind_invalid"
-        );
-    }
-
-    #[test]
     fn test_lexical_document_record_debug_formats_declared_fields() {
         let record = LexicalDocumentRecord {
             identity: "crate::a".to_owned(),
             path: "src/a.rs".to_owned(),
             kind: "symbol".to_owned(),
-            digest: "0f1e2d3c".to_owned(),
             byte_length: 4,
             byte_offset: None,
             name: Some("a".to_owned()),
@@ -2905,7 +2673,7 @@ mod tests {
         let formatted = format!("{record:?}");
         assert!(formatted.contains("crate::a"));
         assert!(formatted.contains("src/a.rs"));
-        assert!(formatted.contains("0f1e2d3c"));
+        assert!(formatted.contains("fn a()"));
     }
 
     #[test]
@@ -3009,11 +2777,21 @@ mod tests {
 
     #[test]
     fn test_units_and_digests_under_no_replaced_path_join_the_last_part() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_units_and_digests_under_no_replaced_path_join_the_last_part"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let stray_path = ProjectPath::new("stray.rs").expect("fixture path must be valid");
         let (replaced, mut inserted, mut recorded) =
             fixture_change(&[("a.rs", 2), ("b.rs", 2)], 10).into_parts();
         inserted.push(unit_under("stray.rs", "stray", 10));
-        recorded.push((stray_path.clone(), crate::FileDigest::of(b"stray")));
+        recorded.push((stray_path.clone(), fixture_file_key_1.clone()));
         let parts = LexicalChange::new(replaced, inserted)
             .with_recorded(recorded)
             .into_parts_within(2, 1_000);
@@ -3082,15 +2860,12 @@ mod tests {
             .get(SearchableField::Name)
             .unwrap_or_default()
             .to_owned();
-        let digest = fields.digest();
         IndexDocument::new(
             identity(&format!("{path}#{name}")),
             DocumentLocation::Project(ProjectPath::new(path).expect("fixture path must be valid")),
             kind,
-            digest,
             fields,
         )
-        .expect("fixture document must construct")
     }
 
     /// One symbol document under `path`: its name, qualified name, derived terms, signature,
@@ -3261,7 +3036,6 @@ mod tests {
     ) -> Result<Vec<ScoredRow>, Box<dyn std::error::Error>> {
         let rows = toasty::sql::query(lexical_search_sql(false))
             .bind(expression.to_owned())
-            .bind(100_i64)
             .column_types(lexical_search_column_types())
             .exec(executor)
             .await?;
@@ -3484,34 +3258,43 @@ mod tests {
 
     #[test]
     fn test_a_recorded_digest_reads_back_as_the_digest_written() {
-        let digest = crate::FileDigest::of(b"pub fn beacon() {}");
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_a_recorded_digest_reads_back_as_the_digest_written"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
+        let digest = fixture_file_key_1.clone();
         let record = LexicalFileRecord {
             project_path: "src/lib.rs".to_owned(),
-            digest: digest.as_bytes().to_vec(),
+            file_key: serde_json::to_vec(&digest).expect("stored file key"),
         };
-        let (path, read) = decode_recorded(record).expect("a 32-byte digest decodes");
+        let (path, read) = decode_recorded(record).expect("a raw file identity decodes");
         assert_eq!(path.as_str(), "src/lib.rs");
         assert_eq!(read, digest);
     }
 
     #[test]
-    fn test_a_recorded_digest_of_another_width_refuses_naming_both_widths() {
+    fn test_a_malformed_recorded_file_key_is_refused() {
         let record = LexicalFileRecord {
             project_path: "src/lib.rs".to_owned(),
-            digest: vec![1, 2, 3],
+            file_key: vec![1, 2, 3],
         };
-        let error = decode_recorded(record).expect_err("a 3-byte digest is not a file digest");
+        let error = decode_recorded(record).expect_err("malformed data is not a file key");
         assert_eq!(error.slug().as_str(), "rift.index.lexical_storage");
         let rendered = error.to_string();
-        assert!(rendered.contains("3-byte digest"), "{rendered}");
-        assert!(rendered.contains("32 bytes"), "{rendered}");
+        assert!(rendered.contains("expected value"), "{rendered}");
     }
 
     #[test]
     fn test_a_recorded_path_that_is_not_a_project_path_refuses() {
         let record = LexicalFileRecord {
             project_path: "/absolute".to_owned(),
-            digest: vec![0; 32],
+            file_key: vec![0; 32],
         };
         let error = decode_recorded(record).expect_err("an absolute path is not a project path");
         assert_eq!(

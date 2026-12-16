@@ -4,13 +4,8 @@ use percent_encoding::utf8_percent_encode;
 use rift_error::RiftError;
 
 use super::{
-    SYMBOL_COMPONENT_ESCAPE_SET, SYMBOL_FQDN_BYTES_MAX, SymbolFqdnViolation, decode_component,
-    valid_component,
+    SYMBOL_COMPONENT_ESCAPE_SET, SymbolAddressViolation, decode_component, valid_component,
 };
-
-const FILE_MODULE: &str = "@file";
-const FILE_MODULE_PREFIX: &str = "@file/";
-const ESCAPED_FILE_MODULE: &str = "%40file";
 
 /// The module path and declaration path of one symbol.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -127,73 +122,57 @@ impl SymbolPath {
         Some(parent)
     }
 
+    /// Parses the module and member paths of a public symbol address.
+    /// Empty modules and empty member names remain distinct from an absent fragment.
     pub(super) fn parse(path: &str) -> Result<Self, RiftError> {
-        if path.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
-        let (module, fragment) = path
+        // SymbolAddress bounds the complete URI before splitting this path.
+        let (module, members) = path
             .split_once('#')
-            .map_or((path, None), |(module, fragment)| (module, Some(fragment)));
-        let file = module.starts_with(FILE_MODULE_PREFIX);
-        let module = module.strip_prefix(FILE_MODULE_PREFIX).unwrap_or(module);
-        let mut components = module
-            .split('/')
-            .map(decode_component)
-            .collect::<Result<Vec<_>, _>>()?;
-        let module_len = components.len();
-        if let Some(fragment) = fragment {
-            for component in fragment.split('/') {
-                components.push(decode_component(component)?);
-            }
-        }
-        let parsed = Self {
-            components,
-            module_len,
-            file,
+            .map_or((path, None), |(module, members)| (module, Some(members)));
+        let module = if module.is_empty() {
+            Vec::new()
+        } else {
+            module
+                .split('/')
+                .map(decode_component)
+                .collect::<Result<Vec<_>, _>>()?
         };
-        if parsed.wire()? != path {
-            return Err(SymbolFqdnViolation::Noncanonical.into());
+        let members = members
+            .map(|members| {
+                members
+                    .split('/')
+                    .map(decode_component)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let path_value = Self::declaration(module, members);
+        if path_value.wire()? != path {
+            return Err(SymbolAddressViolation::Noncanonical.into());
         }
-        Ok(parsed)
+        Ok(path_value)
     }
 
+    /// Renders a logical path without interpreting a source file as a module name.
     pub(super) fn wire(&self) -> Result<String, RiftError> {
-        let (first, module_tail) = self
-            .module()
-            .split_first()
-            .ok_or(SymbolFqdnViolation::QualifiedPath)?;
-        let prefix = if self.file { FILE_MODULE_PREFIX } else { "" };
-        let input_bytes = module_tail
-            .iter()
-            .chain(self.declarations())
-            .try_fold(prefix.len().saturating_add(first.len()), |bytes, part| {
-                bytes.checked_add(1)?.checked_add(part.len())
-            })
-            .filter(|bytes| *bytes <= SYMBOL_FQDN_BYTES_MAX)
-            .ok_or(SymbolFqdnViolation::Length)?;
-        if self.components.iter().any(|part| !valid_component(part))
-            || (self.file && self.module().iter().any(|part| part.contains(['/', '\\'])))
+        if self.module().iter().any(|part| !valid_component(part))
+            || self
+                .declarations()
+                .iter()
+                .any(|part| part.chars().any(char::is_control))
         {
-            return Err(SymbolFqdnViolation::QualifiedPath.into());
+            return Err(SymbolAddressViolation::QualifiedPath.into());
         }
-
-        let mut wire = String::with_capacity(input_bytes);
-        wire.push_str(prefix);
-        if !self.file && first == FILE_MODULE {
-            wire.push_str(ESCAPED_FILE_MODULE);
-        } else {
-            wire.push_str(&encode_symbol_component(first));
-        }
-        for (components, first_delimiter) in [(module_tail, '/'), (self.declarations(), '#')] {
-            let mut delimiter = first_delimiter;
-            for component in components {
-                wire.push(delimiter);
-                wire.push_str(&encode_symbol_component(component));
-                delimiter = '/';
+        let mut wire = String::new();
+        for (index, component) in self.module().iter().enumerate() {
+            if index != 0 {
+                wire.push('/');
             }
+            wire.push_str(&encode_symbol_component(component));
         }
-        if wire.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
+        for (index, member) in self.declarations().iter().enumerate() {
+            wire.push(if index == 0 { '#' } else { '/' });
+            wire.push_str(&encode_symbol_component(member));
         }
         Ok(wire)
     }
@@ -208,58 +187,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_file_logical_and_escaped_components() {
+    fn round_trips_module_member_boundaries_and_escaped_data() {
         for (path, expected) in [
+            (SymbolPath::from_module(vec![]), ""),
             (
-                SymbolPath::from_module(vec!["@scope".into(), "parser".into()]),
-                "@scope/parser",
+                SymbolPath::declaration(vec![], vec!["Main".into(), "main".into()]),
+                "#Main/main",
             ),
             (
-                SymbolPath::declaration(
-                    vec!["@scope".into(), "parser".into(), "sub".into()],
-                    vec!["default".into()],
-                ),
-                "@scope/parser/sub#default",
+                SymbolPath::declaration(vec!["demo".into()], vec![String::new()]),
+                "demo#",
             ),
             (
-                SymbolPath::file("src/main.ts", vec!["Task".into(), "run".into()]),
-                "@file/src/main.ts#Task/run",
+                SymbolPath::declaration(vec!["demo".into()], vec!["café/part#1".into()]),
+                "demo#caf%C3%A9%2Fpart%231",
             ),
             (
-                SymbolPath::declaration(vec!["@file".into()], vec!["café/part#1".into()]),
-                "%40file#caf%C3%A9%2Fpart%231",
+                SymbolPath::declaration(vec!["@module".into()], vec!["load".into()]),
+                "@module#load",
             ),
         ] {
             assert_eq!(path.wire().expect("canonical path"), expected);
             assert_eq!(SymbolPath::parse(expected).expect("canonical path"), path);
         }
+        let file = SymbolPath::file("src/main.ts", vec!["load".into()]);
+        assert!(file.is_file());
+        assert_eq!(file.wire().expect("logical path"), "src/main.ts#load");
     }
 
     #[test]
-    fn refuses_invalid_paths_and_noncanonical_escapes() {
+    fn refuses_invalid_module_paths_and_escapes() {
         for invalid in [
-            "",
-            "#value",
-            "app#",
-            "app#x#y",
             "app//core#value",
             "app/../core#value",
-            "app#./value",
-            "app#x/%2E%2E",
             "app#caf%c3%a9",
             "app#%FF",
-            "@file/",
-            "@file/src%2Fmain.ts#run",
-            "@file/src%5Cmain.ts#run",
+            "app#x#y",
         ] {
             assert!(SymbolPath::parse(invalid).is_err(), "{invalid}");
         }
-        assert!(SymbolPath::from_module(Vec::new()).wire().is_err());
-        assert!(SymbolPath::parse(&"a".repeat(SYMBOL_FQDN_BYTES_MAX + 1)).is_err());
-        assert!(
-            SymbolPath::from_module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)])
-                .wire()
-                .is_err()
-        );
     }
 }

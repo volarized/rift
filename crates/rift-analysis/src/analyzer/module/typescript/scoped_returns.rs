@@ -1,26 +1,27 @@
 //! Physical return ownership for separately placed private functions.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
+use rift_protocol::{identity::SymbolAddress, read::SymbolKind};
 use rift_syntax::{ByteRange, ScopedIdentityAnchors, StaticFacts, SyntaxSymbol};
 
 use super::{SelectedFile, binding_name};
 
 struct ReturnedOwner<'source> {
     declaration: &'source SyntaxSymbol,
-    identity: SymbolFqdn,
+    identity: SymbolAddress,
     nested: bool,
 }
 
 /// Gives each returned key the identity of its already placed private function.
 pub(super) fn place(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
-    if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+    if ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
     {
@@ -77,7 +78,7 @@ pub(super) fn place(
         else {
             continue;
         };
-        let Ok(id) = SymbolFqdn::parse(identity.as_str()) else {
+        let Ok(id) = SymbolAddress::parse(identity.as_str()) else {
             continue;
         };
         if !occupied.insert(id.clone()) {
@@ -134,7 +135,7 @@ fn checked_returns<'source>(
             if !symbol.item_range.encloses(body) {
                 return None;
             }
-            let identity = SymbolFqdn::parse(id.as_str()).ok()?;
+            let identity = SymbolAddress::parse(id.as_str()).ok()?;
             Some((
                 body,
                 ReturnedOwner {

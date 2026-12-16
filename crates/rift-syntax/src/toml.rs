@@ -381,7 +381,7 @@ impl SyntaxProvider for TomlSyntaxProvider {
             symbols,
             tree.root_node().has_error(),
         )
-        .with_source_witness(source.text)
+        .with_source_witness(source)
         .with_syntax_limits(limits))
     }
 
@@ -437,11 +437,18 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         TomlSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -727,11 +734,22 @@ mod tests {
 
     #[test]
     fn test_provider_enforces_source_syntax_element_and_depth_limits() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_and_depth_limits"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let bounded = |limits: SyntaxLimits, text: &str| {
             TomlSyntaxProvider::default().analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )

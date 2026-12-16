@@ -48,23 +48,6 @@ impl RiftMcp {
     }
 }
 
-/// The symbol the examples of a server reading the global scope by default name: a trait of a
-/// crates.io release the global index holds.
-const GLOBAL_EXAMPLE_SYMBOL: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize";
-
-/// The caller the flow example of a server reading the global scope by default starts at, in
-/// the package of [`GLOBAL_EXAMPLE_SYMBOL`].
-const GLOBAL_EXAMPLE_CALLER: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize/serialize";
-
-/// The callee the flow example of a server reading the global scope by default ends at.
-const GLOBAL_EXAMPLE_CALLEE: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serializer/serialize_str";
-
-/// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
-const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/serde_core@1.0.229";
-
 /// The search example of a server reading the global scope by default. Its `SERVICE :search`
 /// names no `:scope`, so the workspace's default scope selects the package it names.
 const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
@@ -73,37 +56,28 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :fqdn ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `symbols`, `edges`, `flows`, and `facets` with ones that read a package
-/// release, for a server whose `[search] default_scope` is `global`, and drops every other
-/// example that names a project: in nested input definitions and in output schemas too.
+/// Replaces the example of `search` with one that reads a package release, for a server whose
+/// `[search] default_scope` is `global`, and drops every other example that names a project:
+/// in nested input definitions and in output schemas too.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
-/// project cannot answer. Every replacement reads a release the global index holds, so each
-/// example a caller lists is one the server answers.
+/// project cannot answer. Symbol, edge and flow candidates retain their public-address
+/// examples because their source selection is independent of the search default.
 pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools.iter_mut() {
+        if matches!(tool.name.as_ref(), "symbols" | "edges" | "flows") {
+            continue;
+        }
         drop_local_examples(Arc::make_mut(&mut tool.input_schema));
         if let Some(output) = tool.output_schema.as_mut() {
             drop_local_examples(Arc::make_mut(output));
         }
     }
-    for tool in tools {
-        let examples = match tool.name.as_ref() {
-            "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
-            "symbols" => json!([
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
-            ]),
-            "edges" | "facets" => json!([
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
-            ]),
-            "flows" => json!([
-                { "from": GLOBAL_EXAMPLE_CALLER, "to": GLOBAL_EXAMPLE_CALLEE },
-            ]),
-            _ => continue,
-        };
+    for tool in tools
+        .iter_mut()
+        .filter(|tool| tool.name.as_ref() == "search")
+    {
+        let examples = json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]);
         Arc::make_mut(&mut tool.input_schema).insert("examples".to_owned(), examples);
     }
 }
@@ -131,10 +105,10 @@ fn drop_local_examples_in(value: &mut serde_json::Value) {
 }
 
 /// Whether `example` names what only a project index answers: a project path, a symbol whose
-/// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
+/// owner is neither a package nor a runtime, a revision other than a release,
 /// or a project source unit.
 fn names_a_project(example: &serde_json::Value) -> bool {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
     use rift_protocol::revision::{Revision, RevisionPoint};
 
     if has_path_field(example) {
@@ -144,18 +118,18 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     example_addresses(example, &mut addresses);
     addresses.iter().any(|address| {
         if address.starts_with("rift://symbol/") {
-            address.contains("/@file/")
-                || !SymbolFqdn::parse(address).is_ok_and(|identity| {
-                    matches!(
-                        identity.namespace(),
-                        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-                    )
-                })
+            SymbolAddress::parse(address).is_err()
+                || example
+                    .get("context")
+                    .and_then(|value| serde_json::from_value::<SymbolNamespace>(value.clone()).ok())
+                    .is_none_or(|context| context.is_local())
         } else if address.starts_with("rift://revision/") {
             !Revision::parse(address)
                 .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
         } else {
-            address.starts_with("rift://source/project/")
+            rift_protocol::identity::SourceAddress::parse(address).is_ok_and(|source| {
+                source.namespace() == rift_protocol::identity::SourceNamespace::Local
+            })
         }
     })
 }
@@ -287,10 +261,17 @@ mod tests {
             let examples = served.input_schema["examples"]
                 .as_array()
                 .expect("every tool lists examples");
-            if !matches!(
-                served.name.as_ref(),
-                "search" | "symbols" | "edges" | "flows" | "facets"
-            ) {
+            if matches!(served.name.as_ref(), "symbols" | "edges" | "flows") {
+                assert_eq!(served.input_schema, declared.input_schema);
+                assert_eq!(served.output_schema, declared.output_schema);
+                let schema = serde_json::Value::Object(served.input_schema.as_ref().clone());
+                let validator = jsonschema::validator_for(&schema).expect("candidate input schema");
+                for example in examples {
+                    assert!(validator.is_valid(example), "{example}");
+                }
+                continue;
+            }
+            if served.name.as_ref() != "search" {
                 let kept = declared.input_schema["examples"]
                     .as_array()
                     .expect("every tool lists examples")
@@ -337,8 +318,7 @@ mod tests {
             (package.manager.as_str(), package.registry.as_deref()),
             ("cargo", Some("crates.io"))
         );
-        assert!(GLOBAL_EXAMPLE_SYMBOL.contains(&format!("/{}/", package.name)));
-        assert!(GLOBAL_EXAMPLE_REVISION.contains(&format!("/{}@", package.name)));
+        assert_eq!(package.name, "serde_core");
     }
 
     /// The input schema of `tool`, then its output schema when it has one.
@@ -372,10 +352,8 @@ mod tests {
         }
     }
 
-    /// Under `[search] default_scope = "global"` no example of any tool names a local index,
-    /// at any depth of its input or output schema: every symbol address names a package or
-    /// runtime namespace and no `@file` module, every revision names a release, and no example
-    /// names a project path or source unit.
+    /// Global search, edge and flow examples name released sources at every schema depth.
+    /// Symbol candidate examples keep the declared source-selection contract.
     #[test]
     fn global_examples_name_package_or_runtime_namespaces_alone() {
         let declared = tool_listing();
@@ -399,10 +377,17 @@ mod tests {
             declared_lists > 0,
             "the declared schemas carry project examples"
         );
-        let mut served = declared;
+        let mut served = declared.clone();
         serve_global_examples(&mut served);
-        let mut symbols = 0_usize;
         for tool in &served {
+            if matches!(tool.name.as_ref(), "symbols" | "edges" | "flows") {
+                let original = declared
+                    .iter()
+                    .find(|original| original.name == tool.name)
+                    .expect("declared candidate tool");
+                assert_eq!(tool_schemas(tool), tool_schemas(original));
+                continue;
+            }
             let schemas = tool_schemas(tool);
             let mut lists = Vec::new();
             for schema in &schemas {
@@ -413,16 +398,9 @@ mod tests {
                 assert!(!items.is_empty(), "{}: an empty examples list", tool.name);
                 for example in items {
                     assert!(!names_a_project(example), "{}: {example}", tool.name);
-                    let mut addresses = Vec::new();
-                    example_addresses(example, &mut addresses);
-                    symbols += addresses
-                        .iter()
-                        .filter(|address| address.starts_with("rift://symbol/"))
-                        .count();
                 }
             }
         }
-        assert!(symbols > 0, "the global examples name package symbols");
     }
 
     #[test]

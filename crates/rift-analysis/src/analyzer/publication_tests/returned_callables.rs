@@ -95,7 +95,7 @@ fn assert_named_return_inspect_calls(found: &PackagePublication, source: &str, f
                 edge.kinds == [EdgeKind::Calls]
                     && edge.to.as_str().ends_with("#inspect")
                     && edge.occurrence.as_ref().is_some_and(|site| {
-                        site.unit.as_str().ends_with("/worker.mjs")
+                        site.unit.as_str().ends_with("worker.mjs")
                             && source.get(offset_in(site.range.start)..offset_in(site.range.end))
                                 == Some(written)
                     })
@@ -262,7 +262,7 @@ fn analyze_returned_calls(index: &str, route: &str) -> PackageAnalysis {
 
 fn occurrence_in_index(edge: &StoredEdge, source: &str, written: &str) -> bool {
     edge.occurrence.as_ref().is_some_and(|occurrence| {
-        occurrence.unit.as_str().ends_with("/index.js")
+        occurrence.unit.as_str().ends_with("index.js")
             && source.get(offset_in(occurrence.range.start)..offset_in(occurrence.range.end))
                 == Some(written)
     })
@@ -321,12 +321,7 @@ fn returned_member_calls_keep_shorthand_and_resolve_an_explicit_callable_value()
     assert!(call.to.as_str().ends_with("#buildRouting/prepareRoute"));
     assert_eq!(call.provider, EdgeProvider::Static);
     assert_eq!(call.derivation, EdgeDerivation::Resolution);
-    assert!(
-        semantics
-            .edges()
-            .edges()
-            .any(|edge| &edge.to_protocol() == call)
-    );
+    assert!(super::static_edges(&semantics, &publication.revision).any(|edge| &edge == call));
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
             && occurrence_in_index(edge, ALIAS_INDEX, "router.explicit")
@@ -352,12 +347,7 @@ fn returned_explicit_pairs_agree_on_one_callable_across_literals() {
     assert!(call.to.as_str().ends_with("#buildRouting/prepareRoute"));
     assert_eq!(call.provider, EdgeProvider::Static);
     assert_eq!(call.derivation, EdgeDerivation::Resolution);
-    assert!(
-        semantics
-            .edges()
-            .edges()
-            .any(|edge| &edge.to_protocol() == call)
-    );
+    assert!(super::static_edges(&semantics, &publication.revision).any(|edge| &edge == call));
 }
 
 #[test]
@@ -392,9 +382,10 @@ fn returned_explicit_calls_refuse_uncertain_or_replaced_values() {
         assert!(publication.edges.iter().all(|edge| {
             edge.kinds != [EdgeKind::Calls] || !occurrence_in_index(edge, index, ALIAS_CALL)
         }));
-        assert!(semantics.edges().edges().all(|edge| {
-            edge.kind() != EdgeKind::Calls
-                || !occurrence_in_index(&edge.to_protocol(), index, ALIAS_CALL)
-        }));
+        assert!(
+            super::static_edges(&semantics, &publication.revision).all(|edge| {
+                edge.kinds != [EdgeKind::Calls] || !occurrence_in_index(&edge, index, ALIAS_CALL)
+            })
+        );
     }
 }

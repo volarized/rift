@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_syntax::{
     AngularTemplate, ShippedLanguage, SyntaxDocument, SyntaxFacts, SyntaxFactsParts, SyntaxLimits,
     SyntaxNames, SyntaxSource, append_angular_templates,
@@ -16,12 +16,21 @@ fn typescript_inline_angular_styles_restore_nested_css_syntax_element_names() {
 }
 
 fn assert_nested_template(shipped: ShippedLanguage) {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::assert_nested_template").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("component.ts").expect("source path");
     let text = "// 灯\nimport {Component} from '@angular/core'; function open(): number { return 1; } @Component({template:`<style>.beacon { color:red; }</style><script>const lamp = 1;</script>`}) class Beacon {}";
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     let limits = SyntaxLimits::default();
-    let raw = shipped
-        .definition()
+    let raw = rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(source, limits)
         .expect("TypeScript source");
@@ -36,10 +45,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
     let document =
         append_angular_templates(source, limits, &raw, &ranges).expect("nested template syntax");
     assert_eq!(document.language(), &shipped.language());
-    assert_eq!(
-        document.source_digest(),
-        Some(&FileDigest::of(text.as_bytes()))
-    );
+    assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
     assert!(
         document
             .syntax_elements()
@@ -67,7 +73,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
             .iter()
             .any(|symbol| symbol.name == "lamp")
     );
-    let restored = SyntaxFacts::from_parts(text, limits, captured_parts(text, &document))
+    let restored = SyntaxFacts::from_parts(text, limits, captured_parts(&document))
         .expect("checked nested template facts");
     assert_eq!(&restored, document.facts());
     assert_aggregate_bounds(source, &document, &ranges, shipped);
@@ -82,7 +88,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
         limits,
         SyntaxFactsParts {
             symbols,
-            ..captured_parts(text, &document)
+            ..captured_parts(&document)
         },
     );
     assert_eq!(
@@ -95,7 +101,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
 }
 
 /// Captured fields reused by valid and invalid restoration checks.
-fn captured_parts(text: &str, document: &SyntaxDocument) -> SyntaxFactsParts {
+fn captured_parts(document: &SyntaxDocument) -> SyntaxFactsParts {
     SyntaxFactsParts {
         origin: document.facts().origin(),
         language: document.language().clone(),
@@ -109,7 +115,10 @@ fn captured_parts(text: &str, document: &SyntaxDocument) -> SyntaxFactsParts {
         macro_invocations: document.facts().macro_invocations().map(<[_]>::to_vec),
         scope: document.facts().scope().map(<[_]>::to_vec),
         static_facts: document.facts().static_facts().cloned(),
-        source_digest: FileDigest::of(text.as_bytes()),
+        source_identity: document
+            .source_identity()
+            .expect("captured fixture")
+            .clone(),
     }
 }
 
@@ -126,8 +135,7 @@ fn assert_aggregate_bounds(
         limits.syntax_depth_max(),
     )
     .expect("exact aggregate bounds");
-    let exact_raw = shipped
-        .definition()
+    let exact_raw = rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(source, exact)
         .expect("host fits exact aggregate bound");
@@ -143,8 +151,7 @@ fn assert_aggregate_bounds(
         limits.syntax_depth_max(),
     )
     .expect("lower aggregate bound");
-    let below_raw = shipped
-        .definition()
+    let below_raw = rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(source, below)
         .expect("host fits lower aggregate bound");
@@ -181,10 +188,19 @@ fn unshadowed_nested_component_import_preserves_template_ownership() {
 }
 
 fn assert_component_count(text: &str, count: usize) {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::assert_component_count").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("component.ts").expect("source path");
-    let source = SyntaxSource { path: &path, text };
-    let document = ShippedLanguage::TypeScript
-        .definition()
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
+    let document = rift_syntax::language::definition(ShippedLanguage::TypeScript)
         .syntax_provider()
         .analyze(source, SyntaxLimits::default())
         .expect("TypeScript source");
@@ -200,12 +216,25 @@ fn assert_component_count(text: &str, count: usize) {
 
 #[test]
 fn quoted_component_template_keys_keep_import_ownership_and_original_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::quoted_component_template_keys_keep_import_ownership_and_original_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = r#"import {Component} from '@angular/core'; @Component({'template':'<p>{{title}}</p>', "templateUrl": './beacon.html'}) class Beacon {}"#;
     let path = ProjectPath::new("component.ts").expect("source path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(&fixture_file_key_1),
+    };
     for shipped in [ShippedLanguage::TypeScript, ShippedLanguage::TypeScriptTsx] {
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(source, SyntaxLimits::default())
             .expect("TypeScript source");

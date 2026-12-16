@@ -12,7 +12,7 @@ fn fixture(
 ) -> (
     tempfile::TempDir,
     Arc<ReadService>,
-    rift_protocol::read::SymbolFqdn,
+    rift_protocol::read::SymbolAddress,
 ) {
     let directory = tempfile::tempdir().expect("workspace");
     if metadata {
@@ -41,11 +41,8 @@ fn fixture(
         .expect("captured index"),
     );
     let id = if metadata {
-        let matched = reads
-            .index
-            .symbols("open", 1)
-            .expect("physical declaration")[0];
-        rift_protocol::read::SymbolFqdn::parse(
+        let matched = reads.index.symbols("open").expect("physical declaration")[0];
+        rift_protocol::read::SymbolAddress::parse(
             reads
                 .index
                 .assembled_symbol(matched)
@@ -56,7 +53,7 @@ fn fixture(
         )
         .expect("canonical symbol FQDN")
     } else {
-        rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/javascript/beacon/open")
+        rift_protocol::read::SymbolAddress::parse("rift://symbol/javascript/beacon/open")
             .expect("valid exact identity")
     };
     (directory, reads, id)
@@ -125,7 +122,7 @@ fn capture(store: &BoundedViews, reads: &Arc<ReadService>, now: SystemTime) -> C
 
 fn captured_input(reads: &ReadService) -> LocalSymbolViewInput {
     reads
-        .local_search_view_input(true)
+        .local_search_view_input()
         .expect("measured publication")
 }
 
@@ -157,7 +154,6 @@ fn force_included_search_retains_original_source_after_mutation_and_removal() {
             &params,
             &crate::StoreAnswer::identifier_only(),
             &crate::EngineReferences::default(),
-            true,
         )
         .expect("same selected candidates and source");
     let row = inputs
@@ -175,7 +171,6 @@ fn force_included_search_retains_original_source_after_mutation_and_removal() {
     let refused = local_view_input(
         Arc::clone(&material.material.index),
         material.material.metadata.to_vec(),
-        true,
     );
     let now = SystemTime::now();
     let tiny = BoundedViews::new(0, [25; 32]);
@@ -232,7 +227,7 @@ fn force_included_search_retains_original_source_after_mutation_and_removal() {
 #[test]
 fn captured_source_selection_refuses_different_root_owner_and_changed_file_identity() {
     let (directory, reads, _) = fixture(true);
-    let input = reads.local_search_view_input(true).expect("base material");
+    let input = reads.local_search_view_input().expect("base material");
     let (_foreign_directory, foreign, _) = fixture(true);
     assert!(input.with_sources(&foreign.index).is_err());
     let named = rift_index::WorkspaceIndex::build_with_owner(
@@ -252,7 +247,7 @@ fn captured_source_selection_refuses_different_root_owner_and_changed_file_ident
     .expect("same root with a different accepted owner");
     assert!(
         reads
-            .local_search_view_input(true)
+            .local_search_view_input()
             .expect("original material")
             .with_sources(&named)
             .is_err()
@@ -272,7 +267,7 @@ fn captured_source_selection_refuses_different_root_owner_and_changed_file_ident
     .expect("changed publication");
     assert!(
         reads
-            .local_search_view_input(true)
+            .local_search_view_input()
             .expect("original material")
             .with_sources(&changed.index)
             .is_err()
@@ -409,17 +404,6 @@ fn captured_view_refuses_unknown_keys_and_preparing_indices() {
         store.captured_view_at(&other.id, reads.index.root(), reads.index.namespace(), now),
         Err(SymbolUnavailableReason::ViewContext),
     );
-    let input = reads
-        .local_search_view_input(false)
-        .expect("captured preparing material");
-    let view = store
-        .capture_at(input, now)
-        .expect("admission")
-        .expect("view");
-    assert_eq!(
-        store.captured_view_at(&view.id, reads.index.root(), reads.index.namespace(), now),
-        Err(SymbolUnavailableReason::IndexPreparing),
-    );
 }
 
 #[ignore = "manual retained material measurement"]
@@ -461,11 +445,7 @@ fn text_generation_input(index: &rift_index::WorkspaceIndex) -> LocalSymbolViewI
         warnings: Vec::new(),
     })
     .expect("captured metadata");
-    local_view_input(
-        index.symbol_view().expect("captured generation"),
-        metadata,
-        true,
-    )
+    local_view_input(index.symbol_view().expect("captured generation"), metadata)
 }
 
 fn prepared_reads(index: rift_index::WorkspaceIndex) -> Arc<ReadService> {
@@ -941,7 +921,7 @@ fn captured_preparation_views_measure_shared_accounting_cost() {
         }
         store.publish_at(&reads, now);
         let input = reads
-            .local_search_view_input(prepared == total)
+            .local_search_view_input()
             .expect("captured preparation material");
         let held_source = reads
             .index

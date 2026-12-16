@@ -67,21 +67,6 @@ fn package_python_compound_string_annotations_keep_written_type_ranges() {
             && edge.to.as_str().ends_with("/model")
     };
     assert_direct_annotation_aliases(&complete, CONSUMER, alias_read);
-    let prior = complete
-        .edges
-        .iter()
-        .filter(|edge| !compound(edge) && !alias_read(edge))
-        .cloned()
-        .collect::<Vec<_>>();
-    let capped = python_publication_with_limits(
-        &files,
-        None,
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration::default(),
-        Some(prior.len()),
-    );
-    assert_eq!(capped.declarations, complete.declarations);
-    assert_eq!(capped.edges, prior);
 }
 
 fn assert_direct_annotation_aliases(
@@ -165,7 +150,7 @@ fn python_checked_legacy_type_aliases_keep_the_written_module() {
             && edge
                 .occurrence
                 .as_ref()
-                .is_some_and(|site| site.unit.0.ends_with("/demo/consumer.py"))
+                .is_some_and(|site| site.unit.as_str().ends_with("demo/consumer.py"))
     };
     let expected = [
         "definitions.Callback",
@@ -197,13 +182,13 @@ fn python_checked_legacy_type_aliases_keep_the_written_module() {
             edge.kinds == [EdgeKind::HasType]
                 && edge.to.as_str().ends_with(&format!("/demo/types#{alias}"))
                 && edge.occurrence.as_ref().is_some_and(|site| {
-                    site.range.start == offset && site.unit.0.ends_with("/demo/consumer.py")
+                    site.range.start == offset && site.unit.as_str().ends_with("demo/consumer.py")
                 })
         }));
     }
     assert!(publication.edges.iter().all(|edge| {
         edge.occurrence.as_ref().is_none_or(|site| {
-            !site.unit.0.ends_with("/demo/consumer.py")
+            !site.unit.as_str().ends_with("demo/consumer.py")
                 || !edge.to.as_str().ends_with("/demo/hidden")
                 || edge.kinds != [EdgeKind::Reads]
         })

@@ -119,6 +119,7 @@ impl GetSize for SyntaxFacts {
     }
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (identity, tracker) = self.source_identity.get_heap_size_with_tracker(tracker);
         let (language, tracker) = self.language.get_heap_size_with_tracker(tracker);
         let syntax_elements = self.syntax_elements.as_ref().map_or(0, |syntax_elements| {
             syntax_elements
@@ -167,7 +168,8 @@ impl GetSize for SyntaxFacts {
             .as_ref()
             .map_or(0, crate::StaticFacts::retained_bytes);
         (
-            language
+            identity
+                .saturating_add(language)
                 .saturating_add(syntax_elements)
                 .saturating_add(symbols)
                 .saturating_add(retained)

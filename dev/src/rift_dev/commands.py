@@ -38,6 +38,8 @@ from typing import IO, BinaryIO, Final, Protocol, Self, cast
 
 import psutil
 
+from rift_dev.global_fixture import endpoint as global_endpoint
+
 REPOSITORY = Path(__file__).resolve().parents[3]
 
 OUTPUT_BYTES_MAX: Final = 4 * 1024 * 1024
@@ -163,10 +165,12 @@ class Command:
 
     def environment(self) -> dict[str, str] | None:
         """The program's complete environment, or `None` when it inherits this one."""
-        if self.replacement is None and not self.overlay:
+        is_rift = self.name in {"rift", "rift.exe"}
+        if self.replacement is None and not self.overlay and not is_rift:
             return None
         base = dict(os.environ) if self.replacement is None else self.replacement
-        return base | self.overlay
+        defaults = {"RIFT_GLOBAL_ENDPOINT": global_endpoint()} if is_rift else {}
+        return base | defaults | self.overlay
 
     def __str__(self) -> str:
         return shlex.join(self.argv)

@@ -2,19 +2,12 @@
 
 /// Maximum ASCII bytes in one source-resolver identity.
 pub const SOURCE_RESOLVER_ID_BYTES_MAX: usize = 128;
-/// Maximum bytes in one canonical source-unit URI.
-pub const SOURCE_UNIT_ID_BYTES_MAX: usize = 8_192;
-/// Canonical prefix for resolver-owned source-unit identities.
-pub const SOURCE_UNIT_URI_PREFIX: &str = "rift://source/";
+pub use rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 /// Canonical prefix for symbol FQDNs.
 pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";
 /// Prefix of physical declaration keys.
 pub const DECLARATION_ADDRESS_PREFIX: &str = "rift://declaration/";
 
-/// Canonical source-unit address separator.
-pub const SOURCE_UNIT_SEPARATOR: char = '/';
-/// Encoded width of one source-unit address separator.
-pub const SOURCE_UNIT_SEPARATOR_BYTES: usize = 1;
 /// Punctuation accepted after first source-resolver byte.
 pub const SOURCE_RESOLVER_PUNCTUATION: &[u8] = b"_.-";
 /// Marker introducing one percent-encoded byte.
@@ -66,15 +59,8 @@ pub const WORKSPACE_FILES_MAX_DEFAULT: usize = 100_000;
 /// together. The served index reads its own bound from `[source] workspace_size`; this
 /// restates that key's own default.
 pub const WORKSPACE_BYTES_MAX_DEFAULT: usize = 512 * 1_024 * 1_024;
-/// Default maximum declarations one workspace publication holds, every language together.
-/// The served index reads its own bound from `[source] declarations`; this restates that
-/// key's own default, and files whose declarations stand past it are left out of the index
-/// and named in the build's warnings.
-pub const WORKSPACE_DECLARATIONS_MAX_DEFAULT: usize = 1_000_000;
 /// Default maximum directory depth scanned from one workspace.
 pub const WORKSPACE_DIRECTORY_DEPTH_MAX_DEFAULT: usize = 64;
-/// Default maximum results returned by one read query.
-pub const READ_RESULTS_MAX_DEFAULT: usize = 1_000;
 /// Directories excluded from current-workspace indexing.
 pub const WORKSPACE_IGNORED_DIRECTORIES: &[&str] = &[".git", ".rift", "target"];
 /// Default maximum results returned by one search call.
@@ -83,10 +69,6 @@ pub const SEARCH_RESULTS_DEFAULT: usize = 20;
 pub const FORCE_INCLUDE_FILES_MAX: usize = 256;
 /// Hexadecimal characters in one SHA-256 digest.
 pub const SHA256_HEX_LENGTH: usize = 64;
-/// Hexadecimal characters kept from a SHA-256 digest on the wire. Full-length
-/// hashing stays internal to identity computation; a wire `Digest` truncates
-/// to this width at the boundary.
-pub const DIGEST_WIRE_CHARS: usize = 8;
 /// GitHub API endpoint naming the latest official Rift release.
 pub const RELEASE_API_URL: &str = "https://api.github.com/repos/volarized/rift/releases/latest";
 /// Download service redirecting official Rift release assets to GitHub.
@@ -114,14 +96,9 @@ pub const HTTPS_SCHEME: &str = "https";
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::source::{
-        SOURCE_DECLARATIONS_DEFAULT, SOURCE_FILES_DEFAULT, SOURCE_WORKSPACE_BYTES_DEFAULT,
-    };
+    use rift_protocol::source::{SOURCE_FILES_DEFAULT, SOURCE_WORKSPACE_BYTES_DEFAULT};
 
-    use super::{
-        WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-        WORKSPACE_FILES_MAX_DEFAULT,
-    };
+    use super::{WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_FILES_MAX_DEFAULT};
 
     /// A `usize` constant cannot be written as the `u64` the table declares, so the two
     /// spellings are pinned to each other here instead.
@@ -131,10 +108,6 @@ mod tests {
         assert_eq!(
             WORKSPACE_BYTES_MAX_DEFAULT as u64,
             SOURCE_WORKSPACE_BYTES_DEFAULT
-        );
-        assert_eq!(
-            WORKSPACE_DECLARATIONS_MAX_DEFAULT as u64,
-            SOURCE_DECLARATIONS_DEFAULT
         );
     }
 }

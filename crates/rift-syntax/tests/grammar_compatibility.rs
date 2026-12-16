@@ -435,12 +435,38 @@ fn test_tsx_fixture_breaks_through_the_plain_typescript_grammar() {
 
 #[test]
 fn test_contextual_global_keeps_identifier_ranges_and_ambient_scope() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_contextual_global_keeps_identifier_ranges_and_ambient_scope"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_contextual_global_keeps_identifier_ranges_and_ambient_scope"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("index.ts").expect("syntax fixture path");
     let text = "export {};\nfunction pass(global = true) { return global; }\nconst global = true;\npass(global);\nfunction inspect() { const global = globalThis as any; return global?.process }\nfunction make() { const global = class {}; class Child extends global {} }\ndeclare global { interface Ambient {} }\n";
     for dialect in [TypeScriptDialect::TypeScript, TypeScriptDialect::Tsx] {
         let provider = dialect.provider();
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("contextual global syntax");
         assert!(!document.has_errors());
         for (prefix, occurrence) in [
@@ -472,6 +498,7 @@ fn test_contextual_global_keeps_identifier_ranges_and_ambient_scope() {
                 SyntaxSource {
                     path: &path,
                     text: "function broken(global: ) {}",
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::default(),
             )
@@ -482,12 +509,47 @@ fn test_contextual_global_keeps_identifier_ranges_and_ambient_scope() {
 
 #[test]
 fn test_newline_separated_generic_call_signatures_keep_their_spans() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_newline_separated_generic_call_signatures_keep_their_spans"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_newline_separated_generic_call_signatures_keep_their_spans"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_3 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_newline_separated_generic_call_signatures_keep_their_spans"
+        )
+        .to_owned(),
+        "3".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "export type Handler<T> = {\n    (): T\n    <U>(value: U): U\n} & T\n\nexport type Container<T> = {\n    listen: {\n        (value: T): T\n        <U>(value: U): U\n    }\n}\n";
     let path = ProjectPath::new("index.ts").expect("syntax fixture path");
     for dialect in [TypeScriptDialect::TypeScript, TypeScriptDialect::Tsx] {
         let provider = dialect.provider();
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("call signature syntax");
         assert!(!document.has_errors());
         let signatures = document
@@ -514,6 +576,7 @@ fn test_newline_separated_generic_call_signatures_keep_their_spans() {
                 SyntaxSource {
                     path: &path,
                     text: "export type Invalid<T> = { (): T <U>(value: U): U }",
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::default(),
             )
@@ -524,6 +587,7 @@ fn test_newline_separated_generic_call_signatures_keep_their_spans() {
                 SyntaxSource {
                     path: &path,
                     text: "type Control<T> = { value: Array<\n T\n> };\nconst comparison = 1\n< 2;\nconst genericValue = <T,>(value: T): T => value;\nconst invoked = genericValue\n<string>('value');",
+                    identity: Some(&fixture_file_key_3),
                 },
                 SyntaxLimits::default(),
             )
@@ -534,6 +598,16 @@ fn test_newline_separated_generic_call_signatures_keep_their_spans() {
 
 #[test]
 fn test_generic_inline_import_types_keep_following_declarations() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_generic_inline_import_types_keep_following_declarations"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("index.d.ts").expect("syntax fixture path");
     let source = concat!(
         "type Local = import('./payload.js').Plain;\n",
@@ -546,7 +620,14 @@ fn test_generic_inline_import_types_keep_following_declarations() {
         let provider = dialect.provider();
         let parse = |text| {
             provider
-                .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text,
+                        identity: Some(&fixture_file_key_1),
+                    },
+                    SyntaxLimits::default(),
+                )
                 .expect("generic inline import fixture")
         };
         let document = parse(source);

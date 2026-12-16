@@ -1,4 +1,4 @@
-//! Canonical JSON: the one rendering a digest is taken over.
+//! Canonical JSON: the stable rendering of structured values.
 //!
 //! Two publications of the same facts must hash alike on every supported platform, so
 //! the bytes a digest covers are [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)
@@ -35,8 +35,7 @@ mod tests {
         );
     }
 
-    /// Nested objects sort at every depth, so a record's digest does not depend on the
-    /// order its fields were built in.
+    /// Nested objects sort at every depth, independently of field insertion order.
     #[test]
     fn test_canonical_json_sorts_nested_members() {
         let value = json!({ "outer": { "z": 1, "a": { "y": 2, "b": 3 } } });

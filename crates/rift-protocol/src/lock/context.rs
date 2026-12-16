@@ -115,7 +115,7 @@ mod tests {
             "port": 12345,
             "token": "a".repeat(super::super::SERVER_TOKEN_LENGTH),
             "pid": 42,
-            "identity": {"version": "0.0.11", "schema_digest": "b".repeat(64)},
+            "identity": {"version": "0.0.11"},
             "server": {},
         })
     }

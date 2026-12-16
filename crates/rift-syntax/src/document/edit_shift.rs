@@ -11,6 +11,7 @@
 
 use super::{ByteRange, MacroInvocation, Scope, ScopeRange, SyntaxFacts, SyntaxSymbol};
 use crate::rust::RustSymbolKind;
+use rift_protocol::language::ShippedLanguage;
 
 /// One contiguous byte change between an old and a new source of one path.
 ///
@@ -301,7 +302,7 @@ impl SyntaxFacts {
     #[must_use]
     pub fn body_edit(&self, old_source: &str, new: &Self, new_source: &str) -> Option<EditShift> {
         let limits = self.syntax_limits?;
-        if self.language.name != "rust"
+        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
             || new.language != self.language
             || self.has_errors
             || new.has_errors
@@ -368,6 +369,12 @@ mod tests {
         "pub fn first() -> u8 {\n    1\n}\n\npub fn second() {}\n\npub struct Third;\n";
 
     fn facts(source: &str) -> Arc<SyntaxFacts> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::facts").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("valid path");
         crate::registry::provider_for_extension("rs")
             .expect("the Rust provider claims rs")
@@ -375,6 +382,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )

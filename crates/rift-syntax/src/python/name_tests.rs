@@ -6,12 +6,19 @@ use super::*;
 
 /// The captured reads and writes of plain names, in source order.
 fn captured(source: &str) -> Vec<(u64, &str, ReferenceRole)> {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::captured").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("pkg/names.py").expect("valid fixture path");
     let document = PythonSyntaxProvider::default()
         .analyze(
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )

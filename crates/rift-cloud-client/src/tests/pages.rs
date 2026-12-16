@@ -14,9 +14,13 @@ async fn test_fixture_paged_reads_ask_for_the_advertised_page_limit() {
             .await;
         assert!(pages.is_ok(), "{pages:?}");
         assert_eq!(server.state.last_query.lock().await.as_deref(), Some(asked));
-        let result = client.symbol(&symbol_request()).await.expect("exact read");
+        let result = client
+            .symbols_with_evidence(&symbol_request())
+            .await
+            .map(|read| read.value)
+            .expect("exact read");
         assert!(
-            matches!(result, ExactSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
+            matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } if candidates.len() == 1)
         );
         assert_eq!(server.state.last_query.lock().await.as_deref(), None);
         let requests = server.state.request_log.lock().await;
@@ -57,25 +61,22 @@ async fn test_fixture_capabilities_accept_a_page_limit_up_to_the_client_bound() 
 
 #[test]
 fn test_advertised_page_limit_cuts_the_caller_limit() {
-    let mut capabilities: ContextBounds =
+    let mut capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     capabilities.bounds.page_limit_max = 200;
     assert_eq!(advertised_page_limit(PAGE_LIMIT_MAX, &capabilities), 200);
     assert_eq!(advertised_page_limit(20, &capabilities), 20);
 }
 
-/// Returns the requested fixture page; the first carries `result_truncated` at the body bound.
+/// Returns the requested fixture page.
 pub(super) fn body_bound_page(
-    mut first: serde_json::Value,
+    first: serde_json::Value,
     second: serde_json::Value,
     page: Option<&str>,
 ) -> serde_json::Value {
     if page.is_some() {
         return second;
     }
-    first["warnings"] = serde_json::json!([
-        {"code": "result_truncated", "detail": "the page stopped at the response body bound"}
-    ]);
     first
 }
 
@@ -90,8 +91,8 @@ async fn a_short_page_above_its_reported_total_refuses() {
 }
 
 /// Symbol page assembly refuses a page that changes revision, repeats a declaration, or
-/// repeats a page, and records the refusal a later request answers; it stops at the
-/// advertised candidate bound.
+/// repeats a page, and records the refusal a later request answers; otherwise it reads
+/// every page of the captured publication.
 #[tokio::test]
 async fn test_fixture_search_page_assembly_records_refusals() {
     let refusals = [
@@ -115,13 +116,13 @@ async fn test_fixture_search_page_assembly_records_refusals() {
         assert_eq!(server.state.requests.load(Ordering::SeqCst), 3, "{field}");
     }
 
-    let (server, client) = operation_client(OperationFixture::CandidateBound).await;
+    let (server, client) = operation_client(OperationFixture::SearchPages).await;
     let pages = client
         .search_packages_pages(&search_request(), 1)
         .await
-        .expect("candidate bound page");
-    assert_eq!(pages.items.len(), 1);
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+        .expect("all published pages");
+    assert_eq!(pages.items.len(), 2);
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 3);
 }
 
 /// Exact declaration reads send the requested page and count unchanged.
@@ -131,7 +132,11 @@ async fn exact_declaration_page_keeps_its_bounds() {
     request.page = 1;
     request.max_results = 1;
     let (server, client) = operation_client(OperationFixture::Valid).await;
-    client.symbol(&request).await.expect("exact page");
+    client
+        .symbols_with_evidence(&request)
+        .await
+        .map(|read| read.value)
+        .expect("exact page");
     let requests = server.state.request_log.lock().await;
     let body: serde_json::Value =
         serde_json::from_slice(&requests.last().expect("request").body).expect("body");

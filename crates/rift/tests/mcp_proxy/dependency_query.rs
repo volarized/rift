@@ -50,7 +50,6 @@ fn row(answer: &Value) -> TestResult<&Value> {
 #[tokio::test]
 async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
-        python_collection: true,
         withheld_features: &["declarations", "edges"],
         ..FixtureOptions::default()
     })
@@ -85,14 +84,15 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     let identity = projected["symbol"]["value"]
         .as_str()
         .ok_or("canonical package declaration")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert!(
-        matches!(parsed.namespace(), rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } if manager == "pypi" && name == "greeting")
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
+    assert_eq!(parsed.language().name, "python");
     let unit = query::iri(projected, "unit")?;
-    let (owner, path) = rift_protocol::identity::parse_source_unit_identity(unit)?;
-    assert_eq!(owner, Some(parsed.namespace()));
-    assert_eq!(path.as_str(), "greeting/core.py");
+    let address = rift_protocol::identity::SourceAddress::parse(unit)?;
+    let (owner, path) = address.released_path().ok_or("released source address")?;
+    assert!(
+        matches!(owner, rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } if manager == "pypi" && name == "greeting")
+    );
+    assert_eq!(path, "greeting/core.py");
     let start = query::literal(projected, "start")?.parse::<usize>()?;
     let end = query::literal(projected, "end")?.parse::<usize>()?;
     let selected_bytes = SOURCE.get(start..end).ok_or("admitted package range")?;
@@ -112,12 +112,9 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     await_workspace_ready(&client).await?;
     let unadmitted = proxied_call(&client, "search", &json!({"query":statement})).await?;
     assert_eq!(unadmitted["outcome"], "unavailable", "{unadmitted}");
-    assert_eq!(
-        unadmitted["reason"], "insufficient_coverage",
-        "{unadmitted}"
-    );
+    assert_eq!(unadmitted["reason"], "no_results_found", "{unadmitted}");
     assert!(!fixture.requests().await.iter().any(|request| {
-        request.uri.ends_with("/facets")
+        request.uri.ends_with("/sources")
             && request
                 .body
                 .as_ref()

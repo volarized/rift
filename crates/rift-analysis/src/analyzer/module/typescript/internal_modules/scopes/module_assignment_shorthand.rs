@@ -1,9 +1,10 @@
 //! Placement of shorthand written to an earlier module variable.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptNodeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{
     ByteRange, ScopedIdentityAnchors, StaticAssignedObject, StaticBinding, StaticBindingKind,
     StaticBodyMember, StaticFacts, SyntaxSymbol,
@@ -20,13 +21,14 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|facts| {
             !facts.assigned_objects().is_empty()
                 && !withheld.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -94,7 +96,7 @@ impl<'source> FileScopes<'source> {
             let receiver =
                 checked_module_receiver(file, facts, self.source, write, &declarations, &bindings)
                     .and_then(|name| anchors.get(name))
-                    .and_then(|id| SymbolFqdn::parse(id.as_str()).ok());
+                    .and_then(|id| SymbolAddress::parse(id.as_str()).ok());
             let Some((local_id, property_id)) =
                 local_group_identity(&anchors[name], local.declaration_ordinal)
                     .zip(receiver.and_then(|id| literal_property_identity(&id, &property.name)))
@@ -138,12 +140,12 @@ fn initializer_members<'source>(
 fn place_initializer_members(
     file: &SelectedFile<'_>,
     local: &SyntaxSymbol,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
     members: &[(&SyntaxSymbol, &StaticBodyMember)],
-    occupied: &mut BTreeSet<SymbolFqdn>,
+    occupied: &mut BTreeSet<SymbolAddress>,
     placed: &mut ScopedIdentityAnchors,
 ) {
-    let Ok(owner) = SymbolFqdn::parse(identity.as_str()) else {
+    let Ok(owner) = SymbolAddress::parse(identity.as_str()) else {
         return;
     };
     let mut unique = BTreeMap::<&str, Option<&SyntaxSymbol>>::new();

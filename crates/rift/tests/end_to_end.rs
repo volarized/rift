@@ -16,45 +16,24 @@ use harness::{
 use serde_json::json;
 use std::time::Duration;
 
-/// Calls `search` until the expected content hit appears.
-///
-/// Workspace map readiness covers local file preparation. The lexical lane commits its
-/// initial write behind that publication. The expected content hit proves that the
-/// store has indexed the file.
-///
-/// # Errors
-///
-/// Returns an error if the store does not rank the answer after 60 polling delays and up
-/// to 60 follow-up requests. The 50 ms delays total at most three seconds; request time
-/// is additional. Each proxied call allows up to eight attempts, each with a 45-second
-/// timeout.
+/// Reads the expected content hit through `search`.
+/// The expected content hit is served after the shared readiness gate.
 async fn search_after_population(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     arguments: &serde_json::Value,
     expected_path: &str,
 ) -> TestResult<serde_json::Value> {
-    const SEARCH_TIER_ATTEMPTS_MAX: usize = 60;
-    const SEARCH_TIER_POLL: Duration = Duration::from_millis(50);
-
-    let query = arguments["query"].as_str().unwrap_or("<missing query>");
-    let mut answer = proxied_call(client, "search", arguments).await?;
-    for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
-        let bindings = answer["answer"]["bindings"].as_array();
-        let found = bindings.is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row["path"]["value"] == expected_path && row["matched_by"]["value"] == "content"
-            })
-        });
-        if found || (bindings.is_none() && answer["reason"] != "index_preparing") {
-            return Ok(answer);
-        }
-        tokio::time::sleep(SEARCH_TIER_POLL).await;
-        answer = proxied_call(client, "search", arguments).await?;
+    let answer = proxied_call(client, "search", arguments).await?;
+    let found = answer["answer"]["bindings"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["path"]["value"] == expected_path && row["matched_by"]["value"] == "content"
+        })
+    });
+    if found {
+        Ok(answer)
+    } else {
+        Err(format!("search did not return a content hit for {expected_path}: {answer:#}").into())
     }
-    Err(format!(
-        "search did not return a content hit for {expected_path} from query {query}. Last answer: {answer:#}"
-    )
-    .into())
 }
 
 // Defect 7 - `TextFileInclusion::includes` matched `path.extension()`, which
@@ -166,33 +145,41 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("rust/rift_live_fixture#Round", "export", None),
     (
-        "javascript/@file/main.js#outer/local",
+        "javascript/main#outer/local",
         "variable",
-        Some("javascript/@file/main.js#outer"),
+        Some("javascript/main#outer"),
     ),
     (
-        "javascript/@file/main.js#obj/method",
+        "javascript/main#obj/method",
         "method",
-        Some("javascript/@file/main.js#obj"),
+        Some("javascript/main#obj"),
     ),
     (
-        "javascript/@file/main.js#default/anon",
+        "javascript/main#default/anon",
         "method",
-        Some("javascript/@file/main.js#default"),
+        Some("javascript/main#default"),
     ),
     (
-        "javascript/@file/main.js#Widget/count",
+        "javascript/main#Widget/count",
         "property",
-        Some("javascript/@file/main.js#Widget"),
+        Some("javascript/main#Widget"),
     ),
-    ("javascript/@file/main.js#major", "variable", None),
-    ("javascript/@file/main.js#mi", "variable", None),
+    ("javascript/main#major", "variable", Some("javascript/main")),
+    ("javascript/main#mi", "variable", Some("javascript/main")),
     ("python/pkg", "module", None),
     ("python/pkg#Model", "export", None),
-    ("python/pkg/models#A", "variable", None),
-    ("python/pkg/models#B", "variable", None),
-    ("python/pkg/models#Pair", "type_alias", None),
-    ("python/pkg/models#FLAG", "variable", None),
+    ("python/pkg/models#A", "variable", Some("python/pkg/models")),
+    ("python/pkg/models#B", "variable", Some("python/pkg/models")),
+    (
+        "python/pkg/models#Pair",
+        "type_alias",
+        Some("python/pkg/models"),
+    ),
+    (
+        "python/pkg/models#FLAG",
+        "variable",
+        Some("python/pkg/models"),
+    ),
     (
         "python/pkg/models#Model/save",
         "method",
@@ -222,7 +209,7 @@ async fn known_map(
     }
 }
 
-/// Declaration facts retain their containers and public import paths through the CLI.
+/// Nested declarations and public import paths remain addressable through the CLI.
 ///
 /// The one served fixture here that keeps the shipped `[dependencies]` table, so each
 /// native runner starts a server over its own `rustc`, Node.js, and Python.
@@ -252,7 +239,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
                 "A, B = 1, 2\ntype Pair = tuple[int, int]\nif True:\n    FLAG = 1\nclass Model:\n    def __init__(self):\n        self.name = 'x'\n    def save(self):\n        pass\n",
             ),
         ],
-        "",
+        "[global]\nenabled = false\n",
         &assigned_port_key()?,
     )?;
     let root = directory.path();
@@ -272,10 +259,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         .current_dir(root)
         .output()?;
     let probed = String::from_utf8(probed.stdout)?;
-    let version = probed
-        .split_whitespace()
-        .nth(1)
-        .ok_or("`rustc --version` prints a version")?;
+    let version = probed.split_whitespace().nth(1).ok_or("rustc version")?;
     let rust = map["packages"]
         .as_array()
         .ok_or("the map lists packages")?
@@ -286,25 +270,40 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         rust["version"], version,
         "the server probed this machine's own toolchain: {map:#}"
     );
+    let context = rift_protocol::identity::SymbolNamespace::Local;
     for &(path, kind, container) in DECLARATION_READS {
-        let id = format!("rift://symbol/local/~/{path}");
-        let answer = proxied_call(
+        let id = format!("rift://symbol/{path}");
+        let source_path = match path {
+            value if value.starts_with("rust/") => "lib.rs",
+            value if value.starts_with("javascript/") => "main.js",
+            "python/pkg" | "python/pkg#Model" => "pkg/__init__.py",
+            _ => "pkg/models.py",
+        };
+        let request = crate::workspace_client::symbol_source_request(&id, &context, source_path)?;
+        let answer = proxied_call(&client, "symbols", &request).await?;
+        let candidate = &answer["candidates"][0];
+        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{answer}");
+        assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
+        let expected = container.map(|path| format!("rift://symbol/{path}"));
+        let enclosing = proxied_call(
             &client,
-            "symbols",
-            &json!({"fqdn":id, "page":1, "max_results":10}),
+            "search",
+            &json!({"query":format!("SELECT ?container {{ ?container :contains <{id}> }}")}),
         )
         .await?;
-        assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
-        assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
+        let rows = crate::workspace_client::query::rows(&enclosing)?;
+        let actual = rows
+            .iter()
+            .map(|row| crate::workspace_client::query::iri(row, "container"))
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
-            answer["symbol"]["container"].as_str(),
-            expected.as_deref(),
-            "{answer}"
+            actual,
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{enclosing}"
         );
         if kind != "export" {
             assert_eq!(
-                answer["declarations"].as_array().map(Vec::len),
+                candidate["sources"].as_array().map(Vec::len),
                 Some(1),
                 "{answer}"
             );
@@ -318,38 +317,85 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
     Ok(())
 }
 
-/// Newly collected declarations use the same paging contract for symbols and facets.
+/// Newly collected declarations use the same paging contract for symbols and syntax queries.
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
-    let request = json!({"fqdn":id, "page":1, "max_results":1});
-    let symbol = proxied_call(client, "symbols", &request).await?;
+    let id = "rift://symbol/rust/rift_live_fixture#Point/x";
+    let mut request = crate::workspace_client::symbol_source_request(
+        id,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        "lib.rs",
+    )?;
+    request["max_results"] = json!(1);
+    let symbol = harness::proxied_result(client, "symbols", &request)
+        .await?
+        .structured_content
+        .ok_or("symbol candidate result")?;
+    let selected = &symbol["symbols"][0];
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
-        symbol["pagination"],
+        selected["pagination"],
         json!({"page":1,"pages":1,"max_results":1,"total":1})
     );
     assert!(
-        symbol["symbol"]["kinds"]
+        selected["candidates"][0]["symbol"]["kinds"]
             .as_array()
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
     );
-    let request = json!({"fqdn":id,"revision":revision,"page":1,"max_results":1});
-    let facets = proxied_call(client, "facets", &request).await?;
-    assert_eq!(facets["pagination"], symbol["pagination"]);
-    assert_eq!(facets["revision"], revision);
-    assert_eq!(facets["declarations"][0]["kind"], "field_declaration");
-    for (tool, selector) in [("symbols", "fqdn"), ("facets", "fqdn")] {
-        let request = json!({selector:id,"revision":revision,"page":2,"max_results":1});
-        let answer = proxied_call(client, tool, &request).await?;
-        assert_eq!(answer["declarations"], json!([]), "{answer}");
+    let query = format!(
+        "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
+    );
+    let syntax_request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
+    let syntax = proxied_call(client, "search", &syntax_request).await?;
+    assert_eq!(syntax["pagination"], selected["pagination"]);
+    assert_eq!(syntax["revision"], revision);
+    let rows = crate::workspace_client::query::rows(&syntax)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        crate::workspace_client::query::literal(&rows[0], "kind")?,
+        "field_declaration"
+    );
+    for (tool, request, field) in [
+        (
+            "symbols",
+            {
+                request["revision"] = json!(revision);
+                request["page"] = json!(2);
+                request
+            },
+            "candidates",
+        ),
+        (
+            "search",
+            json!({"query":query,"revision":revision,"page":2,"max_results":1}),
+            "bindings",
+        ),
+    ] {
+        let answer = harness::proxied_result(client, tool, &request)
+            .await?
+            .structured_content
+            .ok_or("paged structured result")?;
+        let selected = if tool == "symbols" {
+            &answer["symbols"][0]
+        } else {
+            &answer
+        };
+        let rows = if tool == "search" {
+            &selected["answer"][field]
+        } else {
+            &selected[field]
+        };
+        assert_eq!(rows, &json!([]), "{answer}");
         assert_eq!(
-            answer["pagination"],
+            selected["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
-        assert_eq!(answer["revision"], revision);
+        if tool == "search" {
+            assert_eq!(answer["revision"], revision);
+        }
     }
+
     Ok(())
 }

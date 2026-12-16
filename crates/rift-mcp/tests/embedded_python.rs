@@ -40,7 +40,7 @@ async fn incoming_references(configuration: &str, provider: &str) -> TestResult 
         Some(configuration.to_owned()),
     )
     .await?;
-    let seed = workspace_client::captured_seed(&client, "serve", "service.py").await?;
+    let seed = workspace_client::captured_owner(&client, "serve", "service.py").await?;
     let answer = call_retrying_acceptance(
         &client,
         tool_request(

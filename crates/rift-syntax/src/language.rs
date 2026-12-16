@@ -1,11 +1,13 @@
 //! The languages this build ships: one closed identity, one definition list.
 //!
-//! A new language is one [`LanguageDefinition`] implementation and one entry
-//! in [`definitions`]. The registry, the workspace walk, and the effective
-//! language policy all derive from that list, so nothing else names a
-//! language twice.
+//! [`ShippedLanguage`] owns wire identities in the protocol crate. Each entry
+//! in [`definitions`] binds one shipped identity to its syntax provider and
+//! file extensions. The registry and effective language policy use that list.
 
+pub use rift_protocol::language::ShippedLanguage;
+#[cfg(test)]
 use rift_protocol::read::Language;
+#[cfg(test)]
 use strum::VariantArray;
 
 use crate::javascript::JavaScriptSyntaxProvider;
@@ -18,106 +20,24 @@ use crate::toml::TomlSyntaxProvider;
 use crate::typescript::TypeScriptDialect;
 use crate::yaml::YamlSyntaxProvider;
 
-/// One language and dialect this build ships, closed at compile time.
+/// This build's definition for the language.
 ///
-/// The wire `Language` stays open, since configuration may name languages no
-/// build ships; this enum closes over what the build itself serves, so a
-/// match on it cannot silently miss a shipped language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, VariantArray)]
-pub enum ShippedLanguage {
-    /// Rust.
-    Rust,
-    /// JavaScript, JSX included under the one pinned grammar.
-    JavaScript,
-    /// Plain TypeScript, where an angle bracket opens a type construct.
-    TypeScript,
-    /// The TSX dialect of TypeScript, where an angle bracket opens JSX.
-    TypeScriptTsx,
-    /// Markdown.
-    Markdown,
-    /// JSON.
-    Json,
-    /// HTML elements, scripts, and styles.
-    Html,
-    /// Angular templates selected explicitly by their component context.
-    HtmlAngular,
-    /// CSS stylesheets.
-    Css,
-    /// Vue single-file components.
-    Vue,
-    /// Svelte components.
-    Svelte,
-    /// C implementation files and default headers.
-    C,
-    /// C++ implementation files and explicitly selected headers.
-    Cpp,
-    /// Cython sources, declarations, and includes.
-    Cython,
-    /// JSON with comments under an independent provider identity.
-    Jsonc,
-    /// YAML.
-    Yaml,
-    /// TOML.
-    Toml,
-    /// Python.
-    Python,
-    /// Java.
-    Java,
-    /// Kotlin, including scripts.
-    Kotlin,
+/// # Panics
+///
+/// Panics when the definition list carries no entry for the variant: a
+/// programmer error in [`definitions`], pinned by the registry's
+/// assembly and this module's own completeness test.
+#[must_use]
+#[track_caller]
+pub fn definition(shipped: ShippedLanguage) -> &'static dyn LanguageDefinition {
+    definitions()
+        .iter()
+        .copied()
+        .find(|definition| definition.shipped() == shipped)
+        .unwrap_or_else(|| {
+            unreachable!("every shipped language has one definition: variant={shipped:?}")
+        })
 }
-
-impl ShippedLanguage {
-    /// The wire identity this variant spells.
-    #[must_use]
-    pub fn language(self) -> Language {
-        let (name, dialect) = match self {
-            Self::Rust => ("rust", None),
-            Self::JavaScript => ("javascript", None),
-            Self::TypeScript => ("typescript", None),
-            Self::TypeScriptTsx => ("typescript", Some("tsx")),
-            Self::Markdown => ("markdown", None),
-            Self::Json => ("json", None),
-            Self::Yaml => ("yaml", None),
-            Self::Toml => ("toml", None),
-            Self::Python => ("python", None),
-            Self::Java => ("java", None),
-            Self::Kotlin => ("kotlin", None),
-            Self::Html => ("html", None),
-            Self::HtmlAngular => ("html", Some("angular")),
-            Self::Css => ("css", None),
-            Self::Vue => ("vue", None),
-            Self::Svelte => ("svelte", None),
-            Self::C => ("c", None),
-            Self::Cpp => ("cpp", None),
-            Self::Cython => ("cython", None),
-            Self::Jsonc => ("jsonc", None),
-        };
-        Language {
-            name: name.to_owned(),
-            dialect: dialect.map(str::to_owned),
-        }
-    }
-
-    /// This build's definition for the language.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the definition list carries no entry for the variant: a
-    /// programmer error in [`definitions`], pinned by the registry's
-    /// assembly and this module's own completeness test.
-    #[must_use]
-    pub fn definition(self) -> &'static dyn LanguageDefinition {
-        definitions()
-            .iter()
-            .copied()
-            .find(|definition| definition.shipped() == self)
-            .unwrap_or_else(|| {
-                unreachable!("every shipped language has one definition: variant={self:?}")
-            })
-    }
-}
-
 /// One shipped language's build contract: its identity, the file extensions
 /// it claims, and the syntax tier parsing them.
 pub trait LanguageDefinition: std::fmt::Debug + Send + Sync {
@@ -146,6 +66,7 @@ pub trait LanguageDefinition: std::fmt::Debug + Send + Sync {
 /// Every definition this build ships, in registration order: the one list a
 /// new language joins.
 #[must_use]
+#[track_caller]
 pub fn definitions() -> &'static [&'static dyn LanguageDefinition] {
     &[
         &RustDefinition,
@@ -159,6 +80,7 @@ pub fn definitions() -> &'static [&'static dyn LanguageDefinition] {
         &PythonDefinition,
         &crate::jvm::JvmLanguage::Java,
         &crate::jvm::JvmLanguage::Kotlin,
+        &crate::jvm::KotlinScriptDefinition,
         &HtmlDefinition,
         &AngularDefinition,
         &CssDefinition,
@@ -343,6 +265,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_variant_reads_back_from_its_wire_identity() {
+        for variant in ShippedLanguage::VARIANTS {
+            assert_eq!(ShippedLanguage::of(&variant.language()), Some(*variant));
+        }
+        let unshipped = Language {
+            name: "typescript".to_owned(),
+            dialect: Some("angular".to_owned()),
+        };
+        assert_eq!(ShippedLanguage::of(&unshipped), None);
+        assert!(ShippedLanguage::TypeScriptTsx.is_ecmascript());
+        assert!(!ShippedLanguage::Python.is_ecmascript());
+    }
+
+    #[test]
     fn test_definitions_cover_every_shipped_language_exactly_once() {
         let listed: Vec<ShippedLanguage> = definitions()
             .iter()
@@ -367,7 +303,12 @@ mod tests {
     #[test]
     fn test_definition_answers_each_variant_with_its_own_entry() {
         for variant in ShippedLanguage::VARIANTS {
-            assert_eq!(variant.definition().shipped(), *variant);
+            assert_eq!(crate::language::definition(*variant).shipped(), *variant);
+            assert_eq!(ShippedLanguage::of(&variant.language()), Some(*variant));
+            assert_eq!(
+                ShippedLanguage::from_parts(variant.spelling().0, None),
+                Some(variant.without_dialect())
+            );
         }
     }
 
@@ -405,6 +346,8 @@ mod tests {
             ("cjs", ShippedLanguage::JavaScript),
             ("mts", ShippedLanguage::TypeScript),
             ("cts", ShippedLanguage::TypeScript),
+            ("kt", ShippedLanguage::Kotlin),
+            ("kts", ShippedLanguage::KotlinScript),
         ] {
             let provider = crate::registry::provider_for_extension(extension)
                 .unwrap_or_else(|| panic!("a shipped language claims {extension}"));

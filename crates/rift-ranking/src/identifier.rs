@@ -16,12 +16,6 @@ use std::collections::BTreeMap;
 use crate::document::{DocumentIdentity, FieldSet, SearchableField};
 use crate::fusion::{RankedIdentity, RankingInput, RankingInputKind};
 
-/// Identifier candidates one query may contribute.
-///
-/// A question carries a handful of names at most. The bound stops a pathological
-/// query from turning one search into a scan per token.
-pub const IDENTIFIER_CANDIDATES_MAX: usize = 16;
-
 /// Characters that continue an identifier token inside prose, beyond the
 /// alphanumerics every language shares.
 ///
@@ -232,8 +226,7 @@ impl IdentifierCandidate {
     }
 }
 
-/// Extracts the identifiers a query carries, best first, at most
-/// [`IDENTIFIER_CANDIDATES_MAX`] of them.
+/// Extracts every identifier a query carries, best first.
 ///
 /// Four shapes qualify, in this order:
 ///
@@ -256,9 +249,6 @@ pub fn identifier_candidates(query: &str) -> Vec<IdentifierCandidate> {
         push_candidate(&mut candidates, trimmed);
     }
     for token in trimmed.split(|character: char| !is_identifier_character(character)) {
-        if candidates.len() >= IDENTIFIER_CANDIDATES_MAX {
-            break;
-        }
         let token = token.trim_matches(|character| IDENTIFIER_JOINERS.contains(&character));
         if token.is_empty() {
             continue;
@@ -274,15 +264,13 @@ pub fn identifier_candidates(query: &str) -> Vec<IdentifierCandidate> {
             push_candidate(&mut candidates, token);
         }
     }
-    candidates.truncate(IDENTIFIER_CANDIDATES_MAX);
     candidates
 }
 
 /// Whether another query token or qualified-name final segment differs only in case.
 ///
 /// No tokens are retained beside the candidates. Parsed queries bound this scan at
-/// [`crate::QUERY_BYTES_MAX`] bytes, and extraction stops at
-/// [`IDENTIFIER_CANDIDATES_MAX`] candidates.
+/// [`crate::QUERY_BYTES_MAX`] bytes.
 fn has_case_counterpart(query: &str, token: &str) -> bool {
     let normalized = token.to_lowercase();
     query
@@ -367,14 +355,8 @@ fn starts_word(previous: char, character: char, next: Option<char>) -> bool {
 /// from: `search` split out of `read::search` is the word `name` already
 /// holds, and a term sitting in `name`, in `qualified_name`, and here would be
 /// counted three times over in one document's frequency.
-///
-/// The result is bounded by `bytes_max`, cut at a word boundary so a partial
-/// word never enters the corpus.
 #[must_use]
-pub fn identifier_terms<'a>(
-    sources: impl IntoIterator<Item = &'a str>,
-    bytes_max: usize,
-) -> String {
+pub fn identifier_terms<'a>(sources: impl IntoIterator<Item = &'a str>) -> String {
     let sources: Vec<&str> = sources.into_iter().collect();
     // The comparison is against every source's own whole spelling, not just the
     // one a word came from. Splitting still reads the original casing, because
@@ -390,22 +372,7 @@ pub fn identifier_terms<'a>(
             terms.push(word);
         }
     }
-    let mut rendered = String::new();
-    for term in terms {
-        let added = if rendered.is_empty() {
-            term.len()
-        } else {
-            term.len() + 1
-        };
-        if rendered.len() + added > bytes_max {
-            break;
-        }
-        if !rendered.is_empty() {
-            rendered.push(' ');
-        }
-        rendered.push_str(&term);
-    }
-    rendered
+    terms.join(" ")
 }
 
 /// Accumulates the best identifier match and candidate position for each identity.
@@ -474,9 +441,9 @@ impl IdentifierRanking {
         self.best.is_empty()
     }
 
-    /// The ordered ranking, cut to `bound`.
+    /// Every matched identity in rank order.
     #[must_use]
-    pub fn finish(self, bound: usize) -> Vec<RankedIdentity> {
+    pub fn finish(self) -> Vec<RankedIdentity> {
         let mut placed: Vec<(DocumentIdentity, Placement)> = self.best.into_iter().collect();
         placed.sort_by(|left, right| {
             left.1
@@ -485,7 +452,6 @@ impl IdentifierRanking {
                 .then(left.1.position.cmp(&right.1.position))
                 .then(left.0.cmp(&right.0))
         });
-        placed.truncate(bound);
         placed
             .into_iter()
             .map(|(identity, placement)| {
@@ -497,8 +463,8 @@ impl IdentifierRanking {
 
     /// The ordered ranking as one fusion input.
     #[must_use]
-    pub fn into_input(self, bound: usize) -> RankingInput {
-        RankingInput::new(RankingInputKind::Identifier, self.finish(bound))
+    pub fn into_input(self) -> RankingInput {
+        RankingInput::new(RankingInputKind::Identifier, self.finish())
     }
 }
 
@@ -519,9 +485,8 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::{
-        IDENTIFIER_CANDIDATES_MAX, IdentifierMatchClass, IdentifierMatcher, IdentifierRanking,
-        identifier_candidates, identifier_match, identifier_terms, match_class,
-        split_identifier_words,
+        IdentifierMatchClass, IdentifierMatcher, IdentifierRanking, identifier_candidates,
+        identifier_match, identifier_terms, match_class, split_identifier_words,
     };
     use crate::document::{DocumentIdentity, SearchableField};
 
@@ -606,18 +571,18 @@ mod tests {
 
     #[test]
     fn test_derived_terms_drop_the_whole_spelling_they_came_from() {
-        assert_eq!(identifier_terms(["SearchHit"], 128), "search hit");
+        assert_eq!(identifier_terms(["SearchHit"]), "search hit");
     }
 
     #[test]
     fn test_derived_terms_drop_a_single_word_name_entirely() {
-        assert_eq!(identifier_terms(["beacon"], 128), "");
+        assert_eq!(identifier_terms(["beacon"]), "");
     }
 
     #[test]
     fn test_derived_terms_deduplicate_across_sources() {
         assert_eq!(
-            identifier_terms(["SearchHit", "search::SearchHit"], 128),
+            identifier_terms(["SearchHit", "search::SearchHit"]),
             "search hit",
             "the case boundary still produces the words; only a word another source \
              already spells whole is dropped"
@@ -627,18 +592,13 @@ mod tests {
     #[test]
     fn test_a_word_another_source_already_spells_whole_is_dropped() {
         assert_eq!(
-            identifier_terms(["search", "read::search"], 128),
+            identifier_terms(["search", "read::search"]),
             "read",
             "the short name already sits in its own field; repeating it here would \
              count one term twice in the document's frequency"
         );
-        assert_eq!(identifier_terms(["beacon", "crate::beacon"], 128), "crate");
-        assert_eq!(identifier_terms(["run", "a::b::c::run"], 128), "a b c");
-    }
-
-    #[test]
-    fn test_derived_terms_stop_at_the_byte_bound_on_a_word_boundary() {
-        assert_eq!(identifier_terms(["getUserName"], 8), "get user");
+        assert_eq!(identifier_terms(["beacon", "crate::beacon"]), "crate");
+        assert_eq!(identifier_terms(["run", "a::b::c::run"]), "a b c");
     }
 
     #[test]
@@ -672,12 +632,12 @@ mod tests {
     }
 
     #[test]
-    fn test_candidates_are_bounded() {
-        let query = (0..IDENTIFIER_CANDIDATES_MAX * 2)
+    fn every_identifier_is_a_candidate() {
+        let query = (0..40)
             .map(|index| format!("someName{index}"))
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(candidate_texts(&query).len(), IDENTIFIER_CANDIDATES_MAX);
+        assert_eq!(candidate_texts(&query).len(), 40);
     }
 
     #[test]
@@ -714,12 +674,12 @@ mod tests {
         assert!(candidate_texts("Find foo here").is_empty());
         assert_eq!(candidate_texts("pkg::Foo foo"), ["pkg::Foo", "Foo", "foo"]);
         assert_eq!(candidate_texts("foo pkg::Foo"), ["foo", "pkg::Foo", "Foo"]);
-        let query = (0..IDENTIFIER_CANDIDATES_MAX)
+        let query = (0..40)
             .map(|index| format!("Name{index} name{index}"))
             .collect::<Vec<_>>()
             .join(" ");
         let candidates = identifier_candidates(&query);
-        assert_eq!(candidates.len(), IDENTIFIER_CANDIDATES_MAX);
+        assert_eq!(candidates.len(), 80);
         assert!(
             candidates
                 .iter()
@@ -738,7 +698,7 @@ mod tests {
                     identifier_match(candidate.text(), name, name).expect("the identifier matches");
                 ranking.observe_match(identity(name), candidate.position(), matched);
             }
-            assert_eq!(ranking.finish(1)[0].identity().as_str(), spelling);
+            assert_eq!(ranking.finish()[0].identity().as_str(), spelling);
         }
     }
 
@@ -864,7 +824,7 @@ mod tests {
         let fallback = identifier_match("SearchHit", "SEARCHHIT", "SEARCHHIT")
             .expect("the identifier matches");
         ranking.observe_match(identity("earlier"), 0, fallback);
-        assert_eq!(ranking.finish(1)[0].identity().as_str(), "later");
+        assert_eq!(ranking.finish()[0].identity().as_str(), "later");
     }
 
     #[test]
@@ -975,7 +935,7 @@ mod tests {
             &candidates[0],
         );
         let ordered: Vec<String> = ranking
-            .finish(10)
+            .finish()
             .into_iter()
             .map(|entry| entry.identity().as_str().to_owned())
             .collect();
@@ -996,14 +956,14 @@ mod tests {
             IdentifierMatchClass::NameExact,
             &candidates[0],
         );
-        let finished = ranking.finish(10);
+        let finished = ranking.finish();
         assert_eq!(finished.len(), 1);
         assert!(finished[0].fields().holds(SearchableField::Name));
         assert!(finished[0].fields().holds(SearchableField::QualifiedName));
     }
 
     #[test]
-    fn test_a_ranking_cuts_to_its_bound() {
+    fn test_a_ranking_keeps_every_identity() {
         let candidates = identifier_candidates("AlphaOne");
         let mut ranking = IdentifierRanking::new();
         for index in 0..5 {
@@ -1013,7 +973,7 @@ mod tests {
                 &candidates[0],
             );
         }
-        assert_eq!(ranking.finish(2).len(), 2);
+        assert_eq!(ranking.finish().len(), 5);
     }
 
     #[test]

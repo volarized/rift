@@ -2,24 +2,25 @@
 
 #[cfg(feature = "runtime")]
 mod cache;
+mod compiler_bindings;
 #[cfg(feature = "runtime")]
 mod jvm;
-#[cfg(feature = "runtime")]
-mod lsp;
 mod model;
 #[cfg(feature = "runtime")]
 mod stdio;
 
 #[cfg(feature = "runtime")]
 pub use cache::{CollectionCache, CollectionStats};
+pub use compiler_bindings::{
+    CompilationBindings, CompilerClaim, CompilerOccurrenceBatch, CompilerPublication,
+    DeclarationBinding,
+};
 #[cfg(feature = "runtime")]
 pub use jvm::JvmSyntaxCollector;
-#[cfg(feature = "runtime")]
-pub use lsp::LspCollector;
 pub use model::{
     Batch, ByteRange, Category, CollectionError, CollectionInput, CollectionSource, Collector,
-    Coverage, DEPENDENCIES_MAX, Evidence, Inventory, OBSERVATIONS_MAX, Observation, Producer,
-    SOURCE_BYTES_MAX, SOURCE_COUNT_MAX, SourceAnchor, SourceDependencies,
+    Coverage, Evidence, Inventory, Observation, Producer, SourceAnchor, SourceDependencies,
+    SourceState,
 };
 #[cfg(feature = "runtime")]
 pub use stdio::{StdioCollector, contract_schema};
@@ -28,7 +29,7 @@ pub use stdio::{StdioCollector, contract_schema};
 #[cfg(feature = "runtime")]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The source inventory or collection request exceeded a bound or was invalid.
+    /// The source inventory or collection request was invalid.
     #[error("collection input: {0}")]
     Input(String),
     /// Source or batch admission failed.
@@ -53,6 +54,3 @@ pub enum Error {
     #[error(transparent)]
     Cache(#[from] toasty::Error),
 }
-
-#[cfg(feature = "runtime")]
-const MESSAGE_BYTES_MAX: usize = 8 << 20;

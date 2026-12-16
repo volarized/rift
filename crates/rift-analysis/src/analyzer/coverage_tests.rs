@@ -13,11 +13,6 @@ fn complete_source_inventory_keeps_parser_error_coverage_separate() {
     assert_eq!(publication.units.len(), 1);
     assert!(publication.units[0].source_complete);
     assert_eq!(publication.units[0].source, source);
-    let coverage = &publication.coverage[0];
-    assert!(coverage.inventory_complete);
-    assert!(!coverage.identity_complete);
-    assert!(!coverage.applicability_complete);
-    assert!(coverage.edges.is_empty());
 }
 
 #[test]
@@ -42,11 +37,6 @@ fn complete_source_inventory_keeps_original_declaration_file_without_entry_conte
     assert_eq!(publication.units.len(), 1);
     assert!(publication.units[0].source_complete);
     assert_eq!(publication.units[0].source, source);
-    let coverage = &publication.coverage[0];
-    assert!(coverage.inventory_complete);
-    assert!(!coverage.identity_complete);
-    assert!(!coverage.applicability_complete);
-    assert!(coverage.edges.is_empty());
 }
 // Exact blockquote heading bytes from Prettier 3.8.5 THIRD-PARTY-NOTICES.md.
 const REFUSED_HEADING_SOURCE: &str = "> wcwidth.js: a javascript portng of C's wcwidth()\n> ================================================\n>\n";
@@ -85,10 +75,6 @@ fn retained_refused_heading_keeps_source_inventory_complete() {
         .find(|object| object.name == refused.name)
         .expect("original refused heading retained");
     assert!(object.fqdn.is_none());
-    assert!(publication.coverage[0].inventory_complete);
-    assert!(!publication.coverage[0].identity_complete);
-    assert!(!publication.coverage[0].applicability_complete);
-    assert!(publication.coverage[0].edges.is_empty());
 }
 
 #[test]
@@ -109,7 +95,7 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
         variance_errors_only: original.variance_errors_only(),
         left_out_declarations: original.left_out_declaration_count() + 1,
         markdown_facts: original.markdown_facts().cloned(),
-        source_digest: *original.source_digest().expect("captured digest"),
+        source_identity: original.source_identity().expect("captured digest").clone(),
     };
     let facts = rift_syntax::SyntaxFacts::from_parts(
         held.file.source(),
@@ -120,7 +106,7 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
     held.file = crate::IndexedFile::new_with_shared_syntax(
         held.file.path().clone(),
         std::sync::Arc::new(held.file.source().to_owned()),
-        held.file.digest(),
+        held.file.file_key().clone(),
         held.file.executable(),
         std::sync::Arc::new(facts),
     );
@@ -128,25 +114,6 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
     let retained_syntax_complete = records.retained_syntax(&analysis.files);
     assert_eq!(records.objects.len(), 1);
     assert!(!retained_syntax_complete);
-    assert!(
-        !super::publication_coverage(&analysis.files, &records, false, retained_syntax_complete)[0]
-            .inventory_complete
-    );
-}
-
-#[test]
-fn refused_heading_object_truncation_keeps_inventory_incomplete() {
-    let analysis = refused_heading_analysis();
-    let mut records = retained_heading_records(&analysis);
-    records.publication.symbols = 0;
-    let retained_syntax_complete = records.retained_syntax(&analysis.files);
-    assert!(records.symbols_truncated);
-    assert!(records.objects.is_empty());
-    assert!(!retained_syntax_complete);
-    assert!(
-        !super::publication_coverage(&analysis.files, &records, false, retained_syntax_complete)[0]
-            .inventory_complete
-    );
 }
 
 #[test]
@@ -158,10 +125,6 @@ fn refused_heading_source_truncation_keeps_inventory_incomplete() {
     let retained_syntax_complete = records.retained_syntax(&analysis.files);
     assert!(retained_syntax_complete);
     assert_eq!(records.objects.len(), 1);
-    assert!(
-        !super::publication_coverage(&analysis.files, &records, false, retained_syntax_complete)[0]
-            .inventory_complete
-    );
 }
 
 #[test]
@@ -172,10 +135,6 @@ fn refused_heading_missing_source_unit_keeps_inventory_incomplete() {
     let retained_syntax_complete = records.retained_syntax(&analysis.files);
     assert!(records.objects.is_empty());
     assert!(!retained_syntax_complete);
-    assert!(
-        !super::publication_coverage(&analysis.files, &records, false, retained_syntax_complete)[0]
-            .inventory_complete
-    );
 }
 
 #[test]
@@ -205,17 +164,13 @@ fn retained_refused_heading_requires_original_utf8_ranges() {
     held.file = crate::IndexedFile::new_with_shared_syntax(
         held.file.path().clone(),
         std::sync::Arc::new("é".to_owned()),
-        held.file.digest(),
+        held.file.file_key().clone(),
         held.file.executable(),
         std::sync::Arc::new(held.file.syntax().clone()),
     );
     let mut records = retained_heading_records(&analysis);
     let retained_syntax_complete = records.retained_syntax(&analysis.files);
     assert!(!retained_syntax_complete);
-    assert!(
-        !super::publication_coverage(&analysis.files, &records, false, retained_syntax_complete)[0]
-            .inventory_complete
-    );
 }
 
 const VARIANCE_SOURCE: &str = "export interface Base<T> { base: T }
@@ -242,9 +197,7 @@ fn checked_typescript_variance_completes_package_identities_and_preserves_edges(
     .expect("original package source");
     assert!(package.files()[0].file().syntax().has_errors());
     let publication = package.publication();
-    let coverage = &publication.coverage[0];
-    assert!(coverage.inventory_complete && coverage.identity_complete);
-    assert!(!coverage.applicability_complete);
+
     assert_eq!(publication.declarations.len(), 12);
     let stored = |from: &str, kind, to: &str| {
         publication.edges.iter().find(|edge| {
@@ -272,30 +225,4 @@ fn checked_typescript_variance_completes_package_identities_and_preserves_edges(
     }
     assert!(stored("#Held", EdgeKind::HasType, "#T").is_none());
     assert!(stored("#Held/held", EdgeKind::HasType, "#T").is_none());
-}
-
-#[test]
-fn variance_proof_keeps_other_package_identity_refusals() {
-    const TYPES: &str = r#"{"name":"beacon","version":"1.0.0","types":"./probe.ts"}"#;
-    const CONDITIONAL: &str =
-        r#"{"name":"beacon","version":"1.0.0","exports":{".":{"types":"./probe.ts"}}}"#;
-
-    for (source, metadata) in [
-        (VARIANCE_SOURCE, CONDITIONAL),
-        ("export interface Bad<out T extends > { item: T }", TYPES),
-        ("export interface Bad<out T> extends { item: T }", TYPES),
-        ("export interface 1Bad<out T> { item: T }", TYPES),
-        ("export type Bad<out T> = ;", TYPES),
-    ] {
-        let package = super::fixture::package_result_with_metadata(
-            rift_syntax::ShippedLanguage::TypeScript,
-            vec![("probe.ts", source)],
-            None,
-            Some(("package.json", metadata)),
-        )
-        .expect("source inventory is retained");
-        let coverage = &package.publication().coverage[0];
-        assert!(!coverage.identity_complete, "{source}");
-        assert!(!coverage.applicability_complete, "{source}");
-    }
 }

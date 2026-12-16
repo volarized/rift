@@ -1156,11 +1156,16 @@ mod tests {
         }
     }
 
+    struct RepositorySymbol {
+        entry: serde_json::Value,
+        revision: serde_json::Value,
+    }
+
     async fn repository_symbol(
         server: &HttpServer,
         root: &Path,
         name: &str,
-    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    ) -> Result<RepositorySymbol, Box<dyn std::error::Error>> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://127.0.0.1:{}/api/mcp",
             server.port()
@@ -1174,7 +1179,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let lexical = oxrdf::Literal::from(name);
         let statement = format!("SELECT ?id {{ ?id a :Symbol; :name {lexical} }}");
-        let selected = loop {
+        let (selected, revision) = loop {
             let response = service
                 .call_tool(
                     CallToolRequestParams::new("search").with_arguments(
@@ -1195,7 +1200,10 @@ mod tests {
                 .filter_map(|row| row["id"]["value"].as_str())
                 .collect::<Vec<_>>();
             if let [id] = ids.as_slice() {
-                break rift_protocol::read::SymbolFqdn::parse(id)?;
+                break (
+                    rift_protocol::read::SymbolAddress::parse(id)?,
+                    response.structured_content.as_ref().ok_or("query result")?["revision"].clone(),
+                );
             }
             if ids.len() > 1 || tokio::time::Instant::now() >= deadline {
                 return Err(format!(
@@ -1219,7 +1227,10 @@ mod tests {
         let answer = response
             .structured_content
             .ok_or("structured content must be served")?;
-        Ok(answer["symbols"][0].clone())
+        Ok(RepositorySymbol {
+            entry: answer["symbols"][0].clone(),
+            revision,
+        })
     }
 
     #[tokio::test]
@@ -1392,17 +1403,8 @@ mod tests {
         let indigo = repository_symbol(&server, &roots[2], "indigo").await?;
         let others_answered = tokio::time::Instant::now();
         let quartz = repository_symbol(&server, &roots[3], "quartz").await?;
-        assert_eq!(amber["symbol"]["name"], "amber", "{amber}");
-        assert_eq!(cedar["symbol"]["name"], "cedar", "{cedar}");
-        assert_eq!(indigo["symbol"]["name"], "indigo", "{indigo}");
-        assert_eq!(quartz["symbol"]["name"], "quartz", "{quartz}");
         for (answer, (_, name)) in [&amber, &cedar, &indigo, &quartz].into_iter().zip(fixtures) {
-            assert!(answer.get("outcome").is_none());
-            assert_eq!(answer["declarations"][0]["path"], "lib.rs");
-            assert_eq!(
-                answer["declarations"][0]["range"]["end"],
-                format!("pub fn {name}() {{}}").len()
-            );
+            assert_repository_symbol(answer, name)?;
         }
         let expired_roots = u32::try_from(roots.len() - 1)?;
         keep_one_until_others_release(&server, &roots[3], "quartz", expired_roots, others_answered)
@@ -1442,6 +1444,30 @@ mod tests {
         stopped?;
         let lease = crate::election::claim(&roots[3])?;
         drop(lease);
+        Ok(())
+    }
+
+    fn assert_repository_symbol(
+        answer: &RepositorySymbol,
+        name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            answer.entry["candidates"][0]["symbol"]["name"], name,
+            "{:?}",
+            answer.entry
+        );
+        assert!(answer.entry.get("outcome").is_none());
+        assert_eq!(answer.entry["candidates"].as_array().map(Vec::len), Some(1));
+        let uri: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(answer.entry["candidates"][0]["sources"][0]["uri"].clone())?;
+        assert_eq!(
+            uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
+        );
+        assert_eq!(
+            uri.range().ok_or("source range")?.end,
+            format!("pub fn {name}() {{}}").len() as u64
+        );
         Ok(())
     }
 
@@ -1534,7 +1560,7 @@ mod tests {
         let amber = repository_symbol(&server, &main, "amber").await?;
         let cedar = repository_symbol(&server, &linked, "cedar").await?;
         assert_ne!(
-            amber["revision"], cedar["revision"],
+            amber.revision, cedar.revision,
             "each worktree keeps its own tree revision"
         );
         let registry = server
@@ -1554,7 +1580,6 @@ mod tests {
         for root in [&linked, &main] {
             let request = IndexSyncRequest {
                 mode: IndexSyncMode::Initial,
-                max_revisions: 1,
             };
             let mut status = crate::request_index_sync(&lock, root, request)
                 .await
@@ -1620,9 +1645,14 @@ mod tests {
         .await??;
         assert_eq!(index.file_count(), cold.file_count());
         assert_eq!(
-            index.edges(),
-            cold.edges(),
-            "the index beside a peer holds the edges a cold build of the worktree holds"
+            index
+                .static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>(),
+            cold.static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>(),
+            "the index beside a peer holds the uses a cold build of the worktree holds"
         );
         assert_eq!(
             index.index_documents(),
@@ -1644,7 +1674,14 @@ mod tests {
         ),
         Box<dyn std::error::Error>,
     > {
-        const FILES: [&str; 5] = ["Cargo.toml", "lib.rs", "steady.rs", "wide.rs", "notes.txt"];
+        const FILES: [&str; 6] = [
+            "Cargo.toml",
+            "lib.rs",
+            "steady.rs",
+            "wide.rs",
+            "notes.txt",
+            "rift.toml",
+        ];
 
         let directory = tempfile::tempdir()?;
         let main = committed_workspace(directory.path())?;
@@ -1693,7 +1730,7 @@ mod tests {
         };
 
         assert!(
-            linked_index.symbols("amber", 10)?.is_empty(),
+            linked_index.symbols("amber")?.is_empty(),
             "the linked worktree answers for its own tree"
         );
         assert_eq!(linked_index.file_count(), main_index.file_count());
@@ -2105,13 +2142,19 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
-        // Index storage keeps a table outside its layout, so storage opens; the repository
-        // content store then refuses the build, as its index needs a column the table lacks.
+        // Workspace storage leaves these tables alone. The repository content store cannot
+        // rebuild the syntax table while another table references its stored row.
         let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
             .ok_or("repository index path")?;
         std::fs::create_dir_all(index.parent().ok_or("repository index directory")?)?;
-        rusqlite::Connection::open(&index)?
-            .execute_batch("CREATE TABLE source_syntax (key BLOB PRIMARY KEY) WITHOUT ROWID;")?;
+        rusqlite::Connection::open(&index)?.execute_batch(
+            "CREATE TABLE source_syntax (key BLOB PRIMARY KEY) WITHOUT ROWID;
+                 INSERT INTO source_syntax VALUES(x'00');
+                 CREATE TABLE syntax_reference(
+                    source BLOB REFERENCES source_syntax(key) ON DELETE RESTRICT
+                 );
+                 INSERT INTO syntax_reference VALUES(x'00');",
+        )?;
         // Storage alone opens over this file, so the refusal below comes from the build.
         drop(crate::WorkspaceStorage::open(&root).await?);
         let registry = unserved_registry(&root)?;

@@ -24,7 +24,7 @@ async fn run(mut command: Command) -> Output {
         .expect("runner starts")
 }
 
-fn manifest(root: &Path, revision: &str) -> std::path::PathBuf {
+fn manifest(root: &Path, revision: u64) -> std::path::PathBuf {
     let path = root.join("sources.json");
     std::fs::write(root.join("entry.py"), "f()").expect("fixture source");
     std::fs::write(
@@ -32,10 +32,10 @@ fn manifest(root: &Path, revision: &str) -> std::path::PathBuf {
         json!({
             "producer": "fixture.calls",
             "revision": revision,
-            "context": "c".repeat(64),
+            "context": {"compiler": "fixture", "selection": 1},
             "category": "calls",
             "sources": [{
-                "unit": "rift://source/project/entry.py",
+                "unit": "rift://source?namespace=local&path=entry.py",
                 "path": "entry.py",
                 "filename": "entry.py"
             }]
@@ -73,14 +73,16 @@ async fn schema_and_manifest_failures_are_visible_at_the_cli() {
     assert!(String::from_utf8_lossy(&empty.stderr).contains("usage: rift-collect"));
 
     let directory = tempfile::tempdir().expect("fixture directory");
-    let path = manifest(directory.path(), "invalid");
+    let path = manifest(directory.path(), 1);
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("JSON");
+    metadata["revision"] = json!("invalid");
+    std::fs::write(&path, metadata.to_string()).expect("invalid revision fixture");
     let mut invalid = collect(directory.path(), &path, None);
     invalid.arg("unused");
     let result = run(invalid).await;
     assert_eq!(result.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("expected a lowercase SHA-256 digest")
-    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid type: string"));
 }
 
 #[cfg(unix)]
@@ -118,7 +120,7 @@ fn host(
 async fn runner_streams_a_batch_and_skips_host_start_on_warm_restart() {
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path();
-    let path = manifest(root, &"a".repeat(64));
+    let path = manifest(root, 1);
     let cold = run(host(root, &path, "complete", "", None)).await;
     assert!(cold.status.success(), "{:?}", cold.stderr);
     assert!(String::from_utf8_lossy(&cold.stderr).contains("reused=0 collected=1 partial=0"));
@@ -145,7 +147,7 @@ async fn runner_streams_a_batch_and_skips_host_start_on_warm_restart() {
 async fn partial_and_nonzero_host_exit_keep_distinct_status() {
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path();
-    let path = manifest(root, &"a".repeat(64));
+    let path = manifest(root, 1);
     let partial = run(host(root, &path, "partial", "", None)).await;
     assert_eq!(partial.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&partial.stderr).contains("reused=0 collected=0 partial=1"));
@@ -157,12 +159,18 @@ async fn partial_and_nonzero_host_exit_keep_distinct_status() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn gradle_artifact_changes_invalidate_retained_batches() {
+async fn gradle_build_inputs_invalidate_export_while_source_edits_reuse_it() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path();
-    let path = manifest(root, &"a".repeat(64));
+    let exports = || {
+        std::fs::read_to_string(root.join("exports"))
+            .expect("exports")
+            .lines()
+            .count()
+    };
+    let path = manifest(root, 1);
     let wrapper = root.join("gradlew");
     std::fs::write(
         &wrapper,
@@ -170,6 +178,7 @@ async fn gradle_artifact_changes_invalidate_retained_batches() {
 set -eu
 test -s "$RIFT_GRADLE_SOURCES"
 printf '%s' "$RIFT_GRADLE_CONTEXT" > context-path
+echo export >> exports
 cat artifact.json > "$RIFT_GRADLE_CONTEXT"
 "#,
     )
@@ -177,7 +186,11 @@ cat artifact.json > "$RIFT_GRADLE_CONTEXT"
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))
         .expect("executable wrapper");
     let artifact = root.join("artifact.json");
-    std::fs::write(&artifact, br#"{"artifacts":{"generated":"first"}}"#).expect("artifact digest");
+    std::fs::write(
+        &artifact,
+        json!({"build_inputs": [wrapper, root.join("build.gradle"), root.join("gradle/libs.versions.toml"), root.join("gradle/wrapper/gradle-wrapper.properties")]}).to_string(),
+    )
+    .expect("build input report");
 
     let cold = run(host(root, &path, "complete", "", Some(root))).await;
     assert!(
@@ -193,28 +206,83 @@ cat artifact.json > "$RIFT_GRADLE_CONTEXT"
     assert!(warm.status.success());
     assert_eq!(warm.stdout, cold.stdout);
 
-    std::fs::write(&artifact, br#"{"artifacts":{"generated":"second"}}"#).expect("new digest");
+    assert_eq!(exports(), 1);
+    std::fs::write(root.join("entry.py"), "g()").expect("source edit");
     let edited = run(host(root, &path, "complete", "", Some(root))).await;
     assert!(edited.status.success());
     assert_ne!(edited.stdout, cold.stdout);
-    assert!(String::from_utf8_lossy(&edited.stderr).contains("reused=0 collected=1 partial=0"));
+    assert_eq!(exports(), 1);
+    let mut previous = edited.stdout;
+    for (index, input) in [
+        "build.gradle",
+        "gradle/libs.versions.toml",
+        "gradle/wrapper/gradle-wrapper.properties",
+        "gradlew",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let input = root.join(input);
+        std::fs::create_dir_all(input.parent().expect("input parent")).expect("input directory");
+        let mut text = std::fs::read_to_string(&input).unwrap_or_default();
+        text.push_str("\n# changed\n");
+        std::fs::write(input, text).expect("build input edit");
+        let changed = run(host(root, &path, "complete", "", Some(root))).await;
+        assert!(
+            changed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+        assert_ne!(changed.stdout, previous);
+        previous = changed.stdout;
+        assert_eq!(exports(), index + 2);
+    }
+    let input = root.join("build.gradle");
+    let modified = std::fs::metadata(&input)
+        .expect("build input stat")
+        .modified()
+        .expect("mtime");
+    let text = std::fs::read_to_string(&input)
+        .expect("build input")
+        .replace("changed", "updated");
+    std::fs::write(&input, text).expect("same-size edit");
+    std::fs::File::options()
+        .write(true)
+        .open(input)
+        .expect("input")
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .expect("restore mtime");
+    let changed = run(host(root, &path, "complete", "", Some(root))).await;
+    assert!(changed.status.success());
+    assert_ne!(changed.stdout, previous);
+    assert_eq!(exports(), 6);
 }
 
 #[tokio::test]
-async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_lsp() {
+async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_compiler() {
     let root = tempfile::tempdir().expect("workspace");
     let source = root.path().join("Entry.java");
     let manifest = root.path().join("sources.json");
     let cache = root.path().join("checkpoints.sqlite");
-    std::fs::write(&source, "class Entry { int call() { return helper(); } }").expect("source");
+    std::fs::write(
+        &source,
+        "class Entry {\r\n int call() { return helper(); }\r\n}",
+    )
+    .expect("source");
     std::fs::write(
         &manifest,
         json!({
             "producer": "fixture.jvm",
-            "revision": "a".repeat(64),
-            "context": "b".repeat(64),
+            "revision": 1,
+            "context": {"compiler": "fixture", "selection": 2},
             "category": "calls",
-            "sources": [{"unit": "rift://source/project/Entry.java", "path": "Entry.java", "filename": "Entry.java"}]
+            "sources": [{"unit": "rift://source?namespace=local&path=Entry.java", "path": "Entry.java", "filename": "Entry.java", "bindings": {
+                "unit": "rift://source?namespace=local&path=Entry.java",
+                "source": "rift://source?namespace=local&path=Entry.java",
+                "provider": "lsp", "provider_revision": 1,
+                "producer": {"name": "fixture.jvm", "revision": "1"},
+                "owners": [], "declarations": [], "claims": []
+            }}]
         })
         .to_string(),
     )
@@ -227,32 +295,114 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_lsp() {
     let syntax: Value = serde_json::from_slice(&syntax.stdout).expect("syntax batch");
     assert_eq!(syntax["batch"]["observations"][0]["evidence"], "syntax");
 
-    let mut kotlin = command();
-    kotlin.args(["lsp", "kotlin"]).arg(&manifest).arg(&cache);
-    let kotlin = run(kotlin).await;
-    assert!(kotlin.status.success(), "{:?}", kotlin.stderr);
-    let kotlin: Value = serde_json::from_slice(&kotlin.stdout).expect("LSP batch");
-    assert_eq!(kotlin["batch"]["coverage"], "unsupported");
-    assert_ne!(kotlin["context"], syntax["context"]);
-
-    let mut java = command();
-    java.args(["lsp", "java"])
-        .arg(&manifest)
-        .arg(&cache)
-        .args(["--", "rift-unavailable-fixture-language-server"]);
-    let java = run(java).await;
-    assert_eq!(java.status.code(), Some(1));
-    assert!(java.stdout.is_empty());
-
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"coverage": "complete", "observations": []}})
+            .to_string();
+    let compiler_command = || {
+        let mut command = collect(root.path(), &manifest, None);
+        command.env("RIFT_COLLECT_TEST_RESPONSE", &body).args([
+            "sh",
+            "-c",
+            r#"printf 'Content-Length: %s\r\n\r\n%s' "${#RIFT_COLLECT_TEST_RESPONSE}" "$RIFT_COLLECT_TEST_RESPONSE"; exec cat >/dev/null"#,
+        ]);
+        command
+    };
+    let compiler = run(compiler_command()).await;
+    assert!(compiler.status.success(), "{:?}", compiler.stderr);
+    let compiler: Value = serde_json::from_slice(&compiler.stdout).expect("compiler batch");
+    assert_ne!(compiler["context"], syntax["context"]);
+    assert_eq!(compiler["batch"]["coverage"], "complete");
     std::fs::write(
         &source,
-        "class Entry { int another() { return helper(); } }",
+        "class Entry {\r\n int call() { return helper(1); }\r\n}",
     )
-    .expect("new source");
-    let mut rerun = command();
-    rerun.args(["lsp", "kotlin"]).arg(&manifest).arg(&cache);
-    let rerun = run(rerun).await;
-    assert!(rerun.status.success(), "{:?}", rerun.stderr);
-    let rerun: Value = serde_json::from_slice(&rerun.stdout).expect("changed LSP batch");
-    assert_ne!(rerun["context"], kotlin["context"]);
+    .expect("edit source");
+    let edited = run(compiler_command()).await;
+    assert!(edited.status.success(), "{:?}", edited.stderr);
+    assert!(String::from_utf8_lossy(&edited.stderr).contains("reused=0 collected=1 partial=0"));
+    let edited: Value = serde_json::from_slice(&edited.stdout).expect("edited publication");
+    assert_ne!(edited["source_identity"], compiler["source_identity"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jvm_cli_publishes_compiler_targets_with_candidate_bindings() {
+    let root = tempfile::tempdir().expect("workspace");
+    let inventory = super::jvm_bindings::inventory();
+    let compilation = super::jvm_bindings::compilation("first");
+    let mut batch = super::jvm_bindings::batch(&inventory);
+    batch.bindings = Some(compilation.clone());
+    let manifest = root.path().join("sources.json");
+    for path in ["Client.java", "Parser.kt"] {
+        std::fs::write(root.path().join(path), "x".repeat(80)).expect("admitted bytes");
+    }
+    let identity = rift_core::FileIdentity::Stat(rift_core::FileStat::of(
+        &std::fs::metadata(root.path().join("Parser.kt")).expect("target metadata"),
+    ));
+    batch.observations[0]
+        .target
+        .as_mut()
+        .expect("target")
+        .identity = rift_core::FileKey::captured(&root.path().join("Parser.kt"), identity);
+    std::fs::write(&manifest, json!({
+        "producer": "jvm.compiler", "revision": 1, "context": {"compiler": "fixture", "selection": 2}, "category": "calls",
+        "sources": [
+            {"unit": compilation.unit, "path": "Client.java", "filename": "Client.java"},
+            {"unit": "rift://source?namespace=local&path=Parser.kt", "path": "Parser.kt", "filename": "Parser.kt", "selected": false}
+        ]
+    }).to_string()).expect("manifest");
+    let launch = |batch: &rift_collect::Batch| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": batch}).to_string();
+        let mut launch = collect(root.path(), &manifest, None);
+        launch.args([
+            "sh",
+            "-c",
+            r#"printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; exec cat >/dev/null"#,
+            "fixture",
+            &body,
+        ]);
+        launch
+    };
+    let result = run(launch(&batch)).await;
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let output: Value = serde_json::from_slice(&result.stdout).expect("publication");
+    assert_eq!(output["batch"]["coverage"], "complete");
+    assert_eq!(
+        output["batch"]["occurrences"][0]["target"]["candidate"]["binding"]["jpms.module"],
+        "first"
+    );
+    assert_eq!(
+        output["batch"]["occurrences"][0]["target"]["scope"],
+        "rift://source?namespace=local&path=Parser.kt#10-30"
+    );
+    let mut warm = collect(root.path(), &manifest, None);
+    warm.arg(root.path().join("unused-worker"));
+    let warm = run(warm).await;
+    assert!(warm.status.success(), "{:?}", warm.stderr);
+    assert_eq!(warm.stdout, result.stdout);
+
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(&manifest).expect("manifest bytes"))
+            .expect("metadata");
+    let selected = batch.bindings.as_mut().expect("emitted bindings");
+    let declarations = std::mem::take(&mut selected.declarations);
+    selected.provider_revision = 4;
+    metadata["context"]["selection"] = json!(4);
+    std::fs::write(&manifest, metadata.to_string()).expect("changed resolver selection");
+    let unresolved = run(launch(&batch)).await;
+    assert!(unresolved.status.success(), "{:?}", unresolved.stderr);
+    assert!(String::from_utf8_lossy(&unresolved.stderr).contains("reused=0 collected=1 partial=0"));
+    let output: Value = serde_json::from_slice(&unresolved.stdout).expect("unresolved publication");
+    assert_eq!(output["batch"]["unresolved"][0]["id"], "call-1");
+
+    let selected = batch.bindings.as_mut().expect("emitted bindings");
+    selected.declarations = declarations;
+    selected.provider_revision = 5;
+    metadata["context"]["selection"] = json!(5);
+    std::fs::write(&manifest, metadata.to_string()).expect("resolved selection");
+    let resolved = run(launch(&batch)).await;
+    assert!(resolved.status.success(), "{:?}", resolved.stderr);
+    assert!(String::from_utf8_lossy(&resolved.stderr).contains("reused=0 collected=1 partial=0"));
+    let output: Value = serde_json::from_slice(&resolved.stdout).expect("resolved publication");
+    assert_eq!(output["batch"]["occurrences"][0]["provider_revision"], 5);
 }

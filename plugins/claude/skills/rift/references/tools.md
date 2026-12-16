@@ -2,35 +2,39 @@
 
 Generated from the served tool surface.
 
+## change
+
+Compares two independently selected local repository states. Each side carries Source
+selectors. Results retain before and after identities and stored contribution bindings.
+The server records missing source evidence in its operator logs.
+
+Parameters:
+
+- `from` - State before the change; omitted selectors use Source defaults.
+- `to` - State after the change; omitted selectors use Source defaults.
+- `max_results` - Results per page, at most 10,000.
+- `page` - The 1-based page to show from the full comparison.
+
 ## edges
 
-Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
-of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
-FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
-walks over several edges.
+Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+`binding` select candidates, and `page` selects their page. `max_results` bounds
+candidates and edge entries; claims at one physical occurrence stay together.
+Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+`max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
 
 Parameters:
 
-- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
-- `registry` - Selects the defining registry of a package symbol.
-- `revision` - Selects a commit, release, or served tree.
-
-## facets
-
-Reads every declaration of `fqdn`, or of each symbol of a list, with its location,
-source, and syntax structure. The answer holds one entry per symbol, in request order.
-The result includes each declaration's syntax tree.
-`page` selects declarations at the revision the answer names.
-Use `revision` to read a commit or release, or to pin the served working tree.
-
-Parameters:
-
-- `fqdn` (required) - The symbol whose declarations the server reads, or a list of distinct symbols.
-- `registry` - Defining registry of a package symbol.
-- `max_results` - Results per page, at most 100.
-- `page` - The 1-based page to read.
-- `revision` - The revision to read.
+- `context` - Source owner selected for this read.
+- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
+- `revision` - State of the selected workspace.
+- `source` - Selects contributions before candidate grouping.
+- `binding` - Complete resolver binding of one candidate.
+- `direction` - `in` or `out` reads one direction.
+- `include` - Projections attached to each edge.
+- `page` - One-based candidate page after selection.
+- `edge_cursor` - Opaque continuation of one requested symbol's entries on the selected candidate page.
+- `max_results` - Candidates and edge entries per page, at most 10,000.
 
 ## feedback
 
@@ -47,34 +51,39 @@ Parameters:
 
 ## flows
 
-Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-lead from one to the other, shortest first, each listing its steps in call order. The
-walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-owner. Use `edges` for the direct edges of one symbol.
+Reads the flows from `from` to `to`: paths of established edges, shortest first, each
+step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+address, a source address, or an object with `fqdn` and the `symbols` `source` and
+`binding` selectors. A source selects a contribution or a callable scope inside it.
+Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+direct edges of one symbol.
 
 Parameters:
 
-- `from` (required) - The symbol each flow starts at: the first caller.
-- `to` (required) - The symbol each flow ends at: the last callee.
+- `context` - Source owner selected for this read.
 - `registry` - Selects the defining registry of a package pair.
-- `revision` - Selects a commit, release, or served tree.
+- `from` (required) - Where each flow starts: a symbol address, a source address, or an endpoint object.
+- `to` (required) - Where each flow ends.
+- `revision` - State of the selected workspace.
 - `max_results` - Flows to return, at most 32.
+- `cursor` - Opaque continuation from the preceding page with the same endpoints and revision.
 
 ## search
 
-The search tool allows you to query the codebase and find relevant symbols, facets, edges
+The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
 and flows between them. Search supports queries in SPARQL language, and follows the
 [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
-A query over the captured inventory answers from partly covered facts. A query whose
-answer needs every fact answers `unavailable` with `insufficient_coverage` when the
-selected coverage cannot establish that answer. A bound ends the answer with the rows
-it reached. The server records read warnings and bounds in its logs.
+A query answers from the facts the selected analyses established, and `page` and
+`max_results` page every row of the answer. A read that finds no answer reports
+`no_results_found`. A query that outlasts its deadline fails and returns no rows. The
+server records missing source evidence in its operator logs.
 
 Parameters:
 
+- `context` - Source owner selected independently of the query's symbol addresses.
 - `include` - Optional sections to attach to the query result.
 - `query` (required) - Query text in `language`.
 - `language` - The language of `query`.
@@ -84,20 +93,20 @@ Parameters:
 
 ## symbols
 
-Reads one logical symbol by its canonical `fqdn`, or each symbol of a list of FQDNs, and
-reports the selected `revision`. The answer holds one entry per FQDN, in request order.
-`page` selects declarations at that revision. Documentation and declaration source are
-selected by default. `include` adds sections and `exclude` removes them. A complete miss
-returns no content. An unavailable selection returns its typed cause. Use `search` to
-discover FQDNs and `facets` to read syntax structure.
+Reads independent candidates at each public `fqdn`, in request order. Full `binding`
+and `source` selection precedes grouping, result bounds and candidate paging.
+`include` requests source signatures or documentation, including fileless sources.
+Empty candidates establish absence; unavailable selections report a typed reason.
+Use source addresses with `resources/read` to read bytes.
 
 Parameters:
 
-- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
-- `registry` - Selects the defining registry of a package symbol.
-- `include` - Sections to add to the default `documentation` and `source` selections.
-- `exclude` - Sections to remove after applying the defaults and `include`.
-- `revision` - Selects a commit, release, or served tree.
-- `page` - The 1-based declaration page.
-- `max_results` - Declarations per page, at most 10,000.
+- `context` - Source owner selected for this read.
+- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
+- `revision` - State of the selected workspace.
+- `source` - Selects contributions before candidate grouping and result bounds.
+- `binding` - Complete resolver binding.
+- `include` - Metadata requested beside each source, including sources without bytes.
+- `page` - One-based source page after selection.
+- `max_results` - Sources per page, at most 10,000.
 

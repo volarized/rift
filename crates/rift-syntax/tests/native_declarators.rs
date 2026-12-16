@@ -5,13 +5,29 @@ use rift_syntax::{ShippedLanguage, SyntaxLimits, SyntaxSource};
 
 #[test]
 fn native_function_prototypes_and_nested_pointer_declarations_keep_distinct_kinds() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::native_function_prototypes_and_nested_pointer_declarations_keep_distinct_kinds"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "int open(void); int *address(void); int (parenthesized)(void); int (*factory(void))(void); int (*callback)(void); int (*callbacks[2])(void); typedef int Port;";
     for shipped in [ShippedLanguage::C, ShippedLanguage::Cpp] {
         let path = ProjectPath::new("client.h").expect("fixture path");
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("native declarations");
         assert!(!document.has_errors());
         for (name, kind) in [
@@ -35,12 +51,28 @@ fn native_function_prototypes_and_nested_pointer_declarations_keep_distinct_kind
 
 #[test]
 fn cpp_method_prototypes_and_function_references_keep_distinct_kinds() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::cpp_method_prototypes_and_function_references_keep_distinct_kinds"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "struct Client { int open() const; int (*callback)(); }; extern int (&reference)(); extern int (&factory())();";
     let path = ProjectPath::new("client.hpp").expect("fixture path");
-    let document = ShippedLanguage::Cpp
-        .definition()
+    let document = rift_syntax::language::definition(ShippedLanguage::Cpp)
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("C++ declarations");
     assert!(!document.has_errors());
     for (name, kind) in [
@@ -60,13 +92,29 @@ fn cpp_method_prototypes_and_function_references_keep_distinct_kinds() {
 
 #[test]
 fn every_native_declarator_in_one_declaration_preserves_its_name() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::every_native_declarator_in_one_declaration_preserves_its_name"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     for shipped in [ShippedLanguage::C, ShippedLanguage::Cpp] {
         let path = ProjectPath::new("client.h").expect("fixture path");
         let text = "int first = external(4), second = first; int open(void), close(void); int (*callback)(void), value;";
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("native declarations");
         assert!(!document.has_errors());
         for (name, kind) in [
@@ -102,12 +150,28 @@ fn every_native_declarator_in_one_declaration_preserves_its_name() {
 
 #[test]
 fn cython_multiple_names_exclude_initializer_references() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::cython_multiple_names_exclude_initializer_references"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("client.pyx").expect("fixture path");
     let text = "cdef int first = external(4), second = first\ncdef int third, fourth\n";
-    let document = ShippedLanguage::Cython
-        .definition()
+    let document = rift_syntax::language::definition(ShippedLanguage::Cython)
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Cython declarations");
     assert!(!document.has_errors());
     for name in ["first", "second", "third", "fourth"] {
@@ -128,6 +192,16 @@ fn cython_multiple_names_exclude_initializer_references() {
 
 #[test]
 fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let cases = [
         (
             ShippedLanguage::Cpp,
@@ -146,10 +220,16 @@ fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges()
     ];
     for (shipped, path, text, declaration, expected) in cases {
         let path = ProjectPath::new(path).expect("fixture path");
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("native declarations");
         assert!(!document.has_errors());
         assert_eq!(document.symbols().len(), expected.len());
@@ -174,16 +254,36 @@ fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges()
 #[test]
 fn wide_native_declarations_keep_every_name_without_cross_parse_state() {
     const COUNT: usize = 2048;
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::wide_native_declarations_keep_every_name_without_cross_parse_state"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::wide_native_declarations_keep_every_name_without_cross_parse_state"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("wide.h").expect("fixture path");
     let names = (0..COUNT).map(|index| format!("value{index} = external({index})"));
     let text = format!("int {};", names.collect::<Vec<_>>().join(", "));
     for shipped in [ShippedLanguage::C, ShippedLanguage::Cpp] {
-        let provider = shipped.definition().syntax_provider();
+        let provider = rift_syntax::language::definition(shipped).syntax_provider();
         let document = provider
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -199,6 +299,7 @@ fn wide_native_declarations_keep_every_name_without_cross_parse_state() {
                 SyntaxSource {
                     path: &path,
                     text: "int open(void), close(void);",
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::default(),
             )

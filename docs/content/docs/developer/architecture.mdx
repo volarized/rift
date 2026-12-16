@@ -68,8 +68,7 @@ process the port and token it needs to reach that server. For example:
   "token": "Zk3mQ8xW1vY5uT9rN2bH7cJ4dL6fP0sA8gE5iK2oM7q",
   "pid": 4242,
   "identity": {
-    "version": "0.0.45+b006b8433ba06679f06a3c7f0743d65634d32c34",
-    "schema_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "version": "0.0.45+b006b8433ba06679f06a3c7f0743d65634d32c34"
   }
 }
 ```
@@ -80,8 +79,8 @@ and the rest connect to it. The winner holds the lock from its election onward, 
 index prepares source in the background.
 
 The proxy adopts that server only when its identity matches the proxy's own: the package version
-with the git commit the binary was built from, and the served MCP schema's SHA-256. Requests
-therefore never cross between binaries or tool schemas that interpret them differently.
+with the git commit the binary was built from. A development build also carries the
+executable’s size and modification time, so relinking it changes its identity.
 
 When the identities differ, the version decides:
 
@@ -190,10 +189,9 @@ reports the rest as a degradation. For a read whose `scope` reaches packages, th
 `package_context_degraded`. The next.js repository holds 876 `package.json` files, so the log
 records `620 of 876 package.json manifests were not read: at most 256 are read per workspace`.
 
-Each readable project file becomes a source unit in the source catalog, named by a
-`SourceUnitId` such as
-`rift://source/project/src/lib.rs`. A package file the global index answers from takes the same
-form. Its
+Each readable project file becomes a source unit in the source catalog, named by a source
+address such as `rift://source?namespace=local&path=src/lib.rs`. A package file the global index
+answers from takes the same form. Its
 `location` says whether it belongs to the project, a dependency, the standard library, or an
 external source. Its `source_kind` separately says whether a human authored it or a tool
 generated it.
@@ -358,7 +356,7 @@ transport through the same LSP session contract. Its version ships with the Rift
 ### History
 
 The history source resolver reads the workspace's git objects in place, with no checkout or `git`
-subprocess. That access serves revision-addressed reads. `symbols`, `facets`, and `SERVICE :search`
+subprocess. That access serves revision-addressed reads. `symbols` and `SERVICE :search`
 can select a git revision. The server indexes that commit's tree with the same syntax providers
 and leaves the working tree untouched.
 
@@ -389,7 +387,7 @@ store could not open and walks git on each history read.
 A history task fills the store. The server spawns it at start, and it analyzes newest first, so
 recent history answers soon, writing bounded batches at the share of one core `cpu_share` sets.
 When a worktree or the default branch moves, the task analyzes the commits the store lacks.
-It keeps the default branch's newest `max_revisions` first-parent commits and worktree changes.
+It keeps the default branch's first-parent commits and worktree changes.
 
 The repository index keeps source and lexical facts in generations. The oldest retained
 first-parent commit on the default branch supplies the base. Later commits and worktree
@@ -402,18 +400,16 @@ Generations and syntax facts belong to the analyzer revision that wrote them. Th
 server deletes the generations, checkout views, retained commits, and syntax facts of every other
 analyzer revision in the same transaction, so the file holds one revision's seed and the new seed
 reuses the freed pages. A server of another revision that keeps running writes its rows again;
-the next server start or `rift index compact` deletes them. The file holds at most 8 GiB, and a
-write past that limit fails with `rift.index.repository_size_limit`.
+the next server start or `rift index compact` deletes them.
 
-A registered syntax provider's facts are saved by source digest, analyzer revision, language,
+A registered syntax provider's facts are saved by source identity, analyzer revision, language,
 syntax bounds, and whether the provider treats the path as a declaration file. Worktrees
-validate the source bytes before restoring those facts. Persisted static resolution results also
+validate the captured file identity before restoring those facts. Persisted static resolution results also
 check observed paths and targets before reuse, including lookups that previously found nothing.
 
-No request waits for the task. A symbol history and a
-[commit search](/docs/mcp#search-commits) answer from what the store holds: a history whose
-served revision the store has not analyzed yet answers `complete: false`. For a commit search
-before the fill lands, the server logs `history_store_filling` with the analyzed and total counts.
+History reads wait for the selected fill plan under the request's readiness deadline.
+Once every selected commit is stored, the read answers from that store. If the deadline
+expires first, the read fails with indexing progress and the analyzed/total commit counts.
 
 The task follows a declaration across files as it analyzes each commit. A deletion and an
 addition carrying one blob id are a rename, and a declaration an added file holds with the exact
@@ -488,9 +484,9 @@ declarations and syntax elements from the files the workspace's source policy in
 <VersionBadge version="v0.0.47" />
 
 The server starts with an empty publication, then publishes discovered paths, the first bounded
-batch of prepared files, and the complete index. Reads answer from prepared source. The server
-logs [`local_index_preparing`](/docs/mcp#reads) while the selected local scope
-is incomplete. A `facets` request refuses while source preparation is incomplete. Static edges are
+batch of prepared files, and the complete index. A read waits for the complete index within
+`[server] readiness_timeout`; when the wait ends first, it fails with `read_unavailable` and the
+indexing progress, through the same gate for every read. Static edges are
 resolved by the publication that completes preparation: an earlier publication holds none and
 reports its static call coverage as unavailable.
 
@@ -528,19 +524,11 @@ behind that publication. The store records which bytes each file's rows were der
 write, startup's included, touches only the files that moved. The first load of a large workspace
 still runs for longer than a read is willing to wait, so the publication never waits for it.
 
-A search that captures the publication before its transaction lands is ranked by identifier
-matching alone. The server logs `lexical_ranking_unavailable` with the tree revision the store
-is still committing. The store's ranking joins the answer once the transaction ends. A
-transaction that refuses leaves the previous rows and stamp intact and is recorded in
-[`rift server logs`](/docs/developer/implementation#server-logs), and the next publication compares every file with
-what the store recorded rather than applying its change on top of rows the store missed.
-
-The full-text store reads its tree revision and its rows in one transaction. A store
-that has moved past the tree a request captured returns nothing, and the request captures the
-publication the store already answers for. What `lexical_ranking_unavailable` tells a caller
-about is a store that has not yet committed the captured tree, one that missed a commit, one
-whose every database connection stayed in use past `[search] busy_timeout`, or one that will not
-answer at all because it refused to load or holds no indexed tree.
+A search waits for the captured tree's lexical transaction and trigram batches to land.
+The store reads its tree revision and rows in one transaction. If the store has moved
+past the captured tree, the read captures the matching publication again within its original
+readiness deadline. A rejected commit, unavailable connection or pending write keeps the
+read waiting until that deadline; expiration fails the read with indexing progress.
 
 <VersionBadge version="v0.0.32" />
 
@@ -578,7 +566,7 @@ text.
 Every index publishes the same document shape, whether it holds the served project or a package
 version the global index collected. A document carries a stable identity,
 the project path or source unit it lives at, its language, its package when it came from one,
-a content digest, and the searchable fields below:
+and the searchable fields below:
 
 | Field | What it holds | Weight |
 | --- | --- | --- |
@@ -631,7 +619,7 @@ table overrides that default for the workspace.
 
 Each regular source keeps its existing text chunks. Notebook markdown and code cells receive
 separate content owners. Outputs and raw notebook JSON stay outside ranking. Collection records
-block ranges, headings, links, source digests, and exact-symbol references beside those owners.
+block ranges, headings, links, source identities, and exact-symbol references beside those owners.
 It neither executes code nor follows links to acquire more sources.
 
 Before fusion, the read maps existing ranked documents to block identities and keeps the best
@@ -643,8 +631,8 @@ For example, a guide containing the inline code `Compass` can contribute context
 `symbols` with that symbol's established `fqdn`. Documentation is selected by default.
 The reference resolves when the selected declaration set establishes one exact target.
 Ambiguous names remain unresolved.
-The read returns at most 32 references per symbol and 16 KiB of documentation excerpts across the
-page. The server logs missing bytes and reached bounds.
+The read returns every reference to the symbol with its whole excerpt. The server logs missing
+bytes.
 
 A package's documentation comes from the global index. Global documentation requests use the
 package REST client only after the service advertises the corresponding feature. Workspace
@@ -654,11 +642,9 @@ paths and source bytes remain local.
 
 A caller's text is parsed once, into quoted phrases and unquoted terms, and every member is
 rendered as a quoted string literal, so an FTS operator a caller typed cannot become an
-operator the store executes. The parse is bounded: 4,096 bytes of query, 32 members, 256 bytes
-per member. A question carrying more terms than the bound narrows rather than failing - every
-quoted phrase survives and the longest remaining terms fill what is left - because a long
-question deserves an answer, not a refusal. More quoted phrases than the bound is still
-refused: dropping one would answer a question nobody asked.
+operator the store executes. The parser accepts up to 4,096 bytes of query, 256 bytes per
+member, and 32 quoted phrases. Every unquoted term is retained. Queries past an input guard
+are refused.
 
 Two expressions come out of one parse. The **precise** phase requires every member, which is
 what answers a multi-term question exactly. The **broad** phase keeps every phrase required and
@@ -714,10 +700,9 @@ The pattern's query plan derives the trigrams any match must contain - `load_con
 the rows holding them. The pattern's matcher then verifies those rows over the text the
 published index holds, line by line as ripgrep reads it.
 
-The trigram index is filled in the background after the rows it covers are written, so no search
-waits for it. A row it doesn't hold yet is verified beside the rows it selects, and when those rows
-pass the search's bounds, the answer covers the rows the index holds. The server logs
-[`pattern_index_preparing`](/docs/mcp#search-pattern).
+The trigram index is filled in the background after its text rows are written. A pattern
+read waits for those batches within the same readiness deadline as workspace preparation
+and lexical commits. If the deadline expires first, it fails with indexing progress.
 
 The plan never rules out a row that could hold a match: a class too large to expand, a
 repetition that can match nothing, and a literal shorter than three characters each require
@@ -729,8 +714,8 @@ body matches use, which is how a symbol hit names the declaration holding a matc
 
 [`symbols`](/docs/mcp#tool-symbols) reads one logical symbol by its canonical `fqdn`.
 The answer separates the symbol from its declaration bindings and includes their source and
-documentation by default, when available. [`facets`](/docs/mcp#tool-facets) reads the syntax
-elements of each declaration. The symbol answer names the `revision` it was read at, and
+documentation by default, when available. [`search`](/docs/mcp#tool-search) reads the syntax
+elements of each source. The symbol answer names the `revision` it was read at, and
 `page` selects declarations at that revision.
 
 A Symbol carries `fqdn` when the index established one identity for the declaration. A symbol

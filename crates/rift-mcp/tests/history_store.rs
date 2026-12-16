@@ -1,7 +1,5 @@
-//! Drives `symbols`'s history through a live rmcp client over a committed fixture
-//! workspace: a timeline the history store answers once the background fill holds the
-//! served commit, with each version's author and the file's move followed, and a second
-//! worktree's server reading the store the first one filled.
+//! Reads commit timelines, authors, moved paths and co-changed symbols through served
+//! search queries. A second worktree reads the repository store filled by the first server.
 
 use crate::hermetic_search;
 use crate::workspace_client;
@@ -50,13 +48,38 @@ fn moved_workspace(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// The history of the observed `travelled` identity.
-async fn travelled_history(
+/// Two commits that each change both `paired` and `partner` in `lib.rs`.
+fn paired_workspace(root: &Path) -> TestResult {
+    fs::write(root.join("rift.toml"), hermetic_search::HERMETIC_TABLES)?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='history_fixture'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn paired() {}\npub fn partner() {}\n",
+    )?;
+    init(root);
+    commit_all(root, "introduce the pair");
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn paired() { let _grown = 1; }\npub fn partner() { let _grown = 2; }\n",
+    )?;
+    commit_all(root, "grow the pair");
+    Ok(())
+}
+
+/// The identity of the Rust declaration `name` observed in `path`, after `symbols` answers
+/// it the same at the revision its first answer pinned.
+async fn identity(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-) -> TestResult<Value> {
+    name: &str,
+    path: &str,
+) -> TestResult<String> {
     let search = search_after_population(
         client,
-        &json!({"query": "travelled", "target": "symbol", "include": {"source": true}}),
+        &json!({"query": name, "target": "symbol", "include": {"source": true}}),
     )
     .await?;
     let mut rows = search["results"]
@@ -64,65 +87,79 @@ async fn travelled_history(
         .ok_or("search results are an array")?
         .iter()
         .filter(|row| {
-            row["hit"]["symbol"]["name"] == "travelled"
+            row["hit"]["symbol"]["name"] == name
                 && row["hit"]["symbol"]["language"] == "rust"
-                && row["path"] == "after.rs"
+                && row["path"] == path
         });
-    let row = rows
-        .next()
-        .ok_or("the original travelled declaration is present")?;
-    assert!(rows.next().is_none(), "travelled is unique: {search}");
+    let row = rows.next().ok_or("the declaration is present")?;
+    assert!(rows.next().is_none(), "{name} is unique: {search}");
     assert_eq!(row["hit"]["symbol"]["kind"], "function");
     let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("travelled has an established identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    assert!(matches!(
-        identity.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local
-    ));
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.as_str(), id);
-    let structured = call_retrying_acceptance(
-        client,
-        tool_request("symbols", &json!({"fqdn": id, "include": ["history"]})),
-    )
-    .await?;
-    let structured = structured["symbols"][0].clone();
-    assert!(structured.get("outcome").is_none(), "{structured}");
-    assert_eq!(structured["symbol"]["fqdn"], id);
-    let repeated = call_retrying_acceptance(
-        client,
-        tool_request(
-            "symbols",
-            &json!({"fqdn": id, "include": ["history"], "revision": structured["revision"]}),
-        ),
-    )
-    .await?;
-    let repeated = repeated["symbols"][0].clone();
-    assert!(repeated.get("outcome").is_none(), "{repeated}");
-    assert_eq!(repeated["symbol"]["fqdn"], id);
-    assert_eq!(repeated["revision"], structured["revision"]);
-    structured
-        .get("history")
-        .cloned()
-        .ok_or_else(|| "the requested history is present".into())
+    let request = workspace_client::symbol_request(id)?;
+    let candidates = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
+    let source = candidates["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+        .as_str()
+        .ok_or("local source identity")?;
+    assert_eq!(
+        rift_protocol::identity::SourceAddress::parse(source)?.namespace(),
+        rift_protocol::identity::SourceNamespace::Local
+    );
+
+    assert_eq!(
+        candidates["symbols"][0]["candidates"][0]["symbol"]["name"],
+        name
+    );
+    let mut pinned = request;
+    pinned["revision"] = candidates["revision"].clone();
+    let repeated = call_retrying_acceptance(client, tool_request("symbols", &pinned)).await?;
+    assert_eq!(repeated["revision"], candidates["revision"]);
+    assert_eq!(repeated["symbols"], candidates["symbols"]);
+    Ok(id.to_owned())
 }
 
-/// Asks until the history answers complete, as a caller does while the store lags.
-async fn complete_history(
+/// Each commit that names `travelled`: revision, message, author, and one row per changed
+/// path.
+const TRAVELLED_COMMITS: &str = "SELECT ?revision ?message ?name ?email ?path { SERVICE :search { ?hit :query 'travelled'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :revision ?revision; :message ?message; :author ?author; :paths ?paths . ?author :name ?name; :email ?email . ?paths :value ?path } } ORDER BY ?message ?path";
+
+/// The distinct revisions `rows` name.
+fn revisions(rows: &[Value]) -> BTreeSet<&str> {
+    rows.iter()
+        .filter_map(|row| row["revision"]["value"].as_str())
+        .collect()
+}
+
+/// The bindings of a history query once `settled` accepts them, which happens when the
+/// background fill holds the served commits.
+async fn settled_bindings(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-) -> TestResult<Value> {
+    text: &str,
+    settled: impl Fn(&[Value]) -> bool,
+) -> TestResult<Vec<Value>> {
     let deadline = tokio::time::Instant::now() + FILL_WAIT_MAX;
+    let request = tool_request("search", &json!({"query": text, "max_results": 100}));
     loop {
-        let history = travelled_history(client).await?;
-        if history["complete"] == json!(true) {
-            return Ok(history);
+        let answer = call_retrying_acceptance(client, request.clone()).await?;
+        if let Some(bindings) = answer["answer"]["bindings"].as_array()
+            && settled(bindings)
+        {
+            return Ok(bindings.clone());
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("the history never answered complete: {history}").into());
+            return Err(format!("the history never answered: {answer}").into());
         }
         tokio::time::sleep(FILL_POLL).await;
     }
+}
+
+/// The `travelled` commit rows once the store holds the fixture's three commits.
+async fn travelled_commits(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) -> TestResult<Vec<Value>> {
+    settled_bindings(client, TRAVELLED_COMMITS, |rows| revisions(rows).len() == 3).await
 }
 
 /// The SQLite databases one state folder holds. The history tables live in the
@@ -144,42 +181,41 @@ fn store_files(folder: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// #751: search exposes the same commit timeline as `symbols`.
+/// History predicates of `id` agree with the stored commit revisions: introduced and grown
+/// in `before.rs`, then moved to `after.rs` without a change, so the move adds no version.
 async fn assert_history_queries(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-    history: &Value,
+    id: &str,
+    commits: &[Value],
 ) -> TestResult {
-    let id = history["symbol"]
-        .as_str()
-        .ok_or("history names its symbol")?;
-    let edges = history["edges"].as_array().ok_or("history carries edges")?;
-    for (edge, predicate) in [
-        ("introduced_in", "introducedIn"),
-        ("changed_in", "changedIn"),
-        ("removed_in", "removedIn"),
+    for (predicate, message) in [
+        ("introducedIn", Some("introduce travelled\n")),
+        ("changedIn", Some("grow travelled\n")),
+        ("removedIn", None),
     ] {
-        let expected: BTreeSet<_> = edges
+        let expected = commits
             .iter()
-            .filter(|entry| entry["edge"] == edge)
-            .filter_map(|entry| entry["commit"]["revision"].as_str())
-            .collect();
+            .filter(|row| row["message"]["value"].as_str() == message)
+            .filter_map(|row| row["revision"]["value"].as_str())
+            .map(|revision| format!("rift://revision/git/{revision}"))
+            .collect::<BTreeSet<_>>();
         for selection in [format!("<{id}>"), "?symbol".to_owned()] {
             let text = format!(
                 "SELECT ?revision {{ {selection} :{predicate} ?revision . ?revision a :Revision }}"
             );
-            let request = tool_request("search", &json!({"query": text, "max_results": 100}));
-            let answer = call_retrying_acceptance(client, request).await?;
-            assert_eq!(answer["answer"]["result"], "bindings", "{answer}");
-            let rows = answer["answer"]["bindings"]
-                .as_array()
-                .ok_or("history query returns bindings")?;
-            let actual: BTreeSet<_> = rows
-                .iter()
-                .filter_map(|row| row["revision"]["value"].as_str())
-                .collect();
-            assert!(expected.is_subset(&actual), "{expected:?}: {answer}");
+            let bindings = settled_bindings(client, &text, |rows| {
+                let actual = revisions(rows);
+                expected
+                    .iter()
+                    .all(|revision| actual.contains(revision.as_str()))
+            })
+            .await?;
             if selection != "?symbol" {
-                assert_eq!(actual, expected, "{answer}");
+                let actual = revisions(&bindings)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(actual, expected, "{bindings:?}");
             }
         }
     }
@@ -192,47 +228,35 @@ async fn a_symbol_history_answers_from_the_store_with_authors_across_a_move() ->
     moved_workspace(directory.path())?;
     let (client, _server_task) = served_root(directory.path()).await?;
 
-    let history = complete_history(&client).await?;
+    let id = identity(&client, "travelled", "after.rs").await?;
+    let commits = travelled_commits(&client).await?;
+    assert_history_queries(&client, &id, &commits).await?;
 
-    assert_history_queries(&client, &history).await?;
-
-    let (commits, co_changes): (Vec<&Value>, Vec<&Value>) = history["edges"]
-        .as_array()
-        .ok_or("edges is an array")?
+    let paths = commits
         .iter()
-        .partition(|edge| edge.get("commit").is_some());
-    assert!(
-        co_changes.iter().all(|edge| edge["edge"] == "co_changes"
-            && edge["symbol"]
-                .as_str()
-                .is_some_and(|symbol| symbol.starts_with("rift://symbol/local/~/toml/"))),
-        "only the fixture's TOML documents change with it: {history}"
-    );
-    let edges: Vec<(String, String)> = commits
-        .iter()
-        .map(|edge| {
+        .map(|row| {
             (
-                edge["edge"].as_str().unwrap_or_default().to_owned(),
-                edge["commit"]["path"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
+                row["message"]["value"].as_str().unwrap_or_default(),
+                row["path"]["value"].as_str().unwrap_or_default(),
             )
         })
-        .collect();
-    let expected = [
-        ("renamed_from", "after.rs"),
-        ("changed_in", "before.rs"),
-        ("introduced_in", "before.rs"),
-    ]
-    .map(|(edge, path)| (edge.to_owned(), path.to_owned()));
-    assert_eq!(edges, expected, "{history}");
-    for edge in commits {
-        assert_eq!(
-            edge["commit"]["author"],
-            json!({"name": "Rift Fixture", "email": "fixture@rift.invalid"}),
-            "{edge}"
-        );
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        paths,
+        BTreeSet::from([
+            ("grow travelled\n", "before.rs"),
+            ("introduce travelled\n", "before.rs"),
+            ("introduce travelled\n", "Cargo.toml"),
+            ("introduce travelled\n", "rift.toml"),
+            ("move travelled\n", "after.rs"),
+            ("move travelled\n", "before.rs"),
+            ("move travelled\n", "Cargo.toml"),
+        ]),
+        "{commits:?}"
+    );
+    for row in &commits {
+        assert_eq!(row["name"]["value"], "Rift Fixture", "{row}");
+        assert_eq!(row["email"]["value"], "fixture@rift.invalid", "{row}");
     }
     assert_eq!(store_files(&directory.path().join(".git/.rift")).len(), 1);
     client.cancel().await?;
@@ -245,7 +269,9 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     let root = directory.path();
     moved_workspace(root)?;
     let (first, _first_task) = served_root(root).await?;
-    complete_history(&first).await?;
+    let id = identity(&first, "travelled", "after.rs").await?;
+    let commits = travelled_commits(&first).await?;
+    assert_history_queries(&first, &id, &commits).await?;
     let others = tempfile::tempdir()?;
     let linked = others.path().join("linked");
     git(
@@ -262,20 +288,14 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     );
 
     let (second, _second_task) = served_root(&linked).await?;
-    let history = travelled_history(&second).await?;
-
+    let id = identity(&second, "travelled", "after.rs").await?;
+    let shared = settled_bindings(&second, TRAVELLED_COMMITS, |_| true).await?;
     assert_eq!(
-        history["complete"],
-        json!(true),
-        "the store already holds every shared commit: {history}"
+        revisions(&shared).len(),
+        3,
+        "the shared store retains all fixture commits: {shared:?}"
     );
-    let commits = history["edges"].as_array().map(|edges| {
-        edges
-            .iter()
-            .filter(|edge| edge.get("commit").is_some())
-            .count()
-    });
-    assert_eq!(commits, Some(3), "{history}");
+    assert_history_queries(&second, &id, &commits).await?;
     assert_eq!(
         store_files(&root.join(".git/.rift")).len(),
         1,
@@ -284,5 +304,30 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     assert!(store_files(&linked.join(".rift")).is_empty());
     first.cancel().await?;
     second.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn co_changed_symbols_answer_with_their_shared_commit_count() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    paired_workspace(directory.path())?;
+    let (client, _server_task) = served_root(directory.path()).await?;
+
+    let paired = identity(&client, "paired", "src/lib.rs").await?;
+    let partner = identity(&client, "partner", "src/lib.rs").await?;
+    let text = format!(
+        "SELECT ?other ?count {{ <{paired}> :coChanges ?other {{| :commitCount ?count |}} }}"
+    );
+    let partnered = |row: &&serde_json::Value| row["other"]["value"] == partner.as_str();
+    let counts = settled_bindings(&client, &text, |rows| {
+        rows.iter().any(|row| partnered(&row))
+    })
+    .await?
+    .iter()
+    .filter(partnered)
+    .map(|row| row["count"]["value"].clone())
+    .collect::<Vec<_>>();
+    assert_eq!(counts, [json!("2")], "both commits changed both functions");
+    client.cancel().await?;
     Ok(())
 }

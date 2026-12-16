@@ -365,7 +365,7 @@ error_namespace! {
     }
 
     contribution_duplicate_fact {
-        message = "contribution field {field} violates rule: portable facets contain duplicates",
+        message = "contribution field {field} violates rule: portable contributions contain duplicates",
         action = "correct the reported field and resend the request",
         fields = {
             field: required(string),
@@ -389,7 +389,7 @@ error_namespace! {
     }
 
     contribution_invalid_name {
-        message = "contribution field {field} violates rule: portable name is empty, oversized, or contains control text",
+        message = "contribution field {field} violates rule: portable name is empty or contains control text",
         action = "correct the reported field and resend the request",
         fields = {
             field: required(string),
@@ -468,9 +468,9 @@ error_namespace! {
         },
     }
 
-    digest_invalid {
-        message = "digest is not a complete lowercase SHA-256",
-        action = "supply the complete lowercase SHA-256 digest",
+    edge_record_identity_invalid {
+        message = "structural edge record identity is malformed",
+        action = "supply a structural key returned by an edge or usage read",
         fields = {},
     }
 
@@ -618,14 +618,6 @@ error_namespace! {
 
     source_unit_id_non_canonical {
         message = "source-unit address is not in canonical form",
-        action = "correct the reported field and resend the request",
-        fields = {
-            identity: required(string),
-        },
-    }
-
-    source_unit_id_too_long {
-        message = "source-unit identity exceeds its protocol byte limit",
         action = "correct the reported field and resend the request",
         fields = {
             identity: required(string),

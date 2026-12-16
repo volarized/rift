@@ -1,6 +1,5 @@
 //! Long-lived workspace application service.
 
-mod alternatives;
 mod callee;
 mod change;
 mod configuration;
@@ -19,33 +18,31 @@ mod search;
 mod traversal;
 
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
-pub use change::search_change;
+pub use change::{local_change, search_change};
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
-    home_relative, load_configuration, load_configuration_within, profile_roots,
+    home_relative, load_configuration, load_configuration_within, local_source_root, profile_roots,
 };
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,
     EngineInventoryAnswer, EngineInventoryFile, EngineInventorySelection, EngineReferences,
     GraphCalls, GraphReferences, PackageEdge, captured_graph_calls, captured_graph_references,
-    graph_calls, graph_heritage_edges, graph_heritage_inventory, graph_references, graph_type_uses,
-    installed_graph_calls, outgoing_reference_edges, resolve_engine_references,
+    graph_calls, graph_references, installed_graph_calls, resolve_engine_references,
     uses_engine_references,
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
 pub use history_fill::{
-    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, RELEASE_TAGS_MAX, UnversionedTag,
-    release_version,
+    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
-    DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,
-    ReadServiceBuild, RetainedViewLimits, accept_page, accepted_limit, accepted_max_results,
-    wire_digest,
+    CandidateEdgeProjection, CapturedEdge, CapturedEdges, DependencyContextState,
+    InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService, ReadServiceBuild,
+    RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page, accepted_limit,
+    accepted_max_results, page_candidate_edges,
 };
-pub use recommendations::{
-    LspRecommendation, LspRecommendationBatch, LspRecommendationInputs, LspRecommendationStatus,
-};
+
+pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};
 pub use rift_core::CapturedStream;
 pub use rift_error::RiftError;
 pub use rift_lsp::capabilities::PositionEncoding;

@@ -7,14 +7,14 @@ use std::collections::HashSet;
 use rift_error::errors;
 use rift_history_store::StoreReads;
 use rift_protocol::read::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ProjectPath, ReadWarning, RevisionId,
-    SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
+    CommitHit, ProjectPath, RevisionId, SearchHit, SearchHitTarget, SearchParams,
+    SearchParamsTarget, SearchResult, SearchScope,
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
 
-use super::{parsed_query, query_narrowing_warning, required_query, search_page_limit};
+use super::{parsed_query, required_query, search_page_limit};
 use crate::history::StoredHistory;
-use crate::read::{ReadService, RiftError, page, results_truncation_warning};
+use crate::read::{ReadService, RiftError, page};
 
 /// The capability a commit search names when no history store answers it.
 const COMMIT_SEARCH_CAPABILITY: &str = "commit search";
@@ -76,9 +76,8 @@ pub(super) fn commit_conflict(params: &SearchParams) -> Option<RiftError> {
 impl ReadService {
     /// Answers one commit search from the attached history store: the commits whose
     /// message carries every term of `query`, then the ones carrying some, each group
-    /// newest first, bounded by the index's `results_max`. While the store lacks a commit
-    /// the history task's latest fill selects, or the commit `HEAD` names, the answer
-    /// carries `history_store_filling`.
+    /// newest first. The caller waits for the history fill before reading; a store that
+    /// still owes selected commits refuses.
     ///
     /// # Errors
     ///
@@ -97,33 +96,21 @@ impl ReadService {
         let parsed = parsed_query(query)?;
         let stored = self.commit_store()?;
         let reads = stored.connect()?;
-        // The filler records progress after writing its batch. Read progress first
-        // so a completed batch cannot hide the warning on older search results.
-        let mut warnings: Vec<ReadWarning> = stored
-            .filling(&reads, self.index().root())?
-            .into_iter()
-            .collect();
-        let results_max = self.index().results_max();
+        stored.require_ready(&reads, self.index().root())?;
         let matched = rift_tracing::traced!(component = "search", operation = "search.commits", {
-            matched_commits(&reads, &parsed, results_max)
+            matched_commits(&reads, &parsed)
         })?;
-        let (ids, pagination) = page(matched.ids, params.page, limit);
+        let (ids, pagination) = page(matched, params.page, limit);
         let mut results = Vec::with_capacity(ids.len());
         for id in &ids {
             results.extend(commit_hit(&reads, id)?);
-        }
-        if parsed.is_narrowed() {
-            warnings.push(query_narrowing_warning());
-        }
-        if matched.truncated {
-            warnings.push(results_truncation_warning(results_max));
         }
         Ok(SearchResult {
             view: None,
             revision: Some(self.served_revision()?),
             results,
             pagination,
-            warnings,
+            warnings: Vec::new(),
         })
     }
 
@@ -142,24 +129,8 @@ impl ReadService {
     }
 }
 
-/// The commits one search matched, in answer order, and whether more matched than the
-/// bound kept.
-#[derive(Debug)]
-struct MatchedCommits {
-    ids: Vec<String>,
-    truncated: bool,
-}
-
-/// The ids of the commits whose message matches `query`: the precise phase's first, then
-/// the broad phase's the precise one did not answer, each phase newest first. At most
-/// `results_max` are kept; each phase reads one more, so a cut is observed rather than
-/// guessed.
-fn matched_commits(
-    reads: &StoreReads,
-    query: &ParsedQuery,
-    results_max: usize,
-) -> Result<MatchedCommits, RiftError> {
-    let fetch = results_max.saturating_add(1);
+/// Every matching commit, precise matches first and then broad matches, each once.
+fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<Vec<String>, RiftError> {
     let precise = query.render(QueryPhase::Precise);
     let broad = query
         .has_broad_phase()
@@ -168,29 +139,13 @@ fn matched_commits(
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     for expression in [precise, broad].into_iter().flatten() {
-        let matched = reads.search_messages(&expression, fetch)?;
-        append_unseen(&mut ids, &mut seen, matched, fetch);
-    }
-    let truncated = ids.len() > results_max;
-    ids.truncate(results_max);
-    Ok(MatchedCommits { ids, truncated })
-}
-
-/// Appends each of `matched` not already in `ids`, until `ids` holds `fetch`.
-fn append_unseen(
-    ids: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    matched: Vec<String>,
-    fetch: usize,
-) {
-    for id in matched {
-        if ids.len() == fetch {
-            return;
-        }
-        if seen.insert(id.clone()) {
-            ids.push(id);
+        for id in reads.search_messages(&expression)? {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
         }
     }
+    Ok(ids)
 }
 
 /// One matched commit as a hit, or `None` when a trim deleted it between the match and
@@ -199,18 +154,13 @@ pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHi
     let Some(commit) = reads.commit(id)? else {
         return Ok(None);
     };
-    let mut paths = reads.changed_paths(&commit, COMMIT_PATHS_MAX.saturating_add(1))?;
-    let paths_truncated = paths.len() > COMMIT_PATHS_MAX;
-    paths.truncate(COMMIT_PATHS_MAX);
-    let (message, message_truncated) = bounded_message(&commit.message);
+    let paths = reads.changed_paths(&commit)?;
     let hit = CommitHit {
         revision: RevisionId(commit.id.clone()),
-        message: message.to_owned(),
-        message_truncated,
+        message: commit.message.clone(),
         author: commit.author.clone(),
         timestamp: commit.committed_at.clone(),
         paths: paths.into_iter().map(ProjectPath).collect(),
-        paths_truncated,
     };
     Ok(Some(SearchHit {
         hit: SearchHitTarget::Commit {
@@ -228,11 +178,4 @@ pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHi
         change: None,
         last_revision: None,
     }))
-}
-
-/// `message` cut at the last character boundary within `COMMIT_MESSAGE_BYTES_MAX`, and
-/// whether the cut dropped anything.
-fn bounded_message(message: &str) -> (&str, bool) {
-    let end = message.floor_char_boundary(COMMIT_MESSAGE_BYTES_MAX);
-    (&message[..end], end < message.len())
 }

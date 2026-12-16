@@ -68,6 +68,7 @@ fn workspace_with(configuration: Option<&str>) -> TestResult<tempfile::TempDir> 
 }
 
 async fn client_for(root: &Path) -> TestResult<RunningService<RoleClient, ()>> {
+    crate::global_api::configure_empty(root)?;
     let server = RiftMcp::build(root, WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
@@ -94,6 +95,7 @@ async fn refused_search(client: &RunningService<RoleClient, ()>) -> TestResult<T
 /// Confirms the accepted configuration serves the workspace declaration through search.
 async fn served_search(client: &RunningService<RoleClient, ()>) -> TestResult {
     let query = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: BEACON_QUERY.to_owned(),
         language: QueryLanguage::Sparql,
@@ -285,42 +287,6 @@ async fn out_of_range_source_files_fails_reads_naming_the_field() -> TestResult 
 
         client.cancel().await?;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn out_of_range_source_declarations_fails_reads_naming_the_field() -> TestResult {
-    for configuration in [
-        "[source]\ndeclarations = 9999\n",
-        "[source]\ndeclarations = 50000001\n",
-    ] {
-        let directory = workspace_with(Some(configuration))?;
-        let client = client_for(directory.path()).await?;
-
-        let read = refused_search(&client).await?;
-        assert_eq!(read.code, ErrorCode::ConfigurationInvalid);
-        let message = &read.message;
-        assert!(
-            message.contains("source.declarations") && message.contains("10000..=50000000"),
-            "the refusal must name the field and its range: {message}"
-        );
-
-        client.cancel().await?;
-    }
-    Ok(())
-}
-
-/// The key reaches the index build: a bound the workspace fits inside serves as it always
-/// did, so the table's own value is what the build runs under.
-#[tokio::test]
-async fn a_declaration_bound_the_workspace_fits_inside_serves_every_read() -> TestResult {
-    let directory = workspace_with(Some("[source]\ndeclarations = 10000\n"))?;
-    let client = client_for(directory.path()).await?;
-    await_workspace_ready(&client).await?;
-
-    served_search(&client).await?;
-
-    client.cancel().await?;
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use rift_protocol::documentation::{
-    DocumentationBlockKind, DocumentationChunk, DocumentationContentIdentity, DocumentationDigest,
-    DocumentationHeading, DocumentationLinkResolution, DocumentationSource,
+    DocumentationBlockKind, DocumentationChunk, DocumentationContentIdentity, DocumentationHeading,
+    DocumentationLinkResolution, DocumentationRecordKey, DocumentationSource,
     DocumentationSourceFormat, DocumentationSourceIdentity, DocumentationStage,
     DocumentationTarget, DocumentationWarning, DocumentationWarningKind,
 };
@@ -15,8 +15,6 @@ fn source(path: &str, text: &str, format: DocumentationSourceFormat) -> Document
             },
             cell: None,
         },
-        revision: content_digest(b"revision"),
-        content_digest: content_digest(text.as_bytes()),
         origin: SymbolOrigin {
             location: Some(SourceLocationKind::Project),
             package: None,
@@ -38,7 +36,15 @@ fn source(path: &str, text: &str, format: DocumentationSourceFormat) -> Document
 }
 
 fn collect(path: &str, text: &str, format: DocumentationSourceFormat) -> DocumentationCollection {
-    let input = DocumentationInput::new(source(path, text, format), text).expect("valid source");
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::collect").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    let input =
+        DocumentationInput::new(source(path, text, format), text, fixture_file_key_1.clone())
+            .expect("valid source");
     let sources = DocumentationSourceSet::new(vec![input]).expect("valid source set");
     collect_documentation(&sources, &[]).expect("valid collection")
 }
@@ -218,12 +224,7 @@ struct InvalidPublicationCase {
 
 fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
     use super::DocumentationViolation as Violation;
-    let cases: [InvalidPublicationFacts; 7] = [
-        (
-            "selection digest",
-            |index| index.selection_digest = content_digest(b"wrong"),
-            Violation::Digest,
-        ),
+    let cases: [InvalidPublicationFacts; 5] = [
         (
             "block order",
             |index| index.blocks.swap(0, 1),
@@ -240,8 +241,8 @@ fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
         ),
         (
             "block identity",
-            |index| index.blocks[0].identity = DocumentationDigest("bad".to_owned()),
-            Violation::Digest,
+            |index| index.blocks[0].identity = DocumentationRecordKey("bad".to_owned()),
+            Violation::Identity,
         ),
         (
             "block language",
@@ -257,19 +258,6 @@ fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
                 }];
             },
             Violation::Order,
-        ),
-        (
-            "heading bound",
-            |index| {
-                index.blocks[0].heading_path = (1
-                    ..=rift_protocol::documentation::DOCUMENTATION_HEADING_DEPTH_CEILING + 1)
-                    .map(|level| DocumentationHeading {
-                        level,
-                        name: "Guide".to_owned(),
-                    })
-                    .collect();
-            },
-            Violation::LimitExceeded,
         ),
     ];
     cases
@@ -330,7 +318,7 @@ fn invalid_link_and_order_cases() -> Vec<InvalidPublicationCase> {
             |index| {
                 index.links[0].resolution = DocumentationLinkResolution::Resolved {
                     target: DocumentationTarget::Block {
-                        identity: content_digest(b"missing block"),
+                        identity: fixture_key(b"missing block"),
                     },
                 };
             },
@@ -404,6 +392,12 @@ fn invalid_link_and_order_cases() -> Vec<InvalidPublicationCase> {
 }
 
 fn reference_candidate() -> rift_protocol::documentation::DocumentationIndex {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::reference_candidate").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "Use `Compass` and `Beacon`.\n";
     let owner = source(
         "lib.rs",
@@ -437,6 +431,7 @@ fn reference_candidate() -> rift_protocol::documentation::DocumentationIndex {
     let input = DocumentationInput::new(
         source("guide.md", text, DocumentationSourceFormat::Markdown),
         text,
+        fixture_file_key_1.clone(),
     )
     .expect("source");
     let sources = DocumentationSourceSet::new(vec![input]).expect("source set");

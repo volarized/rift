@@ -18,18 +18,19 @@ from rift_dev.rift_test_client import (
     Json,
     JsonObject,
     array_value,
+    candidate_sources,
     git_directories,
     object_value,
-    only_symbol,
     require,
+    source_range,
     string_value,
+    symbol_address,
 )
 
 SYMBOL_COUNT = 200
 SYMBOL_POOL_MAX = 4000
 READ_COUNT = 50
 SOURCE_WARNINGS_MAX = 8
-LEXICAL_UNITS_MAX = 1_000_000
 LEXICAL_BYTES_MAX = 512 * 1024 * 1024
 PROBE_PATH = "rift_corpus_probe.rs"
 PROBE_SOURCE = "pub fn corpus_probe(){}\n"
@@ -42,7 +43,7 @@ CONTEXT_DEGRADED = "dependency context degraded"
 # `large_files` stays `split`: a file past this many bytes is indexed as whole-line chunks
 # of at most this size, and its text past the first chunk still answers search.
 TEXT_CHUNK_BYTES = 1 << 20
-FILE_PREFIX = "rift://source/project/"
+FILE_PREFIX = "rift://source?namespace=local&path="
 # A run of identifier bytes, which a `pattern` matches literally with no escaping.
 PATTERN_TOKEN = re.compile(rb"[A-Za-z_][A-Za-z0-9_]{7,63}")
 # The characters the Rust `regex` crate's syntax reserves, each escaped with a backslash
@@ -225,25 +226,23 @@ def unit_path(element: JsonObject) -> str | None:
     return unquote(unit.removeprefix(FILE_PREFIX), errors="strict")
 
 
-def facet_syntax(answer: JsonObject) -> list[JsonObject]:
-    """Read each declaration's syntax and verify its facet address."""
+def syntax_elements(answer: JsonObject) -> list[JsonObject]:
+    """Read syntax query rows and validate each element's source range."""
     elements: list[JsonObject] = []
-    for value in array_value(answer.get("declarations"), "facets declarations"):
-        declaration = object_value(value, "declaration")
-        facet = object_value(declaration.get("span"), "facet span")
-        unit = string_value(facet.get("unit"), "facet unit")
-        span = object_value(facet.get("range"), "facet range")
-        start = number(span.get("start"), "facet start")
-        end = number(span.get("end"), "facet end")
-        require(start <= end, "facet bounds are reversed")
-        expected = {"unit": unit, "range": {"start": start, "end": end}}
-        for value in array_value(declaration.get("syntax"), "syntax"):
-            element = object_value(value, "syntax element")
-            require(
-                element.get("facet") == expected and element.get("unit") == unit,
-                f"syntax element names another facet at {expected}",
-            )
-            elements.append(element)
+    for value in bindings(answer):
+        start, end = int(literal(value, "start")), int(literal(value, "end"))
+        require(0 <= start <= end, "syntax bounds are reversed")
+        unit = iri(value, "unit")
+        index = int(literal(value, "index"))
+        require(index >= 0, "syntax index is negative")
+        elements.append(
+            {
+                "unit": unit,
+                "index": index,
+                "range": {"start": start, "end": end},
+                "source": literal(value, "source"),
+            }
+        )
     return elements
 
 
@@ -611,10 +610,6 @@ def lexical_content(root: Path) -> LexicalContent:
             ).encode()
             size += len(encoded)
             require(
-                count <= LEXICAL_UNITS_MAX,
-                "lexical row count exceeded configured maximum",
-            )
-            require(
                 size <= LEXICAL_BYTES_MAX * 4,
                 "lexical row bytes exceeded bounded content and identities",
             )
@@ -696,24 +691,21 @@ def churn_answer(
     sources: list[str],
     identity: str | None,
     probe_path: str = PROBE_PATH,
+    source_bytes: bytes | None = None,
 ) -> tuple[str, str]:
     """Require one probe declaration with source from a complete authored revision."""
-    answer = only_symbol(answer) if tool == "facets" else answer
     warnings(answer)
-    if tool == "facets":
-        elements = facet_syntax(answer)
-        matches = [element for element in elements if element.get("index") == 0]
-        require(
-            answer.get("fqdn") is not None and len(matches) == 1,
-            "elements lost probe declaration",
-        )
-        hit = matches[0]
-        require(
-            hit.get("unit") == f"{FILE_PREFIX}{probe_path}",
-            f"{tool} returned another probe path",
-        )
-        excerpt = hit.get("source")
-        found = string_value(answer.get("fqdn"), "probe identity")
+    if tool == "symbols":
+        if identity is None:
+            raise AssertionError("symbols require an established owner")
+        selected = candidate_sources(answer, symbol_address(identity))
+        require(len(selected) == 1, "symbols lost probe source")
+        path, start, end = source_range(selected[0])
+        require(path == probe_path, "symbols returned another probe path")
+        if source_bytes is None:
+            raise AssertionError("symbols require resource bytes")
+        excerpt = source_bytes.decode()
+        found = identity
     else:
         rows = bindings(answer)
         require(len(rows) == 1, f"{tool} lost probe declaration")
@@ -737,12 +729,6 @@ def churn_answer(
     )
     if tool == "search":
         start, end = int(literal(hit, "start")), int(literal(hit, "end"))
-    else:
-        span = object_value(hit.get("range"), "probe range")
-        start, end = (
-            number(span.get("start"), "probe start"),
-            number(span.get("end"), "probe end"),
-        )
     require(
         start == 0 and end == len(source.encode()),
         f"{tool} probe range disagrees with source",

@@ -8,9 +8,22 @@ use rift_protocol::read::SymbolKind;
 use super::*;
 
 fn analyze(text: &str) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("src/lib.rs").expect("valid fixture path");
     let document = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust fixture must parse");
     assert!(!document.has_errors());
     document

@@ -3,7 +3,7 @@ use std::{error::Error, fs};
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
-use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchResult, SymbolLookupParams};
+use rift_protocol::read::{SearchHit, SearchParams, SearchResult};
 use rift_ranking::{ParsedQuery, QueryPhase, RankingInput, RankingWeights};
 use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::json;
@@ -61,7 +61,7 @@ async fn answer(
 ) -> TestResult<StoreAnswer> {
     let query = ParsedQuery::parse(query)?;
     let RevisionScoped::Matched(precise) = store
-        .rank(service.tree_revision(), &query, QueryPhase::Precise, 100)
+        .rank(service.tree_revision(), &query, QueryPhase::Precise)
         .await?
     else {
         return Err("matching revision required".into());
@@ -225,7 +225,7 @@ async fn heading_and_baseline_match_project_once_before_pagination() -> TestResu
 }
 
 #[tokio::test]
-async fn page_excerpt_budget_respects_utf8_and_coalesces_same_source_warnings() -> TestResult {
+async fn page_excerpts_preserve_every_selected_byte() -> TestResult {
     let directory = tempfile::tempdir()?;
     let first = format!("xx compass {}\n", "é".repeat(10_000));
     let second = format!("\nxx compass {}\n", "界".repeat(10_000));
@@ -256,79 +256,16 @@ async fn page_excerpt_budget_respects_utf8_and_coalesces_same_source_warnings() 
         .iter()
         .filter_map(|hit| hit.source.as_deref())
         .collect::<Vec<_>>();
-    assert_eq!(excerpts.len(), 2, "{result:#?}");
-    let excerpt_limit = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
-    assert_eq!(
-        excerpts.iter().map(|source| source.len()).sum::<usize>(),
-        excerpt_limit
-    );
-    let excerpt = excerpts
-        .iter()
-        .max_by_key(|source| source.len())
-        .ok_or("bounded excerpt required")?;
-    assert!(excerpt.len() <= excerpt_limit);
-    assert!(excerpt.len() >= excerpt_limit - 2);
-    assert!(excerpt.ends_with('é') || excerpt.ends_with('界'));
-
-    let warnings = result
-        .warnings
-        .iter()
-        .filter_map(|warning| match warning {
-            ReadWarning::Documentation { warning }
-                if warning.kind
-                    == rift_protocol::documentation::DocumentationWarningKind::LimitExceeded =>
-            {
-                Some(warning)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(warnings.len(), 1, "{result:#?}");
-    assert_eq!(warnings[0].count, 3);
-    assert!(matches!(
-        &warnings[0].source.source,
-        rift_protocol::documentation::DocumentationSourceIdentity::Project { path }
-            if path.0 == "large.md"
-    ));
-    assert_eq!(
-        warnings[0].stage,
-        rift_protocol::documentation::DocumentationStage::Index
-    );
-    Ok(())
-}
-
-#[test]
-fn documentation_include_reads_exact_reverse_references_and_is_optional() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::write(directory.path().join("lib.rs"), "pub struct Compass;\n")?;
-    fs::write(
-        directory.path().join("guide.md"),
-        "Use `Compass` for navigation.\n",
-    )?;
-    let service = service(directory.path())?;
-    let params: SymbolLookupParams = serde_json::from_value(json!({"name":"Compass"}))?;
-    let baseline = service.lookup_symbol(&params)?;
-    assert!(
-        serde_json::to_value(&baseline)?["hits"][0]
-            .get("documentation")
-            .is_none()
-    );
-    let params: SymbolLookupParams =
-        serde_json::from_value(json!({"name":"Compass","include":{"documentation": true}}))?;
-    let result = service.lookup_symbol(&params)?;
-    let context = result.hits[0]
-        .documentation
-        .as_ref()
-        .ok_or("documentation context required")?;
-    assert_eq!(context.references.len(), 1);
-    assert_eq!(
-        Some(&context.references[0].reference.target),
-        result.hits[0].symbol.fqdn.as_ref()
-    );
-    assert_eq!(
-        context.references[0].excerpt.as_deref(),
-        Some("Use `Compass` for navigation.\n")
-    );
+    assert_eq!(excerpts.len(), result.results.len(), "{result:#?}");
+    let captured = fs::read_to_string(directory.path().join("large.md"))?;
+    for hit in &result.results {
+        let SearchHitTarget::Documentation { documentation } = &hit.hit else {
+            return Err("documentation hit required".into());
+        };
+        let range = &documentation.block.range;
+        let exact = &captured[usize::try_from(range.start)?..usize::try_from(range.end)?];
+        assert_eq!(hit.source.as_deref(), Some(exact));
+    }
     Ok(())
 }
 
@@ -421,7 +358,7 @@ fn document_questions() -> [DocumentQuestion<'static>; 4] {
             "celestial sextant",
             "docs/api.md",
             &["Navigation API"][..],
-            "6aa1b2916828c61e9ea5023fbe94e58ae6467a0c81ad4e3b95448222b7fa6ada",
+            r#"["block",{"source":{"kind":"project","path":"docs/api.md"}},{"start":18,"end":59},"prose","paragraph",null]"#,
             &["docs/api.md"][..],
             &["Navigation API"][..],
         ),
@@ -429,7 +366,7 @@ fn document_questions() -> [DocumentQuestion<'static>; 4] {
             "lunar drift",
             "docs/tutorial.md",
             &["Field Tutorial"][..],
-            "97e7e5894ad3524019eb636fdbc15f9c23694e8cf98c2caef4aa8c3dad748e02",
+            r#"["block",{"source":{"kind":"project","path":"docs/tutorial.md"}},{"start":18,"end":55},"prose","paragraph",null]"#,
             &["docs/tutorial.md"][..],
             &["Field Tutorial"][..],
         ),
@@ -437,7 +374,7 @@ fn document_questions() -> [DocumentQuestion<'static>; 4] {
             "records",
             "docs/repeated.md",
             &["Examples", "Examples > Calibration"][..],
-            "0f5ca9f41ba1c7a8f40420030e3efaa8bed47ea567a9631e1d592c24796e7f14",
+            r#"["block",{"source":{"kind":"project","path":"docs/repeated.md"}},{"start":68,"end":95},"prose","paragraph",null]"#,
             &["docs/repeated.md"][..],
             &["Examples > Calibration"][..],
         ),
@@ -445,7 +382,7 @@ fn document_questions() -> [DocumentQuestion<'static>; 4] {
             "orbital_route",
             "docs/rust.md",
             &["Rust Example"][..],
-            "0f6ff8c17f7f5e80fb03a0d9e73667bb629b52b42ad5d6aa8b2b4e98f98a4ae2",
+            r#"["block",{"source":{"kind":"project","path":"docs/rust.md"}},{"start":16,"end":50},"code","code",null]"#,
             &["docs/rust.md"][..],
             &["Rust Example"][..],
         ),
@@ -510,7 +447,7 @@ async fn assert_document_question(
                         symbol
                             .fqdn
                             .as_ref()
-                            .map(rift_protocol::identity::SymbolFqdn::as_str),
+                            .map(rift_protocol::identity::SymbolAddress::as_str),
                         Some(
                             crate::read::tests::local_identity(
                                 "markdown",
@@ -700,61 +637,6 @@ async fn documentation_scope_answers_workspace_sources_and_no_package_source() -
     assert!(global.results.is_empty(), "{global:#?}");
     assert!(global.warnings.is_empty(), "{:?}", global.warnings);
     assert_eq!(all.results, local.results);
-    Ok(())
-}
-
-#[tokio::test]
-async fn symbol_lookup_documentation_keeps_project_hits_and_exact_source_context() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::create_dir(directory.path().join("src"))?;
-    fs::write(directory.path().join("src/lib.rs"), "pub struct Beacon;\n")?;
-    fs::write(
-        directory.path().join("guide.md"),
-        "Use `Beacon` for local navigation.\n",
-    )?;
-    let service = service(directory.path())?;
-
-    let local_without: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "local"
-    }))?;
-    let local_with: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "local",
-        "include": {"documentation": true}
-    }))?;
-    let without = service.lookup_symbol(&local_without)?;
-    let local = service.lookup_symbol(&local_with)?;
-    assert_eq!(local.hits.len(), without.hits.len());
-    assert_eq!(local.hits.len(), 1);
-    assert!(local.hits[0].unit.is_none());
-    assert_eq!(
-        local.hits[0]
-            .documentation
-            .as_ref()
-            .map(|context| context.references.len()),
-        Some(1)
-    );
-    assert!(
-        serde_json::to_value(without)?["hits"][0]
-            .get("documentation")
-            .is_none()
-    );
-
-    let global_params: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "global",
-        "include": {"documentation": true}
-    }))?;
-    assert!(service.lookup_symbol(&global_params)?.hits.is_empty());
-
-    let all_params: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "all",
-        "include": {"documentation": true}
-    }))?;
-    let all = service.lookup_symbol(&all_params)?;
-    assert_eq!(all.hits, local.hits);
     Ok(())
 }
 

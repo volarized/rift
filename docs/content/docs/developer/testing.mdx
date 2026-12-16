@@ -55,7 +55,7 @@ they come from checkouts at the same path.
 <VersionBadge version="v0.0.47" />
 
 Local index regressions compare complete incremental read-service facts with a cold build after
-replacement, deletion, restoration, and case changes. The comparison keeps file digests, map
+replacement, deletion, restoration, and case changes. The comparison keeps file identities, map
 values, index documents, documentation metadata, symbol pages, and edge rows.
 
 Live MCP cases validate partial maps against the served schema and check preparation diagnostics
@@ -71,8 +71,8 @@ check, and a check one interval late runs first.
 Git lock cases verify bounded waits, retained-lock expiration, linked worktree control paths, and
 publication equal to a cold build.
 
-A failed rebuild followed by byte-identical restoration must recover without a watcher event,
-retain its read service, and equal the cold digests and derived facts.
+A failed rebuild followed by restoration must recover without a watcher event and equal
+the cold file identities and derived facts.
 
 Global resolution cases verify repeated bounded reads share their context and request bytes.
 Changed entry bounds, published dependency contexts, and requested packages refill the latest
@@ -273,7 +273,7 @@ records the size of each database under `.rift` and its sidecar files before and
 The corpus checks serve the same source and dependency configuration used by a workspace.
 Repository checks measure source and lexical indexing.
 
-The Next.js churn case writes a probe declaration every two seconds while `search` and `facets`,
+The Next.js churn case writes a probe declaration every two seconds while `search` and `symbols`,
 by the probe's symbol, read it. It runs at least 50 calls across those reads and requires at least two writes
 during pending reads. Every call must return the same symbol FQDN, a complete written source
 revision, and its matching byte range. When a read serves an older revision, the check looks for
@@ -365,7 +365,7 @@ host facts closes the notes. A pass prints none of this.
 
 Artifact checks run the native release binary from a temporary workspace. Agent checks use the
 Python MCP SDK and JSON Schema validator over stdio, exercise `search`, `symbols`, and
-`facets`, and read the workspace, map, and log resources:
+`symbols`, and read the workspace, map, and log resources:
 
 ```sh
 just artifact-test

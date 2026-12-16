@@ -1,7 +1,7 @@
 //! Projection proofs for the facts a graph query needs.
 
 use oxrdf::vocab::{rdf, xsd};
-use rift_protocol::read::{EdgeKind, SymbolFqdn, TraversalDirection};
+use rift_protocol::read::{EdgeKind, SymbolAddress, TraversalDirection};
 use spargebra::Query;
 use spargebra::algebra::{Expression, PropertyPathExpression, QueryExpression};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -29,8 +29,9 @@ impl HistoryRequirements {
     pub(super) fn include_patterns(&mut self, patterns: &[TriplePattern]) {
         self.required |= patterns.iter().any(history_property);
         self.supported &= history_patterns(patterns).is_some_and(|selection| match selection {
-            SymbolSelection::Identified(id) => rift_protocol::identity::SymbolFqdn::parse(id)
-                .is_ok_and(|id| id.namespace().is_local()),
+            SymbolSelection::Identified(id) => {
+                rift_protocol::identity::SymbolAddress::parse(id).is_ok()
+            }
             _ => true,
         });
     }
@@ -56,7 +57,7 @@ pub struct AdjacencyStep {
 
 /// The declaration item facts required by a reached-symbol pattern.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReachedFacets {
+pub struct ReachedContributions {
     /// The query can inspect the exact declaration excerpt.
     pub source: bool,
     /// The query can inspect syntax kinds or languages.
@@ -67,7 +68,7 @@ pub struct ReachedFacets {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdjacencySelection {
     /// Canonical start of the walk.
-    pub seed: SymbolFqdn,
+    pub seed: SymbolAddress,
     first_step: AdjacencyStep,
     steps: Vec<AdjacencyStep>,
     /// Maximum number of hops, or a walk to exhaustion.
@@ -75,7 +76,7 @@ pub struct AdjacencySelection {
     /// Whether the pattern projects logical facts about reached symbols.
     pub symbol_details: bool,
     /// Declaration item facts selected for reached symbols.
-    pub syntax_elements: Option<ReachedFacets>,
+    pub syntax_elements: Option<ReachedContributions>,
     /// Whether physical usage records and their evidence must also be projected.
     pub occurrences: Option<OccurrenceSelection>,
 }
@@ -120,35 +121,6 @@ impl GraphQuery {
             .then_some(SymbolSelection::All)
     }
 
-    /// Whether a positive witness alone establishes this ASK answer.
-    #[must_use]
-    pub fn admits_partial_witness(&self) -> bool {
-        let Query::Ask(query) = self.query() else {
-            return false;
-        };
-        let mut pending = vec![&query.expression];
-        // The admitted graph pattern depth and join count bound this walk.
-        while let Some(expression) = pending.pop() {
-            match expression {
-                QueryExpression::Bgp { .. } | QueryExpression::Path { .. } => {}
-                QueryExpression::Project { inner, .. } => pending.push(inner),
-                QueryExpression::Filter { inner, .. }
-                    if self.admission().embedded_patterns == 0 =>
-                {
-                    // A scalar predicate on a witnessed binding cannot depend on
-                    // missing graph facts. EXISTS and NOT EXISTS are excluded.
-                    pending.push(inner);
-                }
-                QueryExpression::Join { left, right } => {
-                    pending.push(left);
-                    pending.push(right);
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-
     /// Proves the parsed expression can be evaluated using symbol facts alone.
     ///
     /// An expression that may inspect other facts requires the full acquisition path.
@@ -164,7 +136,7 @@ impl GraphQuery {
                 ..
             } = &query.pattern
             && matches!(inner.as_ref(), QueryExpression::Bgp { patterns } if patterns.is_empty())
-            && rift_protocol::identity::SymbolFqdn::parse(target.as_str()).is_ok()
+            && rift_protocol::identity::SymbolAddress::parse(target.as_str()).is_ok()
         {
             return Some(SymbolSelection::Identified(target.as_str()));
         }
@@ -178,8 +150,21 @@ impl GraphQuery {
     /// Proves that a graph pattern needs only the syntax elements of selected declarations.
     #[must_use]
     pub fn syntax_element_selection(&self) -> Option<SyntaxSelection<'_>> {
-        let QueryExpression::Bgp { patterns } = query_pattern(self) else {
-            return None;
+        let (patterns, parents) = match query_pattern(self) {
+            QueryExpression::Bgp { patterns } => (patterns, None),
+            QueryExpression::LeftJoin {
+                left,
+                right,
+                expression: None,
+            } => {
+                let (QueryExpression::Bgp { patterns }, QueryExpression::Bgp { patterns: parents }) =
+                    (left.as_ref(), right.as_ref())
+                else {
+                    return None;
+                };
+                (patterns, Some(parents))
+            }
+            _ => return None,
         };
         let owner = patterns.iter().find(|triple| {
             property(triple) == Some("of")
@@ -188,14 +173,28 @@ impl GraphQuery {
                         && (property(field) == Some("index") || is_class(field, "SyntaxElement"))
                 })
         })?;
+        if let Some(parents) = parents {
+            let parent = parents.iter().find(|triple| {
+                triple.subject == owner.subject && property(triple) == Some("parent")
+            })?;
+            if parents.len() != 2
+                || !parents.iter().any(|triple| {
+                    triple.subject == parent.object && property(triple) == Some("index")
+                })
+            {
+                return None;
+            }
+        }
         let ranges = patterns
             .iter()
             .filter(|triple| triple.subject == owner.subject && property(triple) == Some("range"))
             .map(|triple| &triple.object)
             .collect::<Vec<_>>();
-        let facets = patterns
+        let contributions = patterns
             .iter()
-            .filter(|triple| triple.subject == owner.subject && property(triple) == Some("facet"))
+            .filter(|triple| {
+                triple.subject == owner.subject && property(triple) == Some("contribution")
+            })
             .map(|triple| &triple.object)
             .collect::<Vec<_>>();
         let mut name = None;
@@ -206,7 +205,7 @@ impl GraphQuery {
                 match predicate {
                     Some("of") if triple == owner => {}
                     Some("source") => source = true,
-                    Some("range" | "index" | "facet" | "kind" | "language") => {}
+                    Some("range" | "index" | "contribution" | "kind" | "language") => {}
                     _ if is_class(triple, "SyntaxElement") => {}
                     _ => return None,
                 }
@@ -221,12 +220,12 @@ impl GraphQuery {
                     _ if is_symbol_class(triple) => {}
                     _ => return None,
                 }
-            } else if !syntax_location_detail(triple, &ranges, &facets) {
+            } else if !syntax_location_detail(triple, &ranges, &contributions) {
                 return None;
             }
         }
         let symbols = if let TermPattern::NamedNode(syntax_element) = &owner.object {
-            rift_protocol::identity::SymbolFqdn::parse(syntax_element.as_str()).ok()?;
+            rift_protocol::identity::SymbolAddress::parse(syntax_element.as_str()).ok()?;
             SymbolSelection::Identified(syntax_element.as_str())
         } else if let Some(name) = name {
             SymbolSelection::Named(name)
@@ -269,6 +268,13 @@ impl GraphQuery {
                     expressions.extend([left.as_ref(), right.as_ref()]);
                 }
                 QueryExpression::Path { subject, path, .. } => locations.push((subject, path)),
+                QueryExpression::Graph {
+                    name: NamedNodePattern::NamedNode(graph),
+                    ..
+                } if self
+                    .retrieval_requests()
+                    .iter()
+                    .any(|selection| &selection.graph == graph) => {}
                 _ => return None,
             }
         }
@@ -315,7 +321,7 @@ fn reified_adjacency(triples: &[&TriplePattern]) -> Option<AdjacencySelection> {
             continue;
         }
         match property(pattern) {
-            Some("targetFacet" | "occurrence") if pattern.subject == reifier.subject => {
+            Some("targetContribution" | "occurrence") if pattern.subject == reifier.subject => {
                 spans.push(&pattern.object);
             }
             Some(
@@ -400,7 +406,7 @@ fn edge_details<'query>(
 fn endpoint_details(
     edges: &[&TriplePattern],
     details: &[&TriplePattern],
-) -> Option<(bool, Option<ReachedFacets>)> {
+) -> Option<(bool, Option<ReachedContributions>)> {
     let endpoint = |term: &TermPattern| {
         edges
             .iter()
@@ -420,7 +426,7 @@ fn endpoint_details(
         return None;
     }
     let mut ranges = Vec::new();
-    let mut facets = Vec::new();
+    let mut contributions = Vec::new();
     if let Some(owner) = owner {
         ranges.extend(
             details
@@ -430,15 +436,17 @@ fn endpoint_details(
                 })
                 .map(|detail| &detail.object),
         );
-        facets.extend(
+        contributions.extend(
             details
                 .iter()
-                .filter(|field| field.subject == owner.subject && property(field) == Some("facet"))
+                .filter(|field| {
+                    field.subject == owner.subject && property(field) == Some("contribution")
+                })
                 .map(|field| &field.object),
         );
     }
     let mut symbols = false;
-    let mut syntax_elements = ReachedFacets::default();
+    let mut syntax_elements = ReachedContributions::default();
     for &detail in details {
         let predicate = property(detail);
         if endpoint(&detail.subject)
@@ -451,11 +459,11 @@ fn endpoint_details(
                 Some("of") if detail == owner => {}
                 Some("source") => syntax_elements.source = true,
                 Some("kind" | "language") => syntax_elements.syntax_metadata = true,
-                Some("range" | "index" | "facet") => {}
+                Some("range" | "index" | "contribution") => {}
                 _ if is_class(detail, "SyntaxElement") => {}
                 _ => return None,
             }
-        } else if !syntax_location_detail(detail, &ranges, &facets) {
+        } else if !syntax_location_detail(detail, &ranges, &contributions) {
             return None;
         }
     }
@@ -465,11 +473,11 @@ fn endpoint_details(
 fn syntax_location_detail(
     field: &TriplePattern,
     ranges: &[&TermPattern],
-    facets: &[&TermPattern],
+    contributions: &[&TermPattern],
 ) -> bool {
     let predicate = property(field);
     (ranges.contains(&&field.subject) && matches!(predicate, Some("unit" | "start" | "end")))
-        || (facets.contains(&&field.subject)
+        || (contributions.contains(&&field.subject)
             && (matches!(
                 predicate,
                 Some("unit" | "start" | "end" | "revision" | "of" | "kind")
@@ -502,11 +510,11 @@ fn kind(name: &str) -> Option<EdgeKind> {
     }
 }
 
-fn symbol(term: &TermPattern) -> Option<SymbolFqdn> {
+fn symbol(term: &TermPattern) -> Option<SymbolAddress> {
     let TermPattern::NamedNode(name) = term else {
         return None;
     };
-    SymbolFqdn::parse(name.as_str()).ok()
+    SymbolAddress::parse(name.as_str()).ok()
 }
 
 fn adjacency(
@@ -600,7 +608,7 @@ fn adjacency_patterns(triples: &[&TriplePattern]) -> Option<AdjacencySelection> 
     None
 }
 
-fn layered_adjacency(seed: SymbolFqdn, steps: Vec<AdjacencyStep>) -> Option<AdjacencySelection> {
+fn layered_adjacency(seed: SymbolAddress, steps: Vec<AdjacencyStep>) -> Option<AdjacencySelection> {
     Some(AdjacencySelection {
         seed,
         first_step: *steps.first()?,
@@ -751,8 +759,7 @@ fn usage_selection(
     }
     let kind = if call_kind
         && !other_kind
-        && rift_protocol::identity::SymbolFqdn::parse(seed.as_str())
-            .is_ok_and(|identity| identity.namespace().is_local())
+        && rift_protocol::identity::SymbolAddress::parse(seed.as_str()).is_ok()
     {
         EdgeKind::Calls
     } else {
@@ -836,7 +843,6 @@ fn uniform_path(path: &PropertyPathExpression) -> Option<(EdgeKind, bool, Option
 
 pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelection<'_>> {
     let mut identity = None;
-    let mut released = false;
     let mut name = None;
     let single_subject = patterns.first().is_some_and(|first| {
         patterns
@@ -845,9 +851,8 @@ pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelect
     });
     for pattern in patterns {
         if let TermPattern::NamedNode(subject) = &pattern.subject
-            && let Ok(parsed) = rift_protocol::identity::SymbolFqdn::parse(subject.as_str())
+            && let Ok(_) = rift_protocol::identity::SymbolAddress::parse(subject.as_str())
         {
-            released |= !parsed.namespace().is_local();
             identity = Some(subject.as_str());
         }
         let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
@@ -871,9 +876,6 @@ pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelect
     if let Some(identity) = identity.filter(|_| single_subject) {
         return Some(SymbolSelection::Identified(identity));
     }
-    if released {
-        return None;
-    }
     Some(match name.filter(|_| single_subject) {
         Some(name) => SymbolSelection::Named(name),
         None => SymbolSelection::All,
@@ -885,9 +887,15 @@ fn is_symbol_class(pattern: &TriplePattern) -> bool {
 }
 
 pub(super) fn history_property(pattern: &TriplePattern) -> bool {
+    if let (NamedNodePattern::NamedNode(predicate), TermPattern::Triple(reified)) =
+        (&pattern.predicate, &pattern.object)
+        && *predicate == rdf::REIFIES
+    {
+        return history_property(reified);
+    }
     matches!(
         property(pattern),
-        Some("introducedIn" | "changedIn" | "removedIn")
+        Some("introducedIn" | "changedIn" | "removedIn" | "coChanges" | "commitCount")
     )
 }
 
@@ -928,10 +936,7 @@ pub(super) fn history_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelec
         let TermPattern::NamedNode(subject) = subject else {
             continue;
         };
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(subject.as_str()).ok()?;
-        if !single_subject && !parsed.namespace().is_local() {
-            return None;
-        }
+        rift_protocol::identity::SymbolAddress::parse(subject.as_str()).ok()?;
         identity = Some(subject.as_str());
     }
     Some(if single_subject {

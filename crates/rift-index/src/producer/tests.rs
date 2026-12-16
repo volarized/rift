@@ -6,9 +6,9 @@ use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
 use std::cell::Cell;
 
 use rift_error::RiftError;
-use rift_protocol::index::{EdgeCoverage, PackagePublication};
-use rift_protocol::producer::{FactKind, FactProducer, ProducerFacts};
-use rift_protocol::read::{EdgeKind, Language, PackageIdentity, SourceUnitId};
+use rift_protocol::index::PackagePublication;
+use rift_protocol::producer::{FactProducer, ProducerFacts};
+use rift_protocol::read::{Language, PackageIdentity, SourceAddress};
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxMatch};
 use serde_json::{Value, json};
 
@@ -20,9 +20,9 @@ use crate::located_syntax_element::SyntaxAddress;
 
 const SOURCE: &str =
     "def echo(value):\n    return value\n\ndef shout(value):\n    return echo(value)\n";
-const ECHO: &str = "rift://symbol/pypi/click/~/python/click/core#echo";
-const MODULE: &str = "rift://symbol/pypi/click/~/python/click/core";
-const SHOUT: &str = "rift://symbol/pypi/click/~/python/click/core#shout";
+const ECHO: &str = "rift://symbol/python/click/core#echo";
+const MODULE: &str = "rift://symbol/python/click/core";
+const SHOUT: &str = "rift://symbol/python/click/core#shout";
 /// A plain-text unit, which no syntax provider parses.
 const NOTES: &str = "echo returns its value\n";
 /// The `echo` call inside `shout`.
@@ -50,9 +50,19 @@ fn click() -> PackagePublication {
     .expect("authored package");
     let path = ProjectPath::new("click/core.py".to_owned()).expect("package path");
     let notes = ProjectPath::new("click/notes.txt".to_owned()).expect("notes path");
+    let captured = tempfile::NamedTempFile::new().expect("notes fixture");
+    std::fs::write(captured.path(), NOTES).expect("notes bytes");
+    let digest = rift_core::FileKey::captured(
+        captured.path(),
+        rift_protocol::file_identity::FileIdentity::Stat(
+            rift_protocol::file_identity::FileStat::of(
+                &captured.as_file().metadata().expect("notes stat"),
+            ),
+        ),
+    );
     let sources = [
         PackageSource::new(&path, SOURCE),
-        PackageSource::new(&notes, NOTES),
+        PackageSource::new(&notes, NOTES).with_identity(&digest),
     ];
     let roots = [PackageImportRoot::new(
         None,
@@ -75,7 +85,7 @@ fn click() -> PackagePublication {
         .clone()
 }
 
-fn unit(publication: &PackagePublication) -> SourceUnitId {
+fn unit(publication: &PackagePublication) -> SourceAddress {
     publication.units[0].unit.clone()
 }
 
@@ -93,8 +103,8 @@ fn facts(publication: &PackagePublication, body: Value) -> ProducerFacts {
     }
     let text = facts
         .to_string()
-        .replace("TEXT_UNIT", publication.units[1].unit.0.as_str())
-        .replace("UNIT", publication.units[0].unit.0.as_str());
+        .replace("TEXT_UNIT", publication.units[1].unit.as_str())
+        .replace("UNIT", publication.units[0].unit.as_str());
     serde_json::from_str(&text).expect("producer facts")
 }
 
@@ -150,7 +160,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
     assert!(
         matches!(
             &located.address,
-            SyntaxAddress::Facet { symbol, index, .. } if symbol.as_str() == SHOUT && *index > 0
+            SyntaxAddress::Contribution { symbol, index, .. } if symbol.as_str() == SHOUT && *index > 0
         ),
         "{located:?}"
     );
@@ -162,7 +172,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
         )
         .expect("resolved declaration");
     assert!(
-        matches!(&echo.address, SyntaxAddress::Facet { symbol, index: 0, .. } if symbol.as_str() == ECHO),
+        matches!(&echo.address, SyntaxAddress::Contribution { symbol, index: 0, .. } if symbol.as_str() == ECHO),
         "{echo:?}"
     );
     let between = syntax_elements
@@ -173,13 +183,13 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
         )
         .expect("resolved module");
     assert!(
-        matches!(&between.address, SyntaxAddress::Facet { symbol, index: 0, .. } if symbol.as_str() == MODULE),
+        matches!(&between.address, SyntaxAddress::Contribution { symbol, index: 0, .. } if symbol.as_str() == MODULE),
         "{between:?}"
     );
     let text_unit = publication
         .units
         .iter()
-        .find(|record| record.unit.0.ends_with("notes.txt"))
+        .find(|record| record.unit.as_str().ends_with("notes.txt"))
         .map(|record| record.unit.clone())
         .expect("notes unit");
     let file = syntax_elements
@@ -217,7 +227,8 @@ fn a_range_that_resolves_to_nothing_is_refused() {
             .contains("resolves to no syntax element of its source unit"),
         "{outside}"
     );
-    let missing = SourceUnitId(format!("{}.missing", unit(&publication).0));
+    let missing = SourceAddress::parse(&format!("{}.missing", unit(&publication).as_str()))
+        .expect("source address");
     let absent = syntax_elements
         .syntax_element_at(
             &missing,
@@ -285,10 +296,7 @@ fn producer_facts_enter_the_publication_under_their_producer() {
             .filter(|occurrence| occurrence.producer.is_some())
             .all(|occurrence| occurrence.producer.as_ref() == Some(&producer))
     );
-    let coverage = &accepted.coverage[0];
-    assert!(coverage.covers(FactKind::Edges, None));
-    assert!(coverage.covers(FactKind::Edges, Some(&producer)));
-    assert!(coverage.covers(FactKind::Occurrences, Some(&producer)));
+
     accepted.validate_facts().expect("facts agree");
     let wire = serde_json::to_string(&accepted).expect("serialize");
     let read: PackagePublication = serde_json::from_str(&wire).expect("deserialize");
@@ -341,7 +349,6 @@ fn producer_facts_naming_a_symbol_keep_it_and_still_resolve_their_range() {
     let accepted = accept_producer_facts(publication, covered_only, SyntaxLimits::default())
         .expect("a covered kind without facts");
     assert_eq!(accepted.occurrences, edge_occurrences);
-    assert!(accepted.coverage[0].covers(FactKind::Occurrences, Some(&accepted_producer())));
 }
 
 fn accepted_producer() -> rift_protocol::producer::FactProducer {
@@ -353,7 +360,7 @@ fn facts_with_kinds(publication: &PackagePublication, kinds: &[&str]) -> Produce
 }
 
 #[test]
-fn producer_facts_outside_their_coverage_or_address_are_refused() {
+fn producer_facts_outside_their_language_kinds_or_address_are_refused() {
     let cases = [
         (
             json!({"language": "javascript"}),
@@ -390,15 +397,6 @@ fn producer_facts_outside_their_coverage_or_address_are_refused() {
         let message = refusal(publication, facts);
         assert!(message.contains(expected), "{expected}: {message}");
     }
-    let publication = click();
-    let once = accept_producer_facts(
-        publication,
-        facts_with_kinds(&click(), &["occurrences"]),
-        SyntaxLimits::default(),
-    )
-    .expect("first acceptance");
-    let again = facts_with_kinds(&once, &["occurrences"]);
-    assert!(refusal(once, again).contains("field kinds, violation duplicate"));
 }
 
 #[test]
@@ -415,27 +413,6 @@ fn producer_facts_require_their_inputs() {
         incomplete.as_object_mut().expect("object").remove(field);
         assert!(serde_json::from_value::<ProducerFacts>(incomplete).is_err());
     }
-}
-
-#[test]
-fn accept_producer_facts_leaves_edge_coverage_unchanged() {
-    let mut publication = click();
-    publication.coverage[0].edges = vec![
-        EdgeCoverage {
-            kind: EdgeKind::Calls,
-            complete: true,
-        },
-        EdgeCoverage {
-            kind: EdgeKind::References,
-            complete: false,
-        },
-    ];
-    let before = serde_json::to_string(&publication.coverage[0].edges).expect("before");
-    let facts = call_facts(&publication);
-    let accepted =
-        accept_producer_facts(publication, facts, SyntaxLimits::default()).expect("accepted");
-    let after = serde_json::to_string(&accepted.coverage[0].edges).expect("after");
-    assert_eq!(after, before);
 }
 
 #[test]
@@ -544,7 +521,7 @@ impl FactExtractor for DemoExtractor {
                 unit.source.match_indices("echo").map(move |(start, _)| {
                     json!({
                         "symbol": ECHO,
-                        "unit": unit.unit.0,
+                        "unit": unit.unit.as_str(),
                         "range": {"start": start, "end": start + 4},
                     })
                 })
@@ -584,7 +561,7 @@ fn an_extractor_reads_its_language_units_and_its_facts_enter_the_publication() {
         [(4, 8), CALL],
         "the notes unit is not python, so its `echo` is not read"
     );
-    assert!(accepted.coverage[0].covers(FactKind::Occurrences, Some(&accepted_producer())));
+
     assert_eq!(extractor.seen.get(), (1, publication.units.len()));
 }
 

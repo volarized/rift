@@ -1,9 +1,8 @@
 use serde_json::json;
 
 use super::{
-    FactCoverage, FactKind, FactProducer, PRODUCER_NAME_BYTES_MAX, PRODUCER_NAME_PATTERN,
-    PRODUCER_REVISION_BYTES_MAX, PRODUCER_REVISION_PATTERN, ProducerEdge, ProducerName,
-    ProducerRevision,
+    FactProducer, PRODUCER_NAME_BYTES_MAX, PRODUCER_NAME_PATTERN, PRODUCER_REVISION_BYTES_MAX,
+    PRODUCER_REVISION_PATTERN, ProducerEdge, ProducerName, ProducerRevision,
 };
 
 fn violation(error: &rift_error::RiftError) -> String {
@@ -89,25 +88,6 @@ fn test_fact_producer_round_trips_and_deserialization_enforces_the_spelling() {
     assert!(refused.to_string().contains("producer.name"), "{refused}");
 }
 
-#[test]
-fn test_fact_coverage_omits_the_built_in_producer() {
-    let built_in = FactCoverage {
-        kind: FactKind::Edges,
-        producer: None,
-    };
-    assert_eq!(
-        serde_json::to_value(&built_in).expect("serialize"),
-        json!({"kind": "edges"})
-    );
-    let external: FactCoverage = serde_json::from_value(json!({
-        "kind": "occurrences",
-        "producer": {"name": "demo-indexer", "revision": "0.6.1"},
-    }))
-    .expect("deserialize");
-    assert_eq!(external.kind, FactKind::Occurrences);
-    assert!(external.producer.is_some());
-}
-
 /// The schema states each spelling's bounds and pattern through the constants the
 /// classifier enforces.
 #[test]
@@ -171,30 +151,13 @@ fn test_producer_schema_agrees_with_the_classifier() {
 #[test]
 fn producer_edge_without_extensions_serializes_without_the_field() {
     let wire = json!({
-        "from": "rift://symbol/pypi/click/~/python/click/core#shout",
+        "from": "rift://symbol/python/click/core#shout",
         "kind": "call",
         "kinds": ["calls"],
-        "to": "rift://symbol/pypi/click/~/python/click/core#echo",
+        "to": "rift://symbol/python/click/core#echo",
         "provider": "static", "derivation": "resolution",
     });
     let edge: ProducerEdge = serde_json::from_value(wire.clone()).expect("deserialize");
     assert!(edge.extensions.is_empty());
     assert_eq!(serde_json::to_value(&edge).expect("serialize"), wire);
-}
-
-/// The published schema describes fact coverage as the producer of a kind's facts and makes
-/// no claim that a producer found every fact of it.
-#[test]
-fn test_fact_coverage_schema_makes_no_completeness_claim() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&crate::schema::package_index_schema_document()).expect("schema");
-    let prose = |value: &serde_json::Value| {
-        let text = value.as_str().expect("a description");
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
-    let coverage = prose(&schema["$defs"]["FactCoverage"]["description"]);
-    assert!(coverage.contains("makes no claim"), "{coverage}");
-    assert!(!coverage.contains("found none"), "{coverage}");
-    let facts = prose(&schema["$defs"]["PackageCoverage"]["properties"]["facts"]["description"]);
-    assert!(facts.contains("no completeness claim"), "{facts}");
 }

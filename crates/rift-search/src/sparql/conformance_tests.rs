@@ -155,7 +155,8 @@ fn evaluate(case: &Case) -> Result<Expected, String> {
     let dataset = GraphDataset::from_triples(data_triples(case), limits);
     let answer = dataset
         .evaluate(&query, &QueryCancellation::new())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .map_err(|reason| format!("{reason:?}"))?;
     Ok(answered(answer))
 }
 

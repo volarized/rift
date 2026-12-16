@@ -1,12 +1,16 @@
 use super::{
     Arc, BTreeMap, DocumentationCollection, DocumentationContentIdentity,
-    DocumentationSourceIdentity, EdgeStore, IdentifierMatcher, IndexDocument, IndexedFile,
-    Language, NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol,
-    RiftError, SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolNamespace, TextSourceFile,
+    DocumentationSourceIdentity, IdentifierMatcher, IndexDocument, IndexedFile, Language,
+    NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError,
+    SymbolAddress, SymbolDeclarations, SymbolMatch, SymbolNamespace, TextSourceFile,
     WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
+mod candidates;
+pub(crate) use candidates::module_identity;
 mod retained_size;
+
+pub(super) use candidates::CandidateReads;
 
 #[cfg(test)]
 mod tests;
@@ -56,10 +60,10 @@ impl WorkspaceIndex {
             files: self.files.clone(),
             frameworks: self
                 .files
-                .iter()
-                .filter_map(|(path, file)| {
+                .keys()
+                .filter_map(|path| {
                     self.frameworks
-                        .for_source(path, file.syntax().source_digest()?)
+                        .for_source(path, self.text_files.get(path).map(|file| file.file_key()))
                         .map(|context| (path.clone(), context.clone()))
                 })
                 .collect(),
@@ -81,18 +85,15 @@ impl WorkspaceIndex {
 impl SymbolDeclarations {
     pub(super) fn page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
-        source_order: bool,
     ) -> (impl Iterator<Item = &(ProjectPath, usize)>, usize) {
         let bindings = self.canonical.get(identity).map_or(&[][..], Vec::as_slice);
         let total = bindings.len();
         let start = offset.min(total);
         let end = start.saturating_add(limit).min(total);
-        let order = self.facet_order.get(identity).filter(|_| source_order);
-        let page = (start..end)
-            .map(move |position| &bindings[order.map_or(position, |order| order[position])]);
+        let page = bindings[start..end].iter();
         (page, total)
     }
 }
@@ -108,9 +109,9 @@ impl WorkspaceSymbolView {
         }
         for (path, file) in &sources.text_files {
             let conflict = self.text_files.get(path).is_some_and(|held| {
-                held.digest() != file.digest() || held.executable() != file.executable()
+                held.file_key() != file.file_key() || held.executable() != file.executable()
             }) || self.files.get(path).is_some_and(|held| {
-                held.digest() != file.digest() || held.executable() != file.executable()
+                held.file_key() != file.file_key() || held.executable() != file.executable()
             });
             if conflict {
                 return errors::analysis::package_input_identity_invalid().fail();
@@ -144,12 +145,6 @@ impl WorkspaceSymbolView {
         self.limits
     }
 
-    /// Maximum result count admitted by this publication.
-    #[must_use]
-    pub const fn results_max(&self) -> usize {
-        self.limits.results_max()
-    }
-
     /// Iterates captured source files in their original path order.
     pub fn files(&self) -> impl Iterator<Item = &IndexedFile> {
         self.files.values().map(Arc::as_ref)
@@ -157,7 +152,7 @@ impl WorkspaceSymbolView {
 
     /// Returns the established identity at one captured declaration position.
     #[must_use]
-    pub fn symbol_fqdn_at(&self, path: &ProjectPath, position: usize) -> Option<&SymbolFqdn> {
+    pub fn symbol_fqdn_at(&self, path: &ProjectPath, position: usize) -> Option<&SymbolAddress> {
         self.declarations.address(path, position)
     }
 
@@ -174,7 +169,7 @@ impl WorkspaceSymbolView {
         &self,
         path: &ProjectPath,
         range: rift_syntax::ByteRange,
-    ) -> Option<&SymbolFqdn> {
+    ) -> Option<&SymbolAddress> {
         let position = self
             .file(path)?
             .syntax()
@@ -215,23 +210,15 @@ impl WorkspaceSymbolView {
                     .path(&absolute)
                     .error()
             })?;
-        let mut syntax = super::analyze_source(
+        let source = rift_syntax::SyntaxSource {
             path,
-            file.source(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )?;
+            text: file.source(),
+            identity: Some(file.file_key()),
+        };
+        let mut syntax = super::analyze_source(source, &absolute, provider, self.limits.syntax())?;
         if let Some(context) = self.frameworks.get(path) {
             let (interpreted, _, _) = context
-                .apply(
-                    rift_syntax::SyntaxSource {
-                        path,
-                        text: file.source(),
-                    },
-                    self.limits.syntax(),
-                    syntax,
-                )
+                .apply(source, self.limits.syntax(), syntax)
                 .map_err(|error| {
                     rift_error::errors::index::workspace_syntax()
                         .path(&absolute)
@@ -247,12 +234,6 @@ impl WorkspaceSymbolView {
     #[must_use]
     pub fn normalized_graph(&self) -> &NormalizedGraph {
         self.semantics.graph()
-    }
-
-    /// Captured reference adjacency, shared with the original publication.
-    #[must_use]
-    pub fn edges(&self) -> &EdgeStore {
-        self.semantics.edges()
     }
 
     /// Ranking documents derived from the captured source and declaration facts.
@@ -289,8 +270,14 @@ impl WorkspaceSymbolView {
     /// Returns the original provider failure when the object could not be assembled.
     pub fn object_by_identity(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
+        if self.declarations.objects.get(identity) == Some(&None) {
+            return errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("independent candidates require source and complete binding selection")
+                .fail();
+        }
         self.declarations
             .assembled
             .get(identity)
@@ -298,10 +285,19 @@ impl WorkspaceSymbolView {
             .transpose()
     }
 
+    /// The view's own key for an established identity, borrowed for the view's lifetime.
+    #[must_use]
+    pub fn established_identity(&self, identity: &SymbolAddress) -> Option<&SymbolAddress> {
+        self.declarations
+            .assembled
+            .get_key_value(identity)
+            .map(|(identity, _)| identity)
+    }
+
     /// Iterates established objects without cloning their captured presentation.
     pub fn objects(
         &self,
-    ) -> impl Iterator<Item = (&SymbolFqdn, Result<&ReadableSymbol, RiftError>)> {
+    ) -> impl Iterator<Item = (&SymbolAddress, Result<&ReadableSymbol, RiftError>)> {
         self.declarations
             .assembled
             .iter()
@@ -310,8 +306,8 @@ impl WorkspaceSymbolView {
 
     /// Whether the captured object inventory covers all sources selected for indexing.
     #[must_use]
-    pub const fn objects_complete(&self) -> bool {
-        self.identity_complete
+    pub fn objects_complete(&self) -> bool {
+        self.identity_complete && self.declarations.objects.values().all(Option::is_some)
     }
 
     /// Iterates captured objects with a declaration whose canonical identity is unestablished.
@@ -342,32 +338,8 @@ impl WorkspaceSymbolView {
     /// Whether the captured facts establish exact absence for this one identity: its
     /// language is whole, or only packages other than the identity's own are incomplete.
     #[must_use]
-    pub fn exact_coverage_complete(&self, identity: &SymbolFqdn) -> bool {
+    pub fn exact_coverage_complete(&self, identity: &SymbolAddress) -> bool {
         self.identity_complete && self.declarations.exact_complete(identity)
-    }
-
-    /// Selects one page from immutable binding order and returns the complete binding count.
-    ///
-    /// # Errors
-    /// Returns the existing result-limit refusal or missing captured binding failure.
-    pub fn declarations_by_identity_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolFacet>, usize), RiftError> {
-        self.validate_result_limit(limit)?;
-        let (bindings, total) = self.declarations.page(identity, offset, limit, true);
-        let page = bindings
-            .map(|binding| {
-                self.declarations
-                    .facts
-                    .get(binding)
-                    .cloned()
-                    .ok_or_else(|| errors::index::workspace_provider().error())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((page, total))
     }
 
     /// Selects physical facts from the same immutable binding page.
@@ -376,37 +348,12 @@ impl WorkspaceSymbolView {
     /// Returns the existing result-limit refusal.
     pub fn symbols_by_identity_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.symbol_matches_page(identity, offset, limit, false)
-    }
-
-    /// Selects one page of facets in source unit and byte range order.
-    ///
-    /// # Errors
-    /// Returns the existing result-limit refusal.
-    pub fn facets_by_identity_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.symbol_matches_page(identity, offset, limit, true)
-    }
-
-    fn symbol_matches_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-        source_order: bool,
-    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.validate_result_limit(limit)?;
-        let (bindings, total) = self
-            .declarations
-            .page(identity, offset, limit, source_order);
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
+        let (bindings, total) = self.declarations.page(identity, offset, limit);
         let page = bindings
             .filter_map(|(path, index)| {
                 let file = self.file(path)?;
@@ -416,9 +363,5 @@ impl WorkspaceSymbolView {
             })
             .collect();
         Ok((page, total))
-    }
-
-    fn validate_result_limit(&self, limit: usize) -> Result<(), RiftError> {
-        self.limits.validate_result_limit(limit)
     }
 }

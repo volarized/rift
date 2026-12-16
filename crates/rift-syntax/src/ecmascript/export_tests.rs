@@ -4,9 +4,22 @@ use crate::provider::SyntaxProvider;
 use crate::typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};
 
 fn analyze(provider: &dyn SyntaxProvider, text: &str) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = rift_core::ProjectPath::new("index.ts").expect("fixture path");
     let document = provider
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&fixture_file_key_1),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("fixture source");
     assert!(!document.has_errors());
     document
@@ -146,6 +159,16 @@ fn every_exported_variable_declarator_retains_its_binding() {
 
 #[test]
 fn typescript_export_forms_keep_type_and_namespace_bindings() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::typescript_export_forms_keep_type_and_namespace_bindings"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let text = "type Input = string;\nconst value = 1;\nexport { type Input as Options, value };\nexport type { Input as Config } from './types';\nexport * from './all';\nexport type * from './type-all';\nexport * as tools from './tools';\nexport interface Shape { size: number }\n";
     let path = rift_core::ProjectPath::new("index.ts").expect("fixture path");
     for dialect in [TypeScriptDialect::TypeScript, TypeScriptDialect::Tsx] {
@@ -176,6 +199,7 @@ fn typescript_export_forms_keep_type_and_namespace_bindings() {
                 SyntaxSource {
                     path: &path,
                     text: "export type * from;\n",
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -244,6 +268,16 @@ fn typescript_reexport_names_and_type_only_prefixes_keep_their_written_ranges() 
 
 #[test]
 fn typescript_reexport_name_recovery_refuses_incomplete_sources() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::typescript_reexport_name_recovery_refuses_incomplete_sources"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = rift_core::ProjectPath::new("index.ts").expect("fixture path");
     let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
     for text in [
@@ -253,7 +287,14 @@ fn typescript_reexport_name_recovery_refuses_incomplete_sources() {
         "export { type, typeof } from './index.ts';\nconst broken = ;",
     ] {
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("incomplete source");
         assert!(document.has_errors(), "{text}");
         assert!(
@@ -310,6 +351,16 @@ fn exports_inside_a_namespace_keep_their_container() {
 
 #[test]
 fn empty_exports_are_recorded_and_export_walk_keeps_existing_bounds() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::empty_exports_are_recorded_and_export_walk_keeps_existing_bounds"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let document = analyze(&JavaScriptSyntaxProvider::default(), "const local = 1;");
     assert_eq!(document.facts().export_bindings(), Some([].as_slice()));
     let path = rift_core::ProjectPath::new("index.js").expect("fixture path");
@@ -318,6 +369,7 @@ fn empty_exports_are_recorded_and_export_walk_keeps_existing_bounds() {
             SyntaxSource {
                 path: &path,
                 text: "export { first, second, third };",
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::new(100, 2, 10).expect("positive limits"),
         )

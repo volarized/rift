@@ -13,7 +13,7 @@ use std::{fs, time::Duration};
 use axum::http::StatusCode;
 use global_api::{
     BODY_MATCH_QUERY, COLLECTED_UNIT, EdgeFixture, FixtureOptions, GlobalFixture, Hold,
-    SymbolFixture, UNSATISFIED_REQUIREMENT,
+    SymbolFixture,
 };
 use rift_protocol::error::ErrorCode;
 use rmcp::model::ReadResourceRequestParams;
@@ -25,6 +25,10 @@ use workspace_client::{
 };
 
 const LOCK_WITH_HELPER: &str = "version = 4\n\n[[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\ndependencies = [\n \"helper\",\n]\n";
+
+fn package_context() -> Value {
+    json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"})
+}
 
 /// A served workspace whose manifest depends on `helper` by a path outside it.
 struct DependentWorkspace {
@@ -71,18 +75,7 @@ async fn call_tool(
     let structured = result
         .structured_content
         .ok_or_else(|| format!("{name} must return structured content"))?;
-    if matches!(name, "symbols" | "facets") {
-        return single_symbol(&structured);
-    }
     Ok(structured)
-}
-
-/// The one entry a `symbols` or `facets` answer for one requested symbol holds.
-fn single_symbol(answer: &Value) -> TestResult<Value> {
-    let Some([entry]) = answer["symbols"].as_array().map(Vec::as_slice) else {
-        return Err(format!("one requested id answers one entry: {answer:#}").into());
-    };
-    Ok(entry.clone())
 }
 
 async fn search_symbols(
@@ -91,6 +84,9 @@ async fn search_symbols(
 ) -> TestResult<Value> {
     call_tool(client, "search", args).await
 }
+
+/// The bytes of `beacon` in the collected `demo` release's `src/lib.rs`.
+const BEACON_RANGE: std::ops::Range<u64> = 26..44;
 
 /// The configured package list naming the collected `demo` release. The fixture tables
 /// already open `[dependencies]`, so the list lands as an array of tables below it.
@@ -112,7 +108,7 @@ const REFUSAL_CONNECT_TIMEOUT: &str = "10s";
 const REFUSAL_REQUEST_TIMEOUT: &str = "20s";
 
 #[tokio::test]
-async fn refused_global_api_returns_typed_warning_and_no_package_facts() -> TestResult {
+async fn refused_global_api_fails_the_whole_search() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     drop(listener);
@@ -137,38 +133,33 @@ async fn refused_global_api_returns_typed_warning_and_no_package_facts() -> Test
         Some(configuration),
     )
     .await?;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"local_beacon","scope":"global"}),
-    ))
-    .await?;
-    let warnings = logged_warnings;
-    let warning = warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_api_unavailable")
-        .ok_or_else(|| format!("missing global API warning: {answer:#}"))?;
+    let failure = failed_call(
+        client
+            .call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query":"local_beacon", "scope":"global"}),
+            ))
+            .await,
+    )?;
     assert_eq!(
-        warning,
-        &json!({"code": "global_api_unavailable", "failure_class": "connection"}),
-        "the warning carries no package counts"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
-    let rendered = serde_json::to_string(warning)?;
-    assert!(!rendered.contains("RIFT_TEST_GLOBAL_TOKEN"));
-    assert!(!rendered.contains("local_beacon"));
-    assert_eq!(answer["results"], json!([]));
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
-/// How long the fixture holds a resolution. A server that ignored the one-second
+/// How long the fixture holds capability discovery. A server that ignored the one-second
 /// request deadline could answer only after it, and one that honors the deadline answers
 /// well before it, however slow the machine running the test.
 const RESOLUTION_DELAY: Duration = Duration::from_secs(10);
 
 #[tokio::test]
-async fn request_deadline_bounds_global_resolution() -> TestResult {
-    let hold = Some(Hold::Resolution(RESOLUTION_DELAY));
+async fn request_deadline_bounds_global_capability_discovery() -> TestResult {
+    let hold = Some(Hold::Capabilities(RESOLUTION_DELAY));
     let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, hold).await?;
     let configuration = format!(
         "[server]\nreadiness_timeout = \"1s\"\n\n\
@@ -192,23 +183,26 @@ async fn request_deadline_bounds_global_resolution() -> TestResult {
     )
     .await?;
     let started = tokio::time::Instant::now();
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"local_beacon","scope":"global"}),
-    ))
-    .await?;
-    let elapsed = started.elapsed();
+    let failure = failed_call(
+        client
+            .call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query":"local_beacon", "scope":"global"}),
+            ))
+            .await,
+    )?;
     assert!(
-        elapsed < RESOLUTION_DELAY,
-        "the request deadline must end the resolution wait: elapsed={elapsed:?}"
+        started.elapsed() < RESOLUTION_DELAY,
+        "one deadline bounds capability discovery"
     );
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_api_unavailable")
-        .ok_or_else(|| format!("missing deadline warning: {answer:#}"))?;
-    assert_eq!(warning["failure_class"], "timeout");
-    // Cold: the empty context that learns the bounds, then the held context request.
-    assert_eq!(fixture.requests().await.len(), 2);
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
+    );
+    assert!(failure.text.contains("deadline"), "{}", failure.text);
+    assert_eq!(fixture.requests().await.len(), 1);
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -218,10 +212,7 @@ async fn request_deadline_bounds_global_resolution() -> TestResult {
 /// deadline, however slow the machine running the test.
 const READ_DELAY: Duration = Duration::from_secs(10);
 
-/// A package read the request deadline cuts short discards the remote lane: symbol and full-text `search` each answer the project hits alone, with the timeout warning, well before
-/// the held page would have arrived, `facets` of a package symbol, which has no project
-/// answer, refuses as temporarily unavailable, and `facets` of a list answers each failed
-/// symbol as unavailable.
+/// A held package read fails the whole request within its deadline.
 #[tokio::test]
 async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let hold = Some(Hold::Read(READ_DELAY));
@@ -234,48 +225,33 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let reads = [
-        (
-            "search",
-            "results",
-            json!({"query": "beacon", "target": "symbol", "scope": "all"}),
-        ),
-        (
-            "search",
-            "results",
-            json!({"query": "beacon", "scope": "all"}),
-        ),
-    ];
-    for (tool, member, args) in reads {
+    for args in [
+        json!({"query": "beacon", "target": "symbol", "scope": "all"}),
+        json!({"query": "beacon", "scope": "all"}),
+    ] {
         let started = tokio::time::Instant::now();
-        let (answer, logged_warnings) =
-            ReadDiagnostics::observe(call_tool(&client, tool, args)).await?;
-        let elapsed = started.elapsed();
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search_retrieval", &args))
+                .await,
+        )?;
         assert!(
-            elapsed < READ_DELAY,
-            "{tool}: the request deadline must end the read wait: elapsed={elapsed:?}"
+            started.elapsed() < READ_DELAY,
+            "one deadline bounds the search"
         );
-        let warning = logged_warnings
-            .iter()
-            .find(|warning| warning["code"] == "global_api_unavailable")
-            .ok_or_else(|| format!("{tool}: missing deadline warning: {answer:#}"))?;
-        assert_eq!(warning["failure_class"], "timeout", "{tool}");
-        let hits = answer[member]
-            .as_array()
-            .ok_or("the answer lists its hits")?;
-        assert!(!hits.is_empty(), "{tool}: {answer:#}");
-        assert!(
-            hits.iter().all(|hit| hit["path"] == "src/lib.rs"),
-            "{tool}: every hit is a project hit: {answer:#}"
+        assert_eq!(
+            failure.code,
+            ErrorCode::TemporarilyUnavailable,
+            "{}",
+            failure.text
         );
+        assert!(failure.text.contains("deadline"), "{}", failure.text);
     }
     let started = tokio::time::Instant::now();
     let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let refused = failed_call(
-        client
-            .call_tool(tool_request("facets", &json!({"fqdn": symbol})))
-            .await,
-    )?;
+    let mut single = package_edges_request(std::slice::from_ref(&symbol))?;
+    single["fqdn"] = single["fqdn"][0].clone();
+    let refused = failed_call(client.call_tool(tool_request("edges", &single)).await)?;
     let elapsed = started.elapsed();
     assert!(
         elapsed < READ_DELAY,
@@ -287,26 +263,28 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
         "{}",
         refused.text
     );
-    // In a list of several, each failed read is its symbol's entry, under one deadline.
+    assert!(refused.text.contains("deadline"), "{}", refused.text);
     let other = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let started = tokio::time::Instant::now();
-    let listed = workspace_client::call_retrying_acceptance(
-        &client,
-        tool_request("facets", &json!({"fqdn": [symbol, other]})),
-    )
-    .await?;
+    let listed = failed_call(
+        client
+            .call_tool(tool_request(
+                "edges",
+                &package_edges_request(&[symbol, other])?,
+            ))
+            .await,
+    )?;
     assert!(
         started.elapsed() < READ_DELAY,
         "one deadline bounds the list"
     );
     assert_eq!(
-        listed,
-        json!({"symbols": [
-            {"fqdn": symbol, "reason": "read_failed"},
-            {"fqdn": other, "reason": "read_failed"}
-        ]}),
-        "{listed:#}"
+        listed.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        listed.text
     );
+    assert!(listed.text.contains("deadline"), "{}", listed.text);
     drop(directory);
     client.cancel().await?;
     server_task.await?;
@@ -338,7 +316,7 @@ async fn await_local_caller(
     fixture: &GlobalFixture,
 ) -> TestResult {
     let incoming = json!({
-        "traversal": { "seed": "rift://symbol/local/~/rust/walk#beacon", "direction": "in" }
+        "traversal": { "seed": "rift://symbol/rust/walk#beacon", "direction": "in" }
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         client,
@@ -350,7 +328,7 @@ async fn await_local_caller(
         .ok_or("the local caller walk returns results")?;
     assert_eq!(results.len(), 1, "{answer:#}");
     assert_eq!(
-        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/local/~/rust/walk#caller",
+        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/rust/walk#caller",
         "{answer:#}"
     );
     assert!(
@@ -428,7 +406,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         .await?;
     await_local_caller(&client, &fixture).await?;
     let walk = json!({
-        "traversal": { "seed": "rift://symbol/local/~/rust/walk#caller", "direction": "out" }
+        "traversal": { "seed": "rift://symbol/rust/walk#caller", "direction": "out" }
     });
     let started = tokio::time::Instant::now();
     let (answer, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
@@ -448,7 +426,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         json!({"code": "global_api_unavailable", "failure_class": "timeout"}),
         "{answer:#}"
     );
-    let held_route = if runtime { "/facets" } else { "/context" };
+    let held_route = if runtime { "/sources" } else { "/stats" };
     let requests = fixture.requests().await;
     assert!(
         requests
@@ -499,10 +477,10 @@ fn runtime_callee_position() -> Result<(String, usize), Box<dyn std::error::Erro
     ))
 }
 
-/// A resolution held past the request deadline names no callee.
+/// Capability discovery held past the request deadline names no callee.
 #[tokio::test]
-async fn request_deadline_bounds_the_resolution_an_outgoing_walk_waits_for() -> TestResult {
-    outgoing_walk_past_a_held_global_answer(Hold::Resolution(CALLEE_HOLD)).await
+async fn request_deadline_bounds_the_capabilities_an_outgoing_walk_waits_for() -> TestResult {
+    outgoing_walk_past_a_held_global_answer(Hold::Capabilities(CALLEE_HOLD)).await
 }
 
 /// A declarations answer held past the request deadline names no callee.
@@ -526,7 +504,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     files.push((".python-version", "3.12.3\n"));
     let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
     let walk = json!({
-        "traversal": {"seed": "rift://symbol/local/~/python/app#counted", "direction": "out"}
+        "traversal": {"seed": "rift://symbol/python/app#counted", "direction": "out"}
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -553,7 +531,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
 /// does not have yet, the exact package the collection lacks, and the package requirement
 /// it cannot resolve.
 #[tokio::test]
-async fn successful_resolution_reports_unserved_entries_and_missing_packages() -> TestResult {
+async fn remote_reads_report_locally_unserved_entries() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -575,30 +553,14 @@ async fn successful_resolution_reports_unserved_entries_and_missing_packages() -
         [json!(COLLECTED_UNIT)],
         "the helper outside the workspace is analyzed nowhere: {answer:#}"
     );
-    let (warnings, page_warnings): (Vec<&Value>, Vec<&Value>) = logged_warnings
+    let (warnings, _page_warnings): (Vec<&Value>, Vec<&Value>) = logged_warnings
         .iter()
-        .filter(|warning| warning["code"] != "lexical_ranking_unavailable")
         .partition(|warning| warning["code"] != "global_page_warning");
     let codes: Vec<&str> = warnings
         .iter()
         .filter_map(|warning| warning["code"].as_str())
         .collect();
-    assert_eq!(
-        codes,
-        [
-            "package_unavailable",
-            "package_absent",
-            "package_requirement_absent",
-        ],
-        "{answer:#}"
-    );
-    assert_eq!(
-        page_warnings
-            .iter()
-            .map(|warning| &warning["warning_code"])
-            .collect::<Vec<_>>(),
-        [&json!("query_narrowed")]
-    );
+    assert_eq!(codes, ["package_unavailable"], "{answer:#}");
     assert_eq!(
         *warnings[0],
         json!({
@@ -614,100 +576,9 @@ async fn successful_resolution_reports_unserved_entries_and_missing_packages() -
                        https://github.com/volarized/rift/issues/392."
         })
     );
-    assert_eq!(
-        warnings[1]["package"],
-        json!({"manager":"cargo", "registry": "crates.io","name":"absent","version":"1.0.0"})
-    );
-    assert_eq!(
-        warnings[2]["entry"],
-        json!({
-            "manager":"cargo", "registry": "crates.io",
-            "name":"wanted",
-            "requirement":"^1",
-            "availability":"canonical"
-        })
-    );
     drop(directory);
     client.cancel().await?;
     server_task.await?;
-    Ok(())
-}
-
-/// The collected `demo` release answers an entry the collection holds no release for, and
-/// the answer names the substitution: an exact version the collection lacks, and a
-/// requirement the collected release lies outside. The package hits still answer.
-#[tokio::test]
-async fn a_nearest_release_answers_and_names_the_substitution() -> TestResult {
-    let cases = [
-        (
-            "version = \"1.0.3\"".to_owned(),
-            json!({"manager":"cargo", "registry": "crates.io","name":"demo","version":"1.0.3","availability":"canonical"}),
-        ),
-        (
-            format!("requirement = \"{UNSATISFIED_REQUIREMENT}\""),
-            json!({
-                "manager":"cargo", "registry": "crates.io",
-                "name":"demo",
-                "requirement":UNSATISFIED_REQUIREMENT,
-                "availability":"canonical"
-            }),
-        ),
-    ];
-    for (selector, entry) in cases {
-        let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-        let configuration = format!(
-            "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-             request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n\
-             [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\n{selector}\n",
-            fixture.endpoint
-        );
-        let (directory, client, server_task) = served_workspace(
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                ),
-                (
-                    "Cargo.lock",
-                    "version = 4\n\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\n",
-                ),
-                ("src/lib.rs", "pub fn local_beacon() {}\n"),
-            ],
-            Some(configuration),
-        )
-        .await?;
-        let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-            &client,
-            json!({"target":"symbol", "query":"helper_beacon","scope":"global"}),
-        ))
-        .await?;
-        assert_eq!(
-            answer["results"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|hit| &hit["unit"])
-                .collect::<Vec<_>>(),
-            [&json!(COLLECTED_UNIT)],
-            "{answer:#}"
-        );
-        let substituted: Vec<&Value> = logged_warnings
-            .iter()
-            .filter(|warning| warning["code"] == "package_substituted")
-            .collect();
-        assert_eq!(
-            substituted,
-            [&json!({
-                "code": "package_substituted",
-                "entry": entry,
-                "package": {"manager":"cargo", "registry": "crates.io","name":"demo","version":"1.0.0"}
-            })],
-            "{answer:#}"
-        );
-        drop(directory);
-        client.cancel().await?;
-        server_task.await?;
-    }
     Ok(())
 }
 
@@ -721,11 +592,11 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(call_tool(
+    let answer = call_tool(
         &client,
         "search",
         json!({"query":"helper_beacon demo","scope":"global"}),
-    ))
+    )
     .await?;
     assert!(
         answer["results"]
@@ -733,40 +604,22 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
             .is_some_and(|results| { results.iter().any(|hit| hit["unit"] == COLLECTED_UNIT) }),
         "{answer:#}"
     );
-    assert!(logged_warnings.iter().any(|warning| {
-        warning["code"] == "global_page_warning" && warning["warning_code"] == "query_narrowed"
-    }));
 
     let requests = fixture.requests().await;
-    let resolution = requests
+    let selection = requests
         .iter()
-        .filter(|request| request.uri.ends_with("/v1/context"))
         .filter_map(|request| request.body.as_ref())
-        .find(|body| {
-            body["entries"]
-                .as_array()
-                .is_some_and(|entries| !entries.is_empty())
-        })
-        .ok_or("resolution request is recorded")?;
-    let resolution_text = resolution.to_string();
-    assert!(resolution_text.contains("demo"));
-    assert!(resolution_text.contains("absent"));
-    assert!(
-        !resolution_text.contains("stdlib"),
-        "runtime entries do not reach package resolution: {resolution_text}"
-    );
-    assert!(
-        !resolution_text.contains("helper"),
-        "a path entry reaches no index: {resolution_text}"
-    );
-    assert!(
-        resolution["entries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .all(|entry| entry["availability"] == "canonical"),
-        "{resolution_text}"
-    );
+        .find_map(|body| body.get("context"))
+        .ok_or("read context is recorded")?;
+    let packages = selection["packages"]
+        .as_array()
+        .ok_or("package selections")?;
+    for name in ["demo", "absent", "wanted"] {
+        assert!(
+            packages.iter().any(|entry| entry["name"] == name),
+            "{selection:#}"
+        );
+    }
 
     let searches = requests
         .iter()
@@ -789,10 +642,7 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     );
     for request in searches {
         let body = request.body.as_ref().ok_or("search body is recorded")?;
-        assert_eq!(
-            body["packages"],
-            json!([{"manager":"cargo", "registry": "crates.io","name":"demo","version":"1.0.0"}])
-        );
+        assert_eq!(&body["context"], selection);
         let rendered = body.to_string();
         assert!(!rendered.contains("src/lib.rs"));
         assert!(!rendered.contains("local_beacon"));
@@ -804,368 +654,9 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     Ok(())
 }
 
-/// A package `symbols` or `facets` read naming no revision reads the release the
-/// workspace's dependencies pin, and its answer reports that release.
+/// Released history is refused as a whole without acquiring candidate metadata.
 #[tokio::test]
-async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestResult {
-    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
-        fixture.endpoint
-    );
-    let workspace = served_dependent_workspace(Some(&configuration)).await?;
-    let (directory, client, server_task) = workspace.served;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let release = "rift://revision/cargo/demo@1.0.0";
-    let read = call_tool(&client, "symbols", json!({"fqdn": id})).await?;
-    assert_eq!(read["revision"], release, "{read:#}");
-    assert_eq!(
-        read["declarations"][0]["source"]["text"], "pub fn beacon() {}",
-        "{read:#}"
-    );
-    assert_eq!(
-        read["declarations"][0]["source"]["span"]["unit"], COLLECTED_UNIT,
-        "{read:#}"
-    );
-    assert!(read["documentation"].is_object(), "{read:#}");
-    assert!(read.get("edges").is_none(), "{read:#}");
-    let syntax_elements = call_tool(&client, "facets", json!({"fqdn": id})).await?;
-    assert_eq!(syntax_elements["revision"], release, "{syntax_elements:#}");
-    for endpoint in ["/v1/symbols", "/v1/facets"] {
-        let asked = fixture
-            .requests()
-            .await
-            .into_iter()
-            .filter(|request| request.uri.ends_with(endpoint))
-            .filter_map(|request| request.body)
-            .map(|body| body["revision"].clone())
-            .collect::<Vec<_>>();
-        let expected = if endpoint == "/v1/symbols" { 1 } else { 2 };
-        assert_eq!(asked, vec![json!(release); expected], "{endpoint}");
-    }
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-/// A package `symbols` read with `history` in `include` asks the global API for the history
-/// and answers the release edges it names, newest release first; a read without it carries
-/// no history.
-#[tokio::test]
-async fn a_package_symbol_history_names_the_releases_the_global_api_answers() -> TestResult {
-    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
-        fixture.endpoint
-    );
-    let workspace = served_dependent_workspace(Some(&configuration)).await?;
-    let (directory, client, server_task) = workspace.served;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let read = call_tool(
-        &client,
-        "symbols",
-        json!({"fqdn": id, "include": ["history"]}),
-    )
-    .await?;
-    assert_eq!(read["symbol"]["fqdn"], id, "{read:#}");
-    assert_eq!(read["history"]["symbol"], id, "{read:#}");
-    assert_eq!(
-        read["history"]["edges"],
-        json!([
-            {
-                "edge": "changed_in_release",
-                "revision": "rift://revision/cargo/demo@1.0.0",
-                "change": "body_changed"
-            },
-            {"edge": "introduced_in_release", "revision": global_api::INTRODUCING_RELEASE}
-        ]),
-        "{read:#}"
-    );
-    let asked = fixture
-        .requests()
-        .await
-        .into_iter()
-        .filter(|request| request.uri.ends_with("/v1/symbols"))
-        .filter_map(|request| request.body)
-        .map(|body| body["include"].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        asked,
-        [json!({"documentation": true}), json!({"history": true})]
-    );
-    let without = call_tool(&client, "symbols", json!({"fqdn": id})).await?;
-    assert!(without.get("history").is_none(), "{without:#}");
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-/// A package edge read the global API cannot answer is that symbol's typed unavailable entry,
-/// never an empty edge list, and a symbol the release lacks is its missing entry.
-#[tokio::test]
-async fn package_symbol_edges_name_their_outcome() -> TestResult {
-    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
-        fixture.endpoint,
-    );
-    let (directory, client, server_task) = served_probe_workspace(configuration).await?;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let absent = global_api::collected_identity(SymbolFixture::Valid, "absent_beacon");
-    let answer = call_tool(&client, "edges", json!({"fqdn": [id, absent]})).await?;
-    assert_eq!(
-        answer,
-        json!({"symbols": [
-            {
-                "outcome": "unavailable",
-                "fqdn": id,
-                "revision": "rift://revision/cargo/demo@1.0.0",
-                "reason": "read_failed"
-            },
-            {
-                "outcome": "missing",
-                "fqdn": absent,
-                "revision": "rift://revision/cargo/demo@1.0.0",
-                "origin": {"kind":"registry","endpoint":"crates.io"}
-            }
-        ]}),
-        "{answer:#}"
-    );
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-/// The package symbols of one list that read one release go to the global API together: one
-/// `/v1/symbols` request for a `symbols` list, and for an `edges` list one exact read and one
-/// `/v1/edges` request per direction, each naming every symbol of the list.
-#[tokio::test]
-async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
-    let fixture = GlobalFixture::start_with(FixtureOptions {
-        edges: EdgeFixture::Outgoing,
-        ..FixtureOptions::default()
-    })
-    .await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
-        fixture.endpoint,
-    );
-    let (directory, client, server_task) = served_probe_workspace(configuration).await?;
-    let ids = ["beacon", "helper_beacon"]
-        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
-    let listed = json!(ids);
-    let bodies = |uri: &'static str| {
-        let fixture = &fixture;
-        async move {
-            fixture
-                .requests()
-                .await
-                .into_iter()
-                .filter(|request| request.uri.contains(uri))
-                .filter_map(|request| request.body)
-                .collect::<Vec<_>>()
-        }
-    };
-    let answer = workspace_client::call_retrying_acceptance(
-        &client,
-        tool_request("symbols", &json!({"fqdn": ids})),
-    )
-    .await?;
-    assert_eq!(
-        answer["symbols"].as_array().map(Vec::len),
-        Some(2),
-        "{answer:#}"
-    );
-    let helper = &ids[1];
-    let place = global_api::collected_hit(SymbolFixture::Valid, "helper_beacon", false);
-    for entry in answer["symbols"]
-        .as_array()
-        .ok_or("the answer lists entries")?
-    {
-        assert_eq!(
-            entry["declarations"][0]["edges"],
-            json!([{"direction": "out", "total": 1, "shown": 1, "edges": [{
-                "kind": "contains", "fqdn": helper, "unit": place["unit"], "line": place["line"]
-            }]}]),
-            "{answer:#}"
-        );
-    }
-    // One list read, one read placing the listed symbols, and one edge read: the fixture
-    // serves `out` alone, so the client refuses `in` before sending it.
-    let symbols = bodies("/v1/symbols").await;
-    assert_eq!(symbols.len(), 2, "{symbols:#?}");
-    assert_eq!(symbols[0]["fqdn"], listed);
-    assert_eq!(symbols[1]["fqdn"], json!(helper));
-    let edges = bodies("/v1/edges").await;
-    assert_eq!(edges.len(), 1, "{edges:#?}");
-
-    let answer = workspace_client::call_retrying_acceptance(
-        &client,
-        tool_request("edges", &json!({"fqdn": ids})),
-    )
-    .await?;
-    let outcomes = answer["symbols"]
-        .as_array()
-        .ok_or("the answer lists entries")?
-        .iter()
-        .map(|entry| entry["outcome"].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(outcomes, [json!("found"), json!("found")], "{answer:#}");
-    let symbols = bodies("/v1/symbols").await;
-    assert_eq!(symbols.len(), 3, "{symbols:#?}");
-    assert_eq!(symbols[2]["fqdn"], listed);
-    let edges = bodies("/v1/edges").await;
-    assert_eq!(edges.len(), 2, "one more `out` request: {edges:#?}");
-    assert!(
-        edges.iter().all(|body| body["edges"]["fqdn"] == listed),
-        "{edges:#?}"
-    );
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refused_release_keeps_other_symbols_and_edges_in_list_order() -> TestResult {
-    let refused = &global_api::NAMED_POSITIONS[0];
-    let fixture = GlobalFixture::start_with(FixtureOptions {
-        refused_symbol: Some(refused),
-        edges: EdgeFixture::Outgoing,
-        python_collection: true,
-        ..FixtureOptions::default()
-    })
-    .await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
-        fixture.endpoint,
-    );
-    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
-    let refused = global_api::named_identity(refused);
-    let beacon = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let helper = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
-    let args = json!({"fqdn": [refused, beacon]});
-
-    let symbols = call_retrying_acceptance(&client, tool_request("symbols", &args)).await?;
-    assert_eq!(symbols["symbols"].as_array().map(Vec::len), Some(2));
-    assert_eq!(
-        symbols["symbols"][0],
-        json!({"fqdn": refused, "reason": "read_failed"}),
-        "{symbols:#}"
-    );
-    assert_eq!(symbols["symbols"][1]["symbol"]["fqdn"], json!(beacon));
-
-    let edges = call_retrying_acceptance(&client, tool_request("edges", &args)).await?;
-    assert_eq!(
-        edges,
-        json!({"symbols": [
-            {"fqdn": refused, "outcome": "unavailable", "reason": "read_failed"},
-            {"fqdn": beacon, "outcome": "found", "revision": "rift://revision/cargo/demo@1.0.0",
-             "origin": {"kind": "registry", "endpoint": "crates.io"},
-             "edges": [{"direction": "out", "kind": "contains", "symbol": helper}]}
-        ]}),
-        "{edges:#}"
-    );
-
-    for tool in ["symbols", "edges"] {
-        let failure = failed_call(
-            client
-                .call_tool(tool_request(tool, &json!({"fqdn": refused})))
-                .await,
-        )?;
-        assert_eq!(failure.code, ErrorCode::InvalidRequest, "{}", failure.text);
-    }
-
-    let exact = fixture
-        .requests()
-        .await
-        .into_iter()
-        .filter(|request| request.uri.ends_with("/v1/symbols"))
-        .filter_map(|request| request.body)
-        .map(|body| body["fqdn"].clone())
-        .collect::<Vec<_>>();
-    // The `symbols` read places the symbol its facet's edge lists, `helper`, in one more read.
-    assert_eq!(
-        exact,
-        [
-            json!(refused),
-            json!(beacon),
-            json!(helper),
-            json!(refused),
-            json!(beacon),
-            json!(refused),
-            json!(refused),
-        ]
-    );
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
-    let fixture = GlobalFixture::start_with(FixtureOptions {
-        edges: EdgeFixture::Outgoing,
-        ..FixtureOptions::default()
-    })
-    .await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
-        fixture.endpoint,
-    );
-    let (directory, client, server_task) = served_probe_workspace(configuration).await?;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let target = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
-    let answer = call_tool(&client, "edges", json!({"fqdn": id})).await?;
-    assert_eq!(
-        answer,
-        json!({"symbols": [{
-            "outcome": "found",
-            "fqdn": id,
-            "revision": "rift://revision/cargo/demo@1.0.0",
-            "origin": {"kind": "registry", "endpoint": "crates.io"},
-            "edges": [{"direction":"out", "kind":"contains", "symbol": target}]
-        }]}),
-        "{answer:#}"
-    );
-    let requests = fixture.requests().await;
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.uri.ends_with("/v1/facets"))
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.uri.contains("/v1/search")),
-        "an edge read posts to /v1/edges alone: {requests:#?}"
-    );
-    let edges = requests
-        .iter()
-        .filter(|request| request.uri.contains("/v1/edges"))
-        .filter_map(|request| request.body.as_ref())
-        .find(|body| body.get("edges").is_some())
-        .ok_or("expected raw edge request")?;
-    assert_eq!(edges["edges"]["fqdn"], json!(id));
-    assert_eq!(edges["edges"]["direction"], "out");
-    assert_eq!(
-        edges["packages"],
-        json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"}])
-    );
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-/// #751: package history predicates name the collected releases.
-#[tokio::test]
-async fn a_package_history_query_reads_release_edges() -> TestResult {
+async fn a_package_history_query_refuses_the_unavailable_feature() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -1174,195 +665,32 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (_directory, client, server_task) = workspace.served;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    for (predicate, revision) in [
-        ("introducedIn", global_api::INTRODUCING_RELEASE),
-        ("changedIn", "rift://revision/cargo/demo@1.0.0"),
+    for id in [
+        global_api::collected_identity(SymbolFixture::Valid, "beacon"),
+        global_api::named_identity(&global_api::NAMED_POSITIONS[0]),
     ] {
-        let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
-        let request = tool_request("search", &json!({"query": text}));
-        let answer = call_retrying_acceptance(&client, request).await?;
-        assert_eq!(answer["answer"]["result"], "bindings", "{answer}");
-        assert_eq!(
-            answer["answer"]["bindings"],
-            json!([
-                {"release": {"type": "iri", "value": revision}}
-            ]),
-            "{answer}"
-        );
-    }
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_package_facets_list_keeps_read_entries_beside_an_unavailable_symbol() -> TestResult {
-    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
-        fixture.endpoint,
-    );
-    let (directory, client, server_task) = served_probe_workspace(configuration).await?;
-    let ids = ["helper_beacon", "absent", "beacon"]
-        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
-    let answer =
-        call_retrying_acceptance(&client, tool_request("facets", &json!({"fqdn": ids}))).await?;
-    let Some([first, missing, last]) = answer["symbols"].as_array().map(Vec::as_slice) else {
-        return Err(format!("one entry per symbol: {answer:#}").into());
-    };
-    assert_eq!(first["fqdn"], json!(ids[0]));
-    assert_eq!(
-        first["declarations"][0]["source"]["text"],
-        "pub fn helper_beacon() {}"
-    );
-    assert_eq!(missing, &json!({"fqdn": ids[1], "reason": "read_failed"}));
-    assert_eq!(last["fqdn"], json!(ids[2]));
-    assert_eq!(
-        last["declarations"][0]["source"]["text"],
-        "pub fn beacon() {}"
-    );
-    let requests = fixture
-        .requests()
-        .await
-        .into_iter()
-        .filter(|request| request.uri.ends_with("/v1/facets"))
-        .filter_map(|request| request.body)
-        .collect::<Vec<_>>();
-    let [request] = requests.as_slice() else {
-        return Err(format!("one request per release: {requests:#?}").into());
-    };
-    assert_eq!(request["fqdn"], json!(ids));
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-/// Package and project facets use the same shape. Their syntax elements share declaration
-/// ordinals, indexes, kinds, and source, and differ in the unit and offsets that locate them.
-#[tokio::test]
-async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_shape() -> TestResult
-{
-    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
-         request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
-        fixture.endpoint
-    );
-    let workspace = served_dependent_workspace(Some(&configuration)).await?;
-    let (directory, client, server_task) = workspace.served;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let package = call_tool(&client, "facets", json!({"fqdn": id})).await?;
-    let found = search_symbols(
-        &client,
-        json!({"query": "beacon", "scope": "local", "target": "symbol"}),
-    )
-    .await?;
-    let local_id = found["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|hit| hit["hit"]["symbol"]["name"] == "beacon")
-        .and_then(|hit| hit["hit"]["symbol"]["fqdn"].as_str())
-        .ok_or("the project declares beacon")?;
-    let local_request = json!({"fqdn": local_id});
-    let local = call_tool(&client, "facets", local_request).await?;
-
-    assert_matching_facet_syntax(&package, &local)?;
-    assert_eq!(package["fqdn"], json!(id), "{package:#}");
-    assert_eq!(
-        package["declarations"][0]["source"]["text"], "pub fn beacon() {}",
-        "{package:#}"
-    );
-
-    let at_release = call_tool(
-        &client,
-        "facets",
-        json!({"fqdn": id, "revision": package["revision"]}),
-    )
-    .await?;
-    assert_eq!(
-        at_release["revision"], package["revision"],
-        "{at_release:#}"
-    );
-    assert_eq!(
-        at_release["declarations"][0]["syntax"], package["declarations"][0]["syntax"],
-        "{at_release:#}"
-    );
-
-    let absent = global_api::collected_identity(SymbolFixture::Valid, "absent");
-    let refused = failed_call(
-        client
-            .call_tool(tool_request("facets", &json!({"fqdn": absent})))
-            .await,
-    )?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::ResourceNotFound,
-        "{}",
-        refused.text
-    );
-    assert!(refused.message.contains(&absent), "{}", refused.text);
-    let at_revision = failed_call(
-        client
-            .call_tool(tool_request(
-                "facets",
-                &json!({"fqdn": id, "revision": "rift://revision/git/main"}),
-            ))
-            .await,
-    )?;
-    assert_eq!(
-        at_revision.code,
-        ErrorCode::InvalidRequest,
-        "{}",
-        at_revision.text
-    );
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-/// Package and project declarations retain the same syntax structure and source.
-fn assert_matching_facet_syntax(package: &Value, local: &Value) -> TestResult {
-    let package_syntax_elements = package["declarations"][0]["syntax"]
-        .as_array()
-        .ok_or("package facets")?;
-    let local_syntax_elements = local["declarations"][0]["syntax"]
-        .as_array()
-        .ok_or("project facets")?;
-    assert_eq!(
-        package_syntax_elements.len(),
-        local_syntax_elements.len(),
-        "{package:#}\n{local:#}"
-    );
-    for (package_syntax_element, local_syntax_element) in
-        package_syntax_elements.iter().zip(local_syntax_elements)
-    {
-        for field in [
-            "declaration",
-            "index",
-            "parent",
-            "kind",
-            "language",
-            "source",
-            "facets",
-        ] {
+        for predicate in ["introducedIn", "changedIn", "removedIn"] {
+            let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
+            let request = tool_request(
+                "search",
+                &json!({"query": text, "context":package_context()}),
+            );
+            let (answer, warnings) =
+                ReadDiagnostics::observe(call_retrying_acceptance(&client, request)).await?;
+            assert_eq!(answer["outcome"], "unavailable", "{answer}");
+            assert_eq!(answer["reason"], "no_results_found", "{answer}");
             assert_eq!(
-                package_syntax_element[field], local_syntax_element[field],
-                "{field}: {package:#}"
+                json!(warnings),
+                json!([{
+                    "code":"global_page_warning", "warning_code":"feature_unavailable",
+                    "detail":"history for released packages and runtimes is unavailable"
+                }]),
+                "{answer}"
             );
         }
-        assert_eq!(
-            package_syntax_element["unit"], COLLECTED_UNIT,
-            "{package:#}"
-        );
-        assert_eq!(
-            local_syntax_element["unit"], "rift://source/project/src/lib.rs",
-            "{local:#}"
-        );
     }
+    client.cancel().await?;
+    server_task.await?;
     Ok(())
 }
 
@@ -1479,13 +807,13 @@ async fn a_search_asks_one_page_per_phase_at_the_advertised_limit() -> TestResul
     Ok(())
 }
 
-/// A search page the service stopped at its response body bound answers what fit, with the
-/// page's `result_truncated` as a `global_page_warning`:
+/// A search page carries a publication change warning with the
+/// page's `publication_changed` as a `global_page_warning`:
 /// search stays at one request per phase.
 #[tokio::test]
 async fn a_page_warning_preserves_the_answer() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
-        stopped_at_body_bound: true,
+        publication_changed: true,
         ..FixtureOptions::default()
     })
     .await?;
@@ -1512,15 +840,15 @@ async fn a_page_warning_preserves_the_answer() -> TestResult {
         .iter()
         .filter(|warning| {
             warning["code"] == "global_page_warning"
-                && warning["warning_code"] == "result_truncated"
+                && warning["warning_code"] == "publication_changed"
         })
         .collect();
     assert_eq!(
         truncated,
         [&json!({
             "code": "global_page_warning",
-            "warning_code": "result_truncated",
-            "detail": "the page stopped at response_body_bytes_max"
+            "warning_code": "publication_changed",
+            "detail": "the publication changed during the read"
         })],
         "{answer:#}"
     );
@@ -1583,6 +911,48 @@ fn helper_beacon_pattern_hits() -> Value {
             "unit": COLLECTED_UNIT
         }
     ])
+}
+
+/// A package pattern spanning producer pages keeps every match and pins the revision.
+#[tokio::test]
+async fn package_pattern_reads_every_published_page() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        page_limit_max: 1,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let workspace = served_dependent_workspace(Some(&configuration)).await?;
+    let (directory, client, server_task) = workspace.served;
+    let answer = call_tool(
+        &client,
+        "search",
+        json!({
+            "pattern": r"fn \w*beacon", "scope":"global", "target":"file"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        answer["results"].as_array().map(Vec::len),
+        Some(2),
+        "{answer:#}"
+    );
+    let requests = pattern_requests(&fixture).await;
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(
+        requests[1]
+            .body
+            .as_ref()
+            .and_then(|body| body.get("revision")),
+        Some(&json!("corpus-v1"))
+    );
+    drop(directory);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
 }
 
 /// A `pattern` whose `scope` reaches packages answers the package matches from one page of
@@ -1667,11 +1037,13 @@ async fn a_package_scoped_pattern_answers_package_matches_from_one_request() -> 
         [
             &json!({
                 "pattern": r"fn helper_\w+",
+                "context": {"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}],"runtimes":[{"runtime":"rust"}]},
                 "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}],
                 "include": {"source": true}
             }),
             &json!({
                 "pattern": r"fn \w*beacon",
+                "context": {"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}],"runtimes":[{"runtime":"rust"}]},
                 "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}]
             }),
         ]
@@ -1756,12 +1128,9 @@ async fn local_file_and_map_reads_make_no_global_request() -> TestResult {
     Ok(())
 }
 
-/// A remote page that fails validation discards the remote lane: `beacon` is declared in
-/// the project and in the collected package, and symbol and full-text `search` answers
-/// carry the project hits alone, with the typed warning naming the failure and no package
-/// counts.
+/// A remote page that fails validation fails the whole search.
 #[tokio::test]
-async fn invalid_remote_page_discards_the_lane_and_answers_project_hits() -> TestResult {
+async fn invalid_remote_page_fails_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::InvalidIdentity).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -1770,70 +1139,36 @@ async fn invalid_remote_page_discards_the_lane_and_answers_project_hits() -> Tes
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"beacon","scope":"all"}),
-    ))
-    .await?;
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_response_invalid")
-        .ok_or_else(|| format!("missing invalid-response warning: {answer:#}"))?;
-    assert_eq!(
-        warning,
-        &json!({"code": "global_response_invalid", "failure_class": "invalid_response"})
-    );
-    let hits = answer["results"].as_array().ok_or("hits are an array")?;
-    let names: Vec<&Value> = hits
-        .iter()
-        .map(|hit| &hit["hit"]["symbol"]["name"])
-        .collect();
-    assert_eq!(
-        names,
-        [&json!("beacon"), &json!("local_beacon")],
-        "{answer:#}"
-    );
-    assert!(
-        hits.iter().all(|hit| hit["path"] == "src/lib.rs"),
-        "every hit is a project hit: {answer:#}"
-    );
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-
-    // Inside `failure_ttl` the client hands back the failure it recorded and asks the
-    // global API nothing, so the search runs against a server of its own to meet the
-    // invalid page.
-    let workspace = served_dependent_workspace(Some(&configuration)).await?;
-    let (directory, client, server_task) = workspace.served;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(call_tool(
-        &client,
-        "search",
-        json!({"query":"beacon","scope":"all"}),
-    ))
-    .await?;
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_response_invalid")
-        .ok_or_else(|| format!("missing invalid-response warning: {answer:#}"))?;
-    assert_eq!(warning["failure_class"], "invalid_response");
-    let results = answer["results"].as_array().ok_or("results are an array")?;
-    assert!(!results.is_empty(), "{answer:#}");
-    assert!(
-        results.iter().all(|hit| hit["path"] == "src/lib.rs"),
-        "every search hit is a project hit: {answer:#}"
-    );
+    for target in [Some("symbol"), None] {
+        let mut args = json!({"query":"beacon","scope":"all"});
+        if let Some(target) = target {
+            args["target"] = json!(target);
+        }
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search_retrieval", &args))
+                .await,
+        )?;
+        assert_eq!(
+            failure.code,
+            if target.is_some() {
+                ErrorCode::InternalError
+            } else {
+                ErrorCode::TemporarilyUnavailable
+            },
+            "{}",
+            failure.text
+        );
+    }
     drop(directory);
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
-/// A failed global read marks the global API unavailable for `failure_ttl`, and a later
-/// read inside it answers from that failure: it carries the same typed warning and class
-/// the first read met, and sends the global API nothing.
+/// A cached global failure fails later reads without another request.
 #[tokio::test]
-async fn a_read_after_an_invalid_page_repeats_its_failure_class() -> TestResult {
+async fn a_cached_invalid_page_fails_without_another_request() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::InvalidIdentity).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -1843,41 +1178,29 @@ async fn a_read_after_an_invalid_page_repeats_its_failure_class() -> TestResult 
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let expected = json!({"code": "global_response_invalid", "failure_class": "invalid_response"});
-    let global_warnings = |warnings: Vec<Value>| -> Vec<Value> {
-        warnings
-            .into_iter()
-            .filter(|warning| {
-                warning["code"]
-                    .as_str()
-                    .is_some_and(|code| code.starts_with("global_"))
-            })
-            .collect()
-    };
-
-    let (first, first_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"beacon","scope":"all"}),
-    ))
-    .await?;
-    assert_eq!(
-        global_warnings(first_warnings),
-        std::slice::from_ref(&expected),
-        "{first:#}"
-    );
+    let request = json!({"target":"symbol", "query":"beacon", "scope":"all"});
+    let first = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(first.code, ErrorCode::InternalError, "{}", first.text);
     let sent = fixture.requests().await.len();
-
-    let (later, later_warnings) = ReadDiagnostics::observe(call_tool(
-        &client,
-        "search",
-        json!({"query": "beacon", "scope": "all", "target": "symbol"}),
-    ))
-    .await?;
-    assert_eq!(global_warnings(later_warnings), [expected], "{later:#}");
+    let later = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(
+        later.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        later.text
+    );
     assert_eq!(
         fixture.requests().await.len(),
         sent,
-        "a read inside failure_ttl sends the global API nothing"
+        "a cached failure sends no request"
     );
     drop(directory);
     client.cancel().await?;
@@ -1885,13 +1208,11 @@ async fn a_read_after_an_invalid_page_repeats_its_failure_class() -> TestResult 
     Ok(())
 }
 
-/// A resolution the global API answers with a problem status leaves the route without
-/// packages: the read answers the project hits alone, with the warning naming the status
-/// class, and asks for no package page.
+/// A refused capability response fails the whole search.
 #[tokio::test]
-async fn a_refused_resolution_answers_project_hits_with_its_failure_class() -> TestResult {
+async fn refused_capabilities_fail_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
-        resolution_problem: Some(StatusCode::INTERNAL_SERVER_ERROR),
+        capabilities_problem: Some(StatusCode::INTERNAL_SERVER_ERROR),
         ..FixtureOptions::default()
     })
     .await?;
@@ -1915,28 +1236,17 @@ async fn a_refused_resolution_answers_project_hits_with_its_failure_class() -> T
         Some(configuration),
     )
     .await?;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query": "local_beacon", "scope": "all"}),
-    ))
-    .await?;
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_api_unavailable")
-        .ok_or_else(|| format!("missing global API warning: {answer:#}"))?;
+    let request = json!({"target":"symbol", "query":"local_beacon", "scope":"all"});
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
     assert_eq!(
-        warning,
-        &json!({"code": "global_api_unavailable", "failure_class": "non_success_response"})
-    );
-    let hits = answer["results"].as_array().ok_or("hits are an array")?;
-    let located: Vec<(&Value, &Value)> = hits
-        .iter()
-        .map(|hit| (&hit["hit"]["symbol"]["name"], &hit["path"]))
-        .collect();
-    assert_eq!(
-        located,
-        [(&json!("local_beacon"), &json!("src/lib.rs"))],
-        "{answer:#}"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
     let requested: Vec<String> = fixture
         .requests()
@@ -1946,8 +1256,8 @@ async fn a_refused_resolution_answers_project_hits_with_its_failure_class() -> T
         .collect();
     assert_eq!(
         requested,
-        ["/rift/rest/v1/context", "/rift/rest/v1/context"],
-        "the bounds, then the refused context, which ends the read's global requests"
+        ["/rift/rest/v1/stats"],
+        "the refused capability discovery ends the global read"
     );
     client.cancel().await?;
     server_task.await?;
@@ -2053,10 +1363,7 @@ fn assert_unserved_dependency_warnings(answer: &Value, warnings: &[Value]) {
     assert_eq!(disabled, [&json!({"code": "global_access_disabled"})]);
     let unavailable: Vec<(String, String, String)> = warnings
         .iter()
-        .filter(|warning| {
-            warning["code"] != "global_access_disabled"
-                && warning["code"] != "lexical_ranking_unavailable"
-        })
+        .filter(|warning| warning["code"] != "global_access_disabled")
         .map(|warning| {
             (
                 warning["entry"]["name"]
@@ -2181,15 +1488,18 @@ async fn served_probe_workspace(configuration: String) -> TestResult<ServedWorks
     .await
 }
 
-/// The entries of every resolution request the fixture received, in arrival order.
-async fn resolution_entries(fixture: &GlobalFixture) -> Vec<Vec<Value>> {
+/// The package selections carried by reads, in arrival order.
+async fn read_selections(fixture: &GlobalFixture) -> Vec<Vec<Value>> {
     fixture
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/v1/context"))
         .filter_map(|request| request.body)
-        .map(|body| body["entries"].as_array().cloned().unwrap_or_default())
+        .filter_map(|body| {
+            body.pointer("/context/packages")
+                .and_then(Value::as_array)
+                .cloned()
+        })
         .collect()
 }
 
@@ -2201,19 +1511,7 @@ fn demo_entries(entries: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// The versions of the `package_substituted` entries `answer` warns about.
-fn substituted_versions(warnings: &[Value]) -> Vec<&Value> {
-    warnings
-        .iter()
-        .filter(|warning| warning["code"] == "package_substituted")
-        .map(|warning| &warning["entry"]["version"])
-        .collect()
-}
-
-/// A `packages` entry naming a package the context holds replaces its version for that
-/// read alone: the context pins `demo` at a release the collection lacks, which answers
-/// from the nearest release with `package_substituted`, and the lookup naming the
-/// collected release sends that version in its place and answers from it exactly.
+/// A package override replaces the importer version for one read; the next read uses the importer selection.
 #[tokio::test]
 async fn the_package_argument_replaces_a_context_version_for_one_read() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
@@ -2226,88 +1524,26 @@ async fn the_package_argument_replaces_a_context_version_for_one_read() -> TestR
     );
     let (directory, client, server_task) = served_probe_workspace(configuration).await?;
 
-    let (pinned, pinned_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"helper_beacon","scope":"global"}),
-    ))
-    .await?;
-    assert_eq!(
-        substituted_versions(&pinned_warnings),
-        [&json!("0.9.0")],
-        "{pinned:#}"
-    );
-
-    let (replaced, replaced_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({
-            "target": "symbol",
-            "query": "helper_beacon",
-            "scope": "global",
-            "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}]
-        }),
-    )).await?;
-    let units: Vec<&Value> = replaced["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|hit| &hit["unit"])
-        .collect();
-    assert_eq!(units, [&json!(COLLECTED_UNIT)], "{replaced:#}");
-    assert!(
-        substituted_versions(&replaced_warnings).is_empty(),
-        "the requested release answers exactly: {replaced:#}"
-    );
-
-    let resolutions = resolution_entries(&fixture).await;
-    assert_eq!(resolutions.len(), 3, "{resolutions:#?}");
-    assert!(
-        resolutions[0].is_empty(),
-        "cold, an empty context learns the bounds: {resolutions:#?}"
-    );
-    assert_eq!(
-        demo_entries(&resolutions[1]),
-        [
-            &json!({"manager":"cargo", "registry": "crates.io","name":"demo","version":"0.9.0","availability":"canonical"})
-        ]
-    );
-    assert_eq!(
-        demo_entries(&resolutions[2]),
-        [
-            &json!({"manager":"cargo", "registry": "crates.io","name":"demo","version":"1.0.0","availability":"canonical"})
-        ],
-        "the read sends the requested version in place of the pinned one"
-    );
-    let unrelated = json!({
-        "manager":"cargo", "registry":"crates.io", "name":"absent",
-        "version":"1.0.0", "availability":"canonical"
-    });
-    assert!(
-        resolutions
-            .iter()
-            .skip(1)
-            .all(|entries| entries.contains(&unrelated)),
-        "the entries the request names nothing about stand: {resolutions:#?}"
-    );
-
-    let (again, again_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"helper_beacon","scope":"global"}),
-    ))
-    .await?;
-    assert_eq!(
-        substituted_versions(&again_warnings),
-        [&json!("0.9.0")],
-        "the next read resolves the workspace's own version: {again:#}"
-    );
+    for version in [None, Some("1.0.0"), None] {
+        let mut request = json!({"target":"symbol", "query":"helper_beacon", "scope":"global"});
+        if let Some(version) = version {
+            request["packages"] = json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":version}]);
+        }
+        search_symbols(&client, request).await?;
+        let selections = read_selections(&fixture).await;
+        let latest = selections.last().ok_or("read selections recorded")?;
+        let demo = demo_entries(latest);
+        assert_eq!(demo.len(), 1);
+        assert_eq!(demo[0]["version"], version.unwrap_or("0.9.0"));
+        assert!(latest.iter().any(|entry| entry["name"] == "absent"));
+    }
     drop(directory);
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
-/// A `packages` entry naming a package the context lacks adds it for that search, and an
-/// entry without a version goes out as the requirement `>=0`, which the collection
-/// resolves to its release.
+/// An unpinned package adds an owner whose default release is selected by the catalog.
 #[tokio::test]
 async fn the_package_argument_adds_a_package_the_context_lacks() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
@@ -2335,37 +1571,12 @@ async fn the_package_argument_adds_a_package_the_context_lacks() -> TestResult {
         "{answer:#}"
     );
 
-    let resolutions = resolution_entries(&fixture).await;
-    assert_eq!(resolutions.len(), 2, "{resolutions:#?}");
-    assert!(
-        resolutions[0].is_empty(),
-        "cold, an empty context learns the bounds: {resolutions:#?}"
-    );
-    assert_eq!(
-        demo_entries(&resolutions[1]),
-        [
-            &json!({"manager":"cargo", "registry": "crates.io","name":"demo","requirement":">=0","availability":"canonical"})
-        ]
-    );
-    let searches: Vec<Value> = fixture
-        .requests()
-        .await
-        .into_iter()
-        .filter(|request| {
-            request.uri.contains("/v1/search?")
-                && request
-                    .body
-                    .as_ref()
-                    .is_none_or(|body| body.get("pattern").is_none())
-        })
-        .filter_map(|request| request.body)
-        .collect();
-    assert!(!searches.is_empty());
-    for body in searches {
+    let selections = read_selections(&fixture).await;
+    assert!(!selections.is_empty());
+    for selection in selections {
         assert_eq!(
-            body["packages"],
-            json!([{"manager":"cargo", "registry": "crates.io","name":"demo","version":"1.0.0"}]),
-            "the search reads the release the requirement resolved to"
+            demo_entries(&selection),
+            [&json!({"manager":"cargo", "registry":"crates.io", "name":"demo"})]
         );
     }
     drop(directory);
@@ -2387,7 +1598,6 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let id = workspace_client::captured_seed(&client, "beacon", "src/lib.rs").await?;
     let ready = workspace_client::query::retrieval(&serde_json::from_value(json!({
         "query": "beacon"
     }))?)?;
@@ -2413,11 +1623,7 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
             json!({"query": "SELECT ?hit { SERVICE :search { ?hit :pattern 'beacon'; :scope 'all'; :max_results 0; :index ?index } }"}),
             "field max_results",
         ),
-        (
-            "symbols",
-            json!({"fqdn": id, "max_results": 0}),
-            "field max_results",
-        ),
+        ("symbols", json!({"fqdn": "invalid"}), "fqdn"),
     ];
     for (tool, request, diagnostic) in refused {
         let failure = failed_call(client.call_tool(tool_request(tool, &request)).await)
@@ -2441,12 +1647,9 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
     Ok(())
 }
 
-/// A global API advertising a smaller `dependency_entries_max` than the client's own bound
-/// still answers a read. Cold, a context naming no entry learns the bound; the context then
-/// holds that many entries, the requested package among them, and the context entries sorted
-/// last leave with a `package_context_degraded` warning naming their package manager.
+/// A selection past the advertised bound refuses the global lane as one read.
 #[tokio::test]
-async fn an_advertised_entry_bound_below_the_client_bound_cuts_the_context() -> TestResult {
+async fn an_advertised_entry_bound_below_the_client_bound_refuses_the_read() -> TestResult {
     use std::fmt::Write as _;
 
     let advertised = 3;
@@ -2487,67 +1690,29 @@ async fn an_advertised_entry_bound_below_the_client_bound_cuts_the_context() -> 
         "scope": "global",
         "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}]
     });
-    let (answer, logged_warnings) =
-        ReadDiagnostics::observe(call_tool(&client, "search", request)).await?;
-    assert!(
-        answer["results"]
-            .as_array()
-            .is_some_and(|results| results.iter().any(|hit| hit["unit"] == COLLECTED_UNIT)),
-        "{answer:#}"
-    );
-    let sent = resolution_entries(&fixture).await;
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
     assert_eq!(
-        sent.len(),
-        2,
-        "cold: the bounds, then the context: {sent:#?}"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
-    assert!(sent[0].is_empty(), "{sent:#?}");
-    assert_eq!(sent[1].len(), usize::try_from(advertised)?, "{sent:#?}");
-    assert_eq!(demo_entries(&sent[1]).len(), 1, "{sent:#?}");
-    let warnings = logged_warnings;
-    let degraded: Vec<&Value> = warnings
-        .iter()
-        .filter(|warning| {
-            warning["code"] == "package_context_degraded" && warning["resolver"] == "cargo"
-        })
-        .collect();
-    assert_eq!(
-        degraded,
-        [&json!({
-            "code": "package_context_degraded",
-            "resolver": "cargo",
-            "reason": format!(
-                "3 of 5 packages were not reported: at most {advertised} are carried per \
-                 read, the requested packages first"
-            )
-        })],
-        "{answer:#}"
-    );
-    let unanswered = [
-        "global_api_unavailable",
-        "global_publication_incompatible",
-        "global_response_invalid",
-    ];
-    assert!(
-        warnings
-            .iter()
-            .all(|warning| !unanswered.iter().any(|code| warning["code"] == *code)),
-        "the global API answered: {answer:#}"
-    );
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert!(requests[0].uri.ends_with("/v1/stats"));
     drop(directory);
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
-/// A global API advertising fewer entries than a read requests still answers it: every lockfile
-/// entry leaves first, then the requested entries sorted last, and
-/// `package_context_degraded` names the bound and the requested packages not reported. The
-/// read answers the requested package that stayed, and no global warning says the global
-/// API failed.
+/// Requested selections past the advertised bound refuse the global lane as one read.
 #[tokio::test]
-async fn an_advertised_entry_bound_below_the_requested_count_cuts_requested_entries() -> TestResult
-{
+async fn an_advertised_entry_bound_below_the_requested_count_refuses_the_read() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
         dependency_entries_max: 1,
         ..FixtureOptions::default()
@@ -2585,65 +1750,20 @@ async fn an_advertised_entry_bound_below_the_requested_count_cuts_requested_entr
             {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}
         ]
     });
-    let (answer, logged_warnings) =
-        ReadDiagnostics::observe(call_tool(&client, "search", request)).await?;
-    assert!(
-        answer["results"]
-            .as_array()
-            .is_some_and(|results| results.iter().any(|hit| hit["unit"] == COLLECTED_UNIT)),
-        "{answer:#}"
-    );
-    let sent = resolution_entries(&fixture).await;
-    assert!(
-        sent.len() == 2 && sent[0].is_empty(),
-        "cold: bounds, context: {sent:#?}"
-    );
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
     assert_eq!(
-        sent[1],
-        [json!({
-            "availability": "canonical",
-            "manager": "cargo", "registry": "crates.io",
-            "name": "demo",
-            "version": "1.0.0"
-        })],
-        "{sent:#?}"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
-    let warnings = logged_warnings;
-    let degraded: Vec<&Value> = warnings
-        .iter()
-        .filter(|warning| {
-            warning["code"] == "package_context_degraded" && warning["resolver"] == "cargo"
-        })
-        .collect();
-    assert_eq!(
-        degraded,
-        [
-            &json!({
-                "code": "package_context_degraded",
-                "resolver": "cargo",
-                "reason": "2 of 2 packages were not reported: at most 1 are carried per read, \
-                           the requested packages first"
-            }),
-            &json!({
-                "code": "package_context_degraded",
-                "resolver": "cargo",
-                "reason": "1 of 2 requested packages were not reported: at most 1 are carried \
-                           per read, and every other package left first"
-            })
-        ],
-        "{answer:#}"
-    );
-    let unanswered = [
-        "global_api_unavailable",
-        "global_publication_incompatible",
-        "global_response_invalid",
-    ];
-    assert!(
-        warnings
-            .iter()
-            .all(|warning| !unanswered.iter().any(|code| warning["code"] == *code)),
-        "the global API answered: {answer:#}"
-    );
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert!(requests[0].uri.ends_with("/v1/stats"));
     drop(directory);
     client.cancel().await?;
     server_task.await?;
@@ -2675,12 +1795,9 @@ async fn wait_for_context_package(
     }
 }
 
-/// A workspace whose lockfile fills the dependency context to its bound still answers a
-/// read naming one more package: the requested package goes out, the context entry sorted
-/// last leaves with a `package_context_degraded` warning naming its package manager, and
-/// the resolution request stays within the entry bound the client holds it to.
+/// A requested owner past the context bound refuses the global lane as one read.
 #[tokio::test]
-async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() -> TestResult {
+async fn a_requested_package_past_the_entry_bound_refuses_the_read() -> TestResult {
     use std::fmt::Write as _;
 
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
@@ -2721,57 +1838,16 @@ async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() ->
         "scope": "global",
         "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}]
     });
-    let (answer, logged_warnings) =
-        ReadDiagnostics::observe(call_tool(&client, "search", request)).await?;
-    assert!(
-        answer["results"]
-            .as_array()
-            .is_some_and(|results| results.iter().any(|hit| hit["unit"] == COLLECTED_UNIT)),
-        "{answer:#}"
-    );
-    let warnings = logged_warnings;
-    let degraded: Vec<&Value> = warnings
-        .iter()
-        .filter(|warning| warning["code"] == "package_context_degraded")
-        .collect();
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
     assert_eq!(
-        degraded,
-        [&json!({
-            "code": "package_context_degraded",
-            "resolver": "cargo",
-            "reason": format!(
-                "1 of {bound} packages were not reported: at most {bound} are carried per \
-                 read, the requested packages first"
-            )
-        })],
-        "warnings={warnings:#?}; answer={answer:#}"
-    );
-    let unanswered = [
-        "global_api_unavailable",
-        "global_publication_incompatible",
-        "global_response_invalid",
-    ];
-    assert!(
-        warnings
-            .iter()
-            .all(|warning| !unanswered.iter().any(|code| warning["code"] == *code)),
-        "the global API answered: {answer:#}"
-    );
-
-    let resolutions = resolution_entries(&fixture).await;
-    assert_eq!(resolutions.len(), 2, "cold: the bounds, then the context");
-    assert!(resolutions[0].is_empty());
-    let sent = &resolutions[1];
-    assert_eq!(sent.len(), rift_cloud_client::DEPENDENCY_ENTRIES_MAX);
-    assert_eq!(
-        demo_entries(sent).len(),
-        1,
-        "the requested package goes out"
-    );
-    let last = format!("pkg-{:05}", bound - 1);
-    assert!(
-        sent.iter().all(|entry| entry["name"] != last.as_str()),
-        "the entry sorted last leaves"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
     drop(directory);
     client.cancel().await?;
@@ -2779,18 +1855,15 @@ async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() ->
     Ok(())
 }
 
-/// A global API whose capabilities advertise none of `patterns`, `documentation_search`,
-/// and `symbol_documentation` still answers the reads that need them: each carries the
-/// project hits and one `feature_unavailable` warning naming the feature, and the
-/// client asks the service for no read it does not serve.
+/// A read requiring an unadvertised feature fails before any package read.
 #[tokio::test]
-async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable() -> TestResult {
+async fn an_unadvertised_feature_fails_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
         withheld_features: &[
             "patterns",
             "documentation_search",
             "symbol_documentation",
-            "facets",
+            "sources",
         ],
         ..FixtureOptions::default()
     })
@@ -2803,71 +1876,22 @@ async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable()
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
 
-    let reads = [
-        (
-            "search",
-            json!({"pattern": "beacon", "scope": "all"}),
-            "results",
-            "patterns",
-        ),
-        (
-            "search",
-            json!({"query": "beacon", "scope": "all"}),
-            "results",
-            "documentation_search",
-        ),
-    ];
-    for (tool, request, hits, feature) in reads {
-        let (answer, logged_warnings) =
-            ReadDiagnostics::observe(call_tool(&client, tool, request.clone())).await?;
-        let project_hits = answer[hits].as_array().ok_or("hits are an array")?;
-        assert!(!project_hits.is_empty(), "{request}: {answer:#}");
-        assert!(
-            project_hits.iter().all(|hit| hit.get("unit").is_none()),
-            "no package answers: {answer:#}"
-        );
-        let warnings = logged_warnings;
-        let capability: Vec<&Value> = warnings
-            .iter()
-            .filter(|warning| warning["code"] == "global_page_warning")
-            .collect();
+    for request in [
+        json!({"pattern":"beacon","scope":"all"}),
+        json!({"query":"beacon","scope":"all"}),
+    ] {
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search_retrieval", &request))
+                .await,
+        )?;
         assert_eq!(
-            capability,
-            [&json!({
-                "code": "global_page_warning",
-                "warning_code": "feature_unavailable",
-                "detail": format!(
-                    "the global API does not advertise the `{feature}` feature, so no \
-                     package answers this read"
-                )
-            })],
-            "{request}: {answer:#}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .all(|warning| warning["code"] != "global_response_invalid"),
-            "{request}: {answer:#}"
+            failure.code,
+            ErrorCode::ConfigurationInvalid,
+            "{}",
+            failure.text
         );
     }
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let answer = call_tool(&client, "symbols", json!({"fqdn": id})).await?;
-    assert_eq!(answer["symbol"]["fqdn"], id, "{answer:#}");
-    assert!(answer.get("documentation").is_none(), "{answer:#}");
-    assert!(
-        answer["declarations"][0].get("source").is_none(),
-        "{answer:#}"
-    );
-    assert!(answer.get("edges").is_none(), "{answer:#}");
-    let reads_asked: Vec<String> = fixture
-        .requests()
-        .await
-        .into_iter()
-        .map(|request| request.uri)
-        .filter(|uri| !uri.ends_with("/v1/context"))
-        .collect();
-    assert_eq!(reads_asked.len(), 1, "{reads_asked:#?}");
-    assert!(reads_asked[0].ends_with("/v1/symbols"), "{reads_asked:#?}");
     drop(directory);
     client.cancel().await?;
     server_task.await?;
@@ -2955,6 +1979,7 @@ async fn a_pattern_beside_packages_matches_the_requested_release() -> TestResult
         bodies,
         [json!({
             "pattern": r"fn helper_\w+",
+            "context": {"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}],"runtimes":[{"runtime":"rust"}]},
             "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}],
             "include": {"source": true}
         })]
@@ -3111,15 +2136,8 @@ async fn assert_original_identifier(
     let id = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("symbol carries identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.path().declarations(), [name], "{id}");
-    let answer = call_tool(client, "symbols", json!({"fqdn": id})).await?;
-    assert_eq!(answer["symbol"]["fqdn"], id, "{scope}: {answer:#}");
-    assert_eq!(answer["symbol"]["name"], name, "{scope}: {answer:#}");
-    assert_eq!(
-        answer["declarations"][0]["range"], hit["range"],
-        "{scope}: {answer:#}"
-    );
     Ok(())
 }
 
@@ -3144,13 +2162,13 @@ async fn test_native_client_accepts_original_identifier_candidates() -> TestResu
         }]);
         request.identifiers = Some(vec![name.to_owned()]);
         let page = client.search_packages(&request, 1, 1).await?;
-        let hit = rift_cloud_client::PackageSearchCandidate::try_from(page.items[0].clone())?;
-        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit.hit else {
+        let hit = &page.items[0];
+        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit else {
             return Err("search returns a declaration".into());
         };
         assert_eq!(symbol.name, name);
         assert_eq!(
-            hit.hit.source.as_deref(),
+            hit.source.as_deref(),
             Some(format!("pub fn {name}() {{}}").as_str())
         );
     }
@@ -3162,6 +2180,7 @@ fn case_search_request(query: &str) -> TestResult<rift_cloud_client::PackageSear
     use rift_cloud_client::{PackageSearchRequest, PackageSearchRequestPhase, QueryTerm};
     let parsed = rift_ranking::ParsedQuery::parse(query)?;
     Ok(PackageSearchRequest {
+        context: None,
         revision: None,
         registry: None,
         query: Some(query.to_owned()),
@@ -3255,5 +2274,614 @@ async fn test_served_package_reads_apply_workspace_request_opt_out() -> TestResu
     );
     client.cancel().await?;
     server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    {
+        let revision = "rift://revision/cargo/demo@2.0.0";
+        let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
+            "language":"sparql",
+            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{}>; :kind ?kind }}", workspace_client::symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?),
+            "revision":revision,
+        }))).await?;
+        assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
+        assert_eq!(answer["reason"], "view_context", "{answer:#}");
+    }
+    assert!(!fixture.requests().await.iter().any(|request| {
+        request.uri.ends_with("/v1/symbols") || request.uri.ends_with("/v1/sources")
+    }));
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() -> TestResult {
+    for empty in [false, true] {
+        for changed in [false, true] {
+            let second = if empty { "missing_pattern" } else { "beacon" };
+            let fixture = GlobalFixture::start_with(FixtureOptions {
+                changed_pattern: changed.then_some(second),
+                edges: EdgeFixture::Outgoing,
+                ..Default::default()
+            })
+            .await?;
+            let configuration = format!(
+                "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n",
+                fixture.endpoint
+            );
+            let configuration = format!("{configuration}\n{DEMO_PACKAGE}");
+            let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+            let packages = json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"}]).to_string();
+            let statement = format!(
+                "SELECT ?symbol {{ SERVICE :search {{ ?one :pattern 'helper_beacon'; :scope 'global'; :packages '{packages}'^^rdf:JSON; :target 'symbol'; :symbol ?symbol }} SERVICE :search {{ ?two :pattern '{second}'; :scope 'global'; :packages '{packages}'^^rdf:JSON; :target 'symbol'; :symbol ?symbol }} }}"
+            );
+            let answer = call_retrying_acceptance(
+                &client,
+                tool_request("search", &json!({"query":statement})),
+            )
+            .await?;
+            if changed {
+                assert_eq!(answer["reason"], "view_context", "{answer:#}");
+            } else {
+                assert!(answer.get("answer").is_some(), "{answer:#}");
+                assert_eq!(
+                    answer["answer"]["bindings"]
+                        .as_array()
+                        .expect("bindings")
+                        .len(),
+                    usize::from(!empty),
+                    "{answer:#}"
+                );
+            }
+            assert_eq!(pattern_requests(&fixture).await.len(), 2);
+            let owner = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+            let public = workspace_client::symbol_request(&owner)?;
+            let seed = public["fqdn"].as_str().ok_or("public address")?;
+            let statement = format!(
+                "SELECT ?symbol {{ <{seed}> :contains ?callee . ?callee :name ?name . SERVICE :search {{ ?hit :pattern '{second}'; :scope 'global'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
+            );
+            let context = json!(package_context());
+            let answer = call_retrying_acceptance(
+                &client,
+                tool_request("search", &json!({"query":statement, "context":context})),
+            )
+            .await?;
+            if changed {
+                assert_eq!(answer["reason"], "view_context", "{answer:#}");
+            } else {
+                assert!(answer.get("answer").is_some(), "{answer:#}");
+                assert_eq!(
+                    answer["answer"]["bindings"]
+                        .as_array()
+                        .expect("bindings")
+                        .len(),
+                    usize::from(!empty),
+                    "{answer:#}; requests={:?}",
+                    fixture.requests().await
+                );
+            }
+            assert_eq!(pattern_requests(&fixture).await.len(), 3);
+            assert!(fixture.requests().await.iter().any(|request| {
+                request
+                    .uri
+                    .split('?')
+                    .next()
+                    .is_some_and(|path| path.ends_with("/edges"))
+            }));
+            client.cancel().await?;
+            server_task.await?;
+        }
+    }
+    Ok(())
+}
+
+/// Selects public addresses from the importer's pinned package contribution.
+fn package_edges_request(ids: &[String]) -> TestResult<Value> {
+    let addresses = ids
+        .iter()
+        .map(|id| workspace_client::symbol_request(id).map(|request| request["fqdn"].clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let request = json!({"fqdn": addresses,
+        "source": "rift://source?namespace=cargo&registry=crates.io&package=demo&path=src/lib.rs",
+        "direction": "out"});
+    let _: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(request.clone())?;
+    Ok(request)
+}
+
+fn assert_occurrence(entry: &Value, target: &Value) -> TestResult {
+    let _: rift_protocol::mcp_edges::SymbolEdgesResult = serde_json::from_value(entry.clone())?;
+    let candidate = &entry["candidates"][0];
+    let edge = &candidate["edges"][0];
+    assert_eq!(edge["from"], candidate["sources"][0], "{entry:#}");
+    assert_eq!(&edge["to"], target, "{entry:#}");
+    assert_eq!(edge["kind"], "contains", "{entry:#}");
+    assert!(edge["entries"][0]["range"].is_object(), "{entry:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_symbol_edges_name_their_outcome() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let ids = ["beacon", "absent_beacon"]
+        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
+    let request = package_edges_request(&ids)?;
+    let failure = failed_call(client.call_tool(tool_request("edges", &request)).await)?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::CapabilityUnavailable,
+        "{}",
+        failure.text
+    );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        edges: EdgeFixture::Outgoing,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let target = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
+    let request = package_edges_request(std::slice::from_ref(&id))?;
+    let answer = call_tool(&client, "edges", request.clone()).await?;
+    assert_eq!(
+        answer["revision"], "rift://revision/cargo/demo@1.0.0",
+        "{answer:#}"
+    );
+    assert_eq!(answer["symbols"][0]["fqdn"], request["fqdn"][0]);
+    assert_occurrence(
+        &answer["symbols"][0],
+        &workspace_client::symbol_request(&target)?["fqdn"],
+    )?;
+    let requests = fixture.requests().await;
+    let edges = requests
+        .iter()
+        .filter(|request| {
+            request
+                .uri
+                .split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/v1/edges"))
+        })
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(edges.len(), 1, "{requests:#?}");
+    assert_eq!(edges[0]["fqdn"], request["fqdn"][0]);
+    assert_eq!(edges[0]["direction"], "out");
+    assert_eq!(
+        edges[0]["context"]["packages"],
+        json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"}])
+    );
+    let symbols = requests
+        .iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0]["revision"], answer["revision"]);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_release_fails_the_whole_edge_list() -> TestResult {
+    let refused = &global_api::NAMED_POSITIONS[0];
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        refused_symbol: Some(refused),
+        edges: EdgeFixture::Outgoing,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let ids = [
+        global_api::named_identity(refused),
+        global_api::collected_identity(SymbolFixture::Valid, "beacon"),
+    ];
+    let mut args = package_edges_request(&ids)?;
+    args.as_object_mut()
+        .ok_or("request object")?
+        .remove("source");
+    args["revision"] = json!("rift://revision/cargo/demo@1.0.0");
+    let failure = failed_call(client.call_tool(tool_request("edges", &args)).await)?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
+    );
+    let mut single = args.clone();
+    single["fqdn"] = args["fqdn"][0].clone();
+    let failure = failed_call(client.call_tool(tool_request("edges", &single)).await)?;
+    assert_eq!(failure.code, ErrorCode::InvalidRequest, "{}", failure.text);
+    let exact = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body)
+        .map(|body| body["fqdn"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(exact, [args["fqdn"].clone(), single["fqdn"].clone()]);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        edges: EdgeFixture::Outgoing,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let workspace = served_dependent_workspace(Some(&configuration)).await?;
+    let (directory, client, server_task) = workspace.served;
+    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let request = package_edges_request(std::slice::from_ref(&id))?;
+    let read = call_tool(&client, "edges", request).await?;
+    let release = "rift://revision/cargo/demo@1.0.0";
+    assert_eq!(read["revision"], release, "{read:#}");
+    assert!(
+        !read["symbols"][0]["candidates"][0]["edges"]
+            .as_array()
+            .ok_or("edges")?
+            .is_empty()
+    );
+    let sources = read["symbols"][0]["candidates"][0]["sources"]
+        .as_array()
+        .ok_or("sources")?;
+    assert!(
+        sources.iter().all(|source| source
+            .as_str()
+            .is_some_and(|uri| uri.contains("revision=1.0.0"))),
+        "{read:#}"
+    );
+    let asked = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body)
+        .map(|body| body["revision"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(asked, [json!(release)]);
+    // The source names the package alone; the workspace's pin selects the release.
+    let package = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+    )?;
+    let pinned = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
+    )?;
+    let candidate = workspace_client::follow_release_symbol(
+        &client,
+        &id,
+        &package,
+        &pinned,
+        BEACON_RANGE,
+        "pub fn beacon() {}",
+    )
+    .await?;
+    assert_eq!(candidate["symbol"]["name"], "beacon", "{candidate}");
+    let absent = workspace_client::symbol_request(&global_api::collected_identity(
+        SymbolFixture::Valid,
+        "absent",
+    ))?["fqdn"]
+        .clone();
+    let missing = call_tool(
+        &client,
+        "symbols",
+        json!({"fqdn": absent, "source": pinned}),
+    )
+    .await?;
+    assert_eq!(missing["revision"], release, "{missing:#}");
+    assert_eq!(
+        missing["symbols"],
+        json!([{"fqdn": absent, "candidates": [], "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}}]),
+        "{missing:#}"
+    );
+    let at_revision = failed_call(
+        client
+            .call_tool(tool_request(
+                "symbols",
+                &json!({"fqdn": absent, "source": pinned, "revision": "rift://revision/git/main"}),
+            ))
+            .await,
+    )?;
+    assert_eq!(
+        at_revision.code,
+        ErrorCode::InvalidRequest,
+        "{}",
+        at_revision.text
+    );
+    drop(directory);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_package_edges_list_keeps_read_entries_beside_a_missing_symbol() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        edges: EdgeFixture::Outgoing,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let ids = ["helper_beacon", "absent", "beacon"]
+        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
+    let request = package_edges_request(&ids)?;
+    let answer = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
+    let Some([first, missing, last]) = answer["symbols"].as_array().map(Vec::as_slice) else {
+        return Err(format!("one entry per symbol: {answer:#}").into());
+    };
+    assert_eq!(first["fqdn"], request["fqdn"][0]);
+    assert_occurrence(first, &request["fqdn"][0])?;
+    assert_eq!(missing["fqdn"], request["fqdn"][1]);
+    assert_eq!(missing["candidates"], json!([]));
+    assert_eq!(missing["pagination"]["total"], 0);
+    assert_eq!(last["fqdn"], request["fqdn"][2]);
+    assert_occurrence(last, &request["fqdn"][0])?;
+    let requests = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body)
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert_eq!(requests[0]["fqdn"], request["fqdn"]);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        edges: EdgeFixture::Outgoing,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let ids = ["beacon", "helper_beacon"]
+        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
+    let request = package_edges_request(&ids)?;
+    let answer = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
+    let entries = answer["symbols"].as_array().ok_or("candidate entries")?;
+    assert_eq!(entries.len(), 2);
+    for (entry, expected) in entries
+        .iter()
+        .zip(request["fqdn"].as_array().ok_or("addresses")?)
+    {
+        assert_eq!(&entry["fqdn"], expected);
+        assert!(
+            !entry["candidates"][0]["edges"]
+                .as_array()
+                .ok_or("edges")?
+                .is_empty(),
+            "{answer:#}"
+        );
+    }
+    let requests = fixture.requests().await;
+    let symbols = requests
+        .iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(symbols.len(), 1, "{requests:#?}");
+    assert_eq!(symbols[0]["fqdn"], request["fqdn"]);
+    let edges = requests
+        .iter()
+        .filter(|request| {
+            request
+                .uri
+                .split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/v1/edges"))
+        })
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(edges.len(), 1, "{requests:#?}");
+    assert_eq!(edges[0]["fqdn"], request["fqdn"]);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_selected_package_edges_keep_release_candidates_and_occurrences() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        edges: EdgeFixture::Outgoing,
+        edge_ids_max: 1,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let ids = ["beacon", "helper_beacon"]
+        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
+    let addresses = ids
+        .iter()
+        .map(|id| workspace_client::symbol_request(id).map(|request| request["fqdn"].clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let answer = call_retrying_acceptance(&client, tool_request("edges", &json!({
+        "fqdn": addresses,
+        "source": "rift://source?namespace=cargo&registry=crates.io&package=demo&path=src/lib.rs",
+        "direction": "out"
+    }))).await?;
+    assert_eq!(
+        answer["revision"], "rift://revision/cargo/demo@1.0.0",
+        "{answer}"
+    );
+    let symbols = answer["symbols"].as_array().ok_or("candidate entries")?;
+    assert_eq!(symbols.len(), 2, "{answer}");
+    for (entry, expected) in symbols.iter().zip(&addresses) {
+        assert_eq!(&entry["fqdn"], expected, "{answer}");
+        let candidate = &entry["candidates"][0];
+        let source = &candidate["sources"][0];
+        assert_eq!(&candidate["edges"][0]["from"], source, "{answer}");
+        assert!(
+            candidate["edges"][0]["entries"][0]["range"].is_object(),
+            "{answer}"
+        );
+        assert_eq!(candidate["edges"][0]["kind"], "contains", "{answer}");
+    }
+    let requests = fixture.requests().await;
+    let symbols = requests
+        .iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(symbols.len(), 1, "{requests:#?}");
+    assert_eq!(symbols[0]["fqdn"], json!(addresses));
+    assert_eq!(symbols[0]["revision"], "rift://revision/cargo/demo@1.0.0");
+    let edges = requests
+        .iter()
+        .filter(|request| request.uri.contains("/v1/edges"))
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(edges.len(), 2, "{requests:#?}");
+    for id in &ids {
+        assert_eq!(
+            edges
+                .iter()
+                .filter(|body| body["fqdn"]
+                    == workspace_client::symbol_request(id).expect("public address")["fqdn"])
+                .count(),
+            1
+        );
+    }
+    for body in edges {
+        assert_eq!(
+            body["context"]["packages"],
+            json!([{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}])
+        );
+    }
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_selected_runtime_edges_name_an_unanswered_read() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n",
+        fixture.endpoint
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let runtime = &global_api::NAMED_POSITIONS[0];
+    let id = global_api::named_identity(runtime);
+    let mut request = workspace_client::symbol_request(&id)?;
+    request["source"] = json!(global_api::named_source(runtime));
+    request["direction"] = json!("out");
+    let failure = failed_call(client.call_tool(tool_request("edges", &request)).await)?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::CapabilityUnavailable,
+        "{}",
+        failure.text
+    );
+    let requests = fixture.requests().await;
+    let symbols = requests
+        .iter()
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
+        .filter_map(|request| request.body.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(symbols.len(), 1, "{requests:#?}");
+    assert_eq!(symbols[0]["revision"], global_api::named_release(runtime));
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_empty_collection_passes_native_stats_validation() -> TestResult {
+    let root = tempfile::tempdir()?;
+    crate::global_api::configure_empty(root.path())?;
+    let configuration = rift_server::load_configuration(root.path())?;
+    let client = rift_cloud_client::GlobalClient::new(rift_cloud_client::Config::try_from(
+        &configuration.global,
+    )?)?;
+    assert!(client.stats().await?.namespaces.is_empty());
+    let page = client
+        .search_packages(&case_search_request("beacon")?, 10, 1)
+        .await?;
+    assert!(page.items.is_empty());
+    assert_eq!(page.pagination.total, 0);
+    let symbols = serde_json::from_value(serde_json::json!({
+        "fqdn":"rift://symbol/rust/demo#beacon", "revision":"rift://revision/cargo/demo@1.0.0"
+    }))?;
+    assert!(
+        client.symbols_with_evidence(&symbols).await?.value.symbols[0]
+            .candidates
+            .is_empty()
+    );
+    let source = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
+    )?;
+    let declarations = serde_json::from_value(serde_json::json!({
+        "position_encoding":"utf-16", "positions":[{"unit":source,"line":0,"character":0}]
+    }))?;
+    let answer = client
+        .find_declarations_with_evidence(&declarations)
+        .await?;
+    assert!(matches!(
+        answer.value.results[0],
+        rift_protocol::source_read::DeclarationPositionResult::Missing { .. }
+    ));
+    let answer = client
+        .read_source_with_evidence(&rift_protocol::source_bytes::ReadSourceParams::bytes(
+            source,
+        ))
+        .await?;
+    assert!(matches!(
+        answer.value,
+        rift_protocol::source_bytes::ReadSourceResult::Unavailable(_)
+    ));
     Ok(())
 }

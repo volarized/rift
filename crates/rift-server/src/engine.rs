@@ -598,16 +598,10 @@ pub enum OutgoingAnswer<T> {
     /// The engine read ready and prepared no call hierarchy item at the
     /// seed, so the walk refuses the seed and names its kind.
     Unprepared,
-    /// The readiness wait was spent before the engine read ready. The
-    /// session stays live, so a later walk continues from its load.
-    Unsettled {
-        /// Attempts the walk made before the wait was spent.
-        attempts: u64,
-    },
 }
 
-/// The wait before a walk's next attempt, absent once the wait would pass
-/// `deadline` or [`RETRY_ATTEMPTS_MAX`] attempts were made.
+/// The wait before the next attempt, capped by the remaining read deadline.
+/// No wait remains at the deadline or after [`RETRY_ATTEMPTS_MAX`] attempts.
 ///
 /// The retry table's waits apply as they do to every request, and hold at
 /// `delay_limit` once its attempt bound is spent: a walk waits under
@@ -619,13 +613,13 @@ fn walk_wait(
     now: Instant,
     deadline: Instant,
 ) -> Option<Duration> {
-    if attempt >= RETRY_ATTEMPTS_MAX {
+    if attempt >= RETRY_ATTEMPTS_MAX || now >= deadline {
         return None;
     }
     let wait = retry
         .delay_after(attempt)
         .unwrap_or_else(|| Duration::from_millis(retry.delay_limit.milliseconds()));
-    (now + wait < deadline).then_some(wait)
+    Some(wait.min(deadline.saturating_duration_since(now)))
 }
 
 /// One condition the slot absorbs: the engine may answer the same request
@@ -666,26 +660,22 @@ impl<T> Transient<T> {
         }
     }
 
-    /// The wait before the attempt that follows this condition, decided at
-    /// `now`, absent once the request's attempts end.
-    ///
-    /// Without `deadline`, the retry table's attempt bound ends the attempts;
-    /// with it, [`walk_wait`] does while the condition can mean the engine is
-    /// still loading ([`Transient::is_loading`]), and the retry table's bound
-    /// or `deadline`, whichever comes first, does otherwise.
+    /// The next retry's spacing, bounded by the same deadline as the read.
     fn wait_after(
         &self,
         retry: &RetryPolicy,
         attempt: u64,
         now: Instant,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Option<Duration> {
-        match deadline {
-            Some(deadline) if self.is_loading() => walk_wait(retry, attempt, now, deadline),
-            Some(deadline) => retry
+        if self.is_loading() {
+            walk_wait(retry, attempt, now, deadline)
+        } else if now < deadline {
+            retry
                 .delay_after(attempt)
-                .filter(|wait| now + *wait < deadline),
-            None => retry.delay_after(attempt),
+                .map(|wait| wait.min(deadline.saturating_duration_since(now)))
+        } else {
+            None
         }
     }
 }
@@ -854,9 +844,9 @@ impl EngineSlot {
 
     async fn hold_for_walk(
         &self,
-        deadline: Option<EngineWalkDeadline>,
+        deadline: EngineWalkDeadline,
     ) -> Result<rift_tracing::Held<tokio::sync::MutexGuard<'_, SlotState>>, RiftError> {
-        let Some(EngineWalkDeadline::AdmitBefore(cutoff)) = deadline else {
+        let EngineWalkDeadline::AdmitBefore(cutoff) = deadline else {
             return Ok(self.hold().await);
         };
         if Instant::now() >= cutoff {
@@ -956,14 +946,14 @@ impl EngineSlot {
         &self.configuration
     }
 
-    /// Runs one operation against this engine under configured restart and retry bounds.
+    /// Runs one operation within the caller's read deadline.
     ///
     /// Empty answers receive requests through configured retry table.
     ///
     /// # Errors
     ///
-    /// Returns operation failure, retry refusal, analyzing exhaustion, start
-    /// failure, or ended session.
+    /// Returns operation failure, retry refusal, start failure, or ended session.
+    /// A spent read deadline returns `read_unavailable` with engine progress.
     ///
     /// # Cancel safety
     ///
@@ -979,27 +969,13 @@ impl EngineSlot {
         ) -> std::pin::Pin<
             Box<dyn Future<Output = Result<T, RiftError>> + Send + 'session>,
         >,
+        deadline: Instant,
     ) -> Result<T, RiftError> {
-        self.request_deciding(
-            begin_immediately,
-            operation,
-            finish_immediately,
-            None,
-            |_session| false,
-            |session, _session_generation, answer, _final_attempt| {
-                if session.is_analyzing() {
-                    Answer::Retry(Transient::Analyzing)
-                } else if session.latest_answer_is_empty() {
-                    Answer::Retry(Transient::AnsweredNothing(answer))
-                } else {
-                    Answer::Ready(answer)
-                }
-            },
-        )
-        .await
+        self.request_exchange(begin_immediately, operation, finish_immediately, deadline)
+            .await
     }
 
-    /// Runs one document exchange under configured restart and retry bounds.
+    /// Runs one document exchange within the caller's read deadline.
     ///
     /// `begin` runs once for each live session, retries repeat only
     /// `operation`, and `finish` runs once before that session returns or
@@ -1007,8 +983,8 @@ impl EngineSlot {
     ///
     /// # Errors
     ///
-    /// Returns operation failure, exhausted refusal, analyzing exhaustion,
-    /// start failure, or ended session.
+    /// Returns operation failure, exhausted refusal, start failure, or ended session.
+    /// A spent read deadline returns `read_unavailable` with engine progress.
     ///
     /// # Cancel safety
     ///
@@ -1026,24 +1002,55 @@ impl EngineSlot {
             &'session mut EngineSession,
         ) -> SessionFuture<'session, Result<T, RiftError>>,
         finish: impl for<'session> FnMut(&'session mut EngineSession) -> SessionFuture<'session, ()>,
+        deadline: Instant,
     ) -> Result<T, RiftError> {
-        self.request_deciding(
-            begin,
-            operation,
-            finish,
-            None,
-            |_session| false,
-            |session, _session_generation, answer, _final_attempt| {
-                if session.is_analyzing() {
-                    Answer::Retry(Transient::Analyzing)
-                } else if session.latest_answer_is_empty() {
-                    Answer::Retry(Transient::AnsweredNothing(answer))
-                } else {
-                    Answer::Ready(answer)
-                }
-            },
+        let exchanged = tokio::time::timeout_at(
+            deadline,
+            self.request_deciding(
+                begin,
+                operation,
+                finish,
+                EngineWalkDeadline::AdmitBefore(deadline),
+                |_session| false,
+                |session, _session_generation, answer, _final_attempt| {
+                    if session.is_analyzing() {
+                        Answer::Retry(Transient::Analyzing)
+                    } else if session.latest_answer_is_empty() {
+                        Answer::Retry(Transient::AnsweredNothing(answer))
+                    } else {
+                        Answer::Ready(answer)
+                    }
+                },
+            ),
         )
-        .await
+        .await;
+        match exchanged {
+            Ok(Err(failure)) if failure.slug() == errors::lsp::engine_analyzing::SLUG => {
+                Err(self.readiness_failure(Some(&failure)))
+            }
+            Ok(answer) => answer,
+            Err(_elapsed) => Err(self.readiness_failure(None)),
+        }
+    }
+
+    fn readiness_failure(&self, cause: Option<&RiftError>) -> RiftError {
+        let state = *self.reported_state.borrow();
+        let attempts = cause
+            .and_then(|failure| {
+                failure
+                    .context()
+                    .find(|(key, _)| *key == "attempts")
+                    .map(|(_, count)| format!(" after {count} attempts"))
+            })
+            .unwrap_or_default();
+        errors::server::read_unavailable()
+            .operation("language engine read")
+            .detail(format!(
+                "language engine {} is {state:?}{attempts}; the read readiness deadline elapsed; \
+                 resend the request once analysis finishes",
+                self.name()
+            ))
+            .error()
     }
 
     /// Runs one document exchange until a nonempty report follows completed
@@ -1057,7 +1064,7 @@ impl EngineSlot {
     /// The exchange is an incoming walk's, and waits as an outgoing one does
     /// ([`EngineSlot::request_outgoing`]): past the retry table's attempt
     /// bound, up to `deadline`, so a spent wait ends inside the loop with
-    /// an analyzing error and the session kept. A retry still in
+    /// a readiness error and the session kept. A retry still in
     /// flight at `deadline` is abandoned there and counts among the attempts
     /// the walk reports. A wait that follows an attempt the engine answered
     /// while analyzing ends once the session no longer reads analyzing, and
@@ -1105,7 +1112,7 @@ impl EngineSlot {
                 begin,
                 operation,
                 finish,
-                Some(deadline.into()),
+                deadline.into(),
                 |session| {
                     (analyzing.load(Ordering::Relaxed) && !session.is_analyzing())
                         || (awaiting_quiet.load(Ordering::Relaxed)
@@ -1140,7 +1147,14 @@ impl EngineSlot {
                     }
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.slug() == errors::lsp::engine_analyzing::SLUG {
+                    self.readiness_failure(Some(&error))
+                } else {
+                    error
+                }
+            })?;
         Ok((answer, settled == Settlement::Unconfirmed))
     }
 
@@ -1153,9 +1167,8 @@ impl EngineSlot {
     /// does not hold a walk back. The waits between attempts follow the
     /// retry table and continue past its attempt bound up to `deadline`, so a
     /// spent wait ends inside the loop: `finish` runs, the session stays
-    /// live, and the answer is `OutgoingAnswer::Unsettled` instead of a
-    /// dropped request that refuses the caller. A retry still in flight at
-    /// `deadline` is abandoned there and ends the walk the same way.
+    /// live, and the read fails with its readiness progress. A retry still in flight at
+    /// `deadline` is abandoned there and fails the read the same way.
     /// [`EngineWalkDeadline::AdmitBefore`] also bounds admission to the slot.
     /// [`EngineWalkDeadline::RetryUntil`] permits a first probe when no retry time remains.
     ///
@@ -1189,7 +1202,7 @@ impl EngineSlot {
                 begin,
                 operation,
                 finish,
-                Some(deadline.into()),
+                deadline.into(),
                 walk_settled,
                 |session, _session_generation, answer, _final_attempt| {
                     settled =
@@ -1210,12 +1223,7 @@ impl EngineSlot {
             }
             Ok(Some(callees)) => Ok(OutgoingAnswer::Ready(callees)),
             Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
-                let attempts = error
-                    .context()
-                    .find(|(key, _)| *key == "attempts")
-                    .and_then(|(_, value)| value.parse().ok())
-                    .unwrap_or_default();
-                Ok(OutgoingAnswer::Unsettled { attempts })
+                Err(self.readiness_failure(Some(&error)))
             }
             Err(error) => error.fail(),
         }
@@ -1244,13 +1252,13 @@ impl EngineSlot {
         )
             -> SessionFuture<'session, Result<T, RiftError>>,
         mut finish: impl for<'session> FnMut(&'session mut EngineSession) -> SessionFuture<'session, ()>,
-        deadline: Option<EngineWalkDeadline>,
+        deadline: EngineWalkDeadline,
         wake: impl Fn(&EngineSession) -> bool,
         mut decide: impl FnMut(&mut EngineSession, u64, T, bool) -> Answer<T>,
     ) -> Result<T, RiftError> {
         let retry = self.configuration.retry;
         let mut held = Box::pin(self.hold_for_walk(deadline)).await?;
-        let deadline = deadline.map(EngineWalkDeadline::end);
+        let deadline = deadline.end();
         let mut guarded = RequestSessionGuard {
             state: &mut held,
             reported_state: &self.reported_state,
@@ -1284,19 +1292,17 @@ impl EngineSlot {
                     Box::pin(self.start_replacement(state, dead, reported.take())).await?
                 }
             };
-            session.set_deadline(deadline);
+            session.set_deadline(Some(deadline));
             if !exchange_started {
-                match begin(session).await {
-                    Ok(()) => {
-                        exchange_started = true;
-                        session_generation = session_generation.saturating_add(1);
+                if let Err(error) = begin(session).await {
+                    if !session.is_ended() {
+                        return error.fail();
                     }
-                    Err(error) if session.is_ended() => {
-                        reported = Some(error);
-                        continue;
-                    }
-                    Err(error) => return error.fail(),
+                    reported = Some(error);
+                    continue;
                 }
+                exchange_started = true;
+                session_generation = session_generation.saturating_add(1);
             }
             self.report_readiness(session.readiness());
             let attempted = Box::pin(attempt_within(&mut retrying, operation(session))).await;
@@ -1338,20 +1344,22 @@ impl EngineSlot {
             // One clock read decides the wait and schedules its end, so the end
             // checked against the deadline is the end the wait keeps.
             let now = Instant::now();
-            let Some(wait) = absorbed.wait_after(&retry, attempt, now, deadline) else {
-                finish(session).await;
-                guarded.finished = true;
-                return self.exhausted(absorbed, attempt, deadline.is_some());
-            };
-            retrying = deadline.map(|deadline| (deadline, absorbed));
-            // Boxed: the wait reads engine frames, which would otherwise size every
-            // exchange's future.
-            let waited = Box::pin(session.read_output(now + wait, &wake)).await;
-            if let Err(error) = waited {
-                exchange_started = false;
-                reported = Some(error);
+            if let Some(wait) = absorbed.wait_after(&retry, attempt, now, deadline) {
+                // Boxed: the wait reads engine frames, which would otherwise size every exchange.
+                let waited = Box::pin(session.read_output(now + wait, &wake)).await;
+                if Instant::now() < deadline {
+                    retrying = Some((deadline, absorbed));
+                    if let Err(error) = waited {
+                        exchange_started = false;
+                        reported = Some(error);
+                    }
+                    attempt += 1;
+                    continue;
+                }
             }
-            attempt += 1;
+            finish(session).await;
+            guarded.finished = true;
+            return self.exhausted(absorbed, attempt);
         }
     }
 
@@ -1361,16 +1369,11 @@ impl EngineSlot {
     /// an analyzing error, as a wait spent on analyzing answers does:
     /// rust-analyzer answers `-32801` content modified while it loads, and an
     /// empty prepare at the same moment means the same load.
-    fn exhausted<T>(
-        &self,
-        absorbed: Transient<T>,
-        attempts: u64,
-        walk: bool,
-    ) -> Result<T, RiftError> {
+    fn exhausted<T>(&self, absorbed: Transient<T>, attempts: u64) -> Result<T, RiftError> {
         let engine = self.name();
         match absorbed {
             Transient::Refused(refusal)
-                if walk && refusal.slug() == errors::lsp::engine_refused_retryable::SLUG =>
+                if refusal.slug() == errors::lsp::engine_refused_retryable::SLUG =>
             {
                 rift_tracing::warn!(
                     component = "engine",
@@ -1783,12 +1786,19 @@ mod tests {
             .install()
             .expect("the default filter parses");
         let failure = slot
-            .request(|session| Box::pin(async move { Ok(session.document_version()) }))
+            .request(
+                |session| Box::pin(async move { Ok(session.document_version()) }),
+                read_deadline(),
+            )
             .await
             .expect_err("a program that cannot start answers nothing");
         drop(recorder);
         pool.shutdown().await;
         (failure, drain.queued_records())
+    }
+
+    fn read_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
     }
 
     #[tokio::test]
@@ -1808,7 +1818,10 @@ mod tests {
         let failure = pool
             .engine_by_key(&key)
             .ok_or("missing slot")?
-            .request(|session| Box::pin(async move { Ok(session.document_version()) }))
+            .request(
+                |session| Box::pin(async move { Ok(session.document_version()) }),
+                read_deadline(),
+            )
             .await
             .expect_err("the local server is not installed");
         assert_eq!(failure.slug(), errors::lsp::engine_launch_failed::SLUG);
@@ -1889,7 +1902,10 @@ mod tests {
         let version = pool
             .engine_by_key(&key)
             .ok_or("missing slot")?
-            .request(|session| Box::pin(async move { Ok(session.document_version()) }))
+            .request(
+                |session| Box::pin(async move { Ok(session.document_version()) }),
+                read_deadline(),
+            )
             .await?;
         assert_eq!(version, 0);
         pool.shutdown().await;
@@ -2160,6 +2176,7 @@ done
                     })
                 },
                 close_lib,
+                read_deadline(),
             );
             tokio::pin!(exchange);
             tokio::select! {
@@ -2178,7 +2195,12 @@ done
 
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let answered = slot
-            .request_exchange(open_lib, counted_references(&attempts), close_lib)
+            .request_exchange(
+                open_lib,
+                counted_references(&attempts),
+                close_lib,
+                read_deadline(),
+            )
             .await
             .expect("the kept session serves the next exchange");
         assert_eq!(answered, Some(1));
@@ -2230,7 +2252,7 @@ done
         let pool = logging_slot(directory.path(), false, 1);
         let key = LspProcessKey::named("rust");
         let slot = pool.engine_by_key(&key).expect("slot");
-        slot.request(document_version)
+        slot.request(document_version, read_deadline())
             .await
             .expect("the engine answers initialize before it stops reading");
         let opening = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2251,6 +2273,7 @@ done
                 },
                 |_session| Box::pin(async { Ok(()) }),
                 close_lib,
+                read_deadline(),
             );
             tokio::pin!(exchange);
             poll_until(&mut exchange, || {
@@ -2265,7 +2288,7 @@ done
         assert_eq!(pool.state_for_key(&key), Some(LspState::Failed));
 
         let reopened = slot
-            .request(document_version)
+            .request(document_version, read_deadline())
             .await
             .expect("a replacement starts within the restart budget");
         assert_eq!(reopened, 0, "the replacement opened nothing");
@@ -2287,15 +2310,31 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn an_exchange_dropped_while_sending_owed_changes_discards_its_session() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::an_exchange_dropped_while_sending_owed_changes_discards_its_session"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let directory = tempfile::tempdir().expect("workspace");
         let pool = logging_slot(directory.path(), true, 2);
         let key = LspProcessKey::named("rust");
         let slot = pool.engine_by_key(&key).expect("slot");
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        slot.request_exchange(open_lib, counted_references(&attempts), close_lib)
-            .await
-            .expect("the engine registers its watcher and answers before it stops reading");
-        let changed = rift_index::FileRecord::Identity(rift_core::FileDigest::of(b"changed"));
+        slot.request_exchange(
+            open_lib,
+            counted_references(&attempts),
+            close_lib,
+            read_deadline(),
+        )
+        .await
+        .expect("the engine registers its watcher and answers before it stops reading");
+        let changed =
+            rift_index::FileRecord::Identity(fixture_file_key_1.clone().file_state(false));
         let many = PathChanges::resolve(
             (0..4_096).map(|index| {
                 let path = ProjectPath::new(format!("f{index}.rs")).expect("path");
@@ -2305,8 +2344,12 @@ done
         );
         pool.owe_changed_paths(&many);
         {
-            let exchange =
-                slot.request_exchange(open_lib, counted_references(&attempts), close_lib);
+            let exchange = slot.request_exchange(
+                open_lib,
+                counted_references(&attempts),
+                close_lib,
+                read_deadline(),
+            );
             tokio::pin!(exchange);
             poll_until(&mut exchange, || {
                 slot.owed
@@ -2340,7 +2383,7 @@ done
         let key = LspProcessKey::named("rust");
         let slot = pool.engine_by_key(&key).expect("slot");
         {
-            let exchange = slot.request(document_version);
+            let exchange = slot.request(document_version, read_deadline());
             tokio::pin!(exchange);
             poll_until(&mut exchange, || {
                 pool.state_for_key(&key) == Some(LspState::Starting)
@@ -2353,7 +2396,7 @@ done
             "a start in flight is no failure"
         );
         let version = slot
-            .request(document_version)
+            .request(document_version, read_deadline())
             .await
             .expect("the next request meets the start in flight");
         assert_eq!(version, 0, "the started session opened nothing");
@@ -2378,7 +2421,7 @@ done
         let key = LspProcessKey::named("rust");
         let slot = pool.engine_by_key(&key).expect("slot");
         {
-            let exchange = slot.request(document_version);
+            let exchange = slot.request(document_version, read_deadline());
             tokio::pin!(exchange);
             poll_until(&mut exchange, || {
                 pool.state_for_key(&key) == Some(LspState::Starting)
@@ -2756,10 +2799,15 @@ done
         })
         .await;
         tokio::time::advance(Duration::from_millis(100)).await;
-        assert!(matches!(
-            queued.await,
-            Ok(OutgoingAnswer::Unsettled { attempts: 0 })
-        ));
+        let refused = queued
+            .await
+            .expect_err("the queued read reached its deadline");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            refused
+                .to_string()
+                .contains("read readiness deadline elapsed")
+        );
         assert_eq!(Instant::now(), cutoff);
         let late = slot
             .request_outgoing(
@@ -2769,10 +2817,13 @@ done
                 EngineWalkDeadline::AdmitBefore(cutoff),
             )
             .await;
-        assert!(matches!(
-            late,
-            Ok(OutgoingAnswer::Unsettled { attempts: 0 })
-        ));
+        let refused = late.expect_err("the read deadline already elapsed");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            refused
+                .to_string()
+                .contains("read readiness deadline elapsed")
+        );
         drop(held);
 
         let state = slot.state.lock().await;
@@ -2781,9 +2832,7 @@ done
         assert!(!state.discarded);
     }
 
-    /// The default retry table spends 8 attempts over 9.75 s of waits; a walk
-    /// under the 30 s `readiness_timeout` keeps asking at `delay_limit` and
-    /// makes 18 attempts, the last at 29.75 s.
+    /// The retry table shapes spacing, including the final interval up to the deadline.
     #[test]
     fn walk_wait_follows_the_retry_table_up_to_the_deadline() {
         let retry = RetryPolicy::default();
@@ -2803,7 +2852,7 @@ done
         let deadline = start + Duration::from_secs(30);
         assert_eq!(
             schedule(&|attempt, elapsed| walk_wait(&retry, attempt, start + elapsed, deadline)),
-            (18, Duration::from_millis(29_750))
+            (19, Duration::from_secs(30))
         );
         let never = start + Duration::from_hours(24);
         assert_eq!(
@@ -2813,9 +2862,7 @@ done
         );
     }
 
-    /// A loading condition waits the walk's waits under the deadline, past the
-    /// retry table's attempt bound; any other condition waits the retry
-    /// table's under it; without a deadline both wait the retry table's alone.
+    /// Every retry draws its spacing from the remaining read deadline.
     #[test]
     fn the_absorbed_condition_decides_the_wait_after_an_attempt() {
         let retry = RetryPolicy::default();
@@ -2825,25 +2872,23 @@ done
         let limit = Duration::from_millis(retry.delay_limit.milliseconds());
         let past_the_table = retry.attempts;
         let now = Instant::now();
-        let far = Some(now + Duration::from_secs(60));
-        let near = Some(now + first / 2);
+        let far = now + Duration::from_secs(60);
+        let near = now + first / 2;
         let loading = Transient::<()>::Analyzing;
         let answered_nothing = Transient::AnsweredNothing(());
         for (transient, attempt, deadline, expected) in [
             (&loading, 1, far, Some(first)),
-            (&loading, 1, near, None),
+            (&loading, 1, near, Some(first / 2)),
             (&loading, past_the_table, far, Some(limit)),
-            (&loading, past_the_table, None, None),
             (&answered_nothing, 1, far, Some(first)),
-            (&answered_nothing, 1, near, None),
-            (&answered_nothing, 1, None, Some(first)),
+            (&answered_nothing, 1, near, Some(first / 2)),
             (&answered_nothing, past_the_table, far, None),
         ] {
             assert_eq!(
                 transient.wait_after(&retry, attempt, now, deadline),
                 expected,
                 "{transient:?} after attempt {attempt} with deadline {:?}",
-                deadline.map(|deadline| deadline - now)
+                deadline - now
             );
         }
     }
@@ -2964,49 +3009,114 @@ done
         );
     }
 
-    /// An exchange that is no walk ends at the retry table's 8th attempt,
-    /// 9.75 s of waits in, while the engine reads analyzing until its 9th
-    /// request: an engine whose load outlasts the retry table answers such a
-    /// request with an analyzing error, inside the default 30 s
-    /// `readiness_timeout`.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn an_analyzing_engine_spends_the_retry_table_before_the_readiness_timeout() {
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_ends_at_its_read_deadline_with_engine_progress() {
         let directory = tempfile::tempdir().expect("workspace");
         let pool = analyzing_slot(directory.path(), 9);
         let slot = pool
             .engine_by_key(&LspProcessKey::named("rust"))
             .expect("slot");
-        let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let started = Instant::now();
-        let failure = slot
-            .request_exchange(open_lib, counted_references(&attempts), finish_immediately)
+        let held = slot.state.lock().await;
+        slot.report_state(LspState::Analyzing);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let exchange = slot.request_exchange(
+            begin_immediately,
+            document_version,
+            finish_immediately,
+            deadline,
+        );
+        tokio::pin!(exchange);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(exchange.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let failure = exchange
             .await
-            .expect_err("the engine never reads ready inside the retry table");
-        let elapsed = started.elapsed();
-        rift_tracing::info!(
-            component = "engine",
-            attempts = attempts.load(std::sync::atomic::Ordering::SeqCst),
-            elapsed_ms = elapsed.as_secs_f64() * 1000.0,
-            error = %failure.slug(),
-            "exchange"
+            .expect_err("the shared read deadline ends admission");
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        let text = failure.to_string();
+        assert!(text.contains("language engine rust is Analyzing"), "{text}");
+        drop(held);
+        pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_analyzing_exchange_stops_at_the_read_deadline() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let pool = analyzing_slot(directory.path(), 99);
+        let slot = pool
+            .engine_by_key(&LspProcessKey::named("rust"))
+            .expect("slot");
+        start_engine(slot).await;
+        {
+            let mut state = slot.state.lock().await;
+            let session = state.session.as_mut().expect("the engine is running");
+            session.set_deadline(None);
+            session
+                .read_output(
+                    Instant::now() + Duration::from_secs(30),
+                    &EngineSession::is_analyzing,
+                )
+                .await
+                .expect("the engine announces analysis before the deadline starts");
+            assert!(session.is_analyzing());
+            slot.report_readiness(session.readiness());
+        }
+        tokio::time::pause();
+        let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let exchange = slot.request_exchange(
+            open_lib,
+            counted_references(&attempts),
+            finish_immediately,
+            deadline,
         );
-        assert_eq!(failure.slug(), errors::lsp::engine_analyzing::SLUG);
-        assert!(
-            failure
-                .context()
-                .any(|(key, value)| key == "attempts" && value == "8")
-        );
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 8);
-        let readiness_timeout = Duration::from_millis(
-            rift_protocol::configuration::ServerConfiguration::default()
-                .readiness_timeout
-                .milliseconds(),
-        );
-        assert!(
-            elapsed >= Duration::from_millis(9_750) && elapsed < readiness_timeout,
-            "the exchange waits the retry table's 9.75 s and ends inside the default \
-             `readiness_timeout` of {readiness_timeout:?}: {elapsed:?}"
+        tokio::pin!(exchange);
+        poll_until(&mut exchange, || {
+            attempts.load(std::sync::atomic::Ordering::SeqCst) > 0
+        })
+        .await;
+        tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
+        let failure = exchange
+            .await
+            .expect_err("analysis remains outstanding at the deadline");
+        // Tokio timers operate at millisecond granularity.
+        assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        let text = failure.to_string();
+        assert!(text.contains("language engine rust is Analyzing"), "{text}");
+        tokio::time::resume();
+        pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exchange_waits_for_admission_then_answers() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let pool = logging_slot(directory.path(), false, 0);
+        let slot = pool
+            .engine_by_key(&LspProcessKey::named("rust"))
+            .expect("slot");
+        let held = slot.state.lock().await;
+        let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let exchange =
+            slot.request_exchange(open_lib, counted_references(&attempts), close_lib, deadline);
+        tokio::pin!(exchange);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(exchange.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        assert_eq!(
+            exchange.await.expect("admission opens before the deadline"),
+            Some(1)
         );
         pool.shutdown().await;
     }
@@ -3178,16 +3288,15 @@ done
         pool.shutdown().await;
     }
 
-    /// A wait spent before the engine reads ready answers `Unsettled` and
-    /// keeps the session, where a request dropped at its deadline discards it.
+    /// A read whose engine stays unready fails at its deadline and keeps the session.
     ///
     /// The deadline bounds the waits between attempts and the retries they
     /// lead to: the second attempt starts under it and is held past it, and
-    /// the walk abandons that attempt at the deadline and still answers. The
+    /// the walk abandons that attempt at the deadline and reports progress. The
     /// engine starts before the deadline is taken ([`start_engine`]).
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_spent_walk_wait_answers_unsettled_and_keeps_the_session() {
+    async fn a_spent_walk_wait_refuses_with_progress_and_keeps_the_session() {
         let directory = tempfile::tempdir().expect("workspace");
         let pool = analyzing_slot(directory.path(), 50);
         let key = LspProcessKey::named("rust");
@@ -3218,7 +3327,7 @@ done
                 deadline,
             )
             .await
-            .expect("a spent wait is an answer, not a failure");
+            .expect_err("the read stayed unready until its deadline");
         let returned = Instant::now();
         let times = times.lock().expect("attempt times").clone();
         rift_tracing::info!(
@@ -3228,10 +3337,12 @@ done
             answer = ?answer,
             "spent walk"
         );
-        assert_eq!(
-            answer,
-            OutgoingAnswer::Unsettled { attempts: 2 },
-            "the wait after the first attempt fits the deadline, the held second one is abandoned"
+        assert_eq!(answer.slug(), errors::server::read_unavailable::SLUG);
+        assert!(answer.to_string().contains("after 2 attempts"), "{answer}");
+        assert!(
+            answer
+                .to_string()
+                .contains("read readiness deadline elapsed")
         );
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
@@ -3343,28 +3454,36 @@ done
         }
     }
 
-    /// A spent wait on a retryable refusal answers like analyzing and keeps
-    /// the session for outgoing and incoming walks.
+    /// A retryable refusal spends the read deadline and reports progress while
+    /// preserving the session for outgoing and incoming walks.
     #[tokio::test(start_paused = true)]
-    async fn a_retryable_refusal_at_a_spent_walk_wait_answers_unsettled() {
+    async fn a_retryable_refusal_at_a_spent_walk_wait_reports_progress() {
         const CONTENT_MODIFIED: i64 = -32_801;
         let directory = tempfile::tempdir().expect("workspace");
         let mut refusals = vec![Some(CONTENT_MODIFIED); 5];
         refusals.push(None);
+        refusals.extend(refusals.clone());
         let (pool, key, server) = refusing_slot(directory.path(), refusals).await;
         let slot = pool.engine_by_key(&key).expect("slot");
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let outgoing_deadline = Instant::now() + Duration::from_secs(1);
         let answer = slot
             .request_outgoing(
                 open_lib,
                 counted_prepare(&attempts),
                 finish_immediately,
-                Instant::now() + Duration::from_secs(1),
+                outgoing_deadline,
             )
             .await
-            .expect("a retryable refusal at the spent wait is an answer");
-        assert_eq!(answer, OutgoingAnswer::Unsettled { attempts: 3 });
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+            .expect_err("the retryable refusal spent the read deadline");
+        let outgoing_attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(answer.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            answer
+                .to_string()
+                .contains(&format!("after {outgoing_attempts} attempts"))
+        );
+        assert_eq!(Instant::now(), outgoing_deadline);
         assert!(
             slot.state.lock().await.session.is_some(),
             "the session survives the spent wait"
@@ -3381,9 +3500,16 @@ done
             )
             .await
             .expect_err("the incoming walk reports the spent wait");
-        assert_eq!(incoming.slug(), errors::lsp::engine_analyzing::SLUG);
+        assert_eq!(incoming.slug(), errors::server::read_unavailable::SLUG);
         assert_eq!(Instant::now(), deadline, "the last reply was withheld");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
+        let incoming_attempts =
+            attempts.load(std::sync::atomic::Ordering::SeqCst) - outgoing_attempts;
+        assert!(incoming_attempts > 0);
+        assert!(
+            incoming
+                .to_string()
+                .contains(&format!("after {incoming_attempts} attempts"))
+        );
         assert!(slot.state.lock().await.session.is_some());
         pool.shutdown().await;
         server.await.expect("engine exits");
@@ -3395,7 +3521,8 @@ done
         const METHOD_NOT_FOUND: i64 = -32_601;
         for last in [Some(METHOD_NOT_FOUND), None] {
             let directory = tempfile::tempdir().expect("workspace");
-            let refusals = vec![Some(INVALID_REQUEST), Some(INVALID_REQUEST), last];
+            let mut refusals = vec![Some(INVALID_REQUEST), Some(INVALID_REQUEST)];
+            refusals.extend(std::iter::repeat_n(last, 8));
             let (pool, key, server) = refusing_slot(directory.path(), refusals).await;
             let slot = pool.engine_by_key(&key).expect("slot");
             let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -3410,8 +3537,11 @@ done
                 )
                 .await;
             let times = times.lock().expect("attempt times").clone();
-            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
-            let [first, second, third] = times.as_slice() else {
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                u64::try_from(times.len()).expect("attempt count")
+            );
+            let [first, second, third, ..] = times.as_slice() else {
                 panic!("all three session requests returned: {times:?}");
             };
             assert!(first.1 < deadline && second.1 < deadline);
@@ -3422,7 +3552,10 @@ done
                 );
                 assert_eq!(Instant::now(), deadline, "the last reply was withheld");
             } else {
-                assert!(Instant::now() < deadline, "all three replies arrived");
+                assert!(
+                    Instant::now() <= deadline,
+                    "the refusal returns by the deadline"
+                );
             }
             let refused = answer.expect_err("an answered terminal refusal stays an error");
             assert_eq!(refused.slug(), errors::lsp::engine_refused_terminal::SLUG);
@@ -3517,17 +3650,28 @@ done
 
     /// One modified file no read opens, as a publication hands it on.
     fn edited_other() -> PathChanges {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::edited_other").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(module_path!(), "::edited_other").to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         PathChanges::resolve(
             [(
                 ProjectPath::new("other.rs").expect("path"),
-                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
-                    b"edited",
-                ))),
+                Some(rift_index::FileRecord::Identity(
+                    fixture_file_key_1.clone().file_state(false),
+                )),
             )],
             |_path| {
-                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
-                    b"held",
-                )))
+                Some(rift_index::FileRecord::Identity(
+                    fixture_file_key_2.clone().file_state(false),
+                ))
             },
         )
     }
@@ -3618,7 +3762,7 @@ done
 
     /// An incoming report that never settles - a ready engine answering no reference
     /// beyond the seed's own - keeps the walk waiting until its deadline, and the spent
-    /// wait answers an analyzing error with the session kept, as a wait spent on
+    /// wait reports readiness progress with the session kept, as a wait spent on
     /// an engine still analyzing does. The engine starts before the deadline is taken
     /// ([`start_engine`]).
     #[cfg(unix)]
@@ -3645,11 +3789,13 @@ done
         let returned = Instant::now();
         let times = times.lock().expect("attempt times").clone();
         let made = attempts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(spent.slug(), errors::server::read_unavailable::SLUG);
+        assert!(made >= 2);
         assert!(
-            spent.context().any(|(key, value)| {
-                key == "attempts" && value == made.to_string() && made >= 2
-            }),
-            "{made} attempts: {spent:?}"
+            spent
+                .to_string()
+                .contains(&format!("after {made} attempts")),
+            "{spent}"
         );
         assert_waits_under_the_deadline(&table("sh").retry, deadline, &times, returned);
         assert!(
@@ -3667,6 +3813,16 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slot_past_the_owed_changes_bound_replaces_its_live_session() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::a_slot_past_the_owed_changes_bound_replaces_its_live_session"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let directory = tempfile::tempdir().expect("workspace");
         let pool = fed_slot(directory.path(), true);
         let slot = pool
@@ -3680,7 +3836,7 @@ done
         let first_ask = Arc::clone(&asked);
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut references = counted_references(&attempts);
-        let held = rift_index::FileRecord::Identity(rift_core::FileDigest::of(b"held"));
+        let held = rift_index::FileRecord::Identity(fixture_file_key_1.clone().file_state(false));
         let beyond_the_bound = PathChanges::resolve(
             (0..=OWED_CHANGES_MAX).map(|index| {
                 let path = ProjectPath::new(format!("f{index}.rs")).expect("path");
@@ -3707,10 +3863,8 @@ done
         };
         let (spent, ()) = tokio::join!(request, owe);
         let spent = spent.expect_err("a partial report never settles");
-        assert!(
-            spent.context().any(|(key, _)| key == "attempts"),
-            "{spent:?}"
-        );
+        assert_eq!(spent.slug(), errors::server::read_unavailable::SLUG);
+        assert!(spent.to_string().contains("attempts"), "{spent}");
         assert!(
             !directory.path().join("notified.log").exists(),
             "past the bound the live session is told nothing"
@@ -3824,15 +3978,18 @@ done
         )
         .expect("edit");
         let readiness = slot
-            .request(|session: &mut EngineSession| {
-                Box::pin(async move {
-                    let path = rift_core::ProjectPath::new("graph.py").expect("path");
-                    session
-                        .notify_changed_paths(&[(path, lsp_types::FileChangeType::CHANGED)])
-                        .await?;
-                    Ok((session.readiness(), session.walk_readiness()))
-                })
-            })
+            .request(
+                |session: &mut EngineSession| {
+                    Box::pin(async move {
+                        let path = rift_core::ProjectPath::new("graph.py").expect("path");
+                        session
+                            .notify_changed_paths(&[(path, lsp_types::FileChangeType::CHANGED)])
+                            .await?;
+                        Ok((session.readiness(), session.walk_readiness()))
+                    })
+                },
+                read_deadline(),
+            )
             .await
             .expect("the change reaches the session");
         assert_eq!(
@@ -3854,13 +4011,21 @@ done
     #[test]
     fn owed_changes_classify_merge_and_mark_the_bound_spent() {
         let path = |name: &str| ProjectPath::new(name).expect("path");
-        let record =
-            |bytes: &[u8]| rift_index::FileRecord::Identity(rift_core::FileDigest::of(bytes));
-        let held = record(b"held");
+        let record = |generation: u64| {
+            rift_index::FileRecord::Identity(
+                rift_core::FileKey::released(
+                    "engine-fixture".into(),
+                    generation.to_string(),
+                    "source".into(),
+                )
+                .file_state(false),
+            )
+        };
+        let held = record(1);
         let first = PathChanges::resolve(
             [
-                (path("added.rs"), Some(record(b"new"))),
-                (path("changed.rs"), Some(record(b"edited"))),
+                (path("added.rs"), Some(record(2))),
+                (path("changed.rs"), Some(record(3))),
                 (path("removed.rs"), None),
             ],
             |observed| (observed.as_str() != "added.rs").then(|| held.clone()),

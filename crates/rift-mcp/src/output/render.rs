@@ -2,12 +2,11 @@
 //!
 //! Each answer type implements [`Render`]. [`text_of`] renders an answer under a byte limit.
 //! Search writes a plain-text table with its row range and page. An exact symbol read opens
-//! with its canonical identity, then declaration facets and the selected sections.
+//! with its canonical identity, then declaration contributions and the selected sections.
 //! Text copied from a declaration keeps its own whitespace after the layout indent.
 //! Other tool and resource layouts live in the modules below.
 
 mod error;
-mod facets;
 mod facts;
 mod flow;
 mod layout;
@@ -19,16 +18,13 @@ mod unavailable;
 mod walk;
 
 use rift_protocol::error::ErrorData;
-use rift_protocol::mcp_facets::SymbolFacets;
-use rift_protocol::read::SymbolLookupResult;
 use rift_protocol::search::SearchResult;
 
-use super::text::{OUTPUT_TEXT_BYTES_MAX, TextError, TextWriter};
-use super::warnings::{record_documentation, record_warnings};
+use super::text::{TextError, TextWriter};
+use super::warnings::record_warnings;
 use layout::Page;
 
 pub(crate) use query::{QueryDisplay, QueryOutput};
-pub(crate) use unavailable::INDEXING_MESSAGE;
 
 /// An answer that writes itself as text.
 pub(crate) trait Render {
@@ -65,15 +61,31 @@ impl Render for rift_protocol::feedback::FeedbackResult {
     }
 }
 
-/// Renders `answer` as text under the output byte limit.
+/// Renders `answer` as text.
 ///
 /// # Errors
 ///
-/// Returns the first failure of the writer. Overflow of the byte limit yields no text.
+/// Returns the first failure of the renderer; a failure yields no text.
 pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextError> {
-    let mut out = TextWriter::new(OUTPUT_TEXT_BYTES_MAX);
+    let mut out = TextWriter::new();
     answer.render(&mut out)?;
-    out.finish()
+    Ok(out.finish())
+}
+
+impl Render for rift_protocol::change::ChangeResult {
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        let page = Page {
+            pagination: &self.pagination,
+        };
+        layout::answer_of(out, &page, self.changes.len(), |out| {
+            for change in &self.changes {
+                let value = serde_json::to_string(change)
+                    .map_err(|error| TextError::Custom(error.to_string()))?;
+                out.raw_line(0, &value)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl Render for SearchResult {
@@ -137,70 +149,6 @@ impl Render for rift_protocol::search_read::SearchUnavailable {
     }
 }
 
-impl Render for SymbolLookupResult {
-    fn log_warnings(&mut self) {
-        record_warnings(&mut self.warnings);
-        for hit in &mut self.hits {
-            record_documentation(&mut hit.documentation);
-        }
-    }
-
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        let Self {
-            hits, pagination, ..
-        } = self;
-        let page = Page { pagination };
-        layout::answer(out, &page, hits, symbol::hit)
-    }
-}
-
-impl Render for SymbolFacets {
-    fn log_warnings(&mut self) {
-        record_warnings(&mut self.warnings);
-    }
-
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        facets::answer(out, self)
-    }
-}
-
-impl Render for rift_protocol::mcp_facets::FacetsResult {
-    fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            if let rift_protocol::mcp_facets::FacetsEntry::Read(symbol) = symbol {
-                symbol.log_warnings();
-            }
-        }
-    }
-
-    /// Writes the facets of each requested symbol in request order, a blank line between two
-    /// symbols. An unavailable symbol states its reason, then its FQDN.
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        use rift_protocol::mcp_facets::FacetsEntry;
-
-        for (index, symbol) in self.symbols.iter().enumerate() {
-            if index > 0 {
-                out.blank_line()?;
-            }
-            match symbol {
-                FacetsEntry::Read(symbol) => symbol.render(out)?,
-                FacetsEntry::Unavailable(unavailable) => {
-                    out.raw_line(0, &unavailable::line(unavailable.reason))?;
-                    out.raw_line(0, unavailable.fqdn.as_str())?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl Render for rift_protocol::read::SymbolFacets {
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        SymbolFacets::from(self.clone()).render(out)
-    }
-}
-
 impl Render for ErrorData {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         error::answer(out, self)
@@ -221,19 +169,7 @@ mod tests;
 #[path = "resource_render_tests.rs"]
 mod resource_tests;
 
-impl Render for rift_protocol::mcp_symbol::SymbolResult {
-    fn log_warnings(&mut self) {
-        match self {
-            Self::Found(found) => {
-                record_warnings(&mut found.warnings);
-                record_documentation(&mut found.documentation);
-            }
-            Self::Missing { warnings, .. } | Self::Unavailable { warnings, .. } => {
-                record_warnings(warnings);
-            }
-        }
-    }
-
+impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         symbol::canonical(out, self)
     }
@@ -241,13 +177,8 @@ impl Render for rift_protocol::mcp_symbol::SymbolResult {
 
 impl Render for rift_protocol::mcp_symbol::SymbolsResult {
     fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            symbol.log_warnings();
-        }
+        record_warnings(&mut self.warnings);
     }
-
-    /// Writes each requested symbol in request order, a blank line between two symbols, and
-    /// one closing note when some facet lists fewer edges than it holds.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
@@ -255,23 +186,17 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
             }
             symbol.render(out)?;
         }
-        if self.symbols.iter().any(symbol::omits_edges) {
-            out.blank_line()?;
-            out.raw_line(0, symbol::EDGES_NOTE)?;
-        }
         Ok(())
     }
 }
 
 impl Render for rift_protocol::mcp_edges::EdgesResult {
     fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            record_warnings(symbol.warnings_mut());
-        }
+        record_warnings(&mut self.warnings);
     }
 
-    /// Writes the edges of each requested symbol in request order, a blank line between two
-    /// symbols.
+    /// Writes the candidate edges of each requested address in request order, a blank line
+    /// between two addresses.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
@@ -283,35 +208,53 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
     }
 }
 
-impl Render for rift_protocol::mcp_flows::FlowsResult {
+impl Render for rift_protocol::mcp_flows::FlowsToolResult {
     fn log_warnings(&mut self) {
-        record_warnings(&mut self.warnings);
+        record_warnings(self.warnings_mut());
     }
 
     /// Writes one numbered block per flow, a blank line between two flows: the first step, then
-    /// each further step led by the kind of the edge that reaches it. Then the release or commit
-    /// the flows were read at.
+    /// each further step led by the exact kind of the edge that reaches it. Then each stopped
+    /// branch and the revision the walk read.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        if self.flows.is_empty() {
-            out.raw_line(
-                0,
-                &format!(
-                    "no flow from {} to {}",
-                    self.from.as_str(),
-                    self.to.as_str()
-                ),
-            )?;
-        }
-        for (index, flow) in self.flows.iter().enumerate() {
-            if index > 0 {
-                out.blank_line()?;
+        use rift_protocol::mcp_flows::FlowsToolResult;
+
+        let (from, to) = self.endpoints();
+        let (from, to) = (flow::endpoint(from), flow::endpoint(to));
+        match self {
+            FlowsToolResult::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                ..
+            } => out.raw_line(0, &format!("no flow from {from} to {to}"))?,
+            FlowsToolResult::Unavailable { reason, .. } => {
+                out.raw_line(0, &format!("flows from {from} to {to}"))?;
+                out.raw_line(0, &unavailable::line(*reason))?;
             }
-            let Some((first, rest)) = flow.steps.split_first() else {
-                continue;
-            };
-            let hops = rest.iter().map(|step| (step.kind, step.symbol.as_str()));
-            flow::chain(out, index.saturating_add(1), first.symbol.as_str(), hops)?;
+            FlowsToolResult::Flows {
+                flows, next_cursor, ..
+            } => {
+                for (index, candidate) in flows.iter().enumerate() {
+                    if index > 0 {
+                        out.blank_line()?;
+                    }
+                    flow::candidate(out, index.saturating_add(1), candidate)?;
+                }
+                if let Some(cursor) = next_cursor {
+                    out.raw_line(0, &format!("next_cursor {cursor}"))?;
+                }
+            }
         }
-        layout::selected_revision(out, Some(&self.revision))
+        for edge in self.unresolved() {
+            let line = format!(
+                "unresolved: {} [{}] {}",
+                edge.from,
+                edge.kind.0,
+                edge.to.as_str()
+            );
+            out.raw_line(0, &line)?;
+        }
+        let (FlowsToolResult::Unavailable { revision, .. }
+        | FlowsToolResult::Flows { revision, .. }) = self;
+        layout::selected_revision(out, Some(revision))
     }
 }

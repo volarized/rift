@@ -1,10 +1,11 @@
 //! Quoted argument properties below an already retained physical callback.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     read::{EdgeKind, SymbolKind},
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
@@ -13,18 +14,15 @@ use super::{
     ArgumentProperty, CallbackFile, argument_properties, argument_property_identity, source_text,
     written_callback,
 };
-use crate::analyzer::{AnalyzedFile, ExactPackageLimits, Records};
+use crate::analyzer::{AnalyzedFile, Records};
 
 impl Records {
     pub(in crate::analyzer) fn retain_quoted_callback_argument_properties(
         &mut self,
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
-        limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
@@ -40,7 +38,7 @@ impl Records {
                 row.syntax_element_kind.as_deref(),
                 Some("arrow_function" | "function_expression")
             ) && row.source_complete
-                && SymbolFqdn::parse(row.symbol.as_str()).is_ok_and(|identity| {
+                && SymbolAddress::parse(row.symbol.as_str()).is_ok_and(|identity| {
                     identity
                         .path()
                         .declarations()
@@ -62,10 +60,10 @@ impl Records {
             .iter()
             .filter_map(|row| row.fqdn.clone())
             .collect();
-        for file in files
-            .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
-        {
+        for file in files.values().filter(|file| {
+            ShippedLanguage::of(file.file.file.syntax().language())
+                == Some(ShippedLanguage::JavaScript)
+        }) {
             let Some(placed) = ranges.get(&file.unit) else {
                 continue;
             };
@@ -91,7 +89,6 @@ impl Records {
                 let earlier = self.declarations.len();
                 self.publish_callback_argument_properties(
                     owner,
-                    limits,
                     [ArgumentProperty {
                         file,
                         property,
@@ -110,14 +107,7 @@ impl Records {
                     roots.push((property, key));
                 }
             }
-            self.publish_quoted_argument_children(
-                owner,
-                limits,
-                file,
-                &roots,
-                placed,
-                &mut occupied,
-            )?;
+            self.publish_quoted_argument_children(owner, file, &roots, placed, &mut occupied)?;
         }
         Ok(())
     }
@@ -125,13 +115,12 @@ impl Records {
     fn publish_quoted_argument_children(
         &mut self,
         owner: &SymbolNamespace,
-        limits: ExactPackageLimits,
         file: &CallbackFile<'_>,
-        roots: &[(&SyntaxSymbol, SymbolFqdn)],
+        roots: &[(&SyntaxSymbol, SymbolAddress)],
         placed: &BTreeSet<ByteRange>,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
-        if roots.is_empty() || self.symbols_truncated {
+        if roots.is_empty() {
             return Ok(());
         }
         let source = file.file.file.source();
@@ -188,7 +177,6 @@ impl Records {
         }
         self.publish_callback_argument_properties(
             owner,
-            limits,
             candidates.into_values().flatten(),
             occupied,
         )

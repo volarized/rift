@@ -43,12 +43,6 @@ error_namespace! {
         fields = {},
     }
 
-    facts_source_mismatch {
-        message = "syntax facts source digest does not match",
-        action = "parse the supplied source again",
-        fields = {},
-    }
-
     facts_source_too_large {
         message = "syntax facts source exceeds its byte bound",
         action = "reduce source bytes below the accepted bound and parse again",

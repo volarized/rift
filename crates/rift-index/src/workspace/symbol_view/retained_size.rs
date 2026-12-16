@@ -1,5 +1,5 @@
 use super::{
-    ReadableSymbol, SymbolDeclarations, SymbolFqdn, TextSourceFile, WorkspaceIndex,
+    ReadableSymbol, SymbolAddress, SymbolDeclarations, TextSourceFile, WorkspaceIndex,
     WorkspaceSymbolView,
 };
 use get_size2::{GetSize, GetSizeTracker, StandardTracker};
@@ -85,16 +85,13 @@ impl GetSize for SymbolDeclarations {
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.canonical, tracker);
         bytes = bytes.saturating_add(part);
-        let (part, tracker) = map(&self.facet_order, tracker);
-        bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.provider, tracker);
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.objects, tracker);
         bytes = bytes.saturating_add(part);
-        let (part, mut tracker) = map(&self.facts, tracker);
-        bytes = bytes.saturating_add(part);
+        let mut tracker = tracker;
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
-            SymbolFqdn,
+            SymbolAddress,
             Result<ReadableSymbol, rift_error::RiftError>,
         >(self.assembled.len()));
         for (identity, result) in &self.assembled {
@@ -193,11 +190,10 @@ impl WorkspaceIndex {
         if let Some(Ok(declarations)) = self.symbol_declarations.get() {
             (_, tracker) = arc(declarations, tracker);
         }
-        for (path, file) in &self.files {
-            if let Some(framework) = file
-                .syntax()
-                .source_digest()
-                .and_then(|digest| self.frameworks.for_source(path, digest))
+        for path in self.files.keys() {
+            if let Some(framework) = self
+                .frameworks
+                .for_source(path, self.text_files.get(path).map(|file| file.file_key()))
             {
                 (_, tracker) = framework.get_heap_size_with_tracker(tracker);
             }

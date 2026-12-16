@@ -1,23 +1,18 @@
 //! Documentation metadata and reverse references committed with the lexical corpus.
 //!
-//! The metadata is stored per source: one row carries a source's facts, blocks, links,
-//! references, and unresolved spellings, under the digest of those bytes, and one manifest
-//! row carries what describes the whole collection. A write compares the digests it is
-//! about to store with the ones the rows carry and rewrites only the sources that moved,
-//! so an edit to one documented file writes that file's row, not the collection.
+//! Each source row carries its captured file and structural resolution keys. Writes
+//! replace changed sources and their reverse references in the lexical transaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_analysis::documentation::{DocumentationCollection, keyed_changes};
 use rift_protocol::documentation::{
-    DOCUMENTATION_SOURCES_CEILING, DocumentationBlock, DocumentationContentIdentity,
-    DocumentationCoverage, DocumentationDigest, DocumentationIndex, DocumentationLink,
-    DocumentationReference, DocumentationReferenceCandidate, DocumentationSource,
-    DocumentationWarning,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationIndex, DocumentationLink,
+    DocumentationRecordKey, DocumentationReference, DocumentationReferenceCandidate,
+    DocumentationSource, DocumentationWarning,
 };
-use rift_protocol::read::Digest;
+use rift_protocol::read::DerivationRevision;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use toasty::Executor;
 
 use rift_error::{RiftError, errors};
@@ -26,20 +21,9 @@ use crate::lexical::{
     LEXICAL_DELETE_PATHS_MAX, STORE_INSERT_ROWS_MAX, naming, numbered_placeholders,
 };
 
-/// Encoded documentation metadata one workspace publication stores, at most.
-///
-/// The fastapi corpus tree, whose documentation is translated into a dozen languages,
-/// encodes 103 MB for 124,000 blocks; the bound holds it with room for the collection's
-/// block bound to fill.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the shared default is 256 MiB and fits 32-bit usize"
-)]
-pub(crate) const METADATA_BYTES_MAX: usize =
-    rift_protocol::configuration::LEXICAL_DOCUMENTATION_BYTES_DEFAULT as usize;
 const MANIFEST_ID: i64 = 1;
 
-/// What describes the whole collection: its revisions, its coverage, and its warnings.
+/// What describes the whole collection: its revisions and warnings.
 #[derive(Debug, toasty::Model)]
 #[table = "documentation_manifest"]
 pub(crate) struct DocumentationManifestRecord {
@@ -48,13 +32,13 @@ pub(crate) struct DocumentationManifestRecord {
     payload: String,
 }
 
-/// One source's records, under the digest of the bytes they encode to.
+/// One source's records under its captured and structural input keys.
 #[derive(Debug, toasty::Model)]
 #[table = "documentation_sources"]
 pub(crate) struct DocumentationSourceRecord {
     #[key]
     identity: String,
-    digest: Vec<u8>,
+    input_key: Option<String>,
     payload: String,
 }
 
@@ -74,9 +58,7 @@ pub(crate) struct DocumentationReferenceRecord {
 /// The collection-wide fields one manifest row carries, as written.
 #[derive(Serialize)]
 struct CollectionFields<'index> {
-    documentation_revision: &'index Digest,
-    selection_digest: &'index DocumentationDigest,
-    coverage: &'index DocumentationCoverage,
+    documentation_revision: &'index DerivationRevision,
     warnings: &'index [DocumentationWarning],
 }
 
@@ -84,9 +66,7 @@ struct CollectionFields<'index> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCollectionFields {
-    documentation_revision: Digest,
-    selection_digest: DocumentationDigest,
-    coverage: DocumentationCoverage,
+    documentation_revision: DerivationRevision,
     warnings: Vec<DocumentationWarning>,
 }
 
@@ -115,7 +95,7 @@ struct StoredSourceRecords {
 /// One source's encoded row and the reverse references it files.
 pub(crate) struct EncodedSource {
     identity: String,
-    digest: Vec<u8>,
+    input_key: Option<String>,
     payload: String,
     references: Vec<(String, String, String)>,
 }
@@ -127,17 +107,10 @@ pub(crate) struct EncodedDocumentation {
 }
 
 impl EncodedDocumentation {
-    /// Encodes one collection's metadata within `bytes_max` encoded bytes, counted over the
-    /// manifest and every source row together.
-    ///
-    /// Encoding runs to the end even past the bound, keeping no source row beyond it, so a
-    /// refusal reports the size the metadata measured.
-    fn within(collection: &DocumentationCollection, bytes_max: usize) -> Result<Self, RiftError> {
+    fn encode(collection: &DocumentationCollection) -> Result<Self, RiftError> {
         let index = collection.index();
         let manifest = serde_json::to_string(&CollectionFields {
             documentation_revision: &index.documentation_revision,
-            selection_digest: &index.selection_digest,
-            coverage: &index.coverage,
             warnings: &index.warnings,
         })
         .map_err(|error| {
@@ -145,22 +118,16 @@ impl EncodedDocumentation {
                 .source(error)
                 .error()
         })?;
-        let mut written = manifest.len();
-        let mut sources = Vec::with_capacity(index.sources.len());
-        for records in source_records(index).into_values() {
-            let encoded = encode_source(&records)?;
-            written = written.saturating_add(encoded.payload.len());
-            if written <= bytes_max {
-                sources.push(encoded);
-            }
-        }
-        if written > bytes_max {
-            return errors::index::lexical_record_limit()
-                .field("documentation.bytes")
-                .observed(written as u64)
-                .maximum(bytes_max as u64)
-                .fail();
-        }
+        let sources = source_records(index)
+            .into_values()
+            .map(|records| {
+                encode_source(
+                    &records,
+                    collection.captured_source_identity(&records.source.identity),
+                    &index.documentation_revision,
+                )
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self { manifest, sources })
     }
 }
@@ -187,7 +154,7 @@ fn source_records(
             (&source.identity, records)
         })
         .collect();
-    let owners: BTreeMap<&DocumentationDigest, &DocumentationContentIdentity> = index
+    let owners: BTreeMap<&DocumentationRecordKey, &DocumentationContentIdentity> = index
         .blocks
         .iter()
         .map(|block| (&block.identity, &block.source))
@@ -225,7 +192,11 @@ fn source_records(
 }
 
 /// Encodes one source's records into its row and the reverse references it files.
-fn encode_source(records: &SourceRecords<'_>) -> Result<EncodedSource, RiftError> {
+fn encode_source(
+    records: &SourceRecords<'_>,
+    capture: Option<rift_core::FileKey>,
+    revision: &DerivationRevision,
+) -> Result<EncodedSource, RiftError> {
     let identity = serde_json::to_string(&records.source.identity).map_err(|error| {
         errors::index::lexical_stored_kind_invalid()
             .source(error)
@@ -236,7 +207,51 @@ fn encode_source(records: &SourceRecords<'_>) -> Result<EncodedSource, RiftError
             .source(error)
             .error()
     })?;
-    let digest = Sha256::digest(payload.as_bytes()).to_vec();
+    let input_key = capture.map(|capture| {
+        let mut owners = BTreeSet::new();
+        let mut chunks = BTreeSet::new();
+        for block in &records.blocks {
+            if let Some(symbol) = &block.symbol {
+                owners.insert((block.range.start, block.range.end, symbol));
+            }
+            chunks.extend(
+                block
+                    .chunks
+                    .iter()
+                    .map(|chunk| (&chunk.identity, chunk.range.start, chunk.range.end)),
+            );
+        }
+        serde_json::to_string(&(
+            records.source,
+            capture,
+            revision,
+            owners,
+            chunks,
+            records
+                .links
+                .iter()
+                .map(|link| (&link.block, &link.range, &link.resolution))
+                .collect::<Vec<_>>(),
+            records
+                .references
+                .iter()
+                .map(|reference| &reference.identity)
+                .collect::<Vec<_>>(),
+            records
+                .unresolved_references
+                .iter()
+                .map(|candidate| {
+                    (
+                        &candidate.block,
+                        &candidate.range,
+                        candidate.reason,
+                        &candidate.language,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .expect("documentation capture and structural keys serialize")
+    });
     let references = records
         .references
         .iter()
@@ -250,51 +265,21 @@ fn encode_source(records: &SourceRecords<'_>) -> Result<EncodedSource, RiftError
         .collect();
     Ok(EncodedSource {
         identity,
-        digest,
+        input_key,
         payload,
         references,
     })
 }
 
-/// Encodes the metadata one commit stores, leaving it out when it crosses `bytes_max`.
-///
-/// Metadata past the bound never fails the commit it rides: the lexical documents commit
-/// without it, the stored metadata is cleared instead of left describing an older tree,
-/// and a warning names the size the encoding measured.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when the metadata cannot be encoded at all.
-pub(crate) fn encode_within(
-    documentation: Option<&DocumentationCollection>,
-    bytes_max: usize,
-) -> Result<Option<EncodedDocumentation>, RiftError> {
-    let Some(collection) = documentation else {
-        return Ok(None);
-    };
-    match EncodedDocumentation::within(collection, bytes_max) {
-        Ok(encoded) => Ok(Some(encoded)),
-        Err(error) if error.slug().as_str() == "rift.index.lexical_record_limit" => {
-            rift_tracing::warn!(
-                component = "search",
-                operation = "search.commit",
-                %error,
-                "documentation metadata crossed its byte bound and was left out of the commit"
-            );
-            Ok(None)
-        }
-        Err(error) => error.fail(),
-    }
+/// Encodes all validated metadata for the lexical transaction.
+pub(crate) fn encode(
+    documentation: &DocumentationCollection,
+) -> Result<EncodedDocumentation, RiftError> {
+    EncodedDocumentation::encode(documentation)
 }
 
-/// Replaces metadata using the lexical writer's existing transaction.
-///
-/// The digests the source rows carry are compared with the ones `encoded` is about to
-/// store, through the same keyed comparison every documentation record family uses: a
-/// source only the store holds is deleted, one only `encoded` holds is inserted, one whose
-/// digest moved is replaced, and an unchanged source's row and references are not touched.
-/// The manifest row, which carries the collection-wide fields alone, is always written.
-/// No metadata clears every row.
+/// Replaces sources whose captured or structural inputs changed. Sources restored
+/// without acquisition inputs are written in full. The manifest is always written.
 pub(crate) async fn replace(
     executor: &mut dyn Executor,
     encoded: Option<&EncodedDocumentation>,
@@ -303,13 +288,18 @@ pub(crate) async fn replace(
         return clear(executor).await;
     };
     let recorded = recorded_sources(executor).await?;
-    let current: BTreeMap<&String, &Vec<u8>> = encoded
+    let current: BTreeMap<&String, &Option<String>> = encoded
         .sources
         .iter()
-        .map(|source| (&source.identity, &source.digest))
+        .map(|source| (&source.identity, &source.input_key))
         .collect();
-    let stored: BTreeMap<&String, &Vec<u8>> = recorded.iter().collect();
-    let changes = keyed_changes(&current, &stored);
+    let stored: BTreeMap<&String, &Option<String>> = recorded.iter().collect();
+    let mut changes = keyed_changes(&current, &stored);
+    for (identity, key) in &current {
+        if key.is_none() && stored.get(identity).is_some_and(|key| key.is_none()) {
+            changes.replaced.push((*identity).clone());
+        }
+    }
     let deleted: Vec<&str> = changes
         .removed
         .iter()
@@ -364,41 +354,26 @@ async fn clear(executor: &mut dyn Executor) -> Result<(), RiftError> {
     Ok(())
 }
 
-/// The digest each stored source row carries, keyed by its identity.
+/// The captured and structural inputs of each stored source.
 async fn recorded_sources(
     executor: &mut dyn Executor,
-) -> Result<BTreeMap<String, Vec<u8>>, RiftError> {
+) -> Result<BTreeMap<String, Option<String>>, RiftError> {
     let rows = stored_source_rows(executor).await?;
     Ok(rows
         .into_iter()
-        .map(|row| (row.identity, row.digest))
+        .map(|row| (row.identity, row.input_key))
         .collect())
 }
 
-/// Every stored source row, refusing a store holding more than a collection may.
+/// Every stored source row.
 async fn stored_source_rows(
     executor: &mut dyn Executor,
 ) -> Result<Vec<DocumentationSourceRecord>, RiftError> {
-    let bound = DOCUMENTATION_SOURCES_CEILING as usize;
     let rows = DocumentationSourceRecord::all()
-        .limit(bound + 1)
         .exec(executor)
         .await
         .map_err(|source| errors::index::lexical_storage().source(source).error())?;
-    validate_stored_source_count(rows.len())?;
     Ok(rows)
-}
-
-/// Checks stored source count against the supported collection ceiling.
-fn validate_stored_source_count(count: usize) -> Result<(), RiftError> {
-    if count > DOCUMENTATION_SOURCES_CEILING as usize {
-        return errors::index::lexical_record_limit()
-            .field("documentation.sources")
-            .observed(u64::try_from(count).unwrap_or(u64::MAX))
-            .maximum(u64::from(DOCUMENTATION_SOURCES_CEILING))
-            .fail();
-    }
-    Ok(())
 }
 
 /// Deletes the rows of `identities` and every reverse reference they filed.
@@ -432,7 +407,7 @@ async fn insert_sources(
         for source in sources {
             insert = insert.item(toasty::create!(DocumentationSourceRecord {
                 identity: source.identity.clone(),
-                digest: source.digest.clone(),
+                input_key: source.input_key.clone(),
                 payload: source.payload.clone(),
             }));
         }
@@ -471,7 +446,6 @@ async fn insert_sources(
 /// spellings come back grouped by source.
 pub(crate) async fn read(
     executor: &mut dyn Executor,
-    bytes_max: usize,
 ) -> Result<Option<DocumentationCollection>, RiftError> {
     let record = DocumentationManifestRecord::filter_by_id(MANIFEST_ID)
         .first()
@@ -482,17 +456,6 @@ pub(crate) async fn read(
         return Ok(None);
     };
     let rows = stored_source_rows(executor).await?;
-    let measured = rows
-        .iter()
-        .map(|row| row.payload.len())
-        .fold(record.payload.len(), usize::saturating_add);
-    if measured > bytes_max {
-        return errors::index::lexical_record_limit()
-            .field("documentation.bytes")
-            .observed(measured as u64)
-            .maximum(bytes_max as u64)
-            .fail();
-    }
     let fields: StoredCollectionFields =
         serde_json::from_str(&record.payload).map_err(|error| {
             errors::index::lexical_stored_kind_invalid()
@@ -526,13 +489,11 @@ fn assembled(
 ) -> DocumentationIndex {
     let mut index = DocumentationIndex {
         documentation_revision: fields.documentation_revision,
-        selection_digest: fields.selection_digest,
         sources: Vec::with_capacity(sources.len()),
         blocks: Vec::new(),
         links: Vec::new(),
         references: Vec::new(),
         unresolved_references: Vec::new(),
-        coverage: fields.coverage,
         warnings: fields.warnings,
     };
     for records in sources {
@@ -557,50 +518,32 @@ fn assembled(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DOCUMENTATION_SOURCES_CEILING, DocumentationCollection, DocumentationReferenceRecord,
-        EncodedDocumentation, METADATA_BYTES_MAX, validate_stored_source_count,
-    };
+    use super::{DocumentationCollection, DocumentationReferenceRecord, EncodedDocumentation};
     use crate::LexicalStamp;
 
     /// One reverse reference row: its identity, its source row, its target, and its block.
     type ReferenceRow = (String, String, String, String);
 
-    /// The bytes one collection's manifest and source rows encode to together.
-    fn encoded_bytes(encoded: &EncodedDocumentation) -> usize {
-        encoded
-            .sources
-            .iter()
-            .map(|source| source.payload.len())
-            .fold(encoded.manifest.len(), usize::saturating_add)
-    }
-
-    /// Regression for #363: the refusal reports the encoded size it measured, not the
-    /// bound plus one.
     #[test]
-    fn metadata_encoding_past_the_bound_reports_the_measured_size() {
-        let metadata = collection("Guide.\n");
-        let measured = encoded_bytes(
-            &EncodedDocumentation::within(&metadata, usize::MAX).expect("fixture metadata encodes"),
-        );
-        let Err(error) = EncodedDocumentation::within(&metadata, measured - 1) else {
-            panic!("serialized metadata over bound must be refused");
-        };
-        assert_eq!(error.slug().as_str(), "rift.index.lexical_record_limit");
+    fn metadata_encoding_retains_large_sources() {
+        let text = "Guide.\n\n".repeat(10_000);
+        let metadata = collection(&text);
+        let encoded = EncodedDocumentation::encode(&metadata).expect("metadata encodes");
+        assert_eq!(encoded.sources.len(), metadata.index().sources.len());
+        assert_eq!(metadata.index().blocks.len(), 10_000);
         assert!(
-            error.to_string().contains(&format!("observed {measured}")),
-            "refusal must name the measured size {measured}: {error}"
+            encoded
+                .sources
+                .iter()
+                .map(|source| source.payload.len())
+                .sum::<usize>()
+                > text.len()
         );
-        assert!(EncodedDocumentation::within(&metadata, measured).is_ok());
     }
 
-    /// Regression for #363: metadata past the bound leaves the commit's lexical documents
-    /// stored and clears the metadata an earlier commit stored.
     #[tokio::test]
-    async fn metadata_past_the_bound_commits_lexical_documents_without_it()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn metadata_commits_with_lexical_documents() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{LexicalIndexLimits, LexicalSearchIndex, RevisionScoped};
-
         let temp = tempfile::tempdir()?;
         let database = crate::WorkspaceDatabase::open(
             &temp.path().join("index.db"),
@@ -611,27 +554,17 @@ mod tests {
         let path = rift_core::ProjectPath::new("README.md")?;
         let text = "quartzterm guide\n";
         let metadata = collection(text);
-        let document = index_document(&path, text, "digest")?;
-        let fits = LexicalSearchIndex::attached(
-            std::sync::Arc::clone(&database),
-            LexicalIndexLimits::default(),
-        );
-        fits.replace_all_with_documentation(std::slice::from_ref(&document), "tree1", &metadata)
-            .await?;
-        let store = LexicalSearchIndex::attached(
-            std::sync::Arc::clone(&database),
-            LexicalIndexLimits::default().with_documentation_bytes_max(64),
-        );
-        store
-            .replace_all_with_documentation(std::slice::from_ref(&document), "tree2", &metadata)
-            .await?;
-        assert!(matches!(
-            store.documentation("tree2").await?,
-            RevisionScoped::Matched(None)
-        ));
-        assert!(read_reference_rows(&database).await?.is_empty());
-        let identity = rift_ranking::DocumentIdentity::new("README.md")?;
-        assert_eq!(store.content(&identity).await?.as_deref(), Some(text));
+        let document = index_document(&path, text)?;
+        let store = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
+        for tree in ["tree1", "tree2"] {
+            store
+                .replace_all_with_documentation(std::slice::from_ref(&document), tree, &metadata)
+                .await?;
+            assert!(matches!(
+                store.documentation(tree).await?,
+                RevisionScoped::Matched(Some(_))
+            ));
+        }
         store
             .apply_with_documentation(
                 &crate::LexicalChange::default(),
@@ -641,35 +574,11 @@ mod tests {
             .await?;
         assert!(matches!(
             store.documentation("tree3").await?,
-            RevisionScoped::Matched(None)
+            RevisionScoped::Matched(Some(_))
         ));
+        let identity = rift_ranking::DocumentIdentity::new("README.md")?;
+        assert_eq!(store.content(&identity).await?.as_deref(), Some(text));
         Ok(())
-    }
-
-    #[test]
-    fn metadata_cleanup_accepts_configured_sources_past_default_and_refuses_past_ceiling() {
-        let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
-        let past_default = rift_protocol::documentation::DOCUMENTATION_SOURCES_MAX + 1;
-        configuration.documentation.max_sources = past_default;
-        assert_eq!(configuration.validate(), Ok(()));
-        for count in [
-            0,
-            past_default as usize,
-            DOCUMENTATION_SOURCES_CEILING as usize,
-        ] {
-            assert!(
-                validate_stored_source_count(count).is_ok(),
-                "{count} stored sources"
-            );
-        }
-        let error = validate_stored_source_count(DOCUMENTATION_SOURCES_CEILING as usize + 1)
-            .expect_err("stored sources past the supported ceiling must refuse");
-        assert_eq!(error.slug().as_str(), "rift.index.lexical_record_limit");
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "maximum" && value == "5000000")
-        );
     }
 
     fn collection(text: &str) -> rift_analysis::documentation::DocumentationCollection {
@@ -681,7 +590,7 @@ mod tests {
         files: &[(String, String)],
     ) -> rift_analysis::documentation::DocumentationCollection {
         use rift_analysis::documentation::{
-            DocumentationInput, DocumentationSourceSet, collect_documentation, content_digest,
+            DocumentationInput, DocumentationSourceSet, collect_documentation,
         };
         use rift_protocol::documentation::{
             DocumentationChunk, DocumentationContentIdentity, DocumentationSelectionReason,
@@ -690,6 +599,12 @@ mod tests {
         use rift_protocol::read::{
             ProjectPath, SourceKind, SourceLocationKind, SymbolOrigin, TextRange,
         };
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::collection_of").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let inputs = files
             .iter()
             .map(|(path, text)| {
@@ -700,8 +615,7 @@ mod tests {
                         },
                         cell: None,
                     },
-                    revision: content_digest(b"tree"),
-                    content_digest: content_digest(text.as_bytes()),
+
                     origin: SymbolOrigin {
                         location: Some(SourceLocationKind::Project),
                         package: None,
@@ -723,7 +637,7 @@ mod tests {
                         end: text.len() as u64,
                     },
                 }];
-                DocumentationInput::new(source, text)
+                DocumentationInput::new(source, text, fixture_file_key_1.clone())
                     .expect("source")
                     .with_chunks(chunks)
                     .expect("chunks")
@@ -774,6 +688,12 @@ mod tests {
             DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, IndexDocument,
             SearchableField,
         };
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::note_change").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let mut paths = Vec::with_capacity(files.len());
         let mut documents = Vec::with_capacity(files.len());
         let mut recorded = Vec::with_capacity(files.len());
@@ -784,10 +704,9 @@ mod tests {
                 DocumentIdentity::new(path.as_str())?,
                 DocumentLocation::Project(project.clone()),
                 DocumentKind::TextFile,
-                fields.digest(),
                 fields,
-            )?);
-            recorded.push((project.clone(), crate::FileDigest::of(text.as_bytes())));
+            ));
+            recorded.push((project.clone(), fixture_file_key_1.clone()));
             paths.push(project);
         }
         Ok(crate::LexicalChange::new(paths, documents).with_recorded(recorded))
@@ -797,9 +716,7 @@ mod tests {
     /// the batches and never the files.
     ///
     /// Every statement is one exchange between the writer's task and the database thread.
-    /// A write that ran six statements for each file spent a thousand files on six
-    /// thousand exchanges, and a search answered `lexical_ranking_unavailable` for as long
-    /// as they took: past the two seconds a caller polls for on a slow machine.
+    /// Batching bounds those exchanges while reads wait for the committed revision.
     #[tokio::test]
     async fn a_write_runs_statements_for_each_batch_of_files_never_for_each_file()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -902,10 +819,9 @@ mod tests {
             crate::DatabasePool::new(2, 1000),
         )
         .await?;
-        let bytes_max = 4_096;
         let store = LexicalSearchIndex::attached(
             std::sync::Arc::clone(&database),
-            LexicalIndexLimits::default().with_documentation_bytes_max(bytes_max),
+            LexicalIndexLimits::default(),
         );
         assert!(matches!(
             store.documentation("tree").await?,
@@ -919,11 +835,11 @@ mod tests {
             store.documentation("tree").await?,
             RevisionScoped::Matched(Some(_))
         ));
-        let oversized_payload = "x".repeat(bytes_max + 1);
+        let malformed_payload = "x".repeat(4_097);
         let mut access = database.writing().await?;
         let mut transaction = access.transaction().await?;
         toasty::sql::statement("UPDATE documentation_manifest SET payload = ?1 WHERE id = 1")
-            .bind(oversized_payload)
+            .bind(malformed_payload)
             .exec(&mut transaction)
             .await?;
         transaction.commit().await?;
@@ -931,8 +847,11 @@ mod tests {
         let error = store
             .documentation("tree")
             .await
-            .expect_err("oversized stored metadata must be refused");
-        assert_eq!(error.slug().as_str(), "rift.index.lexical_record_limit");
+            .expect_err("malformed stored metadata must be refused");
+        assert_eq!(
+            error.slug().as_str(),
+            "rift.index.lexical_stored_kind_invalid"
+        );
         store
             .replace_all_with_documentation(&[], "tree", &metadata)
             .await?;
@@ -972,9 +891,8 @@ mod tests {
             DocumentIdentity::new("README.md")?,
             DocumentLocation::Project(path.clone()),
             DocumentKind::TextFile,
-            "digest",
             DocumentFields::empty().with(SearchableField::FileContent, text),
-        )?;
+        );
         let metadata = collection(text);
         store
             .replace_all_with_documentation(std::slice::from_ref(&document), "tree1", &metadata)
@@ -1044,7 +962,7 @@ mod tests {
         );
         let path = rift_core::ProjectPath::new("README.md")?;
         let old_text = "oldquartzterm guide\n";
-        let old_document = index_document(&path, old_text, "old-digest")?;
+        let old_document = index_document(&path, old_text)?;
         let old_metadata = reference_collection("api.md", "Use `Compass`, then `Compass`.\n")?;
         store
             .replace_all_with_documentation(&[old_document], "tree-old", &old_metadata)
@@ -1063,7 +981,7 @@ mod tests {
         drop(access);
 
         let new_text = "newquartzterm guide\n";
-        let new_document = index_document(&path, new_text, "new-digest")?;
+        let new_document = index_document(&path, new_text)?;
         let new_metadata = reference_collection("api.md", "Use `Apex`, then `Compass`.\n")?;
         let error = store
             .replace_all_with_documentation(&[new_document], "tree-new", &new_metadata)
@@ -1092,7 +1010,6 @@ mod tests {
                 "tree-old",
                 &ParsedQuery::parse("oldquartzterm")?,
                 QueryPhase::Precise,
-                10,
             )
             .await?
         else {
@@ -1104,7 +1021,6 @@ mod tests {
                 "tree-old",
                 &ParsedQuery::parse("newquartzterm")?,
                 QueryPhase::Precise,
-                10,
             )
             .await?
         else {
@@ -1173,6 +1089,45 @@ mod tests {
             panic!("updated metadata publication must be available");
         };
         assert_eq!(loaded.index(), updated.index());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn declaration_changes_refresh_references_for_the_same_capture()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{LexicalIndexLimits, LexicalSearchIndex, RevisionScoped};
+        let temp = tempfile::tempdir()?;
+        let database = crate::WorkspaceDatabase::open(
+            &temp.path().join("index.db"),
+            crate::DatabaseName::Index,
+            crate::DatabasePool::new(2, 1000),
+        )
+        .await?;
+        let store = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
+        let sources = [("guide.md", "Use `Compass`.\n")];
+        let first = reference_collection_of(&sources)?;
+        let second = reference_collection_in(&sources, "other")?;
+        let source = &first.index().sources[0].identity;
+        assert_eq!(
+            first.captured_source_identity(source),
+            second.captured_source_identity(source)
+        );
+        assert_eq!(first.index().blocks, second.index().blocks);
+        assert_ne!(first.index().references, second.index().references);
+        store
+            .replace_all_with_documentation(&[], "tree1", &first)
+            .await?;
+        store
+            .apply_with_documentation(
+                &crate::LexicalChange::default(),
+                &LexicalStamp::published("tree2", ""),
+                &second,
+            )
+            .await?;
+        let RevisionScoped::Matched(Some(loaded)) = store.documentation("tree2").await? else {
+            panic!("the updated reference publication must be available");
+        };
+        assert_eq!(loaded.index(), second.index());
         Ok(())
     }
 
@@ -1248,7 +1203,7 @@ mod tests {
     fn expected_rows(
         collection: &DocumentationCollection,
     ) -> Result<Vec<ReferenceRow>, Box<dyn std::error::Error>> {
-        let encoded = EncodedDocumentation::within(collection, METADATA_BYTES_MAX)?;
+        let encoded = EncodedDocumentation::encode(collection)?;
         let mut rows: Vec<_> = encoded
             .sources
             .iter()
@@ -1272,7 +1227,6 @@ mod tests {
     ) -> Result<Vec<ReferenceRow>, Box<dyn std::error::Error>> {
         let mut connection = database.connection().await?;
         let mut rows: Vec<_> = DocumentationReferenceRecord::all()
-            .limit(rift_protocol::documentation::DOCUMENTATION_REFERENCES_MAX as usize + 1)
             .exec(&mut connection)
             .await?
             .into_iter()
@@ -1349,18 +1303,30 @@ mod tests {
     fn reference_collection_of(
         sources: &[(&str, &str)],
     ) -> Result<DocumentationCollection, Box<dyn std::error::Error>> {
+        reference_collection_in(sources, "fixture")
+    }
+
+    fn reference_collection_in(
+        sources: &[(&str, &str)],
+        module: &str,
+    ) -> Result<DocumentationCollection, Box<dyn std::error::Error>> {
         use rift_analysis::documentation::{
             DocumentationDeclaration, DocumentationInput, DocumentationSourceSet,
-            collect_documentation, content_digest,
+            collect_documentation,
         };
         use rift_protocol::documentation::{
             DocumentationChunk, DocumentationContentIdentity, DocumentationSelectionReason,
             DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
         };
         use rift_protocol::read::{
-            Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin,
+            Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin,
             TextRange,
         };
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::reference_collection_in").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let identity = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Project {
@@ -1371,16 +1337,15 @@ mod tests {
         let language = Language::from_identity_segment("rust")?;
         let names = ["Compass", "Apex"];
         let symbols = names.map(|name| {
-            let identity = rift_protocol::identity::SymbolFqdn::new(
-                rift_protocol::identity::SymbolNamespace::Local,
+            let identity = rift_protocol::identity::SymbolAddress::new(
                 &language,
                 &rift_protocol::identity::SymbolPath::declaration(
-                    vec!["fixture".into()],
+                    vec![module.into()],
                     vec![name.into()],
                 ),
             )
             .expect("canonical fixture identity");
-            SymbolFqdn::parse(identity.as_str()).expect("accepted fixture identity")
+            SymbolAddress::parse(identity.as_str()).expect("accepted fixture identity")
         });
         let mut declarations = Vec::new();
         for (symbol, name) in symbols.iter().zip(names) {
@@ -1402,8 +1367,7 @@ mod tests {
                     },
                     cell: None,
                 },
-                revision: content_digest(content.as_bytes()),
-                content_digest: content_digest(content.as_bytes()),
+
                 origin: SymbolOrigin {
                     location: Some(SourceLocationKind::Project),
                     package: None,
@@ -1418,15 +1382,17 @@ mod tests {
                 physical_ranges: Vec::new(),
                 license: None,
             };
-            inputs.push(DocumentationInput::new(source, content)?.with_chunks(vec![
-                DocumentationChunk {
-                    identity: (*path).into(),
-                    range: TextRange {
-                        start: 0,
-                        end: content.len() as u64,
-                    },
-                },
-            ])?);
+            inputs.push(
+                DocumentationInput::new(source, content, fixture_file_key_1.clone())?.with_chunks(
+                    vec![DocumentationChunk {
+                        identity: (*path).into(),
+                        range: TextRange {
+                            start: 0,
+                            end: content.len() as u64,
+                        },
+                    }],
+                )?,
+            );
         }
         Ok(collect_documentation(
             &DocumentationSourceSet::new(inputs)?,
@@ -1437,7 +1403,6 @@ mod tests {
     fn index_document(
         path: &rift_core::ProjectPath,
         text: &str,
-        digest: &str,
     ) -> Result<rift_ranking::IndexDocument, Box<dyn std::error::Error>> {
         use rift_ranking::{
             DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, IndexDocument,
@@ -1447,8 +1412,7 @@ mod tests {
             DocumentIdentity::new(path.as_str())?,
             DocumentLocation::Project(path.clone()),
             DocumentKind::TextFile,
-            digest,
             DocumentFields::empty().with(SearchableField::FileContent, text),
-        )?)
+        ))
     }
 }

@@ -62,7 +62,7 @@ pub const SERVER_READINESS_TIMEOUT_MS_MIN: u64 = 1_000;
 /// prove they are ready to answer, at most: one hour.
 pub const SERVER_READINESS_TIMEOUT_MS_MAX: u64 = 3_600_000;
 /// Milliseconds [`ServerConfiguration::readiness_timeout`] defaults to.
-const SERVER_READINESS_TIMEOUT_MS_DEFAULT: u64 = 30_000;
+const SERVER_READINESS_TIMEOUT_MS_DEFAULT: u64 = 10_000;
 /// Milliseconds between background filesystem validations, at least.
 pub const SERVER_VALIDATION_INTERVAL_MS_MIN: u64 = 1_000;
 /// Milliseconds between background filesystem validations, at most.
@@ -122,22 +122,6 @@ pub const EXECUTION_TIMEOUT_MS_MAX: u64 = 86_400_000;
 pub const EXECUTION_OUTPUT_BYTES_MAX: u64 = 16 << 10;
 /// Evaluations running concurrently across the workspace, at most.
 pub const EXECUTION_CONCURRENT_MAX: u64 = 64;
-/// Revisions the history store holds per worktree or per selected release set, at most.
-pub const HISTORY_REVISIONS_MAX: u64 = 100_000;
-/// Revisions [`HistoryConfiguration::max_revisions`] defaults to.
-pub const HISTORY_REVISIONS_DEFAULT: u64 = 100;
-/// Tree entries and changed paths one history read collects when the key is absent.
-pub const HISTORY_TREE_ENTRIES_DEFAULT: u64 = 65_536;
-/// Tree entries and changed paths one history read accepts, at most.
-pub const HISTORY_TREE_ENTRIES_MAX: u64 = 5_000_000;
-/// Tags a release selection reads when the key is absent.
-pub const HISTORY_RELEASE_TAGS_DEFAULT: u64 = 65_536;
-/// Tags a release selection accepts, at most.
-pub const HISTORY_RELEASE_TAGS_MAX: u64 = 5_000_000;
-/// Deleted files a history commit pairs for moves when the key is absent.
-pub const HISTORY_MOVE_DELETIONS_DEFAULT: u64 = 1_000;
-/// Deleted files a history commit pairs for moves, at most.
-pub const HISTORY_MOVE_DELETIONS_MAX: u64 = 65_536;
 /// Commits one history store batch writes when `providers.history.batch_commits` is absent.
 pub const HISTORY_BATCH_COMMITS_DEFAULT: u64 = 25;
 /// Commits `providers.history.batch_commits` may allow, at most.
@@ -1238,19 +1222,6 @@ pub struct SyntaxFrameworkConfiguration {
     pub include: Vec<crate::read::PathPattern>,
     /// Treat matching HTML sources and owned TypeScript templates as Angular.
     pub angular: bool,
-    /// Tailwind major version whose directives and static classes are interpreted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tailwind: Option<TailwindVersion>,
-}
-
-/// Tailwind versions with distinct stylesheet and configuration syntax.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TailwindVersion {
-    /// Tailwind 3 uses configuration files and `@tailwind` directives.
-    V3,
-    /// Tailwind 4 uses stylesheet imports, theme declarations, and custom utilities.
-    V4,
 }
 
 impl Default for SyntaxConfiguration {
@@ -1315,8 +1286,7 @@ impl SyntaxConfiguration {
 
 /// The `[providers.history]` table. The history provider analyzes the revisions its
 /// strategy selects into the history store, one repository-wide store every worktree
-/// reads, and fills it in the background: `max_revisions` bounds what the store holds,
-/// and the batch and CPU-share keys bound what one fill costs the machine. The server
+/// reads, and fills it in the background. Batch and CPU-share keys control fill work. The server
 /// reads the table at startup, so a change applies on the next start.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1324,25 +1294,6 @@ impl SyntaxConfiguration {
 pub struct HistoryConfiguration {
     /// Whether the history provider runs at all.
     pub enabled: bool,
-    /// Revisions to keep, newest first, from 1 to 100000. Under `everything` the bound
-    /// applies to the default branch and to the commits each live worktree adds. Under
-    /// `selective` it applies to releases.
-    #[schemars(range(min = 1, max = 100_000))]
-    pub max_revisions: u64,
-    /// Tree entries one revision read visits and changed paths one history commit collects,
-    /// 1 to 5000000. A larger revision tree is refused; a larger changed-path set makes the
-    /// history commit a boundary whose changes are unknown.
-    #[schemars(range(min = 1, max = 5_000_000))]
-    pub tree_entries: u64,
-    /// Tags one release selection reads, 1 to 5000000, including tags that name no commit
-    /// or match no release pattern. A larger tag set is refused.
-    #[schemars(range(min = 1, max = 5_000_000))]
-    pub release_tags: u64,
-    /// Deleted files one history commit pairs for declaration moves, after pure renames,
-    /// 1 to 65536. A commit past this bound keeps introduced declarations without pairing
-    /// moves. Raising the bound increases the work to find each moved declaration.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub move_deletions: u64,
     /// Which revisions the history store analyzes.
     pub strategy: HistoryStrategy,
     /// Tag names or tag patterns naming the releases `selective` analyzes, such as `v1.*`,
@@ -1367,10 +1318,7 @@ impl Default for HistoryConfiguration {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_revisions: HISTORY_REVISIONS_DEFAULT,
-            tree_entries: HISTORY_TREE_ENTRIES_DEFAULT,
-            release_tags: HISTORY_RELEASE_TAGS_DEFAULT,
-            move_deletions: HISTORY_MOVE_DELETIONS_DEFAULT,
+
             strategy: HistoryStrategy::Everything,
             releases: Vec::new(),
             batch_commits: HISTORY_BATCH_COMMITS_DEFAULT,
@@ -1384,11 +1332,10 @@ impl Default for HistoryConfiguration {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryStrategy {
-    /// The newest first-parent commits on the default branch and the newest first-parent
-    /// commits each live worktree adds outside its history, up to `max_revisions` apiece.
+    /// Every first-parent commit on the default branch and each live worktree.
     #[default]
     Everything,
-    /// The newest `max_revisions` of the releases `releases` names, in version order, each
+    /// Every release `releases` names, in version order, each
     /// compared with the release before it.
     Selective,
 }
@@ -1397,30 +1344,6 @@ impl HistoryConfiguration {
     /// The table's bounds in key order, then the release rules.
     fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
-            (
-                "providers.history.max_revisions",
-                self.max_revisions,
-                1,
-                HISTORY_REVISIONS_MAX,
-            ),
-            (
-                "providers.history.tree_entries",
-                self.tree_entries,
-                1,
-                HISTORY_TREE_ENTRIES_MAX,
-            ),
-            (
-                "providers.history.release_tags",
-                self.release_tags,
-                1,
-                HISTORY_RELEASE_TAGS_MAX,
-            ),
-            (
-                "providers.history.move_deletions",
-                self.move_deletions,
-                1,
-                HISTORY_MOVE_DELETIONS_MAX,
-            ),
             (
                 "providers.history.releases",
                 self.releases.len() as u64,
@@ -1571,22 +1494,9 @@ pub struct SearchConfiguration {
     /// `all`. The server refuses a scope that selects one project or profile.
     #[schemars(schema_with = "crate::schema::default_scope_schema")]
     pub default_scope: SearchScope,
-    /// Most results one local search or symbol lookup collects, 1 to 10000.
-    /// An answer that reaches this bound warns `results_truncated`.
-    #[schemars(range(min = 1, max = 10_000))]
-    pub results: u64,
-    /// Work units one complete closest-declaration ranking may reserve, 1 to 1073741824.
-    /// Exhaustion discards all alternatives and reports the configured bound.
-    #[schemars(range(min = 1, max = 1_073_741_824))]
-    pub symbol_alternatives_work: u64,
-    /// Work units reserved per input byte before lowercase allocation, 12 to 1024.
-    /// Twelve covers three lowercase characters of at most four UTF-8 bytes each.
-    /// Larger values reserve more work without changing lowercase mappings.
-    #[schemars(range(min = 12, max = 1024))]
-    pub symbol_alternatives_lowercase_work: u64,
     /// Chunking policy for visible text files in lexical search.
     pub text: TextSearchConfiguration,
-    /// How many units the lexical index holds.
+    /// Lexical transaction and database settings.
     pub lexical: LexicalSearchConfiguration,
     /// What each ranking input contributes to a fused score.
     pub ranking: RankingConfiguration,
@@ -1607,24 +1517,6 @@ pub struct SearchConfiguration {
     /// Most bytes the matcher one search `pattern` compiles to may take, 64kb to
     /// 64mb. A pattern whose matcher compiles past it is refused naming this key.
     pub pattern_compiled_size: ByteSize,
-    /// Most rows of the trigram index one `pattern` search reads to select the
-    /// files it verifies, 100 to 1000000, counted once per chunk of a large file.
-    /// A search whose selection passes it is refused naming this key. Rows the
-    /// trigram index does not hold yet are verified within what the selection
-    /// leaves of it; past that, the search answers from the rows the index holds
-    /// and warns `pattern_index_preparing`.
-    #[schemars(range(min = 100, max = 1_000_000))]
-    pub pattern_candidate_rows: u64,
-    /// Most file text one `pattern` search verifies, 1mb to 64gb. A search that
-    /// would verify more is refused naming this key. Rows the trigram index does
-    /// not hold yet are left out rather than verified past it, and the answer
-    /// warns `pattern_index_preparing`.
-    pub pattern_verified_size: ByteSize,
-    /// Most matches one file contributes to a `pattern` search, 1 to 100000. A
-    /// file past it is cut there, and the answer warns
-    /// `pattern_matches_truncated`.
-    #[schemars(range(min = 1, max = 100_000))]
-    pub pattern_matches_per_file: u64,
 }
 
 impl Default for SearchConfiguration {
@@ -1632,9 +1524,6 @@ impl Default for SearchConfiguration {
         Self {
             query: crate::query::QueryConfiguration::default(),
             default_scope: SearchScope::Local,
-            results: SEARCH_RESULTS_DEFAULT,
-            symbol_alternatives_work: SEARCH_SYMBOL_ALTERNATIVES_WORK_DEFAULT,
-            symbol_alternatives_lowercase_work: SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_DEFAULT,
             text: TextSearchConfiguration::default(),
             lexical: LexicalSearchConfiguration::default(),
             ranking: RankingConfiguration::default(),
@@ -1642,9 +1531,6 @@ impl Default for SearchConfiguration {
             busy_timeout: default_search_busy_timeout(),
             journal_size_limit: ByteSize::from_bytes(SEARCH_JOURNAL_SIZE_LIMIT_BYTES_DEFAULT),
             pattern_compiled_size: ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_DEFAULT),
-            pattern_candidate_rows: SEARCH_PATTERN_CANDIDATE_ROWS_DEFAULT,
-            pattern_verified_size: ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_DEFAULT),
-            pattern_matches_per_file: SEARCH_PATTERN_MATCHES_PER_FILE_DEFAULT,
         }
     }
 }
@@ -1662,24 +1548,6 @@ impl SearchConfiguration {
             .or_else(|| self.default_scope_violation())
             .or_else(|| {
                 first_out_of_range([
-                    (
-                        "search.results",
-                        self.results,
-                        SEARCH_RESULTS_MIN,
-                        SEARCH_RESULTS_MAX,
-                    ),
-                    (
-                        "search.symbol_alternatives_work",
-                        self.symbol_alternatives_work,
-                        SEARCH_SYMBOL_ALTERNATIVES_WORK_MIN,
-                        SEARCH_SYMBOL_ALTERNATIVES_WORK_MAX,
-                    ),
-                    (
-                        "search.symbol_alternatives_lowercase_work",
-                        self.symbol_alternatives_lowercase_work,
-                        SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_MIN,
-                        SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_MAX,
-                    ),
                     (
                         "search.pool_slots",
                         self.pool_slots,
@@ -1703,24 +1571,6 @@ impl SearchConfiguration {
                         self.pattern_compiled_size.bytes(),
                         SEARCH_PATTERN_COMPILED_BYTES_MIN,
                         SEARCH_PATTERN_COMPILED_BYTES_MAX,
-                    ),
-                    (
-                        "search.pattern_candidate_rows",
-                        self.pattern_candidate_rows,
-                        SEARCH_PATTERN_CANDIDATE_ROWS_MIN,
-                        SEARCH_PATTERN_CANDIDATE_ROWS_MAX,
-                    ),
-                    (
-                        "search.pattern_verified_size",
-                        self.pattern_verified_size.bytes(),
-                        SEARCH_PATTERN_VERIFIED_BYTES_MIN,
-                        SEARCH_PATTERN_VERIFIED_BYTES_MAX,
-                    ),
-                    (
-                        "search.pattern_matches_per_file",
-                        self.pattern_matches_per_file,
-                        SEARCH_PATTERN_MATCHES_PER_FILE_MIN,
-                        SEARCH_PATTERN_MATCHES_PER_FILE_MAX,
                     ),
                 ])
             })
@@ -1767,26 +1617,6 @@ pub const SEARCH_PATTERN_COMPILED_BYTES_MAX: u64 = 64 << 20;
 /// Bytes `search.pattern_compiled_size` holds when the key is absent: a tenth of the
 /// `regex` crate's own 10 MiB default.
 const SEARCH_PATTERN_COMPILED_BYTES_DEFAULT: u64 = 1 << 20;
-/// Rows `search.pattern_candidate_rows` may hold, at least.
-pub const SEARCH_PATTERN_CANDIDATE_ROWS_MIN: u64 = 100;
-/// Rows `search.pattern_candidate_rows` may hold, at most.
-pub const SEARCH_PATTERN_CANDIDATE_ROWS_MAX: u64 = 1_000_000;
-/// Rows `search.pattern_candidate_rows` holds when the key is absent.
-const SEARCH_PATTERN_CANDIDATE_ROWS_DEFAULT: u64 = 10_000;
-/// Bytes `search.pattern_verified_size` may hold, at least.
-pub const SEARCH_PATTERN_VERIFIED_BYTES_MIN: u64 = 1 << 20;
-/// Bytes `search.pattern_verified_size` may hold, at most: the most text `[source]
-/// workspace_size` lets a workspace hold.
-pub const SEARCH_PATTERN_VERIFIED_BYTES_MAX: u64 = crate::source::SOURCE_WORKSPACE_BYTES_MAX;
-/// Bytes `search.pattern_verified_size` holds when the key is absent.
-const SEARCH_PATTERN_VERIFIED_BYTES_DEFAULT: u64 = 128 << 20;
-/// Matches `search.pattern_matches_per_file` may hold, at least.
-pub const SEARCH_PATTERN_MATCHES_PER_FILE_MIN: u64 = 1;
-/// Matches `search.pattern_matches_per_file` may hold, at most.
-pub const SEARCH_PATTERN_MATCHES_PER_FILE_MAX: u64 = 100_000;
-/// Matches `search.pattern_matches_per_file` holds when the key is absent.
-const SEARCH_PATTERN_MATCHES_PER_FILE_DEFAULT: u64 = 1_000;
-
 fn default_search_pool_slots() -> u64 {
     SEARCH_POOL_SLOTS_DEFAULT
 }
@@ -1815,45 +1645,13 @@ fn search_weights_violation(
     })
 }
 
-/// Results one local read collects, by default.
-pub const SEARCH_RESULTS_DEFAULT: u64 = 1_000;
-/// Results one local read collects, at least.
-pub const SEARCH_RESULTS_MIN: u64 = 1;
-/// Results one local read collects, at most.
-pub const SEARCH_RESULTS_MAX: u64 = 10_000;
-/// Optional closest-declaration ranking work units, by default.
-pub const SEARCH_SYMBOL_ALTERNATIVES_WORK_DEFAULT: u64 = 16_777_216;
-/// Optional closest-declaration ranking work units, at least.
-pub const SEARCH_SYMBOL_ALTERNATIVES_WORK_MIN: u64 = 1;
-/// Optional closest-declaration ranking work units, at most.
-pub const SEARCH_SYMBOL_ALTERNATIVES_WORK_MAX: u64 = 1 << 30;
-/// Lowercase reservation work units per input byte, by default.
-pub const SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_DEFAULT: u64 = 12;
-/// Three lowercase characters of at most four UTF-8 bytes require this reservation.
-pub const SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_MIN: u64 = 12;
-/// Lowercase reservation work units per input byte, at most.
-pub const SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_MAX: u64 = 1024;
 /// Bytes one lexical document content field holds, by default.
 pub const LEXICAL_CONTENT_BYTES_DEFAULT: u64 = 16 << 20;
 /// Bytes one lexical document content field holds, at least.
 pub const LEXICAL_CONTENT_BYTES_MIN: u64 = 1 << 10;
 /// Bytes one lexical document content field holds, at most.
 pub const LEXICAL_CONTENT_BYTES_MAX: u64 = 1 << 30;
-/// Matches one lexical ranking collects, by default.
-pub const LEXICAL_MATCHES_DEFAULT: u64 = 1_000;
-/// Matches one lexical ranking collects, at least.
-pub const LEXICAL_MATCHES_MIN: u64 = 1;
-/// Matches one lexical ranking collects, at most.
-pub const LEXICAL_MATCHES_MAX: u64 = 1_000_000;
-/// Encoded documentation metadata bytes one lexical commit stores, by default.
-pub const LEXICAL_DOCUMENTATION_BYTES_DEFAULT: u64 = 256 << 20;
-/// Encoded documentation metadata bytes one lexical commit stores, at least.
-pub const LEXICAL_DOCUMENTATION_BYTES_MIN: u64 = 1 << 10;
-/// Encoded documentation metadata bytes one lexical commit stores, at most.
-pub const LEXICAL_DOCUMENTATION_BYTES_MAX: u64 = 4 << 30;
-
-/// The `[search.lexical]` table: how many units the lexical index holds, how many one
-/// transaction writes, and how much of the store file a connection memory-maps.
+/// The `[search.lexical]` table: transaction sizes and database memory mapping.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_lexical_ranges)]
@@ -1861,19 +1659,6 @@ pub struct LexicalSearchConfiguration {
     /// Most bytes one lexical document content field holds, 1kb to 1gb.
     /// A document past this bound refuses the lexical write.
     pub max_content: ByteSize,
-    /// Most matches one lexical ranking collects, 1 to 1000000.
-    /// An answer past this bound carries `lexical_ranking_truncated`.
-    #[schemars(range(min = 1, max = 1_000_000))]
-    pub max_matches: u64,
-    /// Most encoded documentation metadata one commit stores, 1kb to 4gb.
-    /// A larger collection commits lexical documents without the metadata.
-    pub max_documentation: ByteSize,
-    /// Most units the lexical index holds: one per indexed file, text chunk,
-    /// and declaration, 1000 to 50000000. A workspace past it refuses its
-    /// rebuild naming this key.
-    #[schemars(range(min = 1_000, max = 50_000_000))]
-    #[serde(default = "default_lexical_units_max")]
-    pub units_max: u64,
     /// Most units one lexical transaction writes, 100 to 1000000. A write
     /// larger than this commits in several transactions, and the tree it
     /// answers for is stamped by the last. One file's units always share a
@@ -1896,9 +1681,6 @@ impl Default for LexicalSearchConfiguration {
     fn default() -> Self {
         Self {
             max_content: ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_DEFAULT),
-            max_matches: LEXICAL_MATCHES_DEFAULT,
-            max_documentation: ByteSize::from_bytes(LEXICAL_DOCUMENTATION_BYTES_DEFAULT),
-            units_max: LEXICAL_UNITS_MAX_DEFAULT,
             transaction_units: LEXICAL_TRANSACTION_UNITS_DEFAULT,
             transaction_size: ByteSize::from_bytes(LEXICAL_TRANSACTION_BYTES_DEFAULT),
             mmap_size: ByteSize::from_bytes(LEXICAL_MMAP_BYTES_DEFAULT),
@@ -1915,24 +1697,6 @@ impl LexicalSearchConfiguration {
                 self.max_content.bytes(),
                 LEXICAL_CONTENT_BYTES_MIN,
                 LEXICAL_CONTENT_BYTES_MAX,
-            ),
-            (
-                "search.lexical.max_matches",
-                self.max_matches,
-                LEXICAL_MATCHES_MIN,
-                LEXICAL_MATCHES_MAX,
-            ),
-            (
-                "search.lexical.max_documentation",
-                self.max_documentation.bytes(),
-                LEXICAL_DOCUMENTATION_BYTES_MIN,
-                LEXICAL_DOCUMENTATION_BYTES_MAX,
-            ),
-            (
-                "search.lexical.units_max",
-                self.units_max,
-                LEXICAL_UNITS_MAX_MIN,
-                LEXICAL_UNITS_MAX_MAX,
             ),
             (
                 "search.lexical.transaction_units",
@@ -2008,14 +1772,6 @@ pub const IDENTIFIER_WEIGHT_DEFAULT: f64 = 0.35;
 pub const LEXICAL_WEIGHT_DEFAULT: f64 = 0.35;
 /// `search.ranking.history_weight` when the key is absent.
 pub const HISTORY_WEIGHT_DEFAULT: f64 = 0.35;
-/// `search.lexical.units_max` accepted, at least.
-pub const LEXICAL_UNITS_MAX_MIN: u64 = 1_000;
-/// `search.lexical.units_max` accepted, at most.
-pub const LEXICAL_UNITS_MAX_MAX: u64 = 50_000_000;
-/// `search.lexical.units_max` when the key is absent: one unit per indexed
-/// file, text chunk, and declaration, so a workspace of some hundred
-/// thousand files fits.
-pub const LEXICAL_UNITS_MAX_DEFAULT: u64 = 1_000_000;
 /// `search.lexical.transaction_units` accepted, at least.
 pub const LEXICAL_TRANSACTION_UNITS_MIN: u64 = 100;
 /// `search.lexical.transaction_units` accepted, at most.
@@ -2048,10 +1804,6 @@ fn default_history_weight() -> f64 {
 
 fn default_lexical_weight() -> f64 {
     LEXICAL_WEIGHT_DEFAULT
-}
-
-fn default_lexical_units_max() -> u64 {
-    LEXICAL_UNITS_MAX_DEFAULT
 }
 
 /// Bytes one lexical chunk from a `search.text` file may hold, at least.
@@ -3385,16 +3137,10 @@ mod tests {
                     "default_scope",
                     "journal_size_limit",
                     "lexical",
-                    "pattern_candidate_rows",
                     "pattern_compiled_size",
-                    "pattern_matches_per_file",
-                    "pattern_verified_size",
                     "pool_slots",
                     "query",
                     "ranking",
-                    "results",
-                    "symbol_alternatives_lowercase_work",
-                    "symbol_alternatives_work",
                     "text",
                 ],
             ),
@@ -3511,7 +3257,6 @@ mod tests {
         let selection = SyntaxFrameworkConfiguration {
             include: vec![PathPattern("app/**".to_owned()); SYNTAX_FRAMEWORK_PATTERNS_MAX],
             angular: true,
-            tailwind: Some(TailwindVersion::V4),
         };
         configuration.providers.syntax.frameworks = vec![selection; SYNTAX_FRAMEWORKS_MAX];
         assert_eq!(configuration.validate(), Ok(()));
@@ -3546,14 +3291,6 @@ mod tests {
             schema["$defs"]["SyntaxFrameworkConfiguration"]["properties"]["include"]["maxItems"],
             serde_json::json!(SYNTAX_FRAMEWORK_PATTERNS_MAX)
         );
-        assert_eq!(
-            serde_json::to_value(TailwindVersion::V3).expect("version serializes"),
-            serde_json::json!("v3")
-        );
-        assert_eq!(
-            serde_json::to_value(TailwindVersion::V4).expect("version serializes"),
-            serde_json::json!("v4")
-        );
     }
 
     #[test]
@@ -3563,7 +3300,6 @@ mod tests {
         configuration.execution.max_timeout = Duration::from_millis(EXECUTION_TIMEOUT_MS_MAX);
         configuration.execution.max_output = ByteSize::from_bytes(0);
         configuration.execution.max_concurrent = EXECUTION_CONCURRENT_MAX;
-        configuration.providers.history.max_revisions = HISTORY_REVISIONS_MAX;
         assert_eq!(configuration.validate(), Ok(()));
     }
 
@@ -3573,7 +3309,7 @@ mod tests {
         assert_eq!(table.num_workers, 4);
         assert_eq!(table.worker_queue_timeout, Duration::from_millis(30_000));
         assert_eq!(table.idle_timeout, Duration::from_millis(1_800_000));
-        assert_eq!(table.readiness_timeout, Duration::from_millis(30_000));
+        assert_eq!(table.readiness_timeout, Duration::from_millis(10_000));
         assert_eq!(table.validation_interval, Duration::from_millis(30_000));
         assert_eq!(table.version_control_timeout, Duration::from_millis(3_000));
         assert_eq!(WorkspaceConfiguration::default().validate(), Ok(()));
@@ -4328,72 +4064,6 @@ mod tests {
     }
 
     #[test]
-    fn test_history_collection_bounds_match_schema_and_runtime() {
-        type Setter = fn(&mut HistoryConfiguration, u64);
-        let schema =
-            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
-        let properties = &schema["$defs"]["HistoryConfiguration"]["properties"];
-        for (key, field, default, maximum, set) in [
-            (
-                "tree_entries",
-                "providers.history.tree_entries",
-                HISTORY_TREE_ENTRIES_DEFAULT,
-                HISTORY_TREE_ENTRIES_MAX,
-                (|history, value| history.tree_entries = value) as Setter,
-            ),
-            (
-                "release_tags",
-                "providers.history.release_tags",
-                HISTORY_RELEASE_TAGS_DEFAULT,
-                HISTORY_RELEASE_TAGS_MAX,
-                (|history, value| history.release_tags = value) as Setter,
-            ),
-            (
-                "move_deletions",
-                "providers.history.move_deletions",
-                HISTORY_MOVE_DELETIONS_DEFAULT,
-                HISTORY_MOVE_DELETIONS_MAX,
-                (|history, value| history.move_deletions = value) as Setter,
-            ),
-        ] {
-            assert_eq!(properties[key]["default"], json!(default));
-            assert_eq!(properties[key]["minimum"], json!(1));
-            assert_eq!(properties[key]["maximum"], json!(maximum));
-            for value in [1, maximum] {
-                let mut configuration = WorkspaceConfiguration::default();
-                set(&mut configuration.providers.history, value);
-                assert_eq!(configuration.validate(), Ok(()));
-            }
-            for value in [0, maximum + 1] {
-                let mut configuration = WorkspaceConfiguration::default();
-                set(&mut configuration.providers.history, value);
-                assert_eq!(
-                    configuration.validate(),
-                    Err(ConfigurationViolation::LimitOutOfRange {
-                        field,
-                        value,
-                        min: 1,
-                        max: maximum
-                    })
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_history_depth_bound_is_enforced() {
-        let mut configuration = WorkspaceConfiguration::default();
-        configuration.providers.history.max_revisions = 0;
-        assert!(matches!(
-            configuration.validate(),
-            Err(ConfigurationViolation::LimitOutOfRange {
-                field: "providers.history.max_revisions",
-                ..
-            })
-        ));
-    }
-
-    #[test]
     fn test_search_weights_must_hold_one_positive_share() {
         let mut configuration = WorkspaceConfiguration::default();
         assert_eq!(
@@ -4515,28 +4185,6 @@ mod tests {
     }
 
     #[test]
-    fn test_search_lexical_units_max_bounds_are_enforced() {
-        let mut configuration = WorkspaceConfiguration::default();
-        for units_max in [LEXICAL_UNITS_MAX_MIN - 1, LEXICAL_UNITS_MAX_MAX + 1] {
-            configuration.search.lexical.units_max = units_max;
-            assert!(
-                matches!(
-                    configuration.validate(),
-                    Err(ConfigurationViolation::LimitOutOfRange {
-                        field: "search.lexical.units_max",
-                        ..
-                    })
-                ),
-                "units_max {units_max} must be refused"
-            );
-        }
-        for units_max in [LEXICAL_UNITS_MAX_MIN, LEXICAL_UNITS_MAX_MAX] {
-            configuration.search.lexical.units_max = units_max;
-            assert_eq!(configuration.validate(), Ok(()));
-        }
-    }
-
-    #[test]
     fn test_search_lexical_transaction_bounds_are_enforced() {
         let mut configuration = WorkspaceConfiguration::default();
         for units in [
@@ -4587,40 +4235,14 @@ mod tests {
 
     #[test]
     fn test_search_pattern_bounds_refuse_past_their_ranges_naming_the_key() {
-        let cases: [(&str, PatternSetter, [u64; 2]); 4] = [
-            (
-                "search.pattern_compiled_size",
-                |search, value| search.pattern_compiled_size = ByteSize::from_bytes(value),
-                [
-                    SEARCH_PATTERN_COMPILED_BYTES_MIN,
-                    SEARCH_PATTERN_COMPILED_BYTES_MAX,
-                ],
-            ),
-            (
-                "search.pattern_candidate_rows",
-                |search, value| search.pattern_candidate_rows = value,
-                [
-                    SEARCH_PATTERN_CANDIDATE_ROWS_MIN,
-                    SEARCH_PATTERN_CANDIDATE_ROWS_MAX,
-                ],
-            ),
-            (
-                "search.pattern_verified_size",
-                |search, value| search.pattern_verified_size = ByteSize::from_bytes(value),
-                [
-                    SEARCH_PATTERN_VERIFIED_BYTES_MIN,
-                    SEARCH_PATTERN_VERIFIED_BYTES_MAX,
-                ],
-            ),
-            (
-                "search.pattern_matches_per_file",
-                |search, value| search.pattern_matches_per_file = value,
-                [
-                    SEARCH_PATTERN_MATCHES_PER_FILE_MIN,
-                    SEARCH_PATTERN_MATCHES_PER_FILE_MAX,
-                ],
-            ),
-        ];
+        let cases: [(&str, PatternSetter, [u64; 2]); 1] = [(
+            "search.pattern_compiled_size",
+            |search, value| search.pattern_compiled_size = ByteSize::from_bytes(value),
+            [
+                SEARCH_PATTERN_COMPILED_BYTES_MIN,
+                SEARCH_PATTERN_COMPILED_BYTES_MAX,
+            ],
+        )];
         for (field, set, [min, max]) in cases {
             for accepted in [min, max] {
                 let mut configuration = WorkspaceConfiguration::default();
@@ -4640,126 +4262,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_symbol_alternatives_defaults_ranges_and_refusals() {
-        let defaults = SearchConfiguration::default();
-        assert_eq!(defaults.symbol_alternatives_work, 16_777_216);
-        assert_eq!(defaults.symbol_alternatives_lowercase_work, 12);
-        let schema =
-            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
-        let table = &schema["$defs"]["SearchConfiguration"]["properties"];
-        let cases: [(&str, PatternSetter, u64, u64); 2] = [
-            (
-                "symbol_alternatives_work",
-                |search, value| search.symbol_alternatives_work = value,
-                SEARCH_SYMBOL_ALTERNATIVES_WORK_MIN,
-                SEARCH_SYMBOL_ALTERNATIVES_WORK_MAX,
-            ),
-            (
-                "symbol_alternatives_lowercase_work",
-                |search, value| search.symbol_alternatives_lowercase_work = value,
-                SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_MIN,
-                SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK_MAX,
-            ),
-        ];
-        for (key, set, min, max) in cases {
-            assert_eq!(table[key]["minimum"], json!(min));
-            assert_eq!(table[key]["maximum"], json!(max));
-            for accepted in [min, max] {
-                let mut configuration = WorkspaceConfiguration::default();
-                set(&mut configuration.search, accepted);
-                assert_eq!(configuration.validate(), Ok(()));
-            }
-            for refused in [0, min - 1, max + 1, u64::MAX] {
-                let mut configuration = WorkspaceConfiguration::default();
-                set(&mut configuration.search, refused);
-                assert!(
-                    matches!(configuration.validate(), Err(ConfigurationViolation::LimitOutOfRange {field, value, min: floor, max: ceiling})
-                    if field == format!("search.{key}") && value == refused && floor == min && ceiling == max)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_search_pattern_bounds_default_and_advertise_their_ranges() {
-        let search = SearchConfiguration::default();
-        assert_eq!(search.pattern_compiled_size, ByteSize::from_bytes(1 << 20));
-        assert_eq!(search.pattern_candidate_rows, 10_000);
-        assert_eq!(
-            search.pattern_verified_size,
-            ByteSize::from_bytes(128 << 20)
-        );
-        assert_eq!(search.pattern_matches_per_file, 1_000);
-        let schema =
-            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
-        let table = &schema["$defs"]["SearchConfiguration"]["properties"];
-        assert_eq!(
-            table["pattern_compiled_size"]["rift:range"],
-            json!({
-                "min": ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_MIN),
-                "max": ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_MAX),
-            })
-        );
-        assert_eq!(
-            table["pattern_verified_size"]["rift:range"],
-            json!({
-                "min": ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MIN),
-                "max": ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MAX),
-            })
-        );
-        for (key, min, max) in [
-            (
-                "pattern_candidate_rows",
-                SEARCH_PATTERN_CANDIDATE_ROWS_MIN,
-                SEARCH_PATTERN_CANDIDATE_ROWS_MAX,
-            ),
-            (
-                "pattern_matches_per_file",
-                SEARCH_PATTERN_MATCHES_PER_FILE_MIN,
-                SEARCH_PATTERN_MATCHES_PER_FILE_MAX,
-            ),
-        ] {
-            assert_eq!(table[key]["minimum"], json!(min), "{key}");
-            assert_eq!(table[key]["maximum"], json!(max), "{key}");
-        }
-        let written = json!({ "search": {
-            "pattern_compiled_size": "2mb",
-            "pattern_candidate_rows": 500,
-            "pattern_verified_size": "1gb",
-            "pattern_matches_per_file": 20,
-        } });
-        let configuration: WorkspaceConfiguration =
-            serde_json::from_value(written).expect("the pattern keys deserialize");
-        assert_eq!(
-            configuration.search.pattern_compiled_size,
-            ByteSize::from_bytes(2 << 20)
-        );
-        assert_eq!(configuration.search.pattern_candidate_rows, 500);
-        assert_eq!(
-            configuration.search.pattern_verified_size,
-            ByteSize::from_bytes(1 << 30)
-        );
-        assert_eq!(configuration.search.pattern_matches_per_file, 20);
-    }
-
-    #[test]
-    fn test_symbol_alternatives_accepts_configured_work_and_lowercase_weight() {
-        let written = json!({"search": {
-            "symbol_alternatives_work": 140,
-            "symbol_alternatives_lowercase_work": 24,
-        }});
-        let configuration: WorkspaceConfiguration =
-            serde_json::from_value(written).expect("symbol alternatives keys deserialize");
-        configuration.validate().expect("configured work accepted");
-        let written = serde_json::to_value(configuration).expect("configuration serializes");
-        assert_eq!(written["search"]["symbol_alternatives_work"], json!(140));
-        assert_eq!(
-            written["search"]["symbol_alternatives_lowercase_work"],
-            json!(24)
-        );
     }
 
     #[test]
@@ -4935,7 +4437,12 @@ mod tests {
                 "max": ByteSize::from_bytes(QUERY_RETAINED_BYTES_MAX),
             })
         );
-        let cases: [(&str, PatternSetter, [u64; 2]); 2] = [
+        let cases: [(&str, PatternSetter, [u64; 2]); 3] = [
+            (
+                "search.query.resolutions",
+                |search, value| search.query.resolutions = value,
+                [1, crate::query::QUERY_RESOLUTIONS_MAX],
+            ),
             (
                 "search.query.retained_views",
                 |search, value| search.query.retained_views = value,
@@ -5089,10 +4596,6 @@ mod tests {
             configuration.search.lexical.transaction_size,
             ByteSize::from_bytes(8 << 20)
         );
-        assert_eq!(
-            configuration.search.lexical.units_max,
-            LEXICAL_UNITS_MAX_DEFAULT
-        );
     }
 
     #[test]
@@ -5190,7 +4693,6 @@ mod tests {
             serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
         let definitions = &schema["$defs"];
         let ranking = &definitions["RankingConfiguration"]["properties"];
-        let lexical = &definitions["LexicalSearchConfiguration"]["properties"];
         let cases = [
             (
                 "identifier weight min",
@@ -5222,21 +4724,6 @@ mod tests {
                 &ranking["history_weight"]["maximum"],
                 json!(1.0),
             ),
-            (
-                "lexical units max min",
-                &lexical["units_max"]["minimum"],
-                json!(LEXICAL_UNITS_MAX_MIN),
-            ),
-            (
-                "lexical units max max",
-                &lexical["units_max"]["maximum"],
-                json!(LEXICAL_UNITS_MAX_MAX),
-            ),
-            (
-                "lexical units max default",
-                &lexical["units_max"]["default"],
-                json!(LEXICAL_UNITS_MAX_DEFAULT),
-            ),
         ];
         assert_schema_bounds(&cases);
     }
@@ -5248,7 +4735,6 @@ mod tests {
         let definitions = &schema["$defs"];
         let server = &definitions["ServerConfiguration"]["properties"];
         let execution = &definitions["ExecutionConfiguration"]["properties"];
-        let history = &definitions["HistoryConfiguration"]["properties"];
         let search = &definitions["SearchConfiguration"]["properties"];
         let source = &definitions["SourceConfiguration"]["properties"];
         let documentation = &definitions["DocumentationConfiguration"]["properties"];
@@ -5283,16 +4769,6 @@ mod tests {
                 "concurrent max",
                 &execution["max_concurrent"]["maximum"],
                 json!(EXECUTION_CONCURRENT_MAX),
-            ),
-            (
-                "revisions min",
-                &history["max_revisions"]["minimum"],
-                json!(1),
-            ),
-            (
-                "revisions max",
-                &history["max_revisions"]["maximum"],
-                json!(HISTORY_REVISIONS_MAX),
             ),
             (
                 "pool slots min",
