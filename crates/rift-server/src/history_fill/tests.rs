@@ -298,6 +298,37 @@ fn a_checkout_behind_the_window_keeps_its_own_commit() -> TestResult {
 }
 
 #[test]
+fn a_worktree_keeps_its_window_while_the_repository_has_no_default_branch() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let others = tempfile::tempdir()?;
+    let linked = others.path().join("linked");
+    add_worktree(root, &linked, "HEAD");
+    let branch = rift_history::Repository::open(root)?
+        .default_branch_head()?
+        .ok_or("the fixture has a default branch")?
+        .commit_id();
+    // The main worktree moves to a branch without a commit, and its old branch goes.
+    for name in ["main", "master"] {
+        if rev(root, &format!("refs/heads/{name}")).is_ok() {
+            git(root, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+            git(root, &["branch", "-q", "-D", name]);
+        }
+    }
+    assert!(
+        rift_history::Repository::open(root)?
+            .default_branch_head()?
+            .is_none()
+    );
+
+    assert_eq!(
+        planned(&analysis(&linked, &bounded(2, everything()))?)?,
+        [branch, rev(&linked, "HEAD~1")?]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_selection_bound_counts_every_worktree_in_one_total() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();

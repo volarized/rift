@@ -1577,6 +1577,20 @@ mod tests {
             "one process retains both worktrees"
         );
 
+        let refused = crate::request_index_sync(
+            &lock,
+            &main,
+            IndexSyncRequest {
+                mode: IndexSyncMode::Initial,
+                max_revisions: Some(0),
+            },
+        )
+        .await;
+        let refused = refused
+            .err()
+            .ok_or("a revision limit of zero must be refused")?;
+        assert!(refused.to_string().contains("422"), "{refused}");
+
         for root in [&linked, &main] {
             let request = IndexSyncRequest {
                 mode: IndexSyncMode::Initial,
