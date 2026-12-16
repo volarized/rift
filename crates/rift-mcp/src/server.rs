@@ -9117,7 +9117,7 @@ done
         crate::index_management::sync(
             root,
             crate::identity::BuildCheckout::Unversioned,
-            crate::index_management::SyncMode::Initial,
+            (crate::index_management::SyncMode::Initial, None),
             &|_| {},
         )
         .await?;

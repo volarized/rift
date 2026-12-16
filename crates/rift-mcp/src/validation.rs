@@ -1126,6 +1126,11 @@ impl ConfigurationState {
             .unwrap_or_default()
     }
 
+    /// How many revisions `[providers.history]` keeps of the default branch.
+    pub(crate) fn revisions_max(&self) -> usize {
+        usize::try_from(self.history_configuration().max_revisions).unwrap_or(usize::MAX)
+    }
+
     /// The `[dependencies]` table from the last acceptance, or the default table
     /// while `rift.toml` is invalid.
     pub(crate) fn dependencies_configuration(&self) -> DependenciesConfiguration {
@@ -4115,6 +4120,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 Some((base, paths))
             });
             let visibility = published.configuration.source_visibility();
+            let commits_max = published.configuration.revisions_max();
             let counted = Arc::clone(&files);
             let shared = self
                 .blocking
@@ -4127,7 +4133,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                             (bounds, Some(workers)),
                             refresh,
                             changed.as_ref().map(|(base, paths)| (base, paths)),
-                            &visibility,
+                            (&visibility, commits_max),
                             (&counted, &|| token.is_cancelled()),
                         )
                     },

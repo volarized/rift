@@ -4532,7 +4532,8 @@ impl WorkspaceIndex {
     /// Publishes this complete source inventory in the Git repository's shared store.
     /// An existing checkout generation takes precedence over the default commit as the
     /// parent. Named changes can skip the inventory scan when their starting
-    /// revision matches the stored head.
+    /// revision matches the stored head. A default branch commit the store lacks is
+    /// imported with the newest `commits_max` first-parent commits.
     ///
     /// # Errors
     /// Returns a storage error when the inventory cannot be read or published. An unversioned
@@ -4543,7 +4544,7 @@ impl WorkspaceIndex {
         bounds: crate::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
-        visibility: &SourceVisibility,
+        (visibility, commits_max): (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -4551,7 +4552,7 @@ impl WorkspaceIndex {
             (bounds, None),
             refresh,
             changed,
-            visibility,
+            (visibility, commits_max),
             (&Arc::default(), cancelled),
         )
     }
@@ -4572,7 +4573,7 @@ impl WorkspaceIndex {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
-        visibility: &SourceVisibility,
+        (visibility, commits_max): (&SourceVisibility, usize),
         (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
@@ -4602,7 +4603,9 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
-                None => self.seed_repository_generations(visibility, &view, cancelled)?,
+                None => {
+                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
+                }
             }
         } else {
             None

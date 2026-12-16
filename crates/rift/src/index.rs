@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{
-    self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
+    self, IndexInfo, IndexProgress, SharedIndex, SyncMode, SyncWarning, SyncWarningKind,
 };
+use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
     IndexCompactStep, IndexJobState, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
@@ -46,6 +47,15 @@ pub(super) enum IndexCommand {
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
         full: bool,
+        /// Most Git revisions to index in total, newest first, across the default branch or
+        /// release window and every worktree. Without it, the sync indexes the revisions that
+        /// `max_revisions` in `[providers.history]` keeps, 100 by default.
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
+        )]
+        max_revisions: Option<u64>,
         /// Run the sync in a detached process.
         #[arg(long)]
         background: bool,
@@ -483,7 +493,11 @@ struct PathReport {
     name: Option<String>,
     #[serde(skip)]
     namespace: SymbolNamespace,
+    /// Bytes of this project's index. Without `--projects`, they include the shared
+    /// repository index it reads.
     bytes: u64,
+    #[serde(skip)]
+    shared_index: Option<SharedIndex>,
     symbols: Option<u64>,
     edges: Option<u64>,
     syncing: bool,
@@ -492,30 +506,38 @@ struct PathReport {
 }
 
 impl InfoReport {
-    /// The report of `info`; `projects` keeps the shared repository index size.
+    /// The report of `info`. With `projects`, the shared repository index size stands apart
+    /// from the rows; without, each row includes the shared index its project reads.
     fn read(info: IndexInfo, projects: bool) -> Self {
+        let shared_index_bytes = info.shared_index_bytes();
         let bytes = info
             .workspaces
             .iter()
-            .fold(info.shared_index_bytes, |total, workspace| {
+            .fold(shared_index_bytes, |total, workspace| {
                 total.saturating_add(workspace.bytes)
             });
         Self {
             bytes,
-            shared_index_bytes: projects.then_some(info.shared_index_bytes),
+            shared_index_bytes: projects.then_some(shared_index_bytes),
             syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
             paths: info
                 .workspaces
                 .into_iter()
-                .map(|workspace| PathReport {
-                    path: workspace.root,
-                    name: workspace.name,
-                    namespace: workspace.namespace,
-                    bytes: workspace.bytes,
-                    symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
-                    edges: workspace.counts.as_ref().map(|counts| counts.edges),
-                    syncing: workspace.syncing,
-                    sync: None,
+                .map(|workspace| {
+                    let shared_index = workspace.shared_index.filter(|_| !projects);
+                    PathReport {
+                        path: workspace.root,
+                        name: workspace.name,
+                        namespace: workspace.namespace,
+                        bytes: workspace
+                            .bytes
+                            .saturating_add(SharedIndex::total_bytes(&shared_index)),
+                        shared_index,
+                        symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
+                        edges: workspace.counts.as_ref().map(|counts| counts.edges),
+                        syncing: workspace.syncing,
+                        sync: None,
+                    }
                 })
                 .collect(),
         }
@@ -537,7 +559,7 @@ pub(super) async fn run(
         IndexCommand::Sync {
             initial: _,
             full,
-
+            max_revisions,
             background,
             selection,
         } => {
@@ -546,15 +568,16 @@ pub(super) async fn run(
             } else {
                 SyncMode::Initial
             };
+            let sync = (mode, max_revisions);
             if !selection.projects {
-                return sync_index(root, mode, background, output, readings)
+                return sync_index(root, sync, background, output, readings)
                     .await
                     .map(IndexOutcome::from);
             }
             if background {
-                return launch_projects(mode).await;
+                return launch_projects(sync).await;
             }
-            sync_projects(mode, output, readings).await
+            sync_projects(sync, output, readings).await
         }
         IndexCommand::Prune { all } => {
             if !all {
@@ -600,8 +623,7 @@ pub(super) async fn run(
 /// Syncs the index at `root`: in the server that serves it, else in this process.
 async fn sync_index(
     root: &Path,
-    mode: SyncMode,
-
+    (mode, max_revisions): (SyncMode, Option<u64>),
     background: bool,
     output: &Output,
     readings: Option<Readings>,
@@ -612,13 +634,14 @@ async fn sync_index(
                 SyncMode::Full => IndexSyncMode::Full,
                 SyncMode::Initial => IndexSyncMode::Initial,
             },
+            max_revisions,
         };
         return served_sync((&lock, root), request, background, output).await;
     }
     if background {
         let launch = root.to_path_buf();
         return super::update::run_blocking(move || {
-            index_management::spawn_sync(&launch, mode, false)
+            index_management::spawn_sync(&launch, (mode, max_revisions), false)
         })
         .await
         .map(|pid| SyncOutcome::Launched { pid, served: false })
@@ -631,7 +654,7 @@ async fn sync_index(
     let result = Box::pin(index_management::sync(
         root,
         super::BUILD_CHECKOUT,
-        mode,
+        (mode, max_revisions),
         &report,
     ))
     .await;
@@ -656,14 +679,13 @@ async fn sync_index(
 /// holds memory at a time. A failed index leaves the others to sync; the outcome is
 /// printed whole before the error that names each failed index.
 async fn sync_projects(
-    mode: SyncMode,
-
+    sync: (SyncMode, Option<u64>),
     output: &Output,
     readings: Option<Readings>,
 ) -> Result<IndexOutcome, RiftError> {
     let started = Instant::now();
     let entries = each::for_each_index(output, async |root: &Path| {
-        Box::pin(sync_index(root, mode, false, output, readings.clone())).await
+        Box::pin(sync_index(root, sync, false, output, readings.clone())).await
     })
     .await?;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
@@ -677,9 +699,9 @@ async fn sync_projects(
 
 /// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
-async fn launch_projects(mode: SyncMode) -> Result<IndexOutcome, RiftError> {
+async fn launch_projects(sync: (SyncMode, Option<u64>)) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
-    super::update::run_blocking(move || index_management::spawn_sync(&root, mode, true))
+    super::update::run_blocking(move || index_management::spawn_sync(&root, sync, true))
         .await
         .map(|pid| IndexOutcome::Launched { pid, served: false })
 }
@@ -1685,6 +1707,8 @@ impl InfoReport {
             .collect()
     }
 
+    /// Each row's subtree totals. A shared repository index that several rows of one
+    /// subtree read counts once.
     fn row_totals(&self) -> Vec<RowTotals> {
         let parents = self.parents();
         let own: Vec<_> = self
@@ -1693,19 +1717,28 @@ impl InfoReport {
             .map(|row| {
                 let (symbols, edges) = row.counts();
                 RowTotals {
-                    bytes: row.bytes,
+                    bytes: row.folder_bytes(),
                     symbols,
                     edges,
                 }
             })
             .collect();
         let mut totals = own.clone();
+        let mut shared: Vec<Vec<&SharedIndex>> = self
+            .paths
+            .iter()
+            .map(|row| row.shared_index.iter().collect())
+            .collect();
         for (index, own) in own.into_iter().enumerate() {
             let mut parent = parents[index];
-            while let Some(index) = parent {
-                totals[index].add(own);
-                parent = parents[index];
+            while let Some(ancestor) = parent {
+                totals[ancestor].add(own);
+                shared[ancestor].extend(&self.paths[index].shared_index);
+                parent = parents[ancestor];
             }
+        }
+        for (total, shared) in totals.iter_mut().zip(shared) {
+            total.bytes = total.bytes.saturating_add(SharedIndex::total_bytes(shared));
         }
         totals
     }
@@ -1902,6 +1935,12 @@ impl InfoReport {
 }
 
 impl PathReport {
+    /// Bytes of the project folder's own state, without the shared repository index.
+    fn folder_bytes(&self) -> u64 {
+        self.bytes
+            .saturating_sub(SharedIndex::total_bytes(&self.shared_index))
+    }
+
     /// The symbol and edge counts the row shows: while its server indexes and has counted
     /// any, the counts so far; otherwise the last published totals.
     fn counts(&self) -> (Option<u64>, Option<u64>) {
@@ -2180,7 +2219,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_defaults_to_initial() {
+    fn sync_defaults_to_initial_and_the_configured_revisions() {
         let default = Cli::try_parse_from(["rift", "index", "sync"]).expect("default sync");
         assert!(matches!(
             default.command,
@@ -2188,7 +2227,7 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: false,
                     full: false,
-
+                    max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
                 }
@@ -2202,7 +2241,7 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: true,
                     full: false,
-
+                    max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
                 }
@@ -2213,6 +2252,7 @@ mod tests {
             "index",
             "sync",
             "--full",
+            "--max-revisions=7",
             "--background",
             "--projects",
         ])
@@ -2223,13 +2263,18 @@ mod tests {
                 command: IndexCommand::Sync {
                     initial: false,
                     full: true,
-
+                    max_revisions: Some(7),
                     background: true,
                     selection: IndexSelection { projects: true },
                 }
             })
         ));
-        for flags in [vec!["--initial", "--full"], vec!["--full", "--initial"]] {
+        for flags in [
+            vec!["--initial", "--full"],
+            vec!["--full", "--initial"],
+            vec!["--max-revisions=0"],
+            vec!["--max-revisions=100001"],
+        ] {
             assert!(
                 Cli::try_parse_from(["rift", "index", "sync"].into_iter().chain(flags)).is_err()
             );
@@ -2371,6 +2416,7 @@ mod tests {
                     name: None,
                     namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
+                    shared_index: None,
                     symbols: Some(18_234),
                     edges: Some(40_112),
                     syncing: false,
@@ -2381,6 +2427,7 @@ mod tests {
                     name: None,
                     namespace: SymbolNamespace::Local,
                     bytes: 2_300_000,
+                    shared_index: None,
                     symbols: None,
                     edges: None,
                     syncing: true,
@@ -2468,6 +2515,7 @@ mod tests {
                 name: name.to_owned(),
             },
             bytes,
+            shared_index: None,
             symbols: counts.map(|(symbols, _)| symbols),
             edges: counts.map(|(_, edges)| edges),
             syncing: sync.is_some_and(|sync| sync.indexing),
@@ -2498,6 +2546,7 @@ mod tests {
                     name: None,
                     namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
+                    shared_index: None,
                     symbols: Some(18_234),
                     edges: Some(40_112),
                     syncing: false,

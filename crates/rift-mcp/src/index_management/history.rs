@@ -1,6 +1,6 @@
 //! Index management over the same Git revision plans and fill locks as the server.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use rift_error::{RiftError, errors};
@@ -17,8 +17,7 @@ use crate::validation::ConfigurationState;
 pub(super) fn sync(
     root: &Path,
     configuration: &ConfigurationState,
-    mode: SyncMode,
-
+    (mode, max_revisions): (SyncMode, Option<u64>),
     cancellation: &CancellationToken,
 ) -> Result<usize, RiftError> {
     let history = configuration.history_configuration();
@@ -26,7 +25,10 @@ pub(super) fn sync(
         return Ok(0);
     }
     let analysis = match analysis(root, configuration, &history) {
-        Ok(analysis) => analysis,
+        Ok(analysis) => match max_revisions {
+            Some(revisions) => analysis.with_selection_bound(revisions),
+            None => analysis,
+        },
         Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(0),
         Err(error) => return Err(error),
     };
@@ -92,8 +94,9 @@ pub(super) fn prune(
     if let Err(error) = ConfigurationState::accept(root).accepted {
         return Err((*error).clone());
     }
-    let mut selected = BTreeSet::new();
-    let mut pruned = super::Pruned::default();
+    // A repository may have more than one derivation for different configurations. Worktrees
+    // sharing one derivation read one store, which keeps what any of them selects.
+    let mut stores: BTreeMap<String, (StoreLocation, BTreeSet<String>)> = BTreeMap::new();
     let total = roots.len();
     for (visited, worktree) in roots.into_iter().enumerate() {
         progress(visited + 1, total);
@@ -114,18 +117,25 @@ pub(super) fn prune(
         let location = StoreLocation::repository(repository.common_directory(), &revision);
         state::ensure_directory(location.folder())?;
         let database = location.database();
-        // A repository may have more than one derivation for different configurations.
-        // Worktrees sharing one derivation visit its scope once.
-        if !selected.insert(revision.clone())
-            || !state::regular_file(&database)?
-            || !location.has_scope()?
-        {
+        if !state::regular_file(&database)? || !location.has_scope()? {
             continue;
         }
-        let mut keep = checkouts.clone();
         let history = configuration.history_configuration();
         let plan = analysis(&worktree, &configuration, &history)?.plan(&HashMap::new())?;
+        let (_, keep) = stores
+            .entry(revision)
+            .or_insert_with(|| (location, checkouts.clone()));
         keep.extend(plan.keep().iter().cloned());
+    }
+    trim_stores(stores.into_values())
+}
+
+/// Removes every commit outside each store's kept set and checkpoints the store.
+fn trim_stores(
+    stores: impl Iterator<Item = (StoreLocation, BTreeSet<String>)>,
+) -> Result<super::Pruned, RiftError> {
+    let mut pruned = super::Pruned::default();
+    for (location, keep) in stores {
         let store = HistoryStore::open(&location)?;
         let mut writer = filler(&store, "prune index history")?;
         let before = store_bytes();
@@ -138,7 +148,7 @@ pub(super) fn prune(
         pruned.bytes_before = pruned.bytes_before.saturating_add(before);
         pruned.bytes_after = pruned.bytes_after.saturating_add(after);
         pruned.free_bytes = pruned.free_bytes.saturating_add(
-            rift_tracing::PageCounts::read(&database)
+            rift_tracing::PageCounts::read(&location.database())
                 .map_or(0, rift_tracing::PageCounts::free_bytes),
         );
     }

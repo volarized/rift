@@ -1,5 +1,6 @@
 //! Index sync status and counts reported by the operator command.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,8 +23,39 @@ const COUNTS_BYTES_MAX: u64 = 512;
 pub struct IndexInfo {
     /// Index receipts, state sizes and sync status for each project folder.
     pub workspaces: Vec<WorkspaceIndexInfo>,
-    /// Bytes in the shared repository indexes, each counted once for all its worktrees.
-    pub shared_index_bytes: u64,
+}
+
+impl IndexInfo {
+    /// Bytes in the shared repository indexes, each counted once for all its project folders.
+    #[must_use]
+    pub fn shared_index_bytes(&self) -> u64 {
+        let shared = self
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace.shared_index.as_ref());
+        SharedIndex::total_bytes(shared)
+    }
+}
+
+/// The index one Git repository keeps for all its worktrees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedIndex {
+    /// The state folder in the repository's common Git directory.
+    pub directory: PathBuf,
+    /// Bytes of every file in that folder.
+    pub bytes: u64,
+}
+
+impl SharedIndex {
+    /// The summed bytes of `indexes`, one that several project folders read counted once.
+    #[must_use]
+    pub fn total_bytes<'a>(indexes: impl IntoIterator<Item = &'a Self>) -> u64 {
+        let distinct: BTreeMap<_, _> = indexes
+            .into_iter()
+            .map(|index| (index.directory.as_path(), index.bytes))
+            .collect();
+        distinct.into_values().fold(0, u64::saturating_add)
+    }
 }
 
 /// The persisted index and status of one project folder.
@@ -33,6 +65,8 @@ pub struct WorkspaceIndexInfo {
     pub root: PathBuf,
     /// Bytes of every file in its state folder: databases, their logs, and stores.
     pub bytes: u64,
+    /// The shared repository index this project folder reads, when Git tracks it.
+    pub shared_index: Option<SharedIndex>,
     /// The last indexed publication for this workspace, when available.
     pub counts: Option<IndexCounts>,
     /// Whether an explicit sync holds the workspace's sync lock.
@@ -57,10 +91,8 @@ const WORKTREES_FOLDER: &str = "worktrees";
 pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
     let mut output = IndexInfo {
         workspaces: Vec::new(),
-        shared_index_bytes: 0,
     };
-    let mut shared = Vec::new();
-    project(root, &mut output, &mut shared)?;
+    project(root, &mut output)?;
     Ok(output)
 }
 
@@ -74,10 +106,8 @@ pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
 pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftError> {
     let mut output = IndexInfo {
         workspaces: Vec::new(),
-        shared_index_bytes: 0,
     };
-    let mut shared = Vec::new();
-    project(root, &mut output, &mut shared)?;
+    project(root, &mut output)?;
     let mut served: Vec<_> = crate::proxy::served_indexes(root, home)?
         .into_iter()
         .map(|(_, path)| path)
@@ -89,7 +119,7 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
             .iter()
             .all(|workspace| workspace.root != served)
         {
-            project(&served, &mut output, &mut shared)?;
+            project(&served, &mut output)?;
         }
     }
     Ok(output)
@@ -97,23 +127,24 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
 
 /// Reads the project folder at `root`, then each project it serves by registration name:
 /// its profiles, each registered project, and each registered project's profiles.
-/// Worktrees and other indexes stay out, and so does the shared repository index size.
+/// Worktrees and other indexes stay out.
 ///
 /// # Errors
 /// Reports a configuration the proxy refuses, or unreadable workspace state.
 pub fn current_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftError> {
-    let mut workspaces = vec![workspace(root, None)?];
+    let mut workspaces = vec![workspace(root, None, &[])?];
     for (name, path) in crate::proxy::served_projects(root, home)? {
-        workspaces.push(workspace(&path, Some(name))?);
+        workspaces.push(workspace(&path, Some(name), &workspaces)?);
     }
-    Ok(IndexInfo {
-        workspaces,
-        shared_index_bytes: 0,
-    })
+    Ok(IndexInfo { workspaces })
 }
 
-/// The row of the one project folder at `root`.
-fn workspace(root: &Path, name: Option<String>) -> Result<WorkspaceIndexInfo, RiftError> {
+/// The row of the one project folder at `root`, beside the rows already `read`.
+fn workspace(
+    root: &Path,
+    name: Option<String>,
+    read: &[WorkspaceIndexInfo],
+) -> Result<WorkspaceIndexInfo, RiftError> {
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
     let repository = match Repository::open(&root) {
         Ok(repository) => Some(repository),
@@ -121,7 +152,28 @@ fn workspace(root: &Path, name: Option<String>) -> Result<WorkspaceIndexInfo, Ri
         Err(error) => return Err(error),
     };
     let shared_ready = shared_index_ready(repository.as_ref())?;
-    workspace_row(root, shared_ready, name)
+    let shared_index = shared_index(repository.as_ref(), read)?;
+    workspace_row(root, (shared_index, shared_ready), name)
+}
+
+/// The shared index of `repository`, measured once for all the rows already `read`.
+fn shared_index(
+    repository: Option<&Repository>,
+    read: &[WorkspaceIndexInfo],
+) -> Result<Option<SharedIndex>, RiftError> {
+    let Some(repository) = repository else {
+        return Ok(None);
+    };
+    let directory = repository.common_directory().join(RIFT_STATE_DIRECTORY);
+    let known = read
+        .iter()
+        .filter_map(|workspace| workspace.shared_index.as_ref())
+        .find(|index| index.directory == directory);
+    if let Some(index) = known {
+        return Ok(Some(index.clone()));
+    }
+    let bytes = state_bytes(&directory)?;
+    Ok(Some(SharedIndex { directory, bytes }))
 }
 
 /// Whether the shared repository index of `repository` holds an index database.
@@ -140,13 +192,14 @@ fn shared_index_ready(repository: Option<&Repository>) -> Result<bool, RiftError
 /// One project folder's row, reading counts when an index database is ready.
 fn workspace_row(
     root: PathBuf,
-    shared_ready: bool,
+    (shared_index, shared_ready): (Option<SharedIndex>, bool),
     name: Option<String>,
 ) -> Result<WorkspaceIndexInfo, RiftError> {
     let directory = state_directory(&root)?;
     let local_ready = !shared_ready && regular_file(&DatabaseName::Index.path(&directory))?;
     Ok(WorkspaceIndexInfo {
         bytes: state_bytes(&directory)?,
+        shared_index,
         counts: if shared_ready || local_ready {
             read_counts(&directory)?
         } else {
@@ -162,13 +215,8 @@ fn workspace_row(
     })
 }
 
-/// Appends the rows of the project at `root` and its linked worktrees,
-/// and adds its repository's shared index unless `shared` already holds it.
-fn project(
-    root: &Path,
-    output: &mut IndexInfo,
-    shared: &mut Vec<PathBuf>,
-) -> Result<(), RiftError> {
+/// Appends the rows of the project at `root` and its linked worktrees.
+fn project(root: &Path, output: &mut IndexInfo) -> Result<(), RiftError> {
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
     let repository = match Repository::open(&root) {
         Ok(repository) => Some(repository),
@@ -179,18 +227,8 @@ fn project(
         Some(repo) => history::workspace_roots(repo)?,
         _ => vec![root],
     };
-    let shared_directory = repository
-        .as_ref()
-        .map(|repository| repository.common_directory().join(RIFT_STATE_DIRECTORY));
     let shared_ready = shared_index_ready(repository.as_ref())?;
-    if let Some(directory) = shared_directory
-        && !shared.contains(&directory)
-    {
-        output.shared_index_bytes = output
-            .shared_index_bytes
-            .saturating_add(state_bytes(&directory)?);
-        shared.push(directory);
-    }
+    let shared_index = shared_index(repository.as_ref(), &output.workspaces)?;
     for root in roots {
         if output
             .workspaces
@@ -199,9 +237,8 @@ fn project(
         {
             continue;
         }
-        output
-            .workspaces
-            .push(workspace_row(root, shared_ready, None)?);
+        let row = workspace_row(root, (shared_index.clone(), shared_ready), None)?;
+        output.workspaces.push(row);
     }
     Ok(())
 }
@@ -340,9 +377,7 @@ pub(super) fn sync_running(directory: &Path) -> Result<bool, RiftError> {
 pub(super) fn spawn(
     root: &Path,
     directory: &Path,
-    mode: &'static str,
-
-    projects: bool,
+    sync: (&'static str, Option<u64>, bool),
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
     let path = directory.join(SYNC_LOG);
@@ -352,8 +387,7 @@ pub(super) fn spawn(
         .create(true)
         .open(&path)
         .map_err(|error| disk(&path, error))?;
-    crate::spawn::spawn_detached_index(root, (mode, projects), log)
-        .map_err(|error| disk(&path, error))
+    crate::spawn::spawn_detached_index(root, sync, log).map_err(|error| disk(&path, error))
 }
 
 fn disk(path: &Path, error: io::Error) -> RiftError {

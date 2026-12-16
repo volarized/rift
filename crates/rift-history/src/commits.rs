@@ -343,7 +343,7 @@ impl Repository {
         Ok(roots.into_iter().collect())
     }
 
-    /// All first-parent commits from `start`, newest
+    /// The newest `commits_max` first-parent commits from `start`, newest
     /// first: one commit read per listed commit. A commit on a shallow clone's
     /// boundary has no parent the walk can follow, so it is the last listed.
     ///
@@ -354,6 +354,7 @@ impl Repository {
     pub fn first_parent_window(
         &self,
         start: &ResolvedRevision,
+        commits_max: usize,
     ) -> Result<Vec<WindowCommit>, RiftError> {
         let shallow = self.inner.shallow_commits().map_err(|error| {
             errors::history::storage()
@@ -363,7 +364,7 @@ impl Repository {
         })?;
         let mut window = Vec::new();
         let mut next = Some(start.commit);
-        while let Some(id) = next {
+        while let Some(id) = next.filter(|_| window.len() < commits_max) {
             let commit = self.inner.find_commit(id).map_err(|error| {
                 errors::history::storage()
                     .operation("read commit")
@@ -386,8 +387,9 @@ impl Repository {
         Ok(window)
     }
 
-    /// The newest first-parent commits of a worktree that the default branch cannot reach.
-    /// Each commit carries its first parent even when the default branch holds that parent.
+    /// The newest first-parent commits of a worktree that the default branch cannot reach,
+    /// at most `commits_max`. Each commit carries its first parent even when the default
+    /// branch holds that parent.
     ///
     /// # Errors
     ///
@@ -396,11 +398,12 @@ impl Repository {
         &self,
         head: &ResolvedRevision,
         default: &ResolvedRevision,
+        commits_max: usize,
     ) -> Result<Vec<WindowCommit>, RiftError> {
-        if head == default {
+        if head == default || commits_max == 0 {
             return Ok(Vec::new());
         }
-        let mut window = self.first_parent_window(head)?;
+        let mut window = self.first_parent_window(head, commits_max)?;
         if let Some(position) = window
             .iter()
             .position(|commit| commit.parent() == Some(default))

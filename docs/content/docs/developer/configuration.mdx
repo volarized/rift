@@ -1043,6 +1043,7 @@ disable them:
 ```toml
 [providers.history]
 enabled = true
+max_revisions = 100
 strategy = "everything"
 batch_commits = 25
 batch_size = "1000000b"
@@ -1062,6 +1063,9 @@ background, and the configuration allows you to describe:
 
 - `strategy` - which revisions the store holds: `everything`, the newest first-parent commits of
   the default branch and changes in live worktrees, or `selective`, the releases `releases` names
+- `max_revisions` - how many revisions the store holds, 1 to 100000: under `everything`, that many
+  commits of the default branch and that many of the changes each live worktree adds; under
+  `selective`, the newest releases
 - `releases` - tag names or tag patterns such as `v1.*`, at most 64, which `selective` requires and
   no other strategy accepts. A pattern that does not compile as a glob, such as the unclosed class
   `v[1`, is refused
@@ -1078,6 +1082,10 @@ A fill waits a bounded time for the server to run no request before each batch, 
 `cpu_share`, pausing after each commit. The server reads this table at startup, so a change applies
 on the next start. The store keeps one file per server build and strategy, so changing `strategy`
 or `releases` fills a new store file.
+
+The commit a live worktree has checked out stays in the store even when `max_revisions` is too low
+to reach it. `rift index sync --max-revisions 10` indexes at most 10 revisions in total instead,
+for that sync only: a server that runs later fills the store up to `max_revisions`.
 
 <VersionBadge version="v0.0.44" />
 

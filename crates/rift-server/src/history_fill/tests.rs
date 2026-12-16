@@ -42,9 +42,32 @@ fn analysis(root: &Path, history: &HistoryConfiguration) -> TestResult<HistoryAn
 }
 
 fn everything() -> HistoryConfiguration {
+    HistoryConfiguration::default()
+}
+
+fn bounded(max_revisions: u64, history: HistoryConfiguration) -> HistoryConfiguration {
     HistoryConfiguration {
-        ..HistoryConfiguration::default()
+        max_revisions,
+        ..history
     }
+}
+
+/// The commits a plan over an empty store owes, in selection order.
+fn planned(analysis: &HistoryAnalysis) -> TestResult<Vec<String>> {
+    let plan = analysis.plan(&HashMap::new())?;
+    let pending: Vec<_> = plan
+        .pending()
+        .iter()
+        .map(|change| change.revision().commit_id())
+        .collect();
+    assert_eq!(plan.keep().len(), pending.len());
+    Ok(pending)
+}
+
+/// A worktree of `root` at `linked` on the new branch `side`, checked out at `start`.
+fn add_worktree(root: &Path, linked: &Path, start: &str) {
+    let path = linked.display().to_string();
+    git(root, &["worktree", "add", "-q", "-b", "side", &path, start]);
 }
 
 fn selective(releases: &[&str]) -> HistoryConfiguration {
@@ -217,6 +240,145 @@ fn the_default_branch_history_is_shared_with_linked_worktrees() -> TestResult {
     let plan = analysis(root, &everything())?.plan(&HashMap::new())?;
     assert_eq!(plan.keep().len(), 3);
     assert!(plan.keep().contains(&default));
+    Ok(())
+}
+
+#[test]
+fn the_revision_bound_applies_to_the_default_branch_and_each_worktree_apiece() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let others = tempfile::tempdir()?;
+    let linked = others.path().join("linked");
+    add_worktree(root, &linked, "HEAD~1");
+    for name in ["first", "second", "third"] {
+        write(&linked, &format!("src/{name}.rs"), "pub fn side() {}\n")?;
+        commit_all(&linked, name);
+    }
+    let window = |max| planned(&analysis(root, &bounded(max, everything()))?);
+    let [default, parent, start] = ["HEAD", "HEAD~1", "HEAD~2"].map(|spelling| rev(root, spelling));
+    let (default, parent, start) = (default?, parent?, start?);
+    let side = |spelling| rev(&linked, spelling);
+    assert_eq!(window(1)?, [default.clone(), side("HEAD")?]);
+    assert_eq!(
+        window(2)?,
+        [
+            default.clone(),
+            parent.clone(),
+            side("HEAD")?,
+            side("HEAD~1")?
+        ]
+    );
+    assert_eq!(
+        window(100)?,
+        [
+            default,
+            parent,
+            start,
+            side("HEAD")?,
+            side("HEAD~1")?,
+            side("HEAD~2")?
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_checkout_behind_the_window_keeps_its_own_commit() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let others = tempfile::tempdir()?;
+    let linked = others.path().join("linked");
+    add_worktree(root, &linked, "HEAD~2");
+    let old = rev(&linked, "HEAD")?;
+
+    let selected = planned(&analysis(&linked, &bounded(1, everything()))?)?;
+
+    assert_eq!(selected, [rev(root, "HEAD")?, old]);
+    Ok(())
+}
+
+#[test]
+fn a_worktree_keeps_its_window_while_the_repository_has_no_default_branch() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let others = tempfile::tempdir()?;
+    let linked = others.path().join("linked");
+    add_worktree(root, &linked, "HEAD");
+    let branch = rift_history::Repository::open(root)?
+        .default_branch_head()?
+        .ok_or("the fixture has a default branch")?
+        .commit_id();
+    // The main worktree moves to a branch without a commit, and its old branch goes.
+    for name in ["main", "master"] {
+        if rev(root, &format!("refs/heads/{name}")).is_ok() {
+            git(root, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+            git(root, &["branch", "-q", "-D", name]);
+        }
+    }
+    assert!(
+        rift_history::Repository::open(root)?
+            .default_branch_head()?
+            .is_none()
+    );
+
+    assert_eq!(
+        planned(&analysis(&linked, &bounded(2, everything()))?)?,
+        [branch, rev(&linked, "HEAD~1")?]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_selection_bound_counts_every_worktree_in_one_total() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let others = tempfile::tempdir()?;
+    let linked = others.path().join("linked");
+    add_worktree(root, &linked, "HEAD~1");
+    write(&linked, "src/side.rs", "pub fn side() {}\n")?;
+    commit_all(&linked, "work on the side");
+    // The bound replaces the configured one, whether it is wider or narrower.
+    let total =
+        |max| planned(&analysis(root, &bounded(2, everything()))?.with_selection_bound(max));
+    let commits = [
+        rev(root, "HEAD")?,
+        rev(root, "HEAD~1")?,
+        rev(root, "HEAD~2")?,
+        rev(&linked, "HEAD")?,
+    ];
+    for max in [1, 2, 3, 4] {
+        assert_eq!(total(max)?, commits[..usize::try_from(max)?]);
+    }
+    assert_eq!(total(10)?, commits);
+    Ok(())
+}
+
+#[test]
+fn a_release_bound_keeps_the_newest_and_counts_the_rest() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    git(root, &["tag", "v0.0.2", "HEAD~2"]);
+    git(root, &["tag", "v0.0.10", "HEAD"]);
+    git(root, &["tag", "v0.0.9", "HEAD~1"]);
+
+    let plan = analysis(root, &bounded(2, selective(&["v0.0.*"])))?.plan(&HashMap::new())?;
+
+    let pending: Vec<_> = plan
+        .pending()
+        .iter()
+        .map(|pending| (pending.revision().commit_id(), pending.held()))
+        .collect();
+    let (newest, oldest) = (rev(root, "HEAD")?, rev(root, "HEAD~1")?);
+    let compared = HeldCommit {
+        base: Some(oldest.clone()),
+        boundary: false,
+    };
+    let alone = HeldCommit {
+        base: None,
+        boundary: true,
+    };
+    assert_eq!(pending, [(newest, compared), (oldest, alone)]);
+    assert_eq!(plan.releases_past_bound(), 1);
     Ok(())
 }
 

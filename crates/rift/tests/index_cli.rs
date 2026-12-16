@@ -480,6 +480,37 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
 }
 
 #[test]
+fn info_counts_the_shared_repository_index_once_for_a_project_and_its_profile() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    git(&root, &["init", "-q"])?;
+    std::fs::create_dir(root.join("docs"))?;
+    std::fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = \"docs\"\n")?;
+    let shared = root.join(".git").join(".rift");
+    std::fs::create_dir(&shared)?;
+    std::fs::write(shared.join("index"), vec![0_u8; 2_000_000])?;
+    let own = indexed_project(&root, 1_000, 0, 5)?;
+    let docs = indexed_project(&root.join("docs"), 500, 0, 7)?;
+
+    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+
+    let sizes = |row: usize| {
+        let row = &info["paths"][row];
+        (row["bytes"].as_u64(), row["total_bytes"].as_u64())
+    };
+    let total = own + docs + 2_000_000;
+    assert_eq!(sizes(0), (Some(own + 2_000_000), Some(total)), "{info}");
+    assert_eq!(
+        sizes(1),
+        (Some(docs + 2_000_000), Some(docs + 2_000_000)),
+        "{info}"
+    );
+    assert_eq!(info["bytes"].as_u64(), Some(total), "{info}");
+    Ok(())
+}
+
+#[test]
 fn info_includes_registered_projects_worktree_indexes() -> TestResult {
     let workspace = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;
@@ -1072,5 +1103,51 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
         "{all}"
     );
     assert_eq!(all["failed"], 0, "{all}");
+    Ok(())
+}
+
+/// Waits until the detached sync of the index at `root` published it and ended.
+fn wait_for_detached_sync(root: &Path, home: &Path) -> TestResult {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let info = json(&rift(root, home, &["index", "info", "--json"])?)?;
+        if info["paths"][0]["symbols"].is_u64() && info["syncing"] == false {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let log = std::fs::read_to_string(root.join(".rift").join("index-sync.log"));
+            return Err(format!("the detached sync never ended: {info}; log: {log:?}").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResult {
+    for scope in [&[][..], &["--projects"]] {
+        let workspace = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let root = workspace.path();
+        git(root, &["init", "-q"])?;
+        for change in 0..3 {
+            std::fs::write(
+                root.join("change.rs"),
+                format!("pub fn change_{change}() {{}}\n"),
+            )?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", &format!("change {change}")])?;
+        }
+
+        let detached = ["index", "sync", "--background", "--max-revisions", "1"];
+        let launched = rift(root, home.path(), &[&detached, scope].concat())?;
+        assert!(launched.status.success(), "{launched:?}");
+        wait_for_detached_sync(root, home.path())?;
+
+        let synced = json(&rift(root, home.path(), &["index", "sync", "--json"])?)?;
+        assert_eq!(
+            synced["revisions"], 2,
+            "the detached sync indexed one of three, {scope:?}: {synced}"
+        );
+    }
     Ok(())
 }

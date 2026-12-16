@@ -102,6 +102,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
         warned_tags: HashSet::new(),
+        warned_past_bound: 0,
         gate,
     })
 }
@@ -248,6 +249,7 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
     let task = history_task(root, None)?;
     let (answer, answered) = tokio::sync::oneshot::channel();
     let pass = super::HistoryPass {
+        revisions: None,
         full: false,
         answer,
     };
@@ -280,6 +282,52 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
             .held()?
             .contains_key(&head_of(root)?)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pass_beside_another_filler_counts_the_held_revisions_within_its_bound() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let task = history_task(root, None)?;
+    let configuration = ConfigurationState::accept(root);
+    let opened = OpenedStore::open_with_owner(
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        &configuration,
+        &configuration.history_configuration(),
+        ANALYZER_A,
+    );
+    let opened = tokio::task::spawn_blocking(opened)
+        .await?
+        .ok_or("a committed workspace opens its history store")?;
+    let work = super::PassWork {
+        store: Arc::clone(&task.store),
+        open: opened.open,
+        stop: CancellationToken::new(),
+    };
+    let pass = |revisions| {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let pass = super::HistoryPass {
+            revisions,
+            full: false,
+            answer,
+        };
+        (pass, answered)
+    };
+    let (every, answered) = pass(None);
+    let filler = super::run_pass(None, &work, every).await;
+    assert!(filler.is_some(), "the fill lock stays held by this filler");
+    assert_eq!(answered.await??, 2);
+
+    for (revisions, expected) in [(Some(1), 1), (None, 2)] {
+        let (bounded, answered) = pass(revisions);
+        assert!(
+            super::run_pass(None, &work, bounded).await.is_none(),
+            "a pass without the fill lock hands no filler back"
+        );
+        assert_eq!(answered.await??, expected, "{revisions:?}");
+    }
+    assert_eq!(held(&task)?, 2);
     Ok(())
 }
 
@@ -328,7 +376,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
     tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
     let pass = tokio::spawn({
         let lane = lane.clone();
-        async move { lane.sync(false).await }
+        async move { lane.sync(None, false).await }
     });
     while !lane.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -432,7 +480,7 @@ async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> Test
         &cancellation,
     )
     .await?;
-    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync(false)).await??;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync(None, false)).await??;
 
     assert_eq!(revisions, 3, "the pass wrote every commit it selects");
     assert!(Arc::ptr_eq(&first.writer, &second.writer));
@@ -440,6 +488,12 @@ async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> Test
     assert!(
         reads.commit(&linked_head)?.is_some(),
         "the linked worktree's pass wrote its own commit"
+    );
+    let bounded = tokio::time::timeout(FILL_WAIT_MAX, second.sync(Some(2), false)).await??;
+    assert_eq!(bounded, 2, "the limit counts every worktree in one total");
+    assert!(
+        reads.commit(&linked_head)?.is_some(),
+        "a bounded pass leaves the configured window stored"
     );
     cancellation.cancel();
     Ok(())
@@ -495,7 +549,7 @@ async fn a_lane_that_stops_with_a_pass_waiting_leaves_the_other_lanes_filling() 
     let second = start(&linked, ANALYZER_A, Arc::new(IdleTracker::new()), &stopped).await?;
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync(false).await }
+        async move { second.sync(None, false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -581,7 +635,7 @@ async fn a_pass_writes_after_another_lane_stopped_in_the_middle_of_a_batch() -> 
     stopped.cancel();
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync(false).await }
+        async move { second.sync(None, false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -1187,5 +1241,39 @@ fn an_unversioned_release_tag_warns_once_while_all_releases_are_selected() -> Te
         ]
     );
     assert!(records[0].1.contains("vnext"), "{records:?}");
+    Ok(())
+}
+
+#[test]
+fn releases_past_the_bound_warn_once_for_each_count() -> TestResult {
+    let directory = committed_workspace(
+        "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\nmax_revisions = 1\n",
+    )?;
+    let root = directory.path();
+    git(root, &["tag", "v1.0.0", "HEAD~1"]);
+    git(root, &["tag", "v2.0.0", "HEAD"]);
+    let mut task = history_task(root, None)?;
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+
+    let plan = task.analysis.plan(&HashMap::new())?;
+    task.record_releases(&plan);
+    task.record_releases(&plan);
+    fs::write(root.join("lib.rs"), "pub fn beacon() { let _third = 3; }\n")?;
+    commit_all(root, "third beacon");
+    git(root, &["tag", "v3.0.0", "HEAD"]);
+    let plan = task.analysis.plan(&HashMap::new())?;
+    task.record_releases(&plan);
+    drop(recorder);
+
+    let records = records_at(&mut drain, "history.plan");
+    let counts = records
+        .iter()
+        .map(|(message, fields)| {
+            assert!(message.contains("max_revisions"), "{message}");
+            let fields: serde_json::Value = serde_json::from_str(fields)?;
+            Ok(fields["releases"].to_string())
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    assert_eq!(counts, [r#""1""#, r#""2""#], "{records:?}");
     Ok(())
 }

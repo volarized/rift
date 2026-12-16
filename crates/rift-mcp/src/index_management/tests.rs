@@ -56,7 +56,7 @@ async fn sync_writes_documentation_pages_while_source_preparation_is_held() -> T
         sync(
             &sync_root,
             BuildCheckout::Unversioned,
-            SyncMode::Initial,
+            (SyncMode::Initial, None),
             &move |event| recorded.lock().expect("progress").push(event),
         )
         .await
@@ -98,7 +98,13 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     fixture(root)?;
     let progress = std::sync::Mutex::new(Vec::new());
     let record = |event| progress.lock().expect("progress").push(event);
-    let first = sync(root, BuildCheckout::Unversioned, SyncMode::Initial, &record).await?;
+    let first = sync(
+        root,
+        BuildCheckout::Unversioned,
+        (SyncMode::Initial, None),
+        &record,
+    )
+    .await?;
     assert_eq!(first.revisions_written, 4);
     assert!(first.counts.symbols >= 2);
     assert!(first.counts.edges >= 1);
@@ -139,19 +145,37 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
         1
     );
     let mut indexed = info(root)?;
-    assert!(indexed.shared_index_bytes > 0);
+    assert!(indexed.shared_index_bytes() > 0);
     let workspace = indexed.workspaces.remove(0);
     assert_eq!(workspace.bytes, files_bytes(&root.join(".rift"))?);
     assert_eq!(workspace.counts, Some(first.counts));
     assert!(!workspace.syncing);
-    let reused = sync(root, BuildCheckout::Unversioned, SyncMode::Initial, &|_| {}).await?;
+    let reused = sync(
+        root,
+        BuildCheckout::Unversioned,
+        (SyncMode::Initial, None),
+        &|_| {},
+    )
+    .await?;
     assert_eq!(reused.revisions_written, 0);
-    let refreshed = sync(root, BuildCheckout::Unversioned, SyncMode::Full, &|_| {}).await?;
+    let refreshed = sync(
+        root,
+        BuildCheckout::Unversioned,
+        (SyncMode::Full, None),
+        &|_| {},
+    )
+    .await?;
     assert_eq!(refreshed.revisions_written, 4);
     let revision = history::store_revision(&ConfigurationState::accept(root));
     let store = StoreLocation::repository(&root.join(".git"), &revision);
     assert_eq!(held(&store)?.len(), 4);
-    let _ = sync(root, BuildCheckout::Unversioned, SyncMode::Initial, &|_| {}).await?;
+    let _ = sync(
+        root,
+        BuildCheckout::Unversioned,
+        (SyncMode::Initial, None),
+        &|_| {},
+    )
+    .await?;
     let retained = held(&store)?;
     assert_eq!(retained.len(), 4);
     assert!(
@@ -202,7 +226,7 @@ async fn sync_analyzes_every_selected_revision_across_live_worktrees() -> TestRe
     let synced = sync(
         &root,
         BuildCheckout::Unversioned,
-        SyncMode::Initial,
+        (SyncMode::Initial, None),
         &record,
     )
     .await?;
@@ -275,7 +299,7 @@ fn pruning_keeps_every_selected_revision_in_the_shared_store() -> TestResult {
         history::sync(
             &root,
             &root_config,
-            SyncMode::Initial,
+            (SyncMode::Initial, None),
             &tokio_util::sync::CancellationToken::new(),
         )?,
         6
@@ -295,8 +319,7 @@ fn pruning_keeps_every_selected_revision_in_the_shared_store() -> TestResult {
         );
     }
 
-    // Two in total: the default branch's newest two, and the linked checkout beside them.
-    // A window per worktree would keep the linked branch's two changes as well.
+    // Every stored commit is in the configured window, so a prune has nothing to remove.
     let pruned = prune(&root, &|_, _| {})?;
 
     assert_eq!(pruned.revisions, 0);
@@ -340,7 +363,7 @@ fn older_checkout(
     history::sync(
         &root,
         &configuration,
-        SyncMode::Initial,
+        (SyncMode::Initial, None),
         &tokio_util::sync::CancellationToken::new(),
     )?;
     let shared =
@@ -394,6 +417,75 @@ fn pruning_refuses_a_worktree_whose_checkout_cannot_be_read_and_keeps_the_store(
     Ok(())
 }
 
+/// A prune keeps what any worktree sharing the store selects, and the commit each live
+/// worktree has checked out.
+#[test]
+fn a_prune_keeps_the_widest_configured_window_of_the_worktrees() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    let checkouts = [&root, &worktree].map(|at| -> Result<String, rift_error::RiftError> {
+        Ok(rift_history::Repository::open(at)?
+            .resolve("HEAD")?
+            .commit_id())
+    });
+    let narrow = |at: &Path| {
+        fs::write(
+            at.join("rift.toml"),
+            "[providers.history]\nmax_revisions = 1\n",
+        )
+    };
+    for narrowed in [&root, &worktree] {
+        narrow(narrowed)?;
+        assert_eq!(prune(&root, &|_, _| {})?.revisions, 0);
+        fs::remove_file(narrowed.join("rift.toml"))?;
+    }
+    narrow(&root)?;
+    narrow(&worktree)?;
+
+    let pruned = prune(&root, &|_, _| {})?;
+
+    assert_eq!(pruned.revisions, 2);
+    let retained = held(&shared)?;
+    assert_eq!(retained.len(), 2);
+    for checkout in checkouts {
+        assert!(retained.contains_key(&checkout?));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sync_limit_bounds_the_revisions_and_refuses_values_out_of_range() -> TestResult {
+    let repository = tempfile::tempdir()?;
+    let root = repository.path();
+    fixture(root)?;
+    let bounded = async |max_revisions| {
+        let mode = (SyncMode::Initial, max_revisions);
+        sync(root, BuildCheckout::Unversioned, mode, &|_| {}).await
+    };
+    for refused in [0, 100_001] {
+        let error = bounded(Some(refused)).await.expect_err("out of range");
+        assert!(
+            error
+                .to_string()
+                .contains("a revision limit from 1 to 100000"),
+            "{error}"
+        );
+    }
+
+    assert_eq!(bounded(Some(2)).await?.revisions_written, 2);
+
+    let revision = history::store_revision(&ConfigurationState::accept(root));
+    let store = StoreLocation::repository(&root.join(".git"), &revision);
+    assert_eq!(held(&store)?.len(), 2);
+    assert_eq!(
+        bounded(None).await?.revisions_written,
+        2,
+        "a sync without a limit fills the configured window"
+    );
+    assert_eq!(held(&store)?.len(), 4);
+    Ok(())
+}
+
 fn held(
     location: &StoreLocation,
 ) -> Result<HashMap<String, rift_history_store::HeldCommit>, rift_error::RiftError> {
@@ -435,7 +527,7 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
         super::history::sync(
             &history_root,
             &crate::validation::ConfigurationState::accept(&history_root),
-            SyncMode::Initial,
+            (SyncMode::Initial, None),
             &tokio_util::sync::CancellationToken::new(),
         )
     })
@@ -467,14 +559,26 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
             *holder.lock().expect("holder") = Some(connection);
         }
     };
-    let locked = sync(root, BuildCheckout::Unversioned, SyncMode::Initial, &lock).await?;
+    let locked = sync(
+        root,
+        BuildCheckout::Unversioned,
+        (SyncMode::Initial, None),
+        &lock,
+    )
+    .await?;
     drop(holder.lock().expect("holder").take());
     let unfilled = history(&locked.warnings);
     assert_eq!(unfilled.len(), 1, "{unfilled:?}");
     assert!(unfilled[0].paths.iter().any(|path| path == "src/lib.rs"));
     assert_eq!(versions()?, 0);
 
-    let filled = sync(root, BuildCheckout::Unversioned, SyncMode::Initial, &|_| {}).await?;
+    let filled = sync(
+        root,
+        BuildCheckout::Unversioned,
+        (SyncMode::Initial, None),
+        &|_| {},
+    )
+    .await?;
     assert_eq!(history(&filled.warnings), []);
     assert!(versions()? > 0);
     Ok(())
@@ -726,7 +830,7 @@ fn pruning_skips_a_worktree_whose_configuration_is_refused_and_prunes_the_rest()
     history::sync(
         &root,
         &configuration,
-        SyncMode::Initial,
+        (SyncMode::Initial, None),
         &tokio_util::sync::CancellationToken::new(),
     )?;
     let shared =
