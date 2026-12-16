@@ -480,6 +480,37 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
 }
 
 #[test]
+fn info_counts_the_shared_repository_index_once_for_a_project_and_its_profile() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    git(&root, &["init", "-q"])?;
+    std::fs::create_dir(root.join("docs"))?;
+    std::fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = \"docs\"\n")?;
+    let shared = root.join(".git").join(".rift");
+    std::fs::create_dir(&shared)?;
+    std::fs::write(shared.join("index"), vec![0_u8; 2_000_000])?;
+    let own = indexed_project(&root, 1_000, 0, 5)?;
+    let docs = indexed_project(&root.join("docs"), 500, 0, 7)?;
+
+    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+
+    let sizes = |row: usize| {
+        let row = &info["paths"][row];
+        (row["bytes"].as_u64(), row["total_bytes"].as_u64())
+    };
+    let total = own + docs + 2_000_000;
+    assert_eq!(sizes(0), (Some(own + 2_000_000), Some(total)), "{info}");
+    assert_eq!(
+        sizes(1),
+        (Some(docs + 2_000_000), Some(docs + 2_000_000)),
+        "{info}"
+    );
+    assert_eq!(info["bytes"].as_u64(), Some(total), "{info}");
+    Ok(())
+}
+
+#[test]
 fn info_includes_registered_projects_worktree_indexes() -> TestResult {
     let workspace = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;

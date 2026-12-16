@@ -14,7 +14,7 @@ use rift_protocol::lock::IndexCompactStep;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use state::write_counts;
-pub use state::{IndexInfo, WorkspaceIndexInfo, current_info, info, served_info};
+pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
 
 use crate::{BuildCheckout, WorkspaceStorage};
 

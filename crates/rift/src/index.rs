@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{
-    self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
+    self, IndexInfo, IndexProgress, SharedIndex, SyncMode, SyncWarning, SyncWarningKind,
 };
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
@@ -493,7 +493,11 @@ struct PathReport {
     name: Option<String>,
     #[serde(skip)]
     namespace: SymbolNamespace,
+    /// Bytes of this project's index. Without `--projects`, they include the shared
+    /// repository index it reads.
     bytes: u64,
+    #[serde(skip)]
+    shared_index: Option<SharedIndex>,
     symbols: Option<u64>,
     edges: Option<u64>,
     syncing: bool,
@@ -502,30 +506,38 @@ struct PathReport {
 }
 
 impl InfoReport {
-    /// The report of `info`; `projects` keeps the shared repository index size.
+    /// The report of `info`. With `projects`, the shared repository index size stands apart
+    /// from the rows; without, each row includes the shared index its project reads.
     fn read(info: IndexInfo, projects: bool) -> Self {
+        let shared_index_bytes = info.shared_index_bytes();
         let bytes = info
             .workspaces
             .iter()
-            .fold(info.shared_index_bytes, |total, workspace| {
+            .fold(shared_index_bytes, |total, workspace| {
                 total.saturating_add(workspace.bytes)
             });
         Self {
             bytes,
-            shared_index_bytes: projects.then_some(info.shared_index_bytes),
+            shared_index_bytes: projects.then_some(shared_index_bytes),
             syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
             paths: info
                 .workspaces
                 .into_iter()
-                .map(|workspace| PathReport {
-                    path: workspace.root,
-                    name: workspace.name,
-                    namespace: workspace.namespace,
-                    bytes: workspace.bytes,
-                    symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
-                    edges: workspace.counts.as_ref().map(|counts| counts.edges),
-                    syncing: workspace.syncing,
-                    sync: None,
+                .map(|workspace| {
+                    let shared_index = workspace.shared_index.filter(|_| !projects);
+                    PathReport {
+                        path: workspace.root,
+                        name: workspace.name,
+                        namespace: workspace.namespace,
+                        bytes: workspace
+                            .bytes
+                            .saturating_add(SharedIndex::total_bytes(&shared_index)),
+                        shared_index,
+                        symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
+                        edges: workspace.counts.as_ref().map(|counts| counts.edges),
+                        syncing: workspace.syncing,
+                        sync: None,
+                    }
                 })
                 .collect(),
         }
@@ -1695,6 +1707,8 @@ impl InfoReport {
             .collect()
     }
 
+    /// Each row's subtree totals. A shared repository index that several rows of one
+    /// subtree read counts once.
     fn row_totals(&self) -> Vec<RowTotals> {
         let parents = self.parents();
         let own: Vec<_> = self
@@ -1703,19 +1717,28 @@ impl InfoReport {
             .map(|row| {
                 let (symbols, edges) = row.counts();
                 RowTotals {
-                    bytes: row.bytes,
+                    bytes: row.folder_bytes(),
                     symbols,
                     edges,
                 }
             })
             .collect();
         let mut totals = own.clone();
+        let mut shared: Vec<Vec<&SharedIndex>> = self
+            .paths
+            .iter()
+            .map(|row| row.shared_index.iter().collect())
+            .collect();
         for (index, own) in own.into_iter().enumerate() {
             let mut parent = parents[index];
-            while let Some(index) = parent {
-                totals[index].add(own);
-                parent = parents[index];
+            while let Some(ancestor) = parent {
+                totals[ancestor].add(own);
+                shared[ancestor].extend(&self.paths[index].shared_index);
+                parent = parents[ancestor];
             }
+        }
+        for (total, shared) in totals.iter_mut().zip(shared) {
+            total.bytes = total.bytes.saturating_add(SharedIndex::total_bytes(shared));
         }
         totals
     }
@@ -1912,6 +1935,12 @@ impl InfoReport {
 }
 
 impl PathReport {
+    /// Bytes of the project folder's own state, without the shared repository index.
+    fn folder_bytes(&self) -> u64 {
+        self.bytes
+            .saturating_sub(SharedIndex::total_bytes(&self.shared_index))
+    }
+
     /// The symbol and edge counts the row shows: while its server indexes and has counted
     /// any, the counts so far; otherwise the last published totals.
     fn counts(&self) -> (Option<u64>, Option<u64>) {
@@ -2387,6 +2416,7 @@ mod tests {
                     name: None,
                     namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
+                    shared_index: None,
                     symbols: Some(18_234),
                     edges: Some(40_112),
                     syncing: false,
@@ -2397,6 +2427,7 @@ mod tests {
                     name: None,
                     namespace: SymbolNamespace::Local,
                     bytes: 2_300_000,
+                    shared_index: None,
                     symbols: None,
                     edges: None,
                     syncing: true,
@@ -2484,6 +2515,7 @@ mod tests {
                 name: name.to_owned(),
             },
             bytes,
+            shared_index: None,
             symbols: counts.map(|(symbols, _)| symbols),
             edges: counts.map(|(_, edges)| edges),
             syncing: sync.is_some_and(|sync| sync.indexing),
@@ -2514,6 +2546,7 @@ mod tests {
                     name: None,
                     namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
+                    shared_index: None,
                     symbols: Some(18_234),
                     edges: Some(40_112),
                     syncing: false,

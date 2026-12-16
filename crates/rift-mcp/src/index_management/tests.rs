@@ -145,7 +145,7 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
         1
     );
     let mut indexed = info(root)?;
-    assert!(indexed.shared_index_bytes > 0);
+    assert!(indexed.shared_index_bytes() > 0);
     let workspace = indexed.workspaces.remove(0);
     assert_eq!(workspace.bytes, files_bytes(&root.join(".rift"))?);
     assert_eq!(workspace.counts, Some(first.counts));

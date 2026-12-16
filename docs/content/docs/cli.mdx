@@ -40,13 +40,17 @@ lines; their outcome output keeps its existing format.
 
 `rift index info` lists the current project, then each project and profile it serves as a
 child row named by its registration name, as in `|- docs`. Each row shows its index size, symbol
-and edge counts, and current indexing state. With `--projects`, it lists every project folder the
-current project serves, with their worktrees, and adds the totals and the shared repository index;
-those totals include every listed path and each shared repository index once.
+and edge counts, and current indexing state. In a Git repository, the index size includes the
+shared repository index, which every worktree of that repository reads.
+
+With `--projects`, it lists every project folder the current project serves, with their worktrees,
+and adds the totals and the shared repository index. There, each row shows the size without the
+shared repository index, and the totals include every listed path and each shared index once.
 
 In text output, each parent row includes its own index and all descendants. A symbol or edge
 total is unknown if any member of that subtree has an unknown value for that column; the table
 shows unknown values as an em dash. Table sizes use decimal units rounded to one decimal.
+A shared repository index that a project and its profiles read counts once in their total.
 JSON keeps each path's own `bytes`, `symbols`, and `edges` and adds `total_bytes`, `total_symbols`,
 and `total_edges` for its subtree. Unknown JSON counts are `null`.
 While a sync runs, table and JSON counts use the live counts collected so far.
