@@ -1,6 +1,6 @@
-//! Committed files in their working form, using built-in Git conversions alone.
+//! Git file conversions using built-in filters alone.
 
-use gix::bstr::ByteSlice as _;
+use gix::{bstr::ByteSlice as _, filter::plumbing::pipeline::convert::ToGitOutcome};
 use rift_error::{RiftError, errors};
 
 use crate::repository::{Repository, TreeFile};
@@ -9,13 +9,13 @@ const FILTER_ATTRIBUTE: &str = "filter";
 const WORKING_TREE_ENCODING_ATTRIBUTE: &str = "working-tree-encoding";
 const UTF16_ENCODING_PREFIX: &str = "UTF-16";
 
-/// One committed file in the form the working tree holds it.
+/// File bytes after built-in Git conversion, or an attribute refusing conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkingForm {
-    /// The committed bytes after the built-in conversions alone: `eol`,
+    /// File bytes after the built-in conversions alone: `eol`,
     /// `ident`, and `working-tree-encoding`.
     Converted(Vec<u8>),
-    /// The path's attributes name a `filter` driver, whose smudge command a
+    /// The path's attributes name a `filter` driver, whose external command a
     /// read never runs.
     Filtered {
         /// The driver the `filter` attribute names.
@@ -38,7 +38,7 @@ impl Repository {
     /// Returns [`RiftError`] for an unreadable index or attribute file.
     pub fn working_forms(&self) -> Result<WorkingForms<'_>, RiftError> {
         let repository = self.driver_free()?;
-        let (pipeline, _index) = repository.filter_pipeline(None).map_err(|error| {
+        let (pipeline, index) = repository.filter_pipeline(None).map_err(|error| {
             errors::history::storage()
                 .operation("build filter pipeline")
                 .detail(&error)
@@ -54,6 +54,7 @@ impl Repository {
             pipeline,
             attributes,
             selected,
+            index,
         })
     }
 
@@ -86,14 +87,14 @@ impl Repository {
     }
 }
 
-/// Committed files read in the working form: one attribute lookup and one
-/// built-in conversion pipeline, reused across the paths one comparison reads.
+/// File conversions sharing one attribute cache and built-in Git pipeline.
 pub struct WorkingForms<'source> {
     source: &'source Repository,
     repository: gix::Repository,
     pipeline: gix::filter::plumbing::Pipeline,
     attributes: gix::worktree::Stack,
     selected: gix::attrs::search::Outcome,
+    index: gix::worktree::IndexPersistedOrInMemory,
 }
 
 impl std::fmt::Debug for WorkingForms<'_> {
@@ -115,7 +116,19 @@ impl WorkingForms<'_> {
     /// Returns [`RiftError`] for a blob past `bytes_max`, an unreadable
     /// object store or attribute file, or a conversion that fails.
     pub fn form(&mut self, file: &TreeFile, bytes_max: usize) -> Result<WorkingForm, RiftError> {
-        let repository_path = repository_path(&self.source.prefix, &file.path);
+        self.convert(&file.path, Conversion::ToWorktree(file, bytes_max))
+    }
+
+    /// Converts captured worktree bytes to repository form using Git's index and attributes.
+    ///
+    /// # Errors
+    /// Returns [`RiftError`] for unreadable attributes, index objects or failed conversions.
+    pub fn repository_form(&mut self, path: &str, bytes: &[u8]) -> Result<WorkingForm, RiftError> {
+        self.convert(path, Conversion::ToRepository(bytes))
+    }
+
+    fn convert(&mut self, path: &str, direction: Conversion<'_>) -> Result<WorkingForm, RiftError> {
+        let repository_path = repository_path(&self.source.prefix, path);
         let platform = self
             .attributes
             .at_entry(repository_path.as_str(), None, &self.repository.objects)
@@ -139,11 +152,27 @@ impl WorkingForms<'_> {
         {
             return Ok(WorkingForm::Encoded { encoding });
         }
-        let bytes = self.source.blob_bytes(file, bytes_max)?;
+        let bytes = match direction {
+            Conversion::ToWorktree(file, bytes_max) => {
+                std::borrow::Cow::Owned(self.source.blob_bytes(file, bytes_max)?)
+            }
+            Conversion::ToRepository(bytes) => std::borrow::Cow::Borrowed(bytes),
+        };
+        let bytes = bytes.as_ref();
+        if matches!(direction, Conversion::ToRepository(_)) {
+            return convert_repository_bytes(
+                &mut self.pipeline,
+                &self.repository,
+                &self.index,
+                &platform,
+                &repository_path,
+                bytes,
+            );
+        }
         let converted = self
             .pipeline
             .convert_to_worktree(
-                &bytes,
+                bytes,
                 repository_path.as_str().into(),
                 &mut |_, outcome| {
                     platform.matching_attributes(outcome);
@@ -164,6 +193,54 @@ impl WorkingForms<'_> {
         })?;
         Ok(WorkingForm::Converted(converted.to_vec()))
     }
+}
+
+fn convert_repository_bytes(
+    pipeline: &mut gix::filter::plumbing::Pipeline,
+    repository: &gix::Repository,
+    index: &gix::worktree::IndexPersistedOrInMemory,
+    platform: &gix::worktree::stack::Platform<'_>,
+    repository_path: &str,
+    bytes: &[u8],
+) -> Result<WorkingForm, RiftError> {
+    let converted = pipeline
+        .convert_to_git(
+            bytes,
+            std::path::Path::new(repository_path),
+            &mut |_, outcome| {
+                platform.matching_attributes(outcome);
+            },
+            &mut |buffer| {
+                let Some(entry) = index.entry_by_path(repository_path.into()) else {
+                    return Ok(None);
+                };
+                let blob = repository.find_blob(entry.id)?;
+                buffer.clear();
+                buffer.extend_from_slice(&blob.data);
+                Ok(Some(()))
+            },
+        )
+        .map_err(|error| {
+            errors::history::storage()
+                .operation("convert to repository form")
+                .detail(error)
+                .error()
+        })?;
+    match converted {
+        ToGitOutcome::Unchanged(bytes) | ToGitOutcome::Buffer(bytes) => {
+            Ok(WorkingForm::Converted(bytes.to_vec()))
+        }
+        ToGitOutcome::Process(_) => Err(errors::history::storage()
+            .operation("convert to repository form")
+            .detail("a driver answered")
+            .error()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Conversion<'a> {
+    ToRepository(&'a [u8]),
+    ToWorktree(&'a TreeFile, usize),
 }
 
 /// The value the selected attribute `name` is set to, if it is set to one.

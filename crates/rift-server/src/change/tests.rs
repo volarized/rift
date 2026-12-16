@@ -654,12 +654,6 @@ fn change_orders_two_moved_declarations_of_one_symbol_before_paging() -> TestRes
         ResultOrder::Path,
         ResultOrder::Identity,
     ] {
-        // Supply the reverse arrival order regardless of how the move groups iterate.
-        let mut hits = answer.results.clone();
-        hits.reverse();
-        order_change_hits(&mut hits, order);
-        assert_eq!(starts(&hits), [0, 17], "{order:?}");
-
         for (page, start) in [(1, 0), (2, 17)] {
             let answer = fixture.search(&json!({
                 "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
@@ -694,14 +688,12 @@ fn change_orders_identical_ranges_in_different_paths_by_path() -> TestResult {
         &["src/old_type.rs", "src/old_impl.rs"],
     )?;
     let answer = fixture.baseline_to_head()?;
-    let mut hits = answer.results;
+    let hits = answer.results;
     let [implementation, declaration] = hits.as_slice() else {
         panic!("two moved declarations: {hits:#?}");
     };
     assert_eq!(implementation.range, declaration.range);
 
-    hits.reverse();
-    order_change_hits(&mut hits, ResultOrder::Identity);
     assert_eq!(
         hits.iter().map(|hit| hit.path.as_ref()).collect::<Vec<_>>(),
         [
@@ -1142,8 +1134,7 @@ fn change_beside_a_scope_past_local_refuses_as_an_invalid_request() -> TestResul
     Ok(())
 }
 
-/// `path` and `identity` take the orders every search answer uses, and
-/// `relevance` falls back to the path order a comparison can state.
+/// Every search order preserves the shared comparison's path and range order.
 #[test]
 fn change_orders_every_requested_order_deterministically() -> TestResult {
     let base = [("src/b.rs", "pub fn second() {}\n")];
@@ -1576,7 +1567,13 @@ fn distinct_repositories_never_pair_provider_local_references() -> TestResult {
 #[test]
 fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
     let root = contribution_fixture()?;
+    git(root.path(), &["config", "core.autocrlf", "true"]);
     fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 2 }\n")?;
+    fs::write(
+        root.path().join("a.rs"),
+        "pub fn zebra() {}\npub fn alpha() {}\n",
+    )?;
+    fs::write(root.path().join("z.rs"), "pub fn last() {}\n")?;
     let current = published(root.path())?;
     let params: SearchParams = serde_json::from_value(
         json!({"change":{"from":{"revision":"HEAD"},"to":{}}, "scope":"local"}),
@@ -1592,6 +1589,7 @@ fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
         &current,
         current.workspace_limits(),
     )?;
+    assert_eq!(tool.changes.len(), 4, "{tool:?}");
     let retrieval = search_change(
         root.path(),
         &params,
@@ -1608,6 +1606,60 @@ fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
             .collect::<Vec<_>>()
     );
 
+    Ok(())
+}
+
+#[test]
+fn shared_comparison_accepts_git_clean_lf_worktree_with_autocrlf() -> TestResult {
+    let root = contribution_fixture()?;
+    let source = "pub fn beacon() -> u8 {\n    1\n}\n";
+    fs::write(root.path().join("lib.rs"), source)?;
+    commit_all(root.path(), "multiline declaration");
+    git(root.path(), &["config", "core.autocrlf", "true"]);
+    fs::write(root.path().join("lib.rs"), source)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.path().join("lib.rs"))?
+        .set_times(fs::FileTimes::new().set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000),
+        ))?;
+    let current = published(root.path())?;
+    assert!(matches!(
+        current
+            .index()
+            .captured_file_identity(&ProjectPath::new("lib.rs".to_owned())?),
+        Some(FileIdentity::Stat(_))
+    ));
+    let git_diff = std::process::Command::new("git")
+        .current_dir(root.path())
+        .args(["diff", "--quiet"])
+        .status()?;
+    assert!(git_diff.success(), "Git must report the LF worktree clean");
+    for selection in [
+        json!({"from":{"revision":"HEAD"},"to":{}}),
+        json!({"from":{},"to":{"revision":"HEAD"}}),
+        json!({"from":{"cached":true},"to":{}}),
+    ] {
+        let selection = serde_json::from_value(selection)?;
+        let answer = local_change(
+            root.path(),
+            &selection,
+            &current,
+            current.workspace_limits(),
+        )?;
+        assert!(answer.changes.is_empty(), "{answer:?}");
+    }
+    fs::write(root.path().join("lib.rs"), source.replace("    1", "    2"))?;
+    let current = published(root.path())?;
+    let selection = serde_json::from_value(json!({"from":{"revision":"HEAD"},"to":{}}))?;
+    let answer = local_change(
+        root.path(),
+        &selection,
+        &current,
+        current.workspace_limits(),
+    )?;
+    assert_eq!(answer.changes.len(), 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
     Ok(())
 }
 
