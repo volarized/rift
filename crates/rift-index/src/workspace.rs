@@ -1553,10 +1553,12 @@ impl IndexContents {
                 .and_then(|index| index.raw_syntax.get(&path))
                 .map(|held| &held.syntax)
                 .filter(|facts| {
-                    file.capture_identity().is_some()
-                        && previous
-                            .and_then(|index| index.files.get(&path))
-                            .is_some_and(|held| held.capture_identity() == file.capture_identity())
+                    previous
+                        .and_then(|index| index.files.get(&path))
+                        .is_some_and(|held| {
+                            held.file_key() == file.file_key()
+                                && Arc::ptr_eq(held.source_content(), file.source_content())
+                        })
                         && facts.source_identity().is_some()
                         && facts.source_identity() == file.syntax().source_identity()
                         && facts.syntax_limits() == Some(limits)
@@ -2682,16 +2684,18 @@ impl IndexContents {
                     .collect::<Vec<_>>()
             };
             self.text_files.get(path).is_none_or(|file| {
-                file.capture_identity.is_some()
-                    && previous
-                        .text_files
+                previous.text_files.get(path).is_some_and(|old| {
+                    Arc::ptr_eq(&old.content, &file.content)
+                        || (file.capture_identity.is_some()
+                            && old.capture_identity == file.capture_identity)
+                })
+            }) && self.left_out.get(path).is_none_or(|file| {
+                file.read.is_none_or(|read| read.proven)
+                    || previous
+                        .left_out
                         .get(path)
-                        .is_some_and(|old| old.capture_identity == file.capture_identity)
-            }) && self
-                .left_out
-                .get(path)
-                .is_none_or(|file| file.read.is_none_or(|read| read.proven))
-                && state == previous.file_state(path)
+                        .is_some_and(|old| Arc::ptr_eq(&old.source, &file.source))
+            }) && state == previous.file_state(path)
                 && warnings(&self.warnings) == warnings(&previous.warnings)
         })
     }
@@ -19735,7 +19739,13 @@ mod tests {
         let (captured, _) = captured_against(root, &index, &LastCapture::default());
         assert!(captured.is_current(), "{captured:?}");
 
-        fs::write(root.join("NOTES.txt"), "edited notes\n").expect("text");
+        fs::write(root.join("NOTES.txt"), "edited notes\r\n").expect("text");
+        fs::File::options()
+            .write(true)
+            .open(root.join("NOTES.txt"))
+            .expect("text handle")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("unproven text stat");
         let (text_moved, _) = captured_against(root, &index, &LastCapture::default());
         assert_eq!(
             text_moved.get(&project("NOTES.txt")),
@@ -19747,6 +19757,11 @@ mod tests {
             .expect("the text edit publishes");
         assert!(next.revision().serial() > index.revision().serial());
         assert!(next.tree_revision().starts_with(&origin));
+        assert!(
+            next.text_file(&project("NOTES.txt"))
+                .and_then(TextSourceFile::read_record)
+                .is_some_and(|read| !read.proven)
+        );
 
         let unchanged = next
             .rebuilt(text_moved.changes())

@@ -127,6 +127,12 @@ fn angular_workspace_keeps_owned_templates_separate_from_plain_html() {
     write(root, "apps/beacon/plain.html", "<p>{{title}}</p>");
     write(root, "apps/other/package.json", "{}");
     write(root, "apps/other/plain.html", "<p>{{title}}</p>");
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("apps").join("beacon").join("owned.html"))
+        .expect("template handle")
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .expect("unproven template stat");
     let index = build(root, &WorkspaceConfiguration::default());
     for (path, language) in [
         ("apps/beacon/owned.html", "html:angular"),
