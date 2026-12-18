@@ -1066,3 +1066,82 @@ fn rust_binaries_link_the_package_library_under_its_crate_name() {
         ]
     );
 }
+
+#[test]
+fn rust_binaries_named_after_the_library_keep_their_own_crate() {
+    // `src/main.rs` and `src/lib.rs` are two crates of one name: `crate::` stays in each
+    // crate, and the binary reaches the library through its name. Both call into a local
+    // path dependency.
+    const LIBRARY: &str =
+        "pub fn helper() {}\npub fn library_caller() { agent_a::shared(); crate::helper(); }\n";
+    const MAIN: &str = "fn helper() {}\nfn main() {\n    crate::helper();\n    example_project::helper();\n    agent_a::shared();\n}\n";
+    let files = [
+        ("agent-a/src/lib.rs", "pub fn shared() {}\n"),
+        ("src/lib.rs", LIBRARY),
+        ("src/main.rs", MAIN),
+    ];
+    let manifests = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nagent-a = { path = \"agent-a\" }\n",
+        ),
+        (
+            "agent-a/Cargo.toml",
+            "[package]\nname = \"agent-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+    ];
+    let result = resolution("rust", &files, &manifests);
+    let calls = |path: &str, source: &str| {
+        let unit = format!("rift://source?namespace=local&path={path}");
+        result
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.role == ReferenceRole::Call
+                    && occurrence.binding.unit().to_string() == unit
+            })
+            .map(|occurrence| {
+                let declared = occurrence
+                    .target_binding
+                    .as_ref()
+                    .map(|binding| binding.unit().to_string())
+                    .unwrap_or_default();
+                (
+                    source_of(occurrence, source).to_owned(),
+                    target(occurrence).to_owned(),
+                    declared
+                        .strip_prefix("rift://source?namespace=local&path=")
+                        .unwrap_or(&declared)
+                        .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let call = |site: &str, symbol: &str, file: &str| {
+        (
+            site.to_owned(),
+            format!("rift://symbol/rust/{symbol}"),
+            file.to_owned(),
+        )
+    };
+    assert_eq!(
+        calls("src/lib.rs", LIBRARY),
+        [
+            call("agent_a::shared()", "agent_a#shared", "agent-a/src/lib.rs"),
+            call("crate::helper()", "example_project#helper", "src/lib.rs"),
+        ]
+    );
+    assert_eq!(
+        calls("src/main.rs", MAIN),
+        [
+            call("crate::helper()", "example_project#helper", "src/main.rs"),
+            call(
+                "example_project::helper()",
+                "example_project#helper",
+                "src/lib.rs"
+            ),
+            call("agent_a::shared()", "agent_a#shared", "agent-a/src/lib.rs"),
+        ]
+    );
+}

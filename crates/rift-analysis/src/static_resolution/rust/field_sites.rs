@@ -80,7 +80,7 @@ impl<'source> Namespaces<'source> {
         }) {
             return None;
         }
-        let mut path = owner.admitted_path()?;
+        let mut path = self.key_path(owner)?;
         path.push(file.text(site.field)?.to_owned());
         self.fields.get(&path).copied().flatten().filter(|field| {
             field.file.path == owner.file.path
@@ -110,7 +110,7 @@ impl<'source> Namespaces<'source> {
         let enumeration = self
             .lookup(file, position, parent, Namespace::Type, work)
             .filter(|target| RustSymbolKind::Enum.matches(target.symbol.kind))?;
-        let mut variant = enumeration.admitted_path()?;
+        let mut variant = self.key_path(enumeration)?;
         variant.push(name.clone());
         self.values
             .get(&variant)
