@@ -282,8 +282,32 @@ fn rust_miss(service: &ReadService) -> TestResult<SymbolPresence> {
     presence(service, "rift://symbol/rust/beacon/config#load_confg")
 }
 
-// Declarations in binary targets carry no identity; an exact miss in such a package
-// still answers missing.
+// Declarations in binaries, examples, integration tests and benchmarks take the crate
+// name Cargo gives to their target.
+#[test]
+fn declarations_of_other_targets_take_their_crate_names() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n")?;
+    let service = build(directory.path())?;
+    for address in [
+        "rift://symbol/rust/beacon#main",
+        "rift://symbol/rust/beacon/cli#parse_arguments",
+        "rift://symbol/rust/other#main",
+        "rift://symbol/rust/tool#main",
+        "rift://symbol/rust/demo#main",
+        "rift://symbol/rust/round_trip#round_trip",
+        "rift://symbol/rust/load#main",
+    ] {
+        let result = presence(&service, address)?;
+        assert!(
+            matches!(result, SymbolPresence::Found(_)),
+            "{address}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+// An exact miss in a package with binary targets answers missing.
 #[test]
 fn a_rust_miss_beside_binary_targets_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -452,7 +476,7 @@ fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let result = presence(&service, "rift://symbol/rust/beacon#main")?;
+    let result = presence(&service, "rift://symbol/rust/beacon#absent")?;
     assert!(
         matches!(result, SymbolPresence::Missing(_)),
         "a miss in a closed package is definite: {result:?}"
@@ -487,7 +511,7 @@ fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavai
     )?;
     let service = build(directory.path())?;
     assert_eq!(
-        presence(&service, "rift://symbol/rust/beacon#main")?,
+        presence(&service, "rift://symbol/rust/beacon#absent")?,
         insufficient()
     );
     Ok(())
@@ -531,7 +555,7 @@ fn a_rust_miss_in_a_library_name_two_packages_share_stays_unavailable() -> TestR
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
     assert_insufficient(&service, "rift://symbol/rust/dup#present")?;
-    let result = presence(&service, "rift://symbol/rust/beacon#main")?;
+    let result = presence(&service, "rift://symbol/rust/beacon#absent")?;
     assert!(
         matches!(result, SymbolPresence::Missing(_)),
         "a miss in a walked closed package is definite: {result:?}"
