@@ -26,6 +26,11 @@ pub(crate) struct SharedRustModule {
 }
 
 impl SharedRustModule {
+    #[cfg(test)]
+    pub(super) fn anchors(&self) -> &BTreeMap<String, SymbolAddress> {
+        &self.anchors
+    }
+
     pub(crate) fn placement(
         self,
         original: &rift_syntax::DocumentPlacement,
@@ -176,44 +181,61 @@ impl Routes {
                 {
                     return None;
                 }
-                // Each declaration inherits its own textual scope. Reuse the primary
-                // walk for this leaf's definitions before forming the placement's union.
-                let (_, defined) = macros::children(
-                    file,
-                    macros::child_directory(&path),
-                    inventory,
-                    originals,
-                    (
-                        textual.clone(),
-                        &mut BTreeSet::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                    ),
-                    input.syntax(),
-                    (false, &[], configurations),
-                );
-                let prelude =
-                    file_prelude(crate_preludes, &scope, textual.prelude_macros(), defined);
-                let replaced = shadowed_scopes(file.syntax, prelude);
-                let anchors = file_anchors(
+                placed.push(project(
                     input,
-                    file.syntax,
-                    &scope,
-                    (&BTreeSet::new(), replaced.all()),
-                    configurations.file(&path).global_paths_are_crate_rooted(),
-                );
-                placed.push(SharedRustModule {
-                    module: module_identity(input, &scope)?,
-                    provider_suffix: scope.join("::"),
-                    anchors: crate::analyzer::module::retain_valid_declarations(
-                        input, file, anchors,
-                    ),
-                });
+                    (file, &path, &scope, textual.clone()),
+                    (inventory, originals),
+                    (configurations, crate_preludes),
+                )?);
             }
             projections.insert(path, placed);
         }
         Some(projections)
     }
+}
+
+/// The projection of `file` at module `scope` of one of its crates, with the textual macro
+/// scope its declaring parent gives it.
+pub(super) fn project(
+    input: &ModulePlacementInput<'_>,
+    (file, path, scope, textual): (&SelectedFile<'_>, &str, &[String], macros::Scope),
+    (inventory, originals): (&Inventory<'_>, &super::Originals<'_>),
+    (configurations, crate_preludes): (
+        &super::configuration::Configurations<'_>,
+        &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ),
+) -> Option<SharedRustModule> {
+    // Each declaration inherits its own textual scope. Reuse the primary walk for this
+    // leaf's definitions before forming the placement's union.
+    let prelude_macros = textual.prelude_macros();
+    let (_, defined) = macros::children(
+        file,
+        macros::child_directory(path),
+        inventory,
+        originals,
+        (
+            textual,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        input.syntax(),
+        (false, &[], configurations),
+    );
+    let prelude = file_prelude(crate_preludes, scope, prelude_macros, defined);
+    let replaced = shadowed_scopes(file.syntax, prelude);
+    let anchors = file_anchors(
+        input,
+        file.syntax,
+        scope,
+        (&BTreeSet::new(), replaced.all()),
+        configurations.file(path).global_paths_are_crate_rooted(),
+    );
+    Some(SharedRustModule {
+        module: module_identity(input, scope)?,
+        provider_suffix: scope.join("::"),
+        anchors: crate::analyzer::module::retain_valid_declarations(input, file, anchors),
+    })
 }
 
 fn leaf(file: &SelectedFile<'_>, configuration: &super::configuration::Configuration<'_>) -> bool {
