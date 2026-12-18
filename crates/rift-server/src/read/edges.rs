@@ -107,7 +107,12 @@ impl ReadService {
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
-        let unavailable = |reason: SymbolUnavailableReason| Err(reason.read_error("edges"));
+        let unavailable = |reason: SymbolUnavailableReason| {
+            Err(reason.read_error(
+                "edges",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
+            ))
+        };
         let publication = match self
             .index
             .occurrence_publication(context, request, directions, claims)
@@ -172,6 +177,16 @@ impl ReadService {
             &evidence,
         ) {
             Ok(cursor) => cursor,
+            Err(SymbolUnavailableReason::Selection) => {
+                return Err(rift_error::errors::server::read_invalid()
+                    .field("edge_cursor")
+                    .violation(format!(
+                        "cursor {} does not match the selected symbol {} and publication",
+                        edge_cursor.unwrap_or("(missing)"),
+                        request.fqdn
+                    ))
+                    .error());
+            }
             Err(reason) => return unavailable(reason),
         };
         Ok(SymbolEdgesResult {

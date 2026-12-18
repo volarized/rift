@@ -10,7 +10,9 @@ use rift_protocol::{
     mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult},
     occurrence::OccurrenceTarget,
     read::ReadWarning,
-    symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
+    symbol_read::{
+        SymbolBinding, SymbolCandidatesParams, SymbolReadErrorContext, SymbolUnavailableReason,
+    },
 };
 use rift_provider::traversal::{
     self, FlowEnd, FlowWalk, FlowWalkLimits, StoppedOccurrence, WalkStep,
@@ -61,11 +63,11 @@ impl ReadService {
 
     /// Walks the flows from `request.from` to `request.to` over the published and supplied claims of this
     /// snapshot in `context`. Both endpoints are selected before the walk. Selectors that
-    /// disagree answer `selection`; an endpoint or walk that finds nothing answers
-    /// `no_results_found`.
+    /// disagree return an invalid request; a missing endpoint returns an error naming it.
+    /// A walk that finds no flow returns `Unavailable` with `NoResultsFound` and its warnings.
     ///
     /// # Errors
-    /// Returns revision failures. Selection and empty reads are typed outcomes.
+    /// Returns revision, selection, missing endpoint and publication failures.
     pub fn flows_in_context(
         &self,
         request: &FlowsToolParams,
@@ -73,29 +75,40 @@ impl ReadService {
         claims: &ProviderClaims,
     ) -> Result<FlowsToolResult, RiftError> {
         let served = self.served_revision()?;
-        let unavailable = |reason| {
-            Ok(FlowsToolResult::unavailable(
-                request,
-                served.clone(),
-                reason,
-            ))
-        };
         self.accept_revision(request.revision.as_ref())?;
         if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
             && context.source().selector("revision") != Some(commit)
         {
-            return unavailable(SymbolUnavailableReason::Selection);
+            return Err(rift_error::errors::server::read_invalid()
+                .field("context")
+                .violation(format!(
+                    "context source {} has revision {}; the served revision is {served}",
+                    context.source(),
+                    context
+                        .source()
+                        .selector("revision")
+                        .unwrap_or("live files")
+                ))
+                .error());
         }
         let mut evidence = match OccurrenceFlowEvidence::new(self.index(), context)
             .and_then(|evidence| evidence.with_claims(claims))
         {
             Ok(evidence) => evidence,
-            Err(reason) => return unavailable(reason),
+            Err(reason) => {
+                return Err(reason.read_error(
+                    "flows",
+                    &SymbolReadErrorContext {
+                        release: Some(served.to_string()),
+                        ..SymbolReadErrorContext::new(
+                            "static occurrence publication",
+                            "max_results",
+                        )
+                    },
+                ));
+            }
         };
-        let mut walked = match walk_endpoints(&mut evidence, request, &served) {
-            Ok(walked) => walked,
-            Err(reason) => return unavailable(reason),
-        };
+        let mut walked = walk_endpoints(self, &mut evidence, request, &served)?;
         walked.next_cursor = walked
             .next_cursor
             .map(|cursor| serde_json::to_string(&(&served, &request.from, &request.to, cursor)))
@@ -138,16 +151,29 @@ impl ReadService {
             warnings,
         })
     }
+
+    /// Describes a refused flow endpoint, with closest names when it does not exist.
+    #[must_use]
+    pub fn flow_endpoint_error(
+        &self,
+        endpoint: &FlowEndpoint,
+        reason: SymbolUnavailableReason,
+    ) -> RiftError {
+        endpoint_error(self, endpoint, reason)
+    }
 }
 
 /// Selects both endpoints, then walks between them.
 fn walk_endpoints(
+    reads: &ReadService,
     evidence: &mut OccurrenceFlowEvidence<'_>,
     request: &FlowsToolParams,
     revision: &rift_protocol::revision::Revision,
-) -> Result<FlowWalk, SymbolUnavailableReason> {
-    let starts = endpoint_visits(evidence, &request.from, request)?;
-    let ends = endpoint_visits(evidence, &request.to, request)?;
+) -> Result<FlowWalk, RiftError> {
+    let starts = endpoint_visits(evidence, &request.from, request)
+        .map_err(|reason| endpoint_error(reads, &request.from, reason))?;
+    let ends = endpoint_visits(evidence, &request.to, request)
+        .map_err(|reason| endpoint_error(reads, &request.to, reason))?;
     let end = FlowEnd {
         candidates: ends.iter().map(|visit| visit.candidate.clone()).collect(),
         source: request
@@ -165,9 +191,9 @@ fn walk_endpoints(
                 FlowEndpoint,
                 FlowEndpoint,
                 String,
-            ) = serde_json::from_str(cursor).map_err(|_| SymbolUnavailableReason::Selection)?;
+            ) = serde_json::from_str(cursor).map_err(|_| flow_cursor_error(cursor))?;
             if served != *revision || from != request.from || to != request.to {
-                return Err(SymbolUnavailableReason::Selection);
+                return Err(flow_cursor_error(cursor));
             }
             Ok(state)
         })
@@ -183,6 +209,140 @@ fn walk_endpoints(
         limits,
         &traversal::FlowFilter::outgoing(),
     )
+    .map_err(|reason| {
+        if reason == SymbolUnavailableReason::Selection
+            && let Some(cursor) = request.cursor.as_deref()
+        {
+            return flow_cursor_error(cursor);
+        }
+        reason.read_error(
+            "flows",
+            &SymbolReadErrorContext {
+                release: Some(revision.to_string()),
+                ..SymbolReadErrorContext::new("flow occurrence claims", "max_results")
+            },
+        )
+    })
+}
+
+fn flow_cursor_error(cursor: &str) -> RiftError {
+    rift_error::errors::server::read_invalid()
+        .field("cursor")
+        .violation(format!(
+            "cursor {cursor} does not match the selected endpoints and publication"
+        ))
+        .error()
+}
+
+fn endpoint_error(
+    reads: &ReadService,
+    endpoint: &FlowEndpoint,
+    reason: SymbolUnavailableReason,
+) -> RiftError {
+    let revision = match reads.served_revision() {
+        Ok(revision) => revision,
+        Err(error) => return error,
+    };
+    let context = SymbolReadErrorContext {
+        release: Some(revision.to_string()),
+        ..SymbolReadErrorContext::endpoint(endpoint)
+    };
+    if reason != SymbolUnavailableReason::NoResultsFound {
+        return reason.read_error("flows", &context);
+    }
+    let mut detail = format!("{} does not exist", context.detail);
+    let symbol = match endpoint {
+        FlowEndpoint::Symbol(symbol) => Some(symbol),
+        FlowEndpoint::Selection(selected) => Some(&selected.fqdn),
+        FlowEndpoint::Source(_) => None,
+    };
+    if let Some(symbol) = symbol {
+        let view = match reads.workspace_index().symbol_view() {
+            Ok(view) => view,
+            Err(error) => return error,
+        };
+        detail.push_str(". Closest:");
+        for id in closest_symbols(symbol, view.objects().map(|(id, _)| id)) {
+            detail.push_str("\n  ");
+            detail.push_str(id.as_str());
+        }
+    }
+    if let FlowEndpoint::Source(source) = endpoint
+        && let rift_protocol::identity::SourceTarget::Path(missing) = source.target()
+    {
+        let mut closest = Vec::with_capacity(2);
+        for file in reads.workspace_index().files() {
+            let path = file.path().as_str();
+            let rank = path
+                .bytes()
+                .zip(missing.bytes())
+                .take_while(|(left, right)| left == right)
+                .count();
+            let position = closest
+                .iter()
+                .position(|(other_rank, other): &(usize, &str)| {
+                    rank > *other_rank || (rank == *other_rank && path < *other)
+                })
+                .unwrap_or(closest.len());
+            if position < 2 {
+                closest.insert(position, (rank, path));
+                closest.truncate(2);
+            }
+        }
+        detail.push_str(". Closest:");
+        for (_, path) in closest {
+            let mut address = rift_protocol::identity::SourceAddress::builder(
+                source.namespace(),
+                rift_protocol::identity::SourceTarget::Path(path.to_owned()),
+            );
+            for (key, value) in source.selectors() {
+                address = address.selector(key, value);
+            }
+            match address.build() {
+                Ok(address) => {
+                    detail.push_str("\n  ");
+                    detail.push_str(address.as_str());
+                }
+                Err(error) => return error,
+            }
+        }
+    }
+    reason.read_error(
+        "flows",
+        &SymbolReadErrorContext::new(&detail, "max_results"),
+    )
+}
+
+fn closest_symbols<'a>(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
+) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
+    let language = symbol.language();
+    let module = symbol.path().module().to_vec();
+    let mut closest = Vec::with_capacity(2);
+    for id in symbols.filter(|id| id.language() == language) {
+        let rank = (
+            id.path().module() == module,
+            id.as_str()
+                .bytes()
+                .zip(symbol.as_str().bytes())
+                .take_while(|(left, right)| left == right)
+                .count(),
+        );
+        let position = closest
+            .iter()
+            .position(
+                |(other_rank, other): &(_, &rift_protocol::identity::SymbolAddress)| {
+                    rank > *other_rank || (rank == *other_rank && id < *other)
+                },
+            )
+            .unwrap_or(closest.len());
+        if position < 2 {
+            closest.insert(position, (rank, id));
+            closest.truncate(2);
+        }
+    }
+    closest.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The visits one endpoint selects.
@@ -276,4 +436,28 @@ fn unresolved_edges(stopped: &StoppedOccurrence) -> Vec<CandidateEdge> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closest_symbols;
+    use rift_protocol::identity::SymbolAddress;
+
+    #[test]
+    fn closest_names_prefer_the_same_language_and_module() {
+        let requested =
+            SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
+                .expect("symbol");
+        let names = [
+            "rift://symbol/typescript/example_project/config#load_confg",
+            "rift://symbol/rust/example_project/other#load_confg",
+            "rift://symbol/rust/example_project/config#parse_config",
+            "rift://symbol/rust/example_project/config#load_config",
+            "rift://symbol/rust/example_project/config#load_default_config",
+        ]
+        .map(|name| SymbolAddress::parse(name).expect("symbol"));
+        let expected = vec![&names[3], &names[4]];
+        assert_eq!(closest_symbols(&requested, names.iter()), expected);
+        assert_eq!(closest_symbols(&requested, names.iter().rev()), expected);
+    }
 }

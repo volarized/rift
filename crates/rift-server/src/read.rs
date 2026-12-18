@@ -542,11 +542,18 @@ impl ReadService {
         if let Some(edges) = self.captured_edges.get() {
             return Ok(edges);
         }
+        let revision = self.served_revision()?;
         let records = self.occurrence_records()?.map_err(|reason| {
-            errors::server::read_unavailable()
-                .operation("edges")
-                .detail(format!("{reason:?}"))
-                .error()
+            reason.read_error(
+                "edges",
+                &rift_protocol::symbol_read::SymbolReadErrorContext {
+                    release: Some(revision.to_string()),
+                    ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                        "captured occurrence records",
+                        "max_results",
+                    )
+                },
+            )
         })?;
         let mut edges = CapturedEdges::new(&records)?;
         let owners = self

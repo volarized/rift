@@ -3481,10 +3481,8 @@ fn unavailable_flows(
 
 #[test]
 fn no_flow_names_the_requested_pair() {
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-
     golden(
-        &unavailable_flows(SymbolUnavailableReason::NoResultsFound),
+        &walked_flows(Vec::new()),
         &[
             "no flow from rift://symbol/rust/example_project/config#load_default_config \
              to rift://symbol/rust/example_project/config#parse_config",
@@ -3494,15 +3492,52 @@ fn no_flow_names_the_requested_pair() {
 }
 
 #[test]
-fn an_unavailable_flow_walk_names_its_reason() {
+fn no_flow_counts_competing_calls_once_per_occurrence() {
+    let mut answer = walked_flows(Vec::new());
+    let rift_protocol::mcp_flows::FlowsToolResult::Flows {
+        unresolved,
+        warnings,
+        ..
+    } = &mut answer
+    else {
+        unreachable!()
+    };
+    for target in ["load_config", "parse_config"] {
+        unresolved.push(
+            serde_json::from_value(json!({
+                "from": "rift://source?namespace=local&path=src/config.rs#0-100",
+                "from_symbol": config_address("load_default_config"),
+                "to": config_address(target),
+                "kind": "calls",
+                "kinds": ["calls"],
+                "entries": [{"range": {"start": 10, "end": 20}, "derivation": "resolution"}]
+            }))
+            .expect("competing call"),
+        );
+    }
+    warnings.push(rift_protocol::read::ReadWarning::EdgeCoverageMissing {
+        kinds: Vec::new(),
+        detail: "competing claims".to_owned(),
+    });
+    golden(
+        &answer,
+        &[
+            "no flow from rift://symbol/rust/example_project/config#load_default_config to rift://symbol/rust/example_project/config#parse_config",
+            "commit 1f2080e4",
+            "1 call in rift://symbol/rust/example_project/config#load_default_config has several possible targets. Read its edges to see them.",
+        ],
+    );
+}
+
+#[test]
+fn an_empty_flow_walk_names_the_requested_pair() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
 
     golden(
-        &unavailable_flows(SymbolUnavailableReason::Selection),
+        &unavailable_flows(SymbolUnavailableReason::NoResultsFound),
         &[
-            "flows from rift://symbol/rust/example_project/config#load_default_config \
+            "no flow from rift://symbol/rust/example_project/config#load_default_config \
              to rift://symbol/rust/example_project/config#parse_config",
-            "unavailable | Selection",
             "commit 1f2080e4",
         ],
     );

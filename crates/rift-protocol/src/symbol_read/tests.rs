@@ -353,3 +353,117 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
         Err(SymbolFqdnsViolation::Empty)
     );
 }
+
+#[test]
+fn unavailable_reasons_name_the_failure_and_next_step() {
+    use super::SymbolUnavailableReason as Reason;
+    use rift_error::errors::server;
+
+    for (reason, detail, slug, action) in [
+        (
+            Reason::NoResultsFound,
+            "rift://symbol/rust/example_project#beacn does not exist. Closest: rift://symbol/rust/example_project#beacon",
+            server::read_no_results::SLUG,
+            "use one of the closest names, or search for a symbol or source",
+        ),
+        (
+            Reason::Selection,
+            "source rift://source?namespace=local&path=src/lib.rs#0-12, symbol rift://symbol/rust/example_project#beacon",
+            server::read_selection::SLUG,
+            "use a source returned for that symbol",
+        ),
+        (
+            Reason::ResultBound,
+            "max_results",
+            server::read_result_bound::SLUG,
+            "lower `max_results` and resend the request",
+        ),
+        (
+            Reason::ExactRelease,
+            "rust 1.98.0",
+            server::read_exact_release::SLUG,
+            "index this release or select an indexed release",
+        ),
+        (
+            Reason::CorruptPublication,
+            "invalid source range",
+            server::read_corrupt_publication::SLUG,
+            "report this failure through feedback",
+        ),
+        (
+            Reason::ReadFailed,
+            "index is publishing",
+            server::read_unavailable::SLUG,
+            "resend the same request after a short delay",
+        ),
+        (
+            Reason::ViewExpired,
+            VIEW,
+            server::search_view_expired::SLUG,
+            "capture a new view and resend the request with its key",
+        ),
+        (
+            Reason::ViewContext,
+            VIEW,
+            server::search_view_context::SLUG,
+            "use the matching workspace, scope mapping, and captured view",
+        ),
+    ] {
+        let request: SymbolCandidatesParams = serde_json::from_value(json!({
+            "fqdn": "rift://symbol/rust/example_project#beacon",
+            "source": "rift://source?namespace=local&path=src/lib.rs#0-12"
+        }))
+        .expect("symbol request");
+        let context = super::SymbolReadErrorContext {
+            release: Some(detail.to_owned()),
+            view: Some(detail),
+            ..super::SymbolReadErrorContext::symbol(&request)
+        };
+        let context = super::SymbolReadErrorContext { detail, ..context };
+        let error = reason.read_error("flows", &context);
+        assert_eq!(error.slug(), slug, "{reason:?}");
+        assert_eq!(error.action(), action, "{reason:?}");
+        assert!(error.to_string().contains(detail), "{reason:?}: {error}");
+    }
+}
+
+#[test]
+fn read_error_keeps_each_failure_fact_separate() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    let context = SymbolReadErrorContext {
+        release: Some("rust 1.98.0".to_owned()),
+        ..SymbolReadErrorContext::new("invalid source range", "depth")
+    };
+    assert!(
+        Reason::CorruptPublication
+            .read_error("edges", &context)
+            .to_string()
+            .contains("invalid source range")
+    );
+    assert!(
+        Reason::ExactRelease
+            .read_error("edges", &context)
+            .to_string()
+            .contains("rust 1.98.0")
+    );
+    assert_eq!(
+        Reason::ResultBound.read_error("edges", &context).action(),
+        "lower `depth` and resend the request"
+    );
+}
+
+#[test]
+fn flow_selection_names_a_source_without_a_symbol() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason};
+    let endpoint: crate::mcp_flows::FlowEndpoint = serde_json::from_value(json!(
+        "rift://source?namespace=local&revision=1f2080e49da12fee4431e6872630509355cd62d1&path=src/lib.rs"
+    ))
+    .expect("source endpoint");
+    let error = SymbolUnavailableReason::Selection
+        .read_error("flows", &SymbolReadErrorContext::endpoint(&endpoint));
+    assert!(error.to_string().contains(&format!(
+        "source {}",
+        endpoint.source().expect("source endpoint")
+    )));
+    assert_eq!(error.action(), "use a source returned for that symbol");
+}

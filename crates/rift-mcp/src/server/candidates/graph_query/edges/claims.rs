@@ -43,10 +43,16 @@ impl RiftMcp {
                     SymbolUnavailableReason::NoResultsFound | SymbolUnavailableReason::Selection,
                 ) => break,
                 Err(reason) => {
-                    return Err(rift_error::errors::server::read_unavailable()
-                        .operation("flows")
-                        .detail(format!("{reason:?}"))
-                        .error());
+                    return Err(reason.read_error(
+                        "flows",
+                        &rift_protocol::symbol_read::SymbolReadErrorContext {
+                            release: Some(resolved.published.reads.served_revision()?.to_string()),
+                            ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                                "reachable flow occurrence claims",
+                                "max_results",
+                            )
+                        },
+                    ));
                 }
             };
             let addresses = inputs.difference(&acquired).cloned().collect::<Vec<_>>();

@@ -1,5 +1,6 @@
 use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
+use rift_error::errors;
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::mcp_edges::SymbolEdgesResult;
@@ -35,6 +36,35 @@ fn build(directory: &std::path::Path) -> TestResult<ReadService> {
         &TextFileInclusion::default(),
         HistoryConfiguration::default(),
     )?)
+}
+
+#[test]
+fn flow_context_revision_failure_names_the_context_source() -> TestResult {
+    use rift_protocol::context::{LocalContext, ResolverInputs};
+    use rift_protocol::mcp_flows::FlowsToolParams;
+    let directory = tempfile::tempdir()?;
+    let mut service = service(directory.path(), true)?;
+    let served = "1f2080e4".repeat(5);
+    let selected = "038ba410".repeat(5);
+    service.revision = Some(rift_protocol::read::RevisionId(served.clone()));
+    let source = rift_protocol::identity::SourceAddress::parse(&format!(
+        "rift://source?namespace=local&project=local&worktree=local&revision={selected}&path=index.js"
+    ))?;
+    let context = LocalContext::capture(source.clone(), ResolverInputs::default())
+        .map_err(|reason| format!("context: {reason:?}"))?;
+    let params: FlowsToolParams = serde_json::from_value(serde_json::json!({
+        "from": "rift://symbol/javascript/beacon#open",
+        "to": "rift://symbol/javascript/beacon#open"
+    }))?;
+    let error = service
+        .flows_in_context(&params, &context, &rift_index::ProviderClaims::default())
+        .expect_err("context belongs to another revision");
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    let message = error.to_string();
+    assert!(message.contains(source.as_str()), "{message}");
+    assert!(message.contains(&selected), "{message}");
+    assert!(message.contains(&served), "{message}");
+    Ok(())
 }
 
 fn open_identity(service: &ReadService) -> TestResult<SymbolAddress> {
@@ -1219,18 +1249,12 @@ fn reject_edge_cursors(
         let error = read(1, Some(&cursor))
             .expect_err("invalid cursor")
             .downcast::<rift_error::RiftError>()?;
-        assert_eq!(
-            error.slug(),
-            rift_error::errors::server::read_unavailable::SLUG
-        );
+        assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
     }
     let error = read(2, Some(first_cursor))
         .expect_err("invalid cursor")
         .downcast::<rift_error::RiftError>()?;
-    assert_eq!(
-        error.slug(),
-        rift_error::errors::server::read_unavailable::SLUG
-    );
+    assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
     Ok(())
 }
 

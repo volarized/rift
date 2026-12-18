@@ -228,10 +228,15 @@ impl EngineReferences {
             .as_deref()
             .is_some_and(|revision| revision != reads.engine_revision())
         {
-            return errors::server::read_unavailable()
-                .operation("engine references")
-                .detail("source revision changed before search")
-                .fail();
+            return Err(
+                rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed.read_error(
+                    "engine references",
+                    &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                        "source revision changed before search",
+                        "max_results",
+                    ),
+                ),
+            );
         }
         Ok(())
     }
