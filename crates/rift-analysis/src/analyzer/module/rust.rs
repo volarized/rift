@@ -100,6 +100,7 @@ pub(super) fn prepare(
         pending,
         targets,
         contested,
+        projected: BTreeMap::new(),
         in_targets: false,
         walks,
         routes: shared::Routes::default(),
@@ -118,6 +119,7 @@ pub(super) fn prepare(
     }
     let ModuleWalk {
         assigned,
+        projected,
         mut walks,
         routes,
         mut files,
@@ -126,7 +128,7 @@ pub(super) fn prepare(
         ..
     } = walk;
     let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
-    let Some(shared_rust_modules) = routes.projections(
+    let Some(mut shared_rust_modules) = routes.projections(
         input,
         (&inventory, &originals, &assigned),
         (&configurations, &crate_preludes),
@@ -134,6 +136,14 @@ pub(super) fn prepare(
     ) else {
         return super::PreparedModule::default();
     };
+    let projected = target_projections(
+        input,
+        projected,
+        (&inventory, &originals),
+        (&configurations, &crate_preludes),
+    );
+    let covered = covered(&assigned, &projected);
+    shared_rust_modules.extend(projected);
     let rust_modules = place_implementations(
         input,
         selected,
@@ -143,22 +153,10 @@ pub(super) fn prepare(
         &shared_rust_modules,
         &mut files.anchors,
     );
-    for path in assigned.keys() {
-        if let Some(package) = walks.package(path) {
-            let manifest = if package.is_empty() {
-                "Cargo.toml".to_owned()
-            } else {
-                format!("{package}/Cargo.toml")
-            };
-            binding_dependents
-                .entry(manifest)
-                .or_default()
-                .insert(path.clone());
-        }
-    }
+    walks.manifest_dependents(covered.keys(), &mut binding_dependents);
     let mut prepared = super::PreparedModule {
         binding_dependents: std::sync::Arc::new(binding_dependents),
-        outside_modules: walks.outside_modules(input, &inventory, &originals, &assigned),
+        outside_modules: walks.outside_modules(input, &inventory, &originals, &covered),
         rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules)),
         anchors: files.anchors,
         rust_macro_items: files.macro_items,
@@ -191,8 +189,12 @@ struct ModuleWalk {
     /// Roots of the Cargo targets other than a library, walked once every library walk
     /// ends, so a module a library reaches keeps its library namespace.
     targets: Pending,
-    /// Files the module trees of several targets reach: no target walk assigns them.
-    contested: std::collections::BTreeSet<String>,
+    /// Files the module trees of several targets reach under different module paths, with
+    /// those paths: no target walk assigns them a single namespace.
+    contested: Contested,
+    /// The module paths and textual scopes the target walks reached each contested file
+    /// under, one projection each.
+    projected: BTreeMap<String, BTreeMap<Vec<String>, macros::Scope>>,
     /// Whether the walk has moved on to the targets.
     in_targets: bool,
     walks: PackageWalks,
@@ -203,17 +205,38 @@ struct ModuleWalk {
 }
 
 impl ModuleWalk {
-    /// The next target root no walk has reached yet, assigned to its crate namespace.
+    /// The next target root no walk has reached yet, assigned to its crate namespace
+    /// unless several targets reach it.
     fn next_target(&mut self) -> Option<PendingRoot> {
         while let Some(target) = self.targets.pop_front() {
-            if self.contested.contains(&target.0) || self.assigned.contains_key(&target.0) {
+            if self.assigned.contains_key(&target.0) {
                 continue;
             }
-            self.assigned.insert(target.0.clone(), target.1.clone());
+            if !self.contested.contains_key(&target.0) {
+                self.assigned.insert(target.0.clone(), target.1.clone());
+            }
             self.in_targets = true;
             return Some(target);
         }
         None
+    }
+
+    /// Records the projection of a contested file at `namespace`, and answers whether the
+    /// walk reaches it there for the first time.
+    fn project(&mut self, path: &str, namespace: &[String], scope: &macros::Scope) -> bool {
+        if !self
+            .contested
+            .get(path)
+            .is_some_and(|modules| modules.contains(namespace))
+        {
+            return false;
+        }
+        let projections = self.projected.entry(path.to_owned()).or_default();
+        if projections.contains_key(namespace) {
+            return false;
+        }
+        projections.insert(namespace.to_vec(), scope.clone());
+        true
     }
 
     /// Walks the module tree of each queued root in queue order, then of each target
@@ -247,6 +270,45 @@ impl ModuleWalk {
                 }
                 continue;
             };
+            if self.in_targets && self.contested.contains_key(&path) {
+                if !self.project(&path, &namespace, &scope) {
+                    continue;
+                }
+                let configuration = configurations.file(path.as_str());
+                let mut ordinary =
+                    module_children(file, &directory, inventory, input.syntax(), &configuration);
+                retain_selected_module_routes(file, &configuration, &mut ordinary);
+                let (children, _) = macros::children(
+                    file,
+                    &directory,
+                    inventory,
+                    originals,
+                    (
+                        scope,
+                        &mut std::collections::BTreeSet::new(),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    ),
+                    input.syntax(),
+                    (library, &ordinary, configurations),
+                );
+                for (child, ..) in &children {
+                    self.binding_dependents
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(child.clone());
+                }
+                queue_module_children(
+                    input.namespace(),
+                    file.syntax.language(),
+                    &namespace,
+                    (library, Some(&self.contested)),
+                    children,
+                    (&mut self.assigned, &mut self.routes),
+                    &mut self.pending,
+                );
+                continue;
+            }
             let mut admitted = std::collections::BTreeSet::new();
             let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
             let configuration = WalkSteps::time(&mut steps.configuration, || {
@@ -565,13 +627,13 @@ fn place_implementations(
 
 /// Queues children with valid namespaces and records checked literal assignments for later validation.
 ///
-/// A target walk passes the contested files: it skips them, and leaves a file another walk
-/// assigned to its first namespace.
+/// A target walk queues a contested file at every module path without assigning it, and
+/// leaves a file another walk assigned to its first namespace.
 fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
     parent: &[String],
-    (library, contested): (bool, Option<&std::collections::BTreeSet<String>>),
+    (library, contested): (bool, Option<&Contested>),
     children: Vec<(String, Vec<String>, macros::Scope)>,
     assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
     pending: &mut Pending,
@@ -586,8 +648,20 @@ fn queue_module_children(
             &SymbolPath::from_module(child_namespace.clone()),
         )
         .is_err()
-            || contested.is_some_and(|contested| contested.contains(&child))
         {
+            continue;
+        }
+        if contested.is_some_and(|contested| contested.contains_key(&child))
+            && !assigned.contains_key(&child)
+        {
+            let child_directory = macros::child_directory(&child).to_owned();
+            pending.push_back((
+                child,
+                child_namespace,
+                child_directory,
+                child_scope,
+                library,
+            ));
             continue;
         }
         if let Some(previous) = assigned.get(&child) {
@@ -849,6 +923,24 @@ impl PackageWalks {
         }
     }
 
+    /// Records each covered file as a dependent of its package manifest.
+    fn manifest_dependents<'a>(
+        &self,
+        covered: impl Iterator<Item = &'a String>,
+        dependents: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) {
+        for path in covered {
+            if let Some(package) = self.package(path) {
+                let manifest = if package.is_empty() {
+                    "Cargo.toml".to_owned()
+                } else {
+                    format!("{package}/Cargo.toml")
+                };
+                dependents.entry(manifest).or_default().insert(path.clone());
+            }
+        }
+    }
+
     /// The files exempt from identity coverage, as [`target_paths`] selects them. Each
     /// other Rust file no library reaches is charged to the library of the package that
     /// contains it.
@@ -1039,8 +1131,8 @@ fn contested_modules(
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
     targets: &Pending,
-) -> std::collections::BTreeSet<String> {
-    let mut modules = BTreeMap::<String, std::collections::BTreeSet<Vec<String>>>::new();
+) -> Contested {
+    let mut modules = Contested::new();
     for (root, namespace, ..) in targets {
         let reached = reached_modules(
             input,
@@ -1053,9 +1145,55 @@ fn contested_modules(
             modules.entry(path).or_default().insert(module);
         }
     }
+    modules.retain(|_, modules| modules.len() > 1);
     modules
+}
+
+/// The files a namespace covers: those assigned one, and those projected at several.
+fn covered<'a>(
+    assigned: &'a BTreeMap<String, Vec<String>>,
+    projected: &BTreeMap<String, Vec<SharedRustModule>>,
+) -> std::borrow::Cow<'a, BTreeMap<String, Vec<String>>> {
+    if projected.is_empty() {
+        return std::borrow::Cow::Borrowed(assigned);
+    }
+    let mut covered = assigned.clone();
+    covered.extend(projected.keys().map(|path| (path.clone(), Vec::new())));
+    std::borrow::Cow::Owned(covered)
+}
+
+/// Files reached under several module paths, with those paths.
+type Contested = BTreeMap<String, std::collections::BTreeSet<Vec<String>>>;
+
+/// The projections of each contested file at the module paths the target walks reached it
+/// under. A file the walks reached under no path, or whose projections are not valid
+/// identities, has none.
+fn target_projections(
+    input: &ModulePlacementInput<'_>,
+    projected: BTreeMap<String, BTreeMap<Vec<String>, macros::Scope>>,
+    (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
+    preludes: (
+        &configuration::Configurations<'_>,
+        &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ),
+) -> BTreeMap<String, Vec<SharedRustModule>> {
+    projected
         .into_iter()
-        .filter_map(|(path, modules)| (modules.len() > 1).then_some(path))
+        .filter_map(|(path, scopes)| {
+            let file = inventory.get(path.as_str())?;
+            let placed = scopes
+                .into_iter()
+                .map(|(scope, textual)| {
+                    shared::project(
+                        input,
+                        (file, &path, &scope, textual),
+                        (inventory, originals),
+                        preludes,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((path, placed))
+        })
         .collect()
 }
 
@@ -1075,12 +1213,13 @@ const TARGET_KINDS: [(&str, &str, &str); 4] = [
 /// `src/bin/tool/main.rs` is named `tool`, and examples, integration tests and benchmarks
 /// follow their own folders. Discovery follows Cargo for each kind: an `auto*` key decides
 /// when the manifest sets it; otherwise a package of edition 2015 that declares a target of
-/// that kind discovers none, and a later edition discovers them. The build script, a
-/// target without a valid crate name, and a root two targets name differently have none.
+/// that kind discovers none, and a later edition discovers them. A root several targets
+/// name differently has each of their names; the build script and a target without a
+/// valid crate name have none.
 fn cargo_targets(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-) -> BTreeMap<String, Option<String>> {
+) -> BTreeMap<String, std::collections::BTreeSet<String>> {
     let (manifests, workspaces) = cargo_manifests(input);
     let mut targets = BTreeMap::new();
     for (parent, metadata) in &manifests {
@@ -1160,7 +1299,7 @@ fn cargo_targets(
         }
         // A root another target names keeps that target's namespace.
         for build in build_scripts(package).into_iter().filter_map(joined) {
-            targets.entry(build).or_insert(None);
+            targets.entry(build).or_default();
         }
     }
     targets.retain(|root, _| inventory.contains_key(root.as_str()));
@@ -1211,25 +1350,15 @@ fn build_scripts(package: &toml::Table) -> Vec<&str> {
     }
 }
 
-/// Records that a target with crate name `name` has its root at `root`. A root two
-/// targets name differently keeps no name.
+/// Records that a target with crate name `name` has its root at `root`. A root keeps the
+/// names of every target that names it.
 fn claim_target(
-    targets: &mut BTreeMap<String, Option<String>>,
+    targets: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
     root: Option<String>,
     name: Option<String>,
 ) {
-    let Some(root) = root else {
-        return;
-    };
-    match targets.entry(root) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(name);
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => {
-            if *entry.get() != name {
-                entry.insert(None);
-            }
-        }
+    if let Some(root) = root {
+        targets.entry(root).or_default().extend(name);
     }
 }
 
@@ -1336,7 +1465,7 @@ fn selected_targets(
         | SymbolNamespace::ProfileLocal { .. }
         | SymbolNamespace::NamedProfileLocal { .. } => cargo_targets(input, inventory)
             .into_iter()
-            .filter_map(|(root, name)| Some((root, name?)))
+            .flat_map(|(root, names)| names.into_iter().map(move |name| (root.clone(), name)))
             .collect(),
         SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
     }
