@@ -163,6 +163,9 @@ scope remain separate rows. Its enclosing declaration, when available, is a sepa
 
 <ReadExample name="calls" />
 
+A `+` path follows references through any number of steps. `parse_config` is referenced by
+`load_config`, which `load_default_config` references in turn, so both callers appear:
+
 <ReadExample name="transitive-references" />
 
 Use a SPARQL 1.2 annotation to read exact target evidence on a call. This query returns
