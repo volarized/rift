@@ -94,6 +94,9 @@ pub(super) struct Namespaces<'source> {
     root_files: BTreeMap<String, BTreeSet<&'source str>>,
     /// The crate root of each crate name: `None` when roots of several packages share it.
     crate_roots: BTreeMap<String, Option<&'source str>>,
+    /// The crate keys of the files of a target that shares the package library's crate
+    /// name, its own first: see [`local_crates::crate_keys`].
+    crate_keys: BTreeMap<&'source str, Vec<String>>,
     local_crates: local_crates::LocalCrates,
     pub(super) emissions: Arc<Emissions>,
     pub(super) imports: Arc<Imports>,
@@ -340,6 +343,7 @@ impl<'source> Namespaces<'source> {
             ..Self::default()
         };
         let files = files.as_ref();
+        let targets = crate::analyzer::module::cargo_targets(input, files);
         rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_modules",
@@ -353,6 +357,8 @@ impl<'source> Namespaces<'source> {
                         alternatives
                     }
                 );
+                namespaces.crate_keys =
+                    local_crates::crate_keys(input, files, &alternatives, &targets, work);
                 let mut emissions = Emissions::default();
                 for file in files
                     .values()
@@ -382,17 +388,13 @@ impl<'source> Namespaces<'source> {
             component = "analysis",
             operation = "analysis.static_rust_imports",
             {
-                let targets = crate::analyzer::module::cargo_targets(input, files);
-                namespaces.crate_roots = local_crates::crate_roots(
-                    input,
-                    std::mem::take(&mut namespaces.root_files),
-                    &targets,
-                    work,
-                );
+                namespaces.crate_roots =
+                    local_crates::crate_roots(std::mem::take(&mut namespaces.root_files), work);
                 namespaces.local_crates = local_crates::LocalCrates::from_manifests(
                     input,
                     &namespaces.crate_roots,
                     &targets,
+                    &namespaces.crate_keys,
                     files,
                     work,
                 )?;
@@ -651,7 +653,7 @@ impl<'source> Namespaces<'source> {
                 if let Some(implementation) = inherent_member(file, target.symbol)
                     && let Some(owner) = self.type_target(file, implementation.type_path, work)
                 {
-                    let mut canonical = owner.admitted_path()?;
+                    let mut canonical = self.key_path(owner)?;
                     canonical.push(target.symbol.name.clone());
                     Some(canonical)
                 } else {
@@ -772,7 +774,7 @@ impl<'source> Namespaces<'source> {
                 file: document,
                 symbol,
             };
-            let Some(path) = target.admitted_path() else {
+            let Some(path) = self.key_path(target) else {
                 continue;
             };
             if !admitted_binding(target) {
@@ -1224,7 +1226,7 @@ impl<'source> Namespaces<'source> {
         );
         let mut selected = None;
         for candidate in owners {
-            let Some(mut path) = candidate.admitted_path() else {
+            let Some(mut path) = self.key_path(candidate) else {
                 continue;
             };
             path.push((*member).to_owned());
@@ -1299,7 +1301,7 @@ impl<'source> Namespaces<'source> {
         // whatever its arguments.
         let mut implemented = false;
         if let Some(owner) = owner {
-            let mut path = owner.admitted_path()?;
+            let mut path = self.key_path(owner)?;
             path.push(cast.member.to_owned());
             for method in self.methods.get(&path).into_iter().flatten() {
                 work.charge();
@@ -1378,7 +1380,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if RustSymbolKind::Trait.matches(owner.symbol.kind) {
-            let mut path = owner.admitted_path()?;
+            let mut path = self.key_path(owner)?;
             path.push(member.to_owned());
             return self
                 .members
@@ -1395,7 +1397,7 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        let mut path = owner.admitted_path()?;
+        let mut path = self.key_path(owner)?;
         path.push(member.to_owned());
         let candidates = self.methods.get(&path)?;
         let mut inherent = Vec::new();
@@ -1596,7 +1598,7 @@ impl<'source> Namespaces<'source> {
         let (head, tail) = parts.split_first()?;
         if RustKeyword::SelfType.matches(head) {
             if let Some(owner) = self.structural_self(file, position) {
-                let mut path = owner.admitted_path()?;
+                let mut path = self.key_path(owner)?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
                 return Some(path);
             }
@@ -1615,7 +1617,7 @@ impl<'source> Namespaces<'source> {
                 if !RustSymbolKind::Trait.matches(owner.symbol.kind) {
                     return None;
                 }
-                let mut path = owner.admitted_path()?;
+                let mut path = self.key_path(owner)?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
                 return Some(path);
             };
@@ -1639,7 +1641,7 @@ impl<'source> Namespaces<'source> {
         let mut local = module.to_vec();
         local.push((*head).to_owned());
         if let Some(target) = self.types.get(&local).copied().flatten()
-            && target.admitted_path().as_deref() == Some(local.as_slice())
+            && self.key_path(target).as_deref() == Some(local.as_slice())
             && let Binding::Found(imported) = binding
         {
             let namespace = self.files.get(file.document.path.as_str())?;
@@ -1682,7 +1684,7 @@ impl<'source> Namespaces<'source> {
                         .glob_target(file, position, head, Namespace::Type, None, work)
                         .and_then(GlobTarget::target)
                 {
-                    let mut path = target.admitted_path()?;
+                    let mut path = self.key_path(target)?;
                     path.extend(tail.iter().map(|part| (*part).to_owned()));
                     return Some(path);
                 }
@@ -1785,6 +1787,11 @@ impl<'source> Namespaces<'source> {
         } else {
             rift_syntax::ScopeRange::Inner(scope)
         }
+    }
+
+    /// A declaration's qualified path under its file's own crate key.
+    fn key_path(&self, target: Target<'source>) -> Option<Vec<String>> {
+        keyed_path(&self.crate_keys, target)
     }
 
     fn module(&self, file: &File<'source>, position: u64, work: &mut Work) -> Option<&[String]> {
@@ -1998,6 +2005,20 @@ fn inherent_member<'source>(
 /// Each alternative file keeps its declarations, but only the file an active `mod` item
 /// names contributes resolved facts and endpoints. A module whose selection is unknown
 /// (no active item, an unknown condition, or a path relative to an inline module) admits
+/// A declaration's qualified path under its file's own crate key: the address path, with
+/// the crate name of a target that shares the package library's name replaced by its key.
+fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
+    let mut path = target.admitted_path()?;
+    if let (Some(keys), Some(first)) = (keys.get(target.file.path.as_str()), path.first_mut())
+        && keys[0]
+            .strip_prefix(first.as_str())
+            .is_some_and(|rest| rest.starts_with('@'))
+    {
+        first.clone_from(&keys[0]);
+    }
+    Some(path)
+}
+
 /// none of its alternatives.
 fn unadmitted_alternatives<'source>(
     files: &BTreeMap<&'source str, File<'source>>,
@@ -2022,8 +2043,8 @@ fn unadmitted_alternatives<'source>(
                 declared.push((file, symbol, qualified));
             }
         }
-        // A crate root is no `mod` item's file: [`crate_roots`] decides between roots of one
-        // crate name, such as a library and the binary named after its package.
+        // A crate root is no `mod` item's file: a library and the binary named after its
+        // package are two crates, each under its own crate key.
         let base = file.document.placement.module_path();
         if base.len() > 1 {
             modules.entry(base.to_vec()).or_default().push(path);
