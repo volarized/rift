@@ -842,15 +842,6 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
     let mut arms = CorpusArms::default();
     for (name, request) in surface_corpus::prepared_corpus(&client).await? {
         let (input, output) = validators.get(name).ok_or("advertised corpus tool")?;
-        if name == "edges" {
-            assert_validates(input, &request, "edges request");
-            let failure = workspace_client::failed_call(
-                client.call_tool(tools_call_request(name, &request)?).await,
-            )?;
-            assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
-            assert!(failure.text.contains("no_results_found"));
-            continue;
-        }
         let mut request = request;
         let mut followed = 0usize;
         let mut expected_page = request["page"].as_u64().unwrap_or(1);

@@ -551,7 +551,7 @@ async fn capture_local_symbol_examples(
             "local-edges",
             "edges",
             json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include": {"providers": true}}),
-            true,
+            false,
         ),
         (
             "local-symbol-selection",
@@ -655,7 +655,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let listing = edges_example["text"].as_str().ok_or("local edges text")?;
     assert_eq!(
         listing.lines().next(),
-        Some("error - temporarily unavailable"),
+        Some(address.as_str()),
         "{edges_example}"
     );
     let projected = &queries["local-symbol-selection"];
