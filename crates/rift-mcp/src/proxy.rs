@@ -29,15 +29,19 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, Implementation,
     ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod, ListResourceTemplatesResult,
     ListResourcesRequest, ListResourcesRequestMethod, ListResourcesResult, ListToolsRequest,
-    ListToolsRequestMethod, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult,
+    ListToolsRequestMethod, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+    ServerPeerInfo, ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RequestContext, RoleClient, RoleServer, RunningService,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::{ErrorData, ServerHandler, ServiceError, ServiceExt as _};
+use rmcp::{
+    ClientLifecycleMode, ClientServiceExt as _, ErrorData, ServerHandler, ServiceError,
+    ServiceExt as _,
+};
 use semver::Version;
 
 #[cfg(test)]
@@ -1411,7 +1415,7 @@ fn identity_refusal(expected: &ProductIdentity, lock: &ServerLock) -> RiftError 
         .error()
 }
 
-/// Connects and initializes against one recorded server, bounded by
+/// Connects with `server/discover` to one recorded server, bounded by
 /// `timeout`.
 ///
 /// The caller passes [`UPSTREAM_CONNECT_TIMEOUT`].
@@ -1474,7 +1478,13 @@ async fn connect_recorded_with_root(
         ),
         config,
     );
-    match tokio::time::timeout(timeout, ().serve(transport)).await {
+    // The server strips `resultType` and the cache hints from the results of a peer
+    // that opened with `initialize`; a peer that opened with `server/discover` gets each
+    // result as the server answered it, and the proxy forwards it so.
+    let lifecycle = ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    };
+    match tokio::time::timeout(timeout, ().serve_with_lifecycle(transport, lifecycle)).await {
         Ok(Ok(running)) => Ok(running),
         Ok(Err(error)) => errors::mcp::proxy_initialization_failed()
             .source(error)
