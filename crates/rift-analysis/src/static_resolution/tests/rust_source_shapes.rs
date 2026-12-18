@@ -1145,3 +1145,113 @@ fn rust_binaries_named_after_the_library_keep_their_own_crate() {
         ]
     );
 }
+
+/// The calls in `path` as (call site, target symbol, file of the target declaration).
+fn calls_with_declarations(
+    result: &crate::static_resolution::StaticResolution,
+    path: &str,
+    source: &str,
+) -> Vec<(String, String, String)> {
+    let unit = format!("rift://source?namespace=local&path={path}");
+    result
+        .occurrences
+        .iter()
+        .filter(|occurrence| {
+            occurrence.role == ReferenceRole::Call && occurrence.binding.unit().to_string() == unit
+        })
+        .map(|occurrence| {
+            let declared = occurrence
+                .target_binding
+                .as_ref()
+                .map(|binding| binding.unit().to_string())
+                .unwrap_or_default();
+            (
+                source_of(occurrence, source).to_owned(),
+                target(occurrence).to_owned(),
+                declared
+                    .strip_prefix("rift://source?namespace=local&path=")
+                    .unwrap_or(&declared)
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+const EXAMPLE_MANIFEST: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+);
+
+#[test]
+fn rust_library_and_binary_select_their_own_module_files() {
+    // The library and the binary named after it each declare `config` with their own
+    // `#[path]` file: each file belongs to the crate whose `mod` item names it.
+    const LIBRARY_CONFIG: &str = "pub fn load_default_config() -> u32 { 1 }\n";
+    const BINARY_CONFIG: &str = "pub fn load() { crate::helper(); }\n";
+    const MAIN: &str = "#[path = \"bin_config.rs\"]\nmod config;\nfn helper() {}\nfn main() {\n    config::load();\n    example_project::config::load_default_config();\n}\n";
+    let files = [
+        (
+            "src/lib.rs",
+            "#[path = \"lib_config.rs\"]\npub mod config;\n",
+        ),
+        ("src/lib_config.rs", LIBRARY_CONFIG),
+        ("src/bin_config.rs", BINARY_CONFIG),
+        ("src/main.rs", MAIN),
+    ];
+    let result = resolution("rust", &files, &[EXAMPLE_MANIFEST]);
+    let call = |site: &str, symbol: &str, file: &str| {
+        (
+            site.to_owned(),
+            format!("rift://symbol/rust/{symbol}"),
+            file.to_owned(),
+        )
+    };
+    assert_eq!(
+        calls_with_declarations(&result, "src/main.rs", MAIN),
+        [
+            call(
+                "config::load()",
+                "example_project/config#load",
+                "src/bin_config.rs"
+            ),
+            call(
+                "example_project::config::load_default_config()",
+                "example_project/config#load_default_config",
+                "src/lib_config.rs"
+            ),
+        ]
+    );
+    assert_eq!(
+        calls_with_declarations(&result, "src/bin_config.rs", BINARY_CONFIG),
+        [call(
+            "crate::helper()",
+            "example_project#helper",
+            "src/main.rs"
+        )]
+    );
+}
+
+#[test]
+fn rust_module_file_of_library_and_binary_resolves_in_each_crate() {
+    // `src/config.rs` belongs to the library and to the binary named after it: Cargo
+    // compiles it in each crate, so `crate::helper()` reaches the helper of each.
+    const CONFIG: &str = "pub fn load() { crate::helper(); }\n";
+    const LIBRARY: &str = "pub mod config;\npub fn helper() {}\n";
+    const MAIN: &str = "mod config;\nfn helper() {}\nfn main() {\n    config::load();\n}\n";
+    let files = [
+        ("src/lib.rs", LIBRARY),
+        ("src/config.rs", CONFIG),
+        ("src/main.rs", MAIN),
+    ];
+    let result = resolution("rust", &files, &[EXAMPLE_MANIFEST]);
+    let call = |file: &str| {
+        (
+            "crate::helper()".to_owned(),
+            "rift://symbol/rust/example_project#helper".to_owned(),
+            file.to_owned(),
+        )
+    };
+    let mut calls = calls_with_declarations(&result, "src/config.rs", CONFIG);
+    calls.sort();
+    assert_eq!(calls, [call("src/lib.rs"), call("src/main.rs")]);
+}
