@@ -1437,7 +1437,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
                     .call_tool(tools_call_request("symbols", &request)?)
                     .await,
             )?;
-            assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+            assert_eq!(failure.code, ErrorCode::InvalidRequest);
             assert!(failure.text.contains("selection"), "{}", failure.text);
         }
     }
@@ -1848,7 +1848,7 @@ async fn assert_page_refusal(
     assert_eq!(
         failure.code,
         if name == "symbols" {
-            ErrorCode::TemporarilyUnavailable
+            ErrorCode::LimitExceeded
         } else {
             ErrorCode::InvalidRequest
         },
@@ -1959,7 +1959,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
             .call_tool(tools_call_request("symbols", &conflicting)?)
             .await?;
         let failure = workspace_client::failed_call(Ok(result))?;
-        assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+        assert_eq!(failure.code, ErrorCode::InvalidRequest);
         assert!(failure.text.contains("selection"), "{}", failure.text);
     }
     for (name, count) in [("Merge", 1), ("Pair", 2), ("absent", 0)] {

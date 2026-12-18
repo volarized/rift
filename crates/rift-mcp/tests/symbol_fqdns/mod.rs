@@ -112,10 +112,10 @@ async fn malformed_python_source_fails_the_whole_declaration_read() -> TestResul
         )?;
         assert_eq!(
             failure.code,
-            rift_protocol::error::ErrorCode::TemporarilyUnavailable
+            rift_protocol::error::ErrorCode::ResourceNotFound
         );
         assert!(
-            failure.text.contains("no_results_found"),
+            failure.text.contains("no result exists"),
             "{}",
             failure.text
         );
