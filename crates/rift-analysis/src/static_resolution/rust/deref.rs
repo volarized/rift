@@ -69,7 +69,7 @@ impl<'source> Namespaces<'source> {
         {
             return;
         }
-        let Some(mut wrapper_path) = wrapper.admitted_path() else {
+        let Some(mut wrapper_path) = self.key_path(wrapper) else {
             return;
         };
         if !wrapper_path.split_last().is_some_and(|(_, module)| {
@@ -164,7 +164,7 @@ impl<'source> Namespaces<'source> {
         let depth = depth.checked_sub(1)?;
         let key = (wrapper.file.path.as_str(), wrapper.symbol.item_range);
         let selected = self.local_deref.get(&(key.0, key.1, false))?.as_ref()?;
-        let mut path = wrapper.admitted_path()?;
+        let mut path = self.key_path(wrapper)?;
         let crate_name = self.module(file, receiver.start, work)?.first()?;
         let origin = file.document.placement.origin();
         if path.first() != Some(crate_name) || wrapper.file.placement.origin() != origin {
@@ -191,7 +191,7 @@ impl<'source> Namespaces<'source> {
         let returned = self.return_owners.get(&(callee.file.path.as_str(), name))?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
-        let callee_path = callee.admitted_path()?;
+        let callee_path = self.key_path(callee)?;
         let (_, callee_module) = callee_path.split_last()?;
         if callee.file.path != wrapper.file.path
             || wrapper_module != callee_module
@@ -208,7 +208,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         if target.file.placement.origin() != origin
-            || target.admitted_path()?.first() != Some(crate_name)
+            || self.key_path(target)?.first() != Some(crate_name)
         {
             return None;
         }

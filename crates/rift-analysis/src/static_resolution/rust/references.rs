@@ -480,7 +480,8 @@ impl<'source> Index<'source> {
                             .lookup(file, range.start, &path, Namespace::Type, work)
                             .filter(|target| {
                                 RustSymbolKind::Module.matches(target.symbol.kind)
-                                    && target.admitted_path().as_deref() == Some(path.as_slice())
+                                    && self.rust().key_path(*target).as_deref()
+                                        == Some(path.as_slice())
                             })
                     });
                 if let Some(target) = target {
@@ -906,7 +907,7 @@ impl<'source> Namespaces<'source> {
         };
         self.receiver_target(file, receiver, work)
             .and_then(|owner| {
-                let mut path = self.field_owner(owner).admitted_path()?;
+                let mut path = self.key_path(self.field_owner(owner))?;
                 path.push(member.trim().to_owned());
                 self.fields.get(&path).copied().flatten().filter(|target| {
                     RustSymbolKind::Field.matches(target.symbol.kind)
@@ -1036,7 +1037,7 @@ impl<'source> Namespaces<'source> {
             else {
                 return None;
             };
-            let mut path = self.field_owner(target).admitted_path()?;
+            let mut path = self.key_path(self.field_owner(target))?;
             path.push(member.trim().to_owned());
             self.fields.get(&path).copied().flatten().filter(|target| {
                 self.available(*target)
@@ -1214,7 +1215,7 @@ impl<'source> Namespaces<'source> {
         else {
             return None;
         };
-        let mut path = self.field_owner(owner).admitted_path()?;
+        let mut path = self.key_path(self.field_owner(owner))?;
         path.push(RustStdName::Clone.as_str().to_owned());
         (!self.methods.contains_key(&path) && !self.members.contains_key(&path)).then_some(owner)
     }
@@ -1266,7 +1267,7 @@ impl<'source> Namespaces<'source> {
         else {
             return None;
         };
-        let mut path = self.field_owner(owner).admitted_path()?;
+        let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
         self.fields.get(&path).copied().flatten().filter(|target| {
             self.available(*target) && self.declaration_visible(file, range.start, *target, work)
@@ -1285,12 +1286,11 @@ impl<'source> Namespaces<'source> {
         if !RustSymbolKind::Impl.matches(symbol.kind) {
             return Some(parent);
         }
-        let path = Target {
+        let path = self.key_path(Target {
             file: file.document,
             symbol,
-        }
-        .admitted_path()?;
-        let holder = parent.admitted_path()?;
+        })?;
+        let holder = self.key_path(parent)?;
         let declares = path
             .split_last()
             .is_some_and(|(_, owner)| owner == holder.as_slice());
@@ -1343,7 +1343,7 @@ impl<'source> Namespaces<'source> {
             .iter()
             .find(|edge| edge.from == implementation.type_path)?;
         let owner = self.edge_type_target(file, edge.target, work)?;
-        let mut path = owner.admitted_path()?;
+        let mut path = self.key_path(owner)?;
         path.push(symbol.name.clone());
         self.members.get(&path).copied().flatten()
     }

@@ -15,46 +15,108 @@ pub(super) struct LocalCrates {
     dependencies: BTreeMap<String, BTreeMap<String, Option<String>>>,
 }
 
-/// The crate root of each crate name, from the files at the root of its module tree.
-///
-/// Cargo gives the package name to the library and to the binary at `src/main.rs`, so
-/// roots of one name stay one crate when one package declares them all; the library root
-/// stands for them. Roots of several packages leave the name without a root.
+/// The crate root of each crate name, from the files at the root of its module tree. Roots
+/// of several packages leave the name without a root.
 pub(super) fn crate_roots<'source>(
-    input: &ModulePlacementInput<'_>,
     root_files: BTreeMap<String, BTreeSet<&'source str>>,
-    targets: &BTreeMap<String, CargoTarget>,
     work: &mut Work,
 ) -> BTreeMap<String, Option<&'source str>> {
-    let mut libraries = None;
     root_files
         .into_iter()
         .map(|(name, roots)| {
             work.charge();
-            if let [root] = Vec::from_iter(roots.iter().copied()).as_slice() {
-                return (name, Some(*root));
-            }
-            let libraries = libraries.get_or_insert_with(|| library_packages(input));
-            let package = |root: &str| {
-                libraries
-                    .get(root)
-                    .map(|(package, _)| package.as_str())
-                    .or_else(|| targets.get(root).map(|target| target.package.as_str()))
+            let root = match Vec::from_iter(roots).as_slice() {
+                [root] => Some(*root),
+                _ => None,
             };
-            let mut packages = roots.iter().map(|root| package(root));
-            let first = packages.next().flatten();
-            let root = (first.is_some() && packages.all(|package| package == first))
-                .then(|| {
-                    roots
-                        .iter()
-                        .copied()
-                        .find(|root| libraries.contains_key(*root))
-                        .or_else(|| roots.first().copied())
-                })
-                .flatten();
             (name, root)
         })
         .collect()
+}
+
+/// The crate keys each file is declared under, its own crate first, for the files of a
+/// target that shares its crate name with the package library.
+///
+/// Cargo gives the package name to the library and to the binary at `src/main.rs`. Both
+/// crates keep that name in their addresses, but each one resolves `crate::` paths in its
+/// own module tree and reaches the other only through the library's name. Files of the
+/// binary's tree are looked up under a key that no crate name spells; a file both trees
+/// declare with `mod` stays in each. Files under the library's own name have no entry.
+pub(super) fn crate_keys<'source>(
+    input: &ModulePlacementInput<'_>,
+    files: &BTreeMap<&'source str, File<'source>>,
+    alternatives: &BTreeSet<&str>,
+    targets: &BTreeMap<String, CargoTarget>,
+    work: &mut Work,
+) -> BTreeMap<&'source str, Vec<String>> {
+    let mut keys = BTreeMap::<&'source str, Vec<String>>::new();
+    if targets.is_empty() {
+        return keys;
+    }
+    let libraries = library_packages(input)
+        .into_iter()
+        .filter(|(root, _)| files.contains_key(root.as_str()))
+        .map(|(root, (directory, library))| (directory, (root, library)))
+        .collect::<BTreeMap<_, _>>();
+    for (root, target) in targets {
+        work.charge();
+        let Some((library_root, library)) = libraries.get(&target.package) else {
+            continue;
+        };
+        if root != library_root
+            && target.crates.contains(library)
+            && let Some((&path, _)) = files.get_key_value(root.as_str())
+        {
+            keys.insert(path, vec![format!("{library}@{root}")]);
+        }
+    }
+    if keys.is_empty() {
+        return keys;
+    }
+    let rust = || {
+        files.iter().filter(|(path, file)| {
+            file.language == Some(rift_syntax::ShippedLanguage::Rust)
+                && !alternatives.contains(**path)
+        })
+    };
+    let mut declarers = BTreeMap::<Vec<String>, Vec<&'source str>>::new();
+    for (&path, file) in rust() {
+        for symbol in file.document.facts.symbols() {
+            work.charge();
+            if rift_syntax::RustSymbolKind::Module.matches(symbol.kind)
+                && symbol.body_range.is_none()
+                && let Some(module) = (Target {
+                    file: file.document,
+                    symbol,
+                })
+                .admitted_path()
+            {
+                declarers.entry(module).or_default().push(path);
+            }
+        }
+    }
+    let mut modules = rust()
+        .map(|(&path, file)| (file.document.placement.module_path(), path))
+        .filter(|(base, path)| base.len() > 1 && !keys.contains_key(path))
+        .collect::<Vec<_>>();
+    modules.sort_by_key(|(base, _)| base.len());
+    for (base, path) in modules {
+        work.charge();
+        let mut reached = BTreeSet::new();
+        for parent in declarers.get(base).into_iter().flatten() {
+            match keys.get(parent) {
+                Some(parent) => reached.extend(parent.iter().cloned()),
+                None => {
+                    reached.insert(base[0].clone());
+                }
+            }
+        }
+        if reached.iter().any(|key| *key != base[0]) {
+            let own = reached.take(&base[0]);
+            keys.insert(path, own.into_iter().chain(reached).collect());
+        }
+    }
+    keys
 }
 
 /// The folder and library crate name of each library root the input's manifests declare.
@@ -84,6 +146,7 @@ impl LocalCrates {
         input: &ModulePlacementInput<'_>,
         roots: &BTreeMap<String, Option<&str>>,
         targets: &BTreeMap<String, CargoTarget>,
+        keys: &BTreeMap<&str, Vec<String>>,
         files: &BTreeMap<&str, File<'_>>,
         work: &mut Work,
     ) -> Option<Self> {
@@ -117,7 +180,7 @@ impl LocalCrates {
                 libraries.insert(directory, (package, library, root));
             }
         }
-        let crates = package_crates(roots, targets, &libraries, work);
+        let crates = package_crates(roots, targets, keys, &libraries, work);
         for (&directory, owners) in &crates {
             work.charge();
             let manifest = manifests.get(directory)?;
@@ -154,7 +217,11 @@ impl LocalCrates {
                         .entry(owner.to_owned())
                         .or_default()
                         .entry(alias)
-                        .and_modify(|target| *target = None)
+                        .and_modify(|previous| {
+                            if previous.as_ref() != Some(target) {
+                                *previous = None;
+                            }
+                        })
                         .or_insert(Some(target.clone()));
                 }
             }
@@ -206,18 +273,17 @@ impl<'source> Namespaces<'source> {
 /// crate name and library root.
 type Libraries<'a> = BTreeMap<&'a str, (String, String, String)>;
 
-/// A crate of a package: its name, its root, and the package library it links.
+/// A crate of a package: its lookup name, its root, and the package library it links.
 type PackageCrate<'a> = (&'a str, &'a str, Option<&'a String>);
 
 /// Each package's crates, with their roots and the package library each one links: the
 /// library itself, and each other target whose crate has its root. Cargo links the package
-/// library into the other targets under its crate name. A binary that shares the library's
-/// crate name, as `src/main.rs` does, shares its namespace too, so the library's name
-/// resolves in every file of that crate; only a library that names itself, which rustc
-/// refuses, reads it as well.
+/// library into the other targets under its crate name; a binary that shares that name,
+/// as `src/main.rs` does, is looked up under its crate key.
 fn package_crates<'a>(
     roots: &BTreeMap<String, Option<&str>>,
     targets: &'a BTreeMap<String, CargoTarget>,
+    keys: &'a BTreeMap<&str, Vec<String>>,
     libraries: &'a Libraries<'a>,
     work: &mut Work,
 ) -> BTreeMap<&'a str, Vec<PackageCrate<'a>>> {
@@ -230,16 +296,20 @@ fn package_crates<'a>(
     }
     for (root, target) in targets {
         work.charge();
-        let library = libraries.get(target.package.as_str());
-        let library_name = library.map(|(_, library, _)| library);
+        let library_name = libraries
+            .get(target.package.as_str())
+            .map(|(_, library, _)| library);
         for name in &target.crates {
-            let established = roots.get(name).copied().flatten();
-            let shared = Some(name) == library_name
-                && established.is_some()
-                && library.map(|(_, _, root)| root.as_str()) == established;
-            if shared || Some(name) != library_name && established == Some(root.as_str()) {
+            let owner = if Some(name) == library_name {
+                keys.get(root.as_str()).and_then(|keys| keys.first())
+            } else {
+                Some(name)
+            };
+            if let Some(owner) = owner
+                && roots.get(owner).copied().flatten() == Some(root.as_str())
+            {
                 crates.entry(target.package.as_str()).or_default().push((
-                    name.as_str(),
+                    owner.as_str(),
                     root.as_str(),
                     library_name,
                 ));

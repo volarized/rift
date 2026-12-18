@@ -194,6 +194,10 @@ impl<'source> Namespaces<'source> {
             base: file.document.placement.module_path().to_vec(),
             inline: vec![],
         };
+        let keys = self.crate_keys.get(file.document.path.as_str()).cloned();
+        if let (Some(keys), Some(first)) = (&keys, ns.base.first_mut()) {
+            first.clone_from(&keys[0]);
+        }
         let before = work.used;
         let room = if capture
             && file
@@ -211,7 +215,14 @@ impl<'source> Namespaces<'source> {
                     file: file.document,
                     symbol: &file.document.facts.symbols()[row.symbol],
                 };
-                self.emit(file, target, row.path(target), row.emission, &mut ns);
+                self.emit_keyed(
+                    file,
+                    target,
+                    row.path(target),
+                    row.emission,
+                    &mut ns,
+                    keys.as_deref(),
+                );
             }
             work.used = work.used.saturating_add(prior.used);
             if room > 0 && prior.rows.len() <= room {
@@ -250,7 +261,7 @@ impl<'source> Namespaces<'source> {
                         current.push(Saved::new(ordinal, id.as_str(), &path, emission));
                     }
                 }
-                self.emit(file, target, path, emission, &mut ns);
+                self.emit_keyed(file, target, path, emission, &mut ns, keys.as_deref());
             }
             if let Some(rows) = rows {
                 saved.retain(
@@ -335,6 +346,37 @@ impl<'source> Namespaces<'source> {
         })
     }
 
+    /// Emits a declaration under each crate key of its file, the file's own key first.
+    fn emit_keyed(
+        &mut self,
+        file: &File<'source>,
+        target: Target<'source>,
+        path: Vec<String>,
+        emission: Emission,
+        ns: &mut FileModulePaths<'source>,
+        keys: Option<&[String]>,
+    ) {
+        let Some((own, others)) = keys.and_then(<[String]>::split_first) else {
+            self.emit(file, target, path, emission, ns);
+            return;
+        };
+        let keyed = |key: &String| {
+            let mut path = path.clone();
+            if let Some(first) = path.first_mut() {
+                first.clone_from(key);
+            }
+            path
+        };
+        for key in others {
+            let mut detached = FileModulePaths {
+                base: Vec::new(),
+                inline: Vec::new(),
+            };
+            self.emit(file, target, keyed(key), emission, &mut detached);
+        }
+        self.emit(file, target, keyed(own), emission, ns);
+    }
+
     fn emit(
         &mut self,
         file: &File<'source>,
@@ -354,11 +396,12 @@ impl<'source> Namespaces<'source> {
             }
             Action::Structural if self.available(target) => {
                 let key = (path[0].clone(), symbol.name.clone());
+                let keys = &self.crate_keys;
                 self.structural_types
                     .entry(key)
                     .and_modify(|previous| {
                         if previous.is_some_and(|old| {
-                            old.admitted_path().as_deref() != Some(path.as_slice())
+                            super::keyed_path(keys, old).as_deref() != Some(path.as_slice())
                         }) {
                             *previous = None;
                         }
