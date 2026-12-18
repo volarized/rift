@@ -971,7 +971,7 @@ const PROBLEM_MEDIA_TYPE: &str = "application/problem+json";
 const PROBLEM_DETAIL_BYTES_MAX: usize = 4096;
 
 /// Answers a client error that carries no media type, such as the MCP transport's `406`
-/// for a missing `Accept` or `415` for a body it cannot read, as `application/problem+json`
+/// for a missing `Accept` or `415` for a missing `Content-Type`, as `application/problem+json`
 /// whose `detail` holds the refusal's text. An answer naming its media type, such as a
 /// JSON-RPC error, passes unchanged.
 pub(crate) async fn problem_details(request: Request, next: Next) -> Response {

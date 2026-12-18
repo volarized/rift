@@ -1573,7 +1573,11 @@ async fn relayed_proxy(
     arguments: &[&str],
 ) -> TestResult<(RunningService<RoleClient, ()>, RelayedStderr)> {
     let (reader, writer) = std::io::pipe()?;
-    let (transport, _stderr) = TokioChildProcess::builder(command).stderr(writer).spawn()?;
+    // The shared server must outlive the proxy that started it.
+    let (transport, _stderr) = TokioChildProcess::builder(command)
+        .stderr(writer)
+        .process_tree_cleanup(false)
+        .spawn()?;
     let copy = transport.id().and_then(|pid| {
         register_process(
             pid,

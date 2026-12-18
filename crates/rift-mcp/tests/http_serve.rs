@@ -277,9 +277,9 @@ async fn a_skipped_token_check_serves_a_request_the_default_refuses() -> TestRes
     stopped_within_deadline(checked).await
 }
 
-/// A transport refusal, such as a missing `Accept`, a missing `Content-Type`, or a body that
-/// is not JSON, answers `application/problem+json` carrying its status and the refusal's text
-/// as `detail`; a JSON-RPC answer keeps its own media type.
+/// A transport refusal, such as a missing `Accept` or a missing `Content-Type`, answers
+/// `application/problem+json` carrying its status and the refusal's text as `detail`; a body
+/// that is not JSON answers `400` with a JSON-RPC parse error, which keeps its own media type.
 #[tokio::test]
 async fn transport_refusals_answer_problem_details() -> TestResult {
     let directory = workspace_with(None)?;
@@ -301,13 +301,6 @@ async fn transport_refusals_answer_problem_details() -> TestResult {
             ping,
             reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Content-Type",
-        ),
-        (
-            Some("application/json"),
-            Some(both),
-            "{bad",
-            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "deserialize",
         ),
     ] {
         let mut request = http.post(mcp_url(&server)).body(body);
@@ -332,6 +325,25 @@ async fn transport_refusals_answer_problem_details() -> TestResult {
         let text = problem["detail"].as_str().unwrap_or_default();
         assert!(text.contains(detail), "{problem}");
     }
+
+    let malformed = http
+        .post(mcp_url(&server))
+        .header("Content-Type", "application/json")
+        .header("Accept", both)
+        .body("{bad")
+        .send()
+        .await?;
+    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        malformed
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let parse_error: serde_json::Value = malformed.json().await?;
+    assert_eq!(parse_error["error"]["code"], json!(-32700), "{parse_error}");
+    assert_eq!(parse_error.get("id"), Some(&json!(null)), "{parse_error}");
 
     let answered = http
         .post(mcp_url(&server))
