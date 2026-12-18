@@ -343,7 +343,7 @@ async fn transport_refusals_answer_problem_details() -> TestResult {
     );
     let parse_error: serde_json::Value = malformed.json().await?;
     assert_eq!(parse_error["error"]["code"], json!(-32700), "{parse_error}");
-    assert_eq!(parse_error.get("id"), Some(&json!(null)), "{parse_error}");
+    assert_eq!(parse_error["id"], json!(null), "{parse_error}");
 
     let answered = http
         .post(mcp_url(&server))
