@@ -64,6 +64,11 @@ const FIXTURE: &[(&str, &str, &str)] = &[
     ),
     ("rift.toml", "toml", FIXTURE_CONFIGURATION),
     (
+        "rust-toolchain.toml",
+        "toml",
+        include_str!("fixtures/docs-example/rust-toolchain.toml"),
+    ),
+    (
         "src/config.rs",
         "rust",
         include_str!("fixtures/docs-example/src/config.rs"),

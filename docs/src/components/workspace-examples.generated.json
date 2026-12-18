@@ -1,0 +1,2026 @@
+{
+  "map": {
+    "arguments": {
+      "uri": "rift://map"
+    },
+    "text": "workspace map\nlanguages:\n\tmarkdown: 1 file | 1 symbol\n\t\tinclude: **/*.md, **/*.markdown, **/*.mdx\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\trust: 4 files | 10 symbols\n\t\tinclude: **/*.rs\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\ttoml: 3 files | 15 symbols\n\t\tinclude: **/*.toml\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\tunused, but can be configured: [c, cpp, css, cython, html, html:angular, java, javascript, json, jsonc, kotlin, kotlin:kts, python, svelte, typescript, typescript:tsx, vue, yaml]\ndirectories:\n\tsrc | 4 files\ndocumentation:\n\tREADME.md\npackages:\n\ttokio ^1.53.1 (cargo)\n\trust@1.98.1 (stdlib)\nlanguage server recommendations:\n\trust | .\n\t\tinstall once the user confirms: rustup component add --toolchain 1.98.1 rust-analyzer\n\t\trift config set languages.rust.lsp.package_manager cargo\n",
+    "json": {
+      "revision": "0000000000000001.0",
+      "languages": [
+        {
+          "language": "markdown",
+          "files": 1,
+          "symbols": 1,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.md",
+            "**/*.markdown",
+            "**/*.mdx"
+          ]
+        },
+        {
+          "language": "rust",
+          "files": 4,
+          "symbols": 10,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.rs"
+          ]
+        },
+        {
+          "language": "toml",
+          "files": 3,
+          "symbols": 15,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.toml"
+          ]
+        },
+        {
+          "language": "c",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.c",
+            "**/*.h"
+          ]
+        },
+        {
+          "language": "cpp",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.cc",
+            "**/*.cpp",
+            "**/*.cxx",
+            "**/*.c++",
+            "**/*.hh",
+            "**/*.hpp",
+            "**/*.hxx",
+            "**/*.h++"
+          ]
+        },
+        {
+          "language": "css",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.css"
+          ]
+        },
+        {
+          "language": "cython",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.pyx",
+            "**/*.pxd",
+            "**/*.pxi"
+          ]
+        },
+        {
+          "language": "html",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.html",
+            "**/*.htm"
+          ]
+        },
+        {
+          "language": "html:angular",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true
+        },
+        {
+          "language": "java",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.java"
+          ]
+        },
+        {
+          "language": "javascript",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.js",
+            "**/*.jsx",
+            "**/*.mjs",
+            "**/*.cjs"
+          ]
+        },
+        {
+          "language": "json",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.json"
+          ]
+        },
+        {
+          "language": "jsonc",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.jsonc"
+          ]
+        },
+        {
+          "language": "kotlin",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.kt"
+          ]
+        },
+        {
+          "language": "kotlin:kts",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.kts"
+          ]
+        },
+        {
+          "language": "python",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.py",
+            "**/*.pyi"
+          ]
+        },
+        {
+          "language": "svelte",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.svelte"
+          ]
+        },
+        {
+          "language": "typescript",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.ts",
+            "**/*.mts",
+            "**/*.cts"
+          ]
+        },
+        {
+          "language": "typescript:tsx",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.tsx"
+          ]
+        },
+        {
+          "language": "vue",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.vue"
+          ]
+        },
+        {
+          "language": "yaml",
+          "files": 0,
+          "symbols": 0,
+          "enabled": true,
+          "execution": false,
+          "syntax": true,
+          "include": [
+            "**/*.yaml",
+            "**/*.yml"
+          ]
+        }
+      ],
+      "modules": [
+        {
+          "path": "src",
+          "files": 4,
+          "symbols": 10
+        }
+      ],
+      "hubs": [
+        {
+          "symbol": "rift://symbol/markdown/README.md#Example%20project",
+          "kind": "heading",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/config",
+          "kind": "module",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/config#Config",
+          "kind": "struct",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/config#Config/root",
+          "kind": "field_declaration",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/config#load_config",
+          "kind": "function",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/config#load_default_config",
+          "kind": "function",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/config#parse_config",
+          "kind": "function",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/error",
+          "kind": "module",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/rust/example_project/error#ConfigError",
+          "kind": "type_alias",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#dependencies",
+          "kind": "table",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#dependencies%20%3E%20tokio",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#dependencies%20%3E%20tokio%20%3E%20features",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#dependencies%20%3E%20tokio%20%3E%20version",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#package",
+          "kind": "table",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#package%20%3E%20edition",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#package%20%3E%20name",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/Cargo.toml#package%20%3E%20version",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rift.toml#dependencies",
+          "kind": "table",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rift.toml#dependencies%20%3E%20resolution",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rift.toml#global",
+          "kind": "table",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rift.toml#global%20%3E%20enabled",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rust-toolchain.toml#toolchain",
+          "kind": "table",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20channel",
+          "kind": "member",
+          "references": 0
+        },
+        {
+          "symbol": "rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20components",
+          "kind": "member",
+          "references": 0
+        }
+      ],
+      "docs": [
+        "README.md"
+      ],
+      "packages": [
+        {
+          "manager": "cargo",
+          "name": "tokio",
+          "registry": "crates.io",
+          "requirement": "^1.53.1",
+          "availability": "canonical"
+        },
+        {
+          "manager": "stdlib",
+          "name": "rust",
+          "version": "1.98.1",
+          "availability": "canonical"
+        }
+      ],
+      "recommendations": [
+        {
+          "language": "rust",
+          "root": ".",
+          "install": "rustup component add --toolchain 1.98.1 rust-analyzer",
+          "commands": [
+            "rift config set languages.rust.lsp.package_manager cargo"
+          ]
+        }
+      ]
+    }
+  },
+  "queries": {
+    "select-symbols": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?symbol ?name { ?symbol a :Symbol; :name ?name } ORDER BY ?name ?symbol LIMIT 5"
+      },
+      "text": "rows 1-5 of 5 | page 1/1\n\n| ?symbol                                                               | ?name             |\n| --------------------------------------------------------------------- | ----------------- |\n| <rift://symbol/rust/example_project/config#Config>                    | \"Config\"          |\n| <rift://symbol/rust/example_project/error#ConfigError>                | \"ConfigError\"     |\n| <rift://symbol/markdown/README.md#Example%20project>                  | \"Example project\" |\n| <rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20channel>    | \"channel\"         |\n| <rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20components> | \"components\"      |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "symbol",
+            "name"
+          ],
+          "bindings": [
+            {
+              "name": {
+                "type": "literal",
+                "value": "Config",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#Config"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "ConfigError",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/error#ConfigError"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "Example project",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/markdown/README.md#Example%20project"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "channel",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20channel"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "components",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20components"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 5
+        }
+      }
+    },
+    "name-prefix": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?symbol ?name {\n  ?symbol a :Symbol; :name ?name .\n  FILTER(STRSTARTS(?name, \"load\"))\n}\nORDER BY ?name"
+      },
+      "text": "rows 1-2 of 2 | page 1/1\n\n| ?symbol                                                         | ?name                 |\n| --------------------------------------------------------------- | --------------------- |\n| <rift://symbol/rust/example_project/config#load_config>         | \"load_config\"         |\n| <rift://symbol/rust/example_project/config#load_default_config> | \"load_default_config\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "symbol",
+            "name"
+          ],
+          "bindings": [
+            {
+              "name": {
+                "type": "literal",
+                "value": "load_config",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_config"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "load_default_config",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_default_config"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 2
+        }
+      }
+    },
+    "symbol-name": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?symbol ?kind {\n  ?symbol a :Symbol; :name \"load_config\"; :kind ?kind\n} ORDER BY ?symbol"
+      },
+      "text": "row 1 | page 1/1\n\n| ?symbol                                                 | ?kind      |\n| ------------------------------------------------------- | ---------- |\n| <rift://symbol/rust/example_project/config#load_config> | \"function\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "symbol",
+            "kind"
+          ],
+          "bindings": [
+            {
+              "kind": {
+                "type": "literal",
+                "value": "function",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_config"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
+    "full-text": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?symbol ?name ?source {\n  SERVICE :search {\n    ?hit :query \"load_config\"; :target \"symbol\";\n         :symbol ?symbol; :source ?source; :index ?index .\n    ?symbol :name ?name\n  }\n}\nORDER BY ?index\nLIMIT 3"
+      },
+      "text": "rows 1-3 of 3 | page 1/1\n\n| ?symbol                                                         | ?name                 | ?source                                                                                                                                                                                                       |\n| --------------------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| <rift://symbol/rust/example_project/config#load_config>         | \"load_config\"         | \"/// Loads the workspace configuration from `rift.toml`.\\npub fn load_config(path: &Path) -> Result<Config, ConfigError> {\\n    let text = std::fs::read_to_string(path)?;\\n    parse_config(path, &text)\\n}\" |\n| <rift://symbol/rust/example_project/config#load_default_config> | \"load_default_config\" | \"/// Loads the configuration at the default path.\\npub fn load_default_config() -> Result<Config, ConfigError> {\\n    load_config(Path::new(\\\"rift.toml\\\"))\\n}\"                                               |\n| _:b50_6232305f                                                  | \"main\"                | \"fn main() -> Result<(), ConfigError> {\\n    let config = config::load_default_config()?;\\n    let runtime = tokio::runtime::Runtime::new()?;\\n    runtime.block_on(print_root(config));\\n    Ok(())\\n}\"      |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "symbol",
+            "name",
+            "source"
+          ],
+          "bindings": [
+            {
+              "name": {
+                "type": "literal",
+                "value": "load_config",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "/// Loads the workspace configuration from `rift.toml`.\npub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_config"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "load_default_config",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "/// Loads the configuration at the default path.\npub fn load_default_config() -> Result<Config, ConfigError> {\n    load_config(Path::new(\"rift.toml\"))\n}",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_default_config"
+              }
+            },
+            {
+              "name": {
+                "type": "literal",
+                "value": "main",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "fn main() -> Result<(), ConfigError> {\n    let config = config::load_default_config()?;\n    let runtime = tokio::runtime::Runtime::new()?;\n    runtime.block_on(print_root(config));\n    Ok(())\n}",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "blank_node",
+                "value": "b50_6232305f373537323665336137323639363637343361373236353734373236393635373636313663336133305f315f33325f_6_73796d626f6c_"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 3
+        }
+      }
+    },
+    "regex": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?path ?start ?end ?source {\n  SERVICE :search {\n    ?hit :pattern \"tokio::[A-Za-z_]+\"; :target \"file\";\n         :include '[\"source\"]'^^rdf:JSON;\n         :path ?path; :start ?start; :end ?end; :source ?source .\n  }\n}\nORDER BY ?path ?start"
+      },
+      "text": "row 1 | page 1/1\n\n| ?path         | ?start | ?end | ?source                                              |\n| ------------- | ------ | ---- | ---------------------------------------------------- |\n| \"src/main.rs\" | 158    | 172  | \"    let runtime = tokio::runtime::Runtime::new()?;\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "path",
+            "start",
+            "end",
+            "source"
+          ],
+          "bindings": [
+            {
+              "end": {
+                "type": "literal",
+                "value": "172",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "path": {
+                "type": "literal",
+                "value": "src/main.rs",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "    let runtime = tokio::runtime::Runtime::new()?;",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "start": {
+                "type": "literal",
+                "value": "158",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
+    "edge-provider": {
+      "tool": "search",
+      "arguments": {
+        "query": "ASK {\n  ?symbol a :Symbol; :name \"load_config\"; :calls ?target .\n  ?edge a :Edge; :from ?symbol; :to ?target; :kinds :calls; :provider \"static\" .\n}"
+      },
+      "text": "row 1 | page 1/1\n\n| result |\n| ------ |\n| true   |\n",
+      "json": {
+        "answer": {
+          "result": "boolean",
+          "value": true
+        },
+        "revision": "rift://revision/tree/0000000000000001.0"
+      }
+    },
+    "physical-usages": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?unit ?start ?end {\n  ?symbol a :Symbol; :name \"load_config\"; :usages ?usage .\n  ?usage :range [ :unit ?unit; :start ?start; :end ?end ] .\n}\nORDER BY ?unit ?start"
+      },
+      "text": "row 1 | page 1/1\n\n| ?unit                                                                           | ?start | ?end |\n| ------------------------------------------------------------------------------- | ------ | ---- |\n| <rift://source?namespace=local&project=local&worktree=local&path=src/config.rs> | 478    | 513  |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "unit",
+            "start",
+            "end"
+          ],
+          "bindings": [
+            {
+              "end": {
+                "type": "literal",
+                "value": "513",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "start": {
+                "type": "literal",
+                "value": "478",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "unit": {
+                "type": "iri",
+                "value": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
+    "references": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?caller {\n  ?symbol a :Symbol; :name \"load_config\" .\n  ?caller :references ?symbol .\n}\nORDER BY ?caller"
+      },
+      "text": "row 1 | page 1/1\n\n| ?caller                                                         |\n| --------------------------------------------------------------- |\n| <rift://symbol/rust/example_project/config#load_default_config> |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "caller"
+          ],
+          "bindings": [
+            {
+              "caller": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_default_config"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
+    "calls": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?callee {\n  ?symbol a :Symbol; :name \"load_config\" .\n  ?symbol :calls/:calls ?callee .\n}\nORDER BY ?callee"
+      },
+      "text": "rows 1-3 of 3 | page 1/1\n\n| ?callee                                            |\n| -------------------------------------------------- |\n| <rift://symbol/rust/core/result#Result/Err>        |\n| <rift://symbol/rust/core/result#Result/Ok>         |\n| <rift://symbol/rust/example_project/config#Config> |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "callee"
+          ],
+          "bindings": [
+            {
+              "callee": {
+                "type": "iri",
+                "value": "rift://symbol/rust/core/result#Result/Err"
+              }
+            },
+            {
+              "callee": {
+                "type": "iri",
+                "value": "rift://symbol/rust/core/result#Result/Ok"
+              }
+            },
+            {
+              "callee": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#Config"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 3
+        }
+      }
+    },
+    "transitive-references": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT DISTINCT ?caller {\n  ?symbol a :Symbol; :name \"load_config\" .\n  ?symbol ^:references+ ?caller .\n}\nORDER BY ?caller"
+      },
+      "text": "row 1 | page 1/1\n\n| ?caller                                                         |\n| --------------------------------------------------------------- |\n| <rift://symbol/rust/example_project/config#load_default_config> |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "caller"
+          ],
+          "bindings": [
+            {
+              "caller": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_default_config"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
+    "changes": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?symbol ?kind ?before ?after {\n  SERVICE :search {\n    ?hit :change '{\"from\": {\"revision\": \"baseline\"},\"to\": {\"revision\": \"HEAD\"}}'^^rdf:JSON;\n         :symbol ?symbol; :change ?change .\n    ?change :kind ?kind .\n    OPTIONAL { ?change :before ?b . ?b :source ?before }\n    OPTIONAL { ?change :after ?a . ?a :source ?after }\n  }\n}\nORDER BY ?symbol ?kind"
+      },
+      "text": "row 1 | page 1/1\n\n| ?symbol                                                 | ?kind      | ?before                                                                                                      | ?after                                                                                                       |\n| ------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |\n| <rift://symbol/rust/example_project/config#load_config> | \"modified\" | \"rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361\" | \"rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "symbol",
+            "kind",
+            "before",
+            "after"
+          ],
+          "bindings": [
+            {
+              "after": {
+                "type": "literal",
+                "value": "rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "before": {
+                "type": "literal",
+                "value": "rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "modified",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "symbol": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_config"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
+    "commits": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?message ?revision {\n  SERVICE :search {\n    ?hit :target \"commit\"; :query \"configuration\"; :hit ?record .\n    ?record :commit ?commit .\n    ?commit :message ?message; :revision ?revision .\n  }\n}\nORDER BY ?message ?revision"
+      },
+      "text": "rows 1-2 of 2 | page 1/1\n\n| ?message                               | ?revision  |\n| -------------------------------------- | ---------- |\n| \"Add workspace configuration reader\\n\" | \"b083d1ce\" |\n| \"Document configuration loading\\n\"     | \"da4e3537\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "message",
+            "revision"
+          ],
+          "bindings": [
+            {
+              "message": {
+                "type": "literal",
+                "value": "Add workspace configuration reader\n",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "revision": {
+                "type": "literal",
+                "value": "b083d1ce370d2eded2718c8b441731474b37c56a",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "message": {
+                "type": "literal",
+                "value": "Document configuration loading\n",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "revision": {
+                "type": "literal",
+                "value": "da4e3537df3e667daa1b2683046af43ba107b3e1",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 2
+        }
+      }
+    },
+    "edge-provider-set": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?edge { ?symbol a :Symbol; :name 'load_config'; :calls ?target . ?edge a :Edge; :from ?symbol; :to ?target; :kinds :calls } ORDER BY ?target",
+        "include": [
+          "providers"
+        ]
+      },
+      "text": "rows 1-2 of 2 | page 1/1\n\n| ?edge                                |\n| ------------------------------------ |\n| _:b4_65646765_24 (providers: static) |\n| _:b4_65646765_22 (providers: static) |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "edge"
+          ],
+          "bindings": [
+            {
+              "edge": {
+                "type": "blank_node",
+                "value": "b4_65646765_243_5b22726966743a2f2f73796d626f6c2f727573742f6578616d706c655f70726f6a6563742f636f6e666967236c6f61645f636f6e666967222c2263616c6c73222c22726966743a2f2f73796d626f6c2f727573742f6578616d706c655f70726f6a6563742f636f6e6669672370617273655f636f6e666967222c7b22756e6974223a22726966743a2f2f736f757263653f6e616d6573706163653d6c6f63616c2670726f6a6563743d6c6f63616c26776f726b747265653d6c6f63616c26706174683d7372632f636f6e6669672e7273222c2272616e6765223a7b227374617274223a3333342c22656e64223a3335397d7d5d_",
+                "providers": [
+                  "static"
+                ]
+              }
+            },
+            {
+              "edge": {
+                "type": "blank_node",
+                "value": "b4_65646765_229_5b22726966743a2f2f73796d626f6c2f727573742f6578616d706c655f70726f6a6563742f636f6e666967236c6f61645f636f6e666967222c2263616c6c73222c22726966743a2f2f73796d626f6c2f727573742f7374642f667323726561645f746f5f737472696e67222c7b22756e6974223a22726966743a2f2f736f757263653f6e616d6573706163653d6c6f63616c2670726f6a6563743d6c6f63616c26776f726b747265653d6c6f63616c26706174683d7372632f636f6e6669672e7273222c2272616e6765223a7b227374617274223a3239382c22656e64223a3332377d7d5d_",
+                "providers": [
+                  "static"
+                ]
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 2
+        }
+      }
+    },
+    "local-symbol": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/example_project/config#load_config",
+        "include": [
+          "signatures",
+          "documentation"
+        ]
+      },
+      "text": "rift://symbol/rust/example_project/config#load_config\nsources 1/1:\ncandidate:\n\trift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361\n\t\trust\n\t\tpub fn load_config(path: &Path) -> Result<Config, ConfigError>\n\t\tLoads the workspace configuration from `rift.toml`.\n",
+      "json": {
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "symbols": [
+          {
+            "fqdn": "rift://symbol/rust/example_project/config#load_config",
+            "candidates": [
+              {
+                "symbol": {
+                  "fqdn": "rift://symbol/rust/example_project/config#load_config",
+                  "name": "load_config",
+                  "kind": "function",
+                  "kinds": [
+                    "value",
+                    "callable",
+                    "public"
+                  ]
+                },
+                "sources": [
+                  {
+                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+                    "language": "rust",
+                    "origin": {
+                      "location": "project",
+                      "source_kind": "authored"
+                    },
+                    "signatures": [
+                      {
+                        "display": "pub fn load_config(path: &Path) -> Result<Config, ConfigError>",
+                        "language": "rust"
+                      }
+                    ],
+                    "documentation": [
+                      {
+                        "format": "markdown",
+                        "text": "Loads the workspace configuration from `rift.toml`."
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "pagination": {
+              "page": 1,
+              "pages": 1,
+              "max_results": 10,
+              "total": 1
+            }
+          }
+        ]
+      }
+    },
+    "local-edges": {
+      "tool": "edges",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/example_project/config#load_config",
+        "include": {
+          "providers": true
+        }
+      },
+      "text": "error - temporarily unavailable\nworkspace index is unavailable during edges: detail no_results_found; resend the same request after a short delay\n",
+      "json": {
+        "content": [
+          {
+            "type": "text",
+            "text": "error - temporarily unavailable\nworkspace index is unavailable during edges: detail no_results_found; resend the same request after a short delay\n"
+          }
+        ],
+        "isError": true
+      }
+    },
+    "local-symbol-selection": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/example_project/config#load_config"
+      },
+      "text": "rift://symbol/rust/example_project/config#load_config\nsources 1/1:\ncandidate:\n\trift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361\n\t\trust\n",
+      "json": {
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "symbols": [
+          {
+            "fqdn": "rift://symbol/rust/example_project/config#load_config",
+            "candidates": [
+              {
+                "symbol": {
+                  "fqdn": "rift://symbol/rust/example_project/config#load_config",
+                  "name": "load_config",
+                  "kind": "function",
+                  "kinds": [
+                    "value",
+                    "callable",
+                    "public"
+                  ]
+                },
+                "sources": [
+                  {
+                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+                    "language": "rust",
+                    "origin": {
+                      "location": "project",
+                      "source_kind": "authored"
+                    }
+                  }
+                ]
+              }
+            ],
+            "pagination": {
+              "page": 1,
+              "pages": 1,
+              "max_results": 10,
+              "total": 1
+            }
+          }
+        ]
+      }
+    },
+    "malformed-symbol": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "load_config"
+      },
+      "text": "error - invalid request\nInvalid `fqdn`. Pass a symbol address in the form rift://symbol/<language>[/<module>][#<member>].\n",
+      "json": {
+        "content": [
+          {
+            "type": "text",
+            "text": "error - invalid request\nInvalid `fqdn`. Pass a symbol address in the form rift://symbol/<language>[/<module>][#<member>].\n"
+          }
+        ],
+        "isError": true
+      }
+    },
+    "source-bytes": {
+      "arguments": {
+        "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361"
+      },
+      "text": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}",
+      "json": {
+        "contents": [
+          {
+            "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+            "mimeType": "text/plain",
+            "text": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}"
+          }
+        ]
+      }
+    },
+    "source-syntax": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?index ?kind ?source { ?element a :SyntaxElement; :of <rift://symbol/rust/example_project/config#load_config>; :index ?index; :kind ?kind; :source ?source } ORDER BY ?index"
+      },
+      "text": "rows 1-10 of 31 | page 1/4\n\n| ?index | ?kind                 | ?source                                                                                                                                              |\n| ------ | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |\n| 0      | \"function_item\"       | \"pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\\n    let text = std::fs::read_to_string(path)?;\\n    parse_config(path, &text)\\n}\" |\n| 1      | \"visibility_modifier\" | \"pub\"                                                                                                                                                |\n| 2      | \"identifier\"          | \"load_config\"                                                                                                                                        |\n| 3      | \"parameters\"          | \"(path: &Path)\"                                                                                                                                      |\n| 4      | \"parameter\"           | \"path: &Path\"                                                                                                                                        |\n| 5      | \"identifier\"          | \"path\"                                                                                                                                               |\n| 6      | \"reference_type\"      | \"&Path\"                                                                                                                                              |\n| 7      | \"type_identifier\"     | \"Path\"                                                                                                                                               |\n| 8      | \"generic_type\"        | \"Result<Config, ConfigError>\"                                                                                                                        |\n| 9      | \"type_identifier\"     | \"Result\"                                                                                                                                             |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "index",
+            "kind",
+            "source"
+          ],
+          "bindings": [
+            {
+              "index": {
+                "type": "literal",
+                "value": "0",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "function_item",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "1",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "visibility_modifier",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "pub",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "2",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "identifier",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "load_config",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "3",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "parameters",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "(path: &Path)",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "4",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "parameter",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "path: &Path",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "5",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "identifier",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "path",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "6",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "reference_type",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "&Path",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "7",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "type_identifier",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "Path",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "8",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "generic_type",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "Result<Config, ConfigError>",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "index": {
+                "type": "literal",
+                "value": "9",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "kind": {
+                "type": "literal",
+                "value": "type_identifier",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "source": {
+                "type": "literal",
+                "value": "Result",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "pagination": {
+          "page": 1,
+          "pages": 4,
+          "max_results": 10,
+          "total": 31
+        }
+      }
+    },
+    "flows": {
+      "tool": "flows",
+      "arguments": {
+        "from": "rift://symbol/rust/example_project/config#load_default_config",
+        "to": "rift://symbol/rust/example_project/config#parse_config"
+      },
+      "text": "flow 1 (2 hops):\n\trift://symbol/rust/example_project/config#load_default_config\n\t↳ [calls] rift://symbol/rust/example_project/config#load_config\n\t↳ [calls] rift://symbol/rust/example_project/config#parse_config\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#412-515 [has_type] rift://symbol/rust/core/result#Result\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129 [has_type] rift://symbol/rust/core/marker#Send\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129 [has_type] rift://symbol/rust/core/marker#Sync\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129 [has_type] rift://symbol/rust/alloc/boxed#Box\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129 [has_type] rift://symbol/rust/std/error#Error\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 [has_type] rift://symbol/rust/std/path#Path\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 [has_type] rift://symbol/rust/core/result#Result\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 [calls] rift://symbol/rust/std/fs#read_to_string\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#129-157 [has_type] rift://symbol/rust/std/path#PathBuf\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866 [has_type] rift://symbol/rust/std/path#Path\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866 [has_type] rift://symbol/rust/core/result#Result\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866 [calls] rift://symbol/rust/core/result#Result/Err\nunresolved: rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866 [calls] rift://symbol/rust/core/result#Result/Ok\n",
+      "json": {
+        "from": "rift://symbol/rust/example_project/config#load_default_config",
+        "to": "rift://symbol/rust/example_project/config#parse_config",
+        "revision": "rift://revision/tree/0000000000000001.0",
+        "flows": [
+          {
+            "steps": [
+              {
+                "symbol": "rift://symbol/rust/example_project/config#load_default_config"
+              },
+              {
+                "symbol": "rift://symbol/rust/example_project/config#load_config",
+                "kind": "calls"
+              },
+              {
+                "symbol": "rift://symbol/rust/example_project/config#parse_config",
+                "kind": "calls"
+              }
+            ]
+          }
+        ],
+        "unresolved": [
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#412-515",
+            "from_symbol": "rift://symbol/rust/example_project/config#load_default_config",
+            "to": "rift://symbol/rust/core/result#Result",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 444,
+                  "end": 450
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129",
+            "from_symbol": "rift://symbol/rust/example_project/error#ConfigError",
+            "to": "rift://symbol/rust/core/marker#Send",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 116,
+                  "end": 120
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129",
+            "from_symbol": "rift://symbol/rust/example_project/error#ConfigError",
+            "to": "rift://symbol/rust/core/marker#Sync",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 123,
+                  "end": 127
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129",
+            "from_symbol": "rift://symbol/rust/example_project/error#ConfigError",
+            "to": "rift://symbol/rust/alloc/boxed#Box",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 88,
+                  "end": 91
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/error.rs#65-129",
+            "from_symbol": "rift://symbol/rust/example_project/error#ConfigError",
+            "to": "rift://symbol/rust/std/error#Error",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 96,
+                  "end": 113
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+            "from_symbol": "rift://symbol/rust/example_project/config#load_config",
+            "to": "rift://symbol/rust/std/path#Path",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 244,
+                  "end": 248
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+            "from_symbol": "rift://symbol/rust/example_project/config#load_config",
+            "to": "rift://symbol/rust/core/result#Result",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 253,
+                  "end": 259
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+            "from_symbol": "rift://symbol/rust/example_project/config#load_config",
+            "to": "rift://symbol/rust/std/fs#read_to_string",
+            "providers": [
+              "static"
+            ],
+            "kind": "calls",
+            "kinds": [
+              "calls"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 298,
+                  "end": 327
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#129-157",
+            "from_symbol": "rift://symbol/rust/example_project/config#Config/root",
+            "to": "rift://symbol/rust/std/path#PathBuf",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 139,
+                  "end": 157
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866",
+            "from_symbol": "rift://symbol/rust/example_project/config#parse_config",
+            "to": "rift://symbol/rust/std/path#Path",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 540,
+                  "end": 544
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866",
+            "from_symbol": "rift://symbol/rust/example_project/config#parse_config",
+            "to": "rift://symbol/rust/core/result#Result",
+            "providers": [
+              "static"
+            ],
+            "kind": "has_type",
+            "kinds": [
+              "has_type"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 561,
+                  "end": 567
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866",
+            "from_symbol": "rift://symbol/rust/example_project/config#parse_config",
+            "to": "rift://symbol/rust/core/result#Result/Err",
+            "providers": [
+              "static"
+            ],
+            "kind": "calls",
+            "kinds": [
+              "calls"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 638,
+                  "end": 681
+                },
+                "derivation": "syntax"
+              }
+            ]
+          },
+          {
+            "from": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#517-866",
+            "from_symbol": "rift://symbol/rust/example_project/config#parse_config",
+            "to": "rift://symbol/rust/core/result#Result/Ok",
+            "providers": [
+              "static"
+            ],
+            "kind": "calls",
+            "kinds": [
+              "calls"
+            ],
+            "entries": [
+              {
+                "range": {
+                  "start": 832,
+                  "end": 864
+                },
+                "derivation": "syntax"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "package-scope": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?id ?registry ?name {\n  SERVICE :search {\n    ?hit :query \"beacon\"; :target \"symbol\"; :scope \"global\";\n         :packages '[{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"demo\"}]'^^rdf:JSON;\n         :symbol ?symbol; :index ?index .\n    ?symbol :fqdn ?id; :registry ?registry; :name ?name\n  }\n}\nORDER BY ?index\nLIMIT 5"
+      },
+      "text": "rows 1-2 of 2 | page 1/1\n\n| ?id                                     | ?registry   | ?name           |\n| --------------------------------------- | ----------- | --------------- |\n| <rift://symbol/rust/demo#beacon>        | \"crates.io\" | \"beacon\"        |\n| <rift://symbol/rust/demo#helper_beacon> | \"crates.io\" | \"helper_beacon\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "id",
+            "registry",
+            "name"
+          ],
+          "bindings": [
+            {
+              "id": {
+                "type": "iri",
+                "value": "rift://symbol/rust/demo#beacon"
+              },
+              "name": {
+                "type": "literal",
+                "value": "beacon",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "registry": {
+                "type": "literal",
+                "value": "crates.io",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "id": {
+                "type": "iri",
+                "value": "rift://symbol/rust/demo#helper_beacon"
+              },
+              "name": {
+                "type": "literal",
+                "value": "helper_beacon",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "registry": {
+                "type": "literal",
+                "value": "crates.io",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000002.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 2
+        }
+      }
+    },
+    "pinned-package": {
+      "tool": "search",
+      "arguments": {
+        "query": "SELECT ?id ?registry ?name {\n  SERVICE :search {\n    ?hit :query \"beacon\"; :target \"symbol\"; :scope \"all\";\n         :packages '[{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"demo\",\"version\":\"1.0.0\"}]'^^rdf:JSON;\n         :symbol ?symbol; :index ?index .\n    ?symbol :fqdn ?id; :name ?name .\n    OPTIONAL { ?symbol :registry ?registry }\n  }\n}\nORDER BY ?index\nLIMIT 5"
+      },
+      "text": "rows 1-3 of 3 | page 1/1\n\n| ?id                                      | ?registry   | ?name           |\n| ---------------------------------------- | ----------- | --------------- |\n| <rift://symbol/rust/docs_example#beacon> |             | \"beacon\"        |\n| <rift://symbol/rust/demo#beacon>         | \"crates.io\" | \"beacon\"        |\n| <rift://symbol/rust/demo#helper_beacon>  | \"crates.io\" | \"helper_beacon\" |\n",
+      "json": {
+        "answer": {
+          "result": "bindings",
+          "variables": [
+            "id",
+            "registry",
+            "name"
+          ],
+          "bindings": [
+            {
+              "id": {
+                "type": "iri",
+                "value": "rift://symbol/rust/docs_example#beacon"
+              },
+              "name": {
+                "type": "literal",
+                "value": "beacon",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "id": {
+                "type": "iri",
+                "value": "rift://symbol/rust/demo#beacon"
+              },
+              "name": {
+                "type": "literal",
+                "value": "beacon",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "registry": {
+                "type": "literal",
+                "value": "crates.io",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            },
+            {
+              "id": {
+                "type": "iri",
+                "value": "rift://symbol/rust/demo#helper_beacon"
+              },
+              "name": {
+                "type": "literal",
+                "value": "helper_beacon",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              },
+              "registry": {
+                "type": "literal",
+                "value": "crates.io",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            }
+          ]
+        },
+        "revision": "rift://revision/tree/0000000000000002.0",
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 3
+        }
+      }
+    },
+    "missing-symbol": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/docs_example#beacn"
+      },
+      "text": "rift://symbol/rust/docs_example#beacn\n",
+      "json": {
+        "revision": "rift://revision/tree/0000000000000002.0",
+        "symbols": [
+          {
+            "fqdn": "rift://symbol/rust/docs_example#beacn",
+            "candidates": [],
+            "pagination": {
+              "page": 1,
+              "pages": 0,
+              "max_results": 10,
+              "total": 0
+            }
+          }
+        ]
+      }
+    },
+    "revision-unavailable": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/docs_example#beacon",
+        "revision": "rift://revision/git/main"
+      },
+      "text": "error - capability unavailable\nworkspace has no git repository: example-project: requires a git repository - run `git init`, or omit `revision` to read the current tree; run `git init`, or omit `revision` to read current tree\n",
+      "json": {
+        "content": [
+          {
+            "type": "text",
+            "text": "error - capability unavailable\nworkspace has no git repository: example-project: requires a git repository - run `git init`, or omit `revision` to read the current tree; run `git init`, or omit `revision` to read current tree\n"
+          }
+        ],
+        "isError": true
+      }
+    },
+    "multi-declaration-full": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/docs_example#data_dir"
+      },
+      "text": "rift://symbol/rust/docs_example#data_dir\nsources 1/1:\ncandidate:\n\trift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86\n\t\trust\n\trift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163\n\t\trust\n",
+      "json": {
+        "revision": "rift://revision/tree/0000000000000002.0",
+        "symbols": [
+          {
+            "fqdn": "rift://symbol/rust/docs_example#data_dir",
+            "candidates": [
+              {
+                "symbol": {
+                  "fqdn": "rift://symbol/rust/docs_example#data_dir",
+                  "name": "data_dir",
+                  "kind": "function",
+                  "kinds": [
+                    "value",
+                    "callable",
+                    "public"
+                  ]
+                },
+                "sources": [
+                  {
+                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86",
+                    "language": "rust",
+                    "origin": {
+                      "location": "project",
+                      "source_kind": "authored"
+                    }
+                  },
+                  {
+                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163",
+                    "language": "rust",
+                    "origin": {
+                      "location": "project",
+                      "source_kind": "authored"
+                    }
+                  }
+                ]
+              }
+            ],
+            "pagination": {
+              "page": 1,
+              "pages": 1,
+              "max_results": 10,
+              "total": 2
+            }
+          }
+        ]
+      }
+    },
+    "multi-declaration-first": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/docs_example#data_dir",
+        "page": 1,
+        "max_results": 1
+      },
+      "text": "rift://symbol/rust/docs_example#data_dir\nsources 1/2:\ncandidate:\n\trift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86\n\t\trust\n",
+      "json": {
+        "revision": "rift://revision/tree/0000000000000002.0",
+        "symbols": [
+          {
+            "fqdn": "rift://symbol/rust/docs_example#data_dir",
+            "candidates": [
+              {
+                "symbol": {
+                  "fqdn": "rift://symbol/rust/docs_example#data_dir",
+                  "name": "data_dir",
+                  "kind": "function",
+                  "kinds": [
+                    "value",
+                    "callable",
+                    "public"
+                  ]
+                },
+                "sources": [
+                  {
+                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86",
+                    "language": "rust",
+                    "origin": {
+                      "location": "project",
+                      "source_kind": "authored"
+                    }
+                  }
+                ]
+              }
+            ],
+            "pagination": {
+              "page": 1,
+              "pages": 2,
+              "max_results": 1,
+              "total": 2
+            }
+          }
+        ]
+      }
+    },
+    "multi-declaration-next": {
+      "tool": "symbols",
+      "arguments": {
+        "fqdn": "rift://symbol/rust/docs_example#data_dir",
+        "page": 2,
+        "max_results": 1
+      },
+      "text": "rift://symbol/rust/docs_example#data_dir\nsources 2/2:\ncandidate:\n\trift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163\n\t\trust\n",
+      "json": {
+        "revision": "rift://revision/tree/0000000000000002.0",
+        "symbols": [
+          {
+            "fqdn": "rift://symbol/rust/docs_example#data_dir",
+            "candidates": [
+              {
+                "symbol": {
+                  "fqdn": "rift://symbol/rust/docs_example#data_dir",
+                  "name": "data_dir",
+                  "kind": "function",
+                  "kinds": [
+                    "value",
+                    "callable",
+                    "public"
+                  ]
+                },
+                "sources": [
+                  {
+                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163",
+                    "language": "rust",
+                    "origin": {
+                      "location": "project",
+                      "source_kind": "authored"
+                    }
+                  }
+                ]
+              }
+            ],
+            "pagination": {
+              "page": 2,
+              "pages": 2,
+              "max_results": 1,
+              "total": 2
+            }
+          }
+        ]
+      }
+    }
+  },
+  "files": [
+    {
+      "path": "Cargo.toml",
+      "language": "toml",
+      "excerpt": false,
+      "code": "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntokio = { version = \"^1.53.1\", features = [\"macros\", \"rt-multi-thread\"] }\n"
+    },
+    {
+      "path": "README.md",
+      "language": "markdown",
+      "excerpt": false,
+      "code": "# Example project\n\nA Rust project that reads workspace configuration from `rift.toml`.\n\n- `src/main.rs` starts the application.\n- `src/config.rs` loads the workspace configuration.\n- `src/error.rs` defines the error type returned by the loader.\n\nRift reads the project structure, source, and documentation to help\nan agent find the code relevant to its task.\n"
+    },
+    {
+      "path": "rift.toml",
+      "language": "toml",
+      "excerpt": false,
+      "code": "[dependencies]\nresolution = \"static\"\n\n[global]\nenabled = false\n"
+    },
+    {
+      "path": "rust-toolchain.toml",
+      "language": "toml",
+      "excerpt": false,
+      "code": "[toolchain]\nchannel = \"1.98.1\"\ncomponents = [\"rust-src\"]\n"
+    },
+    {
+      "path": "src/config.rs",
+      "language": "rust",
+      "excerpt": false,
+      "code": "use std::path::Path;\n\nuse crate::error::ConfigError;\n\n/// Workspace configuration read from `rift.toml`.\npub struct Config {\n    pub root: std::path::PathBuf,\n}\n\n/// Loads the workspace configuration from `rift.toml`.\npub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}\n\n/// Loads the configuration at the default path.\npub fn load_default_config() -> Result<Config, ConfigError> {\n    load_config(Path::new(\"rift.toml\"))\n}\n\nfn parse_config(path: &Path, text: &str) -> Result<Config, ConfigError> {\n    if text.trim().is_empty() {\n        return Err(\"empty workspace configuration\".into());\n    }\n    let root = path\n        .parent()\n        .filter(|parent| !parent.as_os_str().is_empty())\n        .unwrap_or_else(|| Path::new(\".\"));\n    Ok(Config { root: root.into() })\n}\n"
+    },
+    {
+      "path": "src/error.rs",
+      "language": "rust",
+      "excerpt": false,
+      "code": "/// An error encountered while reading or parsing configuration.\npub type ConfigError = Box<dyn std::error::Error + Send + Sync>;\n"
+    },
+    {
+      "path": "src/lib.rs",
+      "language": "rust",
+      "excerpt": false,
+      "code": "pub mod config;\npub mod error;\n"
+    },
+    {
+      "path": "src/main.rs",
+      "language": "rust",
+      "excerpt": false,
+      "code": "use example_project::{config, error::ConfigError};\n\nfn main() -> Result<(), ConfigError> {\n    let config = config::load_default_config()?;\n    let runtime = tokio::runtime::Runtime::new()?;\n    runtime.block_on(print_root(config));\n    Ok(())\n}\n\nasync fn print_root(config: config::Config) {\n    println!(\"Workspace root: {}\", config.root.display());\n}\n"
+    }
+  ]
+}
