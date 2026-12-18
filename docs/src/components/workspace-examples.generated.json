@@ -833,9 +833,9 @@
     "transitive-references": {
       "tool": "search",
       "arguments": {
-        "query": "SELECT DISTINCT ?caller {\n  ?symbol a :Symbol; :name \"load_config\" .\n  ?symbol ^:references+ ?caller .\n}\nORDER BY ?caller"
+        "query": "SELECT DISTINCT ?caller {\n  ?symbol a :Symbol; :name \"parse_config\" .\n  ?symbol ^:references+ ?caller .\n}\nORDER BY ?caller"
       },
-      "text": "row 1 | page 1/1\n\n| ?caller                                                         |\n| --------------------------------------------------------------- |\n| <rift://symbol/rust/example_project/config#load_default_config> |\n",
+      "text": "rows 1-2 of 2 | page 1/1\n\n| ?caller                                                         |\n| --------------------------------------------------------------- |\n| <rift://symbol/rust/example_project/config#load_config>         |\n| <rift://symbol/rust/example_project/config#load_default_config> |\n",
       "json": {
         "answer": {
           "result": "bindings",
@@ -843,6 +843,12 @@
             "caller"
           ],
           "bindings": [
+            {
+              "caller": {
+                "type": "iri",
+                "value": "rift://symbol/rust/example_project/config#load_config"
+              }
+            },
             {
               "caller": {
                 "type": "iri",
@@ -856,37 +862,25 @@
           "page": 1,
           "pages": 1,
           "max_results": 10,
-          "total": 1
+          "total": 2
         }
       }
     },
     "changes": {
       "tool": "search",
       "arguments": {
-        "query": "SELECT ?symbol ?kind ?before ?after {\n  SERVICE :search {\n    ?hit :change '{\"from\": {\"revision\": \"baseline\"},\"to\": {\"revision\": \"HEAD\"}}'^^rdf:JSON;\n         :symbol ?symbol; :change ?change .\n    ?change :kind ?kind .\n    OPTIONAL { ?change :before ?b . ?b :source ?before }\n    OPTIONAL { ?change :after ?a . ?a :source ?after }\n  }\n}\nORDER BY ?symbol ?kind"
+        "query": "SELECT ?symbol ?kind {\n  SERVICE :search {\n    ?hit :change '{\"from\": {\"revision\": \"baseline\"},\"to\": {\"revision\": \"HEAD\"}}'^^rdf:JSON;\n         :symbol ?symbol; :change ?change .\n    ?change :kind ?kind .\n  }\n}\nORDER BY ?symbol ?kind"
       },
-      "text": "row 1 | page 1/1\n\n| ?symbol                                                 | ?kind      | ?before                                                                                                      | ?after                                                                                                       |\n| ------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |\n| <rift://symbol/rust/example_project/config#load_config> | \"modified\" | \"rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361\" | \"rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361\" |\n",
+      "text": "row 1 | page 1/1\n\n| ?symbol                                                 | ?kind      |\n| ------------------------------------------------------- | ---------- |\n| <rift://symbol/rust/example_project/config#load_config> | \"modified\" |\n",
       "json": {
         "answer": {
           "result": "bindings",
           "variables": [
             "symbol",
-            "kind",
-            "before",
-            "after"
+            "kind"
           ],
           "bindings": [
             {
-              "after": {
-                "type": "literal",
-                "value": "rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361",
-                "datatype": "http://www.w3.org/2001/XMLSchema#string"
-              },
-              "before": {
-                "type": "literal",
-                "value": "rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361",
-                "datatype": "http://www.w3.org/2001/XMLSchema#string"
-              },
               "kind": {
                 "type": "literal",
                 "value": "modified",
