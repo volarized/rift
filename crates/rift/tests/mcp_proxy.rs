@@ -1167,15 +1167,23 @@ async fn assert_proxy_texts(
 
 /// A failing tool call completes as an error result through both proxies: `is_error`, one
 /// text block, the same text in both, and no structured content, which the `text` proxy
-/// has none to strip. An empty `query` is the `invalid_request` the `error_contract` suite
-/// of `rift-mcp` provokes.
+/// has none to strip. Invalid arguments, a missing endpoint, a source outside its symbol,
+/// and an oversized flow page retain their own code and retry directive.
 #[tokio::test]
 async fn a_failing_tool_call_returns_the_same_error_text_through_both_proxies() -> TestResult {
-    let directory = workspace()?;
+    let directory = laid_out_workspace(
+        &[
+            (
+                "flow.mjs",
+                "export function entry() { finish(); }\nfunction finish() {}\n",
+            ),
+            ("other.mjs", "export function other() {}\n"),
+        ],
+        "",
+    )?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = FailureWindow::begin(root);
-    let request = json!({"query": ""});
 
     let (all, text) = tokio::join!(
         proxy_client_with(root, &["--output", "all"]),
@@ -1183,26 +1191,50 @@ async fn a_failing_tool_call_returns_the_same_error_text_through_both_proxies() 
     );
     let (all, text) = (all?, text?);
     await_workspace_ready(&all).await?;
-    let (all_result, text_result) = tokio::join!(
-        proxied_result(&all, "search", &request),
-        proxied_result(&text, "search", &request),
-    );
-    let (all_result, text_result) = (all_result?, text_result?);
+    workspace_client::captured_seed(&all, "entry", "flow.mjs").await?;
+    workspace_client::captured_seed(&all, "other", "other.mjs").await?;
+    let entry = "rift://symbol/javascript/flow#entry";
+    let finish = "rift://symbol/javascript/flow#finish";
+    for (tool, request, code) in [
+        ("search", json!({"query": ""}), ErrorCode::InvalidRequest),
+        (
+            "flows",
+            json!({"from": "rift://symbol/javascript/flow#entr", "to": finish}),
+            ErrorCode::ResourceNotFound,
+        ),
+        (
+            "edges",
+            json!({"fqdn": entry, "source": "rift://source?namespace=local&path=other.mjs"}),
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            "flows",
+            json!({"from": entry, "to": finish, "max_results": rift_protocol::mcp_flows::FLOWS_MAX_RESULTS + 1}),
+            ErrorCode::LimitExceeded,
+        ),
+    ] {
+        let (all_result, text_result) = tokio::join!(
+            proxied_result(&all, tool, &request),
+            proxied_result(&text, tool, &request),
+        );
+        let (all_result, text_result) = (all_result?, text_result?);
 
-    for result in [&all_result, &text_result] {
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(result.structured_content.is_none(), "{result:?}");
+        for result in [&all_result, &text_result] {
+            assert_eq!(result.is_error, Some(true), "{request}: {result:?}");
+            assert!(result.structured_content.is_none(), "{request}: {result:?}");
+            let failure = tool_failure(result)?;
+            assert_eq!(failure.code, code, "{request}: {failure:?}");
+            assert_eq!(
+                failure.retry,
+                RetryDirective::Never,
+                "{request}: {failure:?}"
+            );
+            assert!(!failure.message.is_empty(), "{request}: {failure:?}");
+        }
+        let (all_failure, text_failure) = (tool_failure(&all_result)?, tool_failure(&text_result)?);
+        assert_eq!(all_failure.text, text_failure.text, "{request}");
+        assert_eq!(all_failure.message, text_failure.message, "{request}");
     }
-    let (all_failure, text_failure) = (tool_failure(&all_result)?, tool_failure(&text_result)?);
-    assert_eq!(
-        all_failure.code,
-        ErrorCode::InvalidRequest,
-        "{all_failure:?}"
-    );
-    assert_eq!(all_failure.retry, RetryDirective::Never, "{all_failure:?}");
-    assert!(!all_failure.message.is_empty(), "{all_failure:?}");
-    assert_eq!(all_failure.text, text_failure.text);
-    assert_eq!(all_failure.message, text_failure.message);
 
     all.cancel().await?;
     text.cancel().await?;
