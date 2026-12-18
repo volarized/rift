@@ -1,4 +1,5 @@
-//! Rust library namespaces established by captured Cargo metadata.
+//! Rust crate namespaces established by captured Cargo metadata: the library of each
+//! package, then its binaries, examples, integration tests and benchmarks.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -88,14 +89,18 @@ pub(super) fn prepare(
     };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
-    let Some((assigned, pending, root, crate_preludes, walks)) =
+    let Some((assigned, pending, targets, root, crate_preludes, walks)) =
         library_roots_pending(input, &inventory, &configurations)
     else {
         return super::PreparedModule::default();
     };
+    let contested = contested_modules(input, &inventory, &originals, &configurations, &targets);
     let mut walk = ModuleWalk {
         assigned,
         pending,
+        targets,
+        contested,
+        in_targets: false,
         walks,
         routes: shared::Routes::default(),
         files: FileProducts::default(),
@@ -177,11 +182,19 @@ pub(super) fn prepare(
     prepared
 }
 
-/// The module walk over every selected library root and what it accumulates.
+/// The module walk over every selected library root, then over the roots of the other
+/// Cargo targets, and what it accumulates.
 struct ModuleWalk {
     /// The crate namespace of each file a walk reached.
     assigned: BTreeMap<String, Vec<String>>,
     pending: Pending,
+    /// Roots of the Cargo targets other than a library, walked once every library walk
+    /// ends, so a module a library reaches keeps its library namespace.
+    targets: Pending,
+    /// Files the module trees of several targets reach: no target walk assigns them.
+    contested: std::collections::BTreeSet<String>,
+    /// Whether the walk has moved on to the targets.
+    in_targets: bool,
     walks: PackageWalks,
     routes: shared::Routes,
     files: FileProducts,
@@ -190,8 +203,22 @@ struct ModuleWalk {
 }
 
 impl ModuleWalk {
-    /// Walks the module tree of each queued root in queue order. Answers `false` when a
-    /// child module has no valid name, which refuses the whole inventory.
+    /// The next target root no walk has reached yet, assigned to its crate namespace.
+    fn next_target(&mut self) -> Option<PendingRoot> {
+        while let Some(target) = self.targets.pop_front() {
+            if self.contested.contains(&target.0) || self.assigned.contains_key(&target.0) {
+                continue;
+            }
+            self.assigned.insert(target.0.clone(), target.1.clone());
+            self.in_targets = true;
+            return Some(target);
+        }
+        None
+    }
+
+    /// Walks the module tree of each queued root in queue order, then of each target
+    /// root. Answers `false` when a child module has no valid name, which refuses the
+    /// whole inventory.
     #[rift_tracing::timed("analysis.rust_prepare_walk", component = "analysis")]
     fn run(
         &mut self,
@@ -202,12 +229,22 @@ impl ModuleWalk {
         crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ) -> bool {
         let mut steps = WalkSteps::default();
-        while let Some((path, namespace, directory, scope, library)) = self.pending.pop_front() {
+        loop {
+            let next = match self.pending.pop_front() {
+                Some(next) => Some(next),
+                None => self.next_target(),
+            };
+            let Some((path, namespace, directory, scope, library)) = next else {
+                break;
+            };
             let original = WalkSteps::time(&mut steps.original_file, || {
                 original_file(inventory, originals, &path)
             });
+            // Only a library walk decides whether its package may hide library items.
             let Some(file) = original else {
-                self.walks.open(&path);
+                if !self.in_targets {
+                    self.walks.open(&path);
+                }
                 continue;
             };
             let mut admitted = std::collections::BTreeSet::new();
@@ -241,10 +278,12 @@ impl ModuleWalk {
                 self.routes.record(file, &namespace, &ordinary, &children);
             });
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
-            WalkSteps::time(&mut steps.traversal, || {
-                self.walks
-                    .record(&path, file, (&ordinary, &admitted, &children));
-            });
+            if !self.in_targets {
+                WalkSteps::time(&mut steps.traversal, || {
+                    self.walks
+                        .record(&path, file, (&ordinary, &admitted, &children));
+                });
+            }
             WalkSteps::time(&mut steps.requests, || {
                 self.files.request(&namespace, exports);
             });
@@ -276,7 +315,7 @@ impl ModuleWalk {
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    library,
+                    (library, self.in_targets.then_some(&self.contested)),
                     children,
                     (&mut self.assigned, &mut self.routes),
                     &mut self.pending,
@@ -525,11 +564,14 @@ fn place_implementations(
 }
 
 /// Queues children with valid namespaces and records checked literal assignments for later validation.
+///
+/// A target walk passes the contested files: it skips them, and leaves a file another walk
+/// assigned to its first namespace.
 fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
     parent: &[String],
-    library: bool,
+    (library, contested): (bool, Option<&std::collections::BTreeSet<String>>),
     children: Vec<(String, Vec<String>, macros::Scope)>,
     assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
     pending: &mut Pending,
@@ -544,11 +586,13 @@ fn queue_module_children(
             &SymbolPath::from_module(child_namespace.clone()),
         )
         .is_err()
+            || contested.is_some_and(|contested| contested.contains(&child))
         {
             continue;
         }
         if let Some(previous) = assigned.get(&child) {
             if previous != &child_namespace
+                && contested.is_none()
                 && !routes.record_shared(&child, previous, &child_namespace)
             {
                 return false;
@@ -891,13 +935,13 @@ fn package_directories(
 }
 
 /// Original paths of the Cargo targets other than a library, and of the modules they
-/// declare, that no library namespace reaches.
+/// declare, that no namespace reaches.
 ///
-/// A library namespace is the only Rust namespace that establishes identities, so a
-/// declaration in one of these files carries none by construction. A file no target
-/// reaches is exempt only when every walk that could reach it is closed: its package's
-/// own, or every walk for a file under no package. Otherwise its declarations may belong
-/// to a library module hidden by unresolved source.
+/// A target walk assigns the files its module tree reaches, so what remains here are the
+/// build scripts, targets without a valid crate name, and modules several targets reach.
+/// A file no target reaches is exempt only when every walk that could reach it is closed:
+/// its package's own, or every walk for a file under no package. Otherwise its
+/// declarations may belong to a library module hidden by unresolved source.
 fn target_paths(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -917,9 +961,30 @@ fn target_paths(
     if walks.open.is_empty() && !walks.unpackaged_open {
         return unreached;
     }
-    let mut reached = std::collections::BTreeSet::new();
     let configurations = configuration::Configurations::new(input);
-    let mut pending = target_roots(input, inventory)
+    let mut reached = reached_modules(
+        input,
+        inventory,
+        originals,
+        &configurations,
+        cargo_targets(input, inventory).into_keys(),
+    );
+    reached.retain(|path| !assigned.contains_key(path));
+    reached.extend(unreached);
+    reached
+}
+
+/// The files the module trees of `roots` reach through `mod` items, each root read in
+/// its own folder. A file whose source is not valid ends its branch.
+fn reached_modules(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    originals: &Originals<'_>,
+    configurations: &configuration::Configurations<'_>,
+    roots: impl IntoIterator<Item = String>,
+) -> std::collections::BTreeSet<String> {
+    let mut reached = std::collections::BTreeSet::new();
+    let mut pending = roots
         .into_iter()
         .map(|root| {
             let directory = root
@@ -951,21 +1016,52 @@ fn target_paths(
             pending.push_back((child, child_directory));
         }
     }
-    reached.retain(|path| !assigned.contains_key(path));
-    reached.extend(unreached);
     reached
 }
 
-/// Crate roots of the captured Cargo targets other than a library: the build script,
-/// binaries, examples, integration tests, and benchmarks at their conventional paths or
-/// at the `path` a manifest names.
-fn target_roots(
+/// Files the module trees of two or more target roots reach, such as a module two
+/// integration tests declare. Cargo compiles such a file once per target, so no single
+/// crate namespace holds it.
+fn contested_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    originals: &Originals<'_>,
+    configurations: &configuration::Configurations<'_>,
+    targets: &Pending,
 ) -> std::collections::BTreeSet<String> {
-    const SECTIONS: [&str; 4] = ["bin", "example", "test", "bench"];
-    const DIRECTORIES: [&str; 4] = ["src/bin", "examples", "tests", "benches"];
-    let mut roots = std::collections::BTreeSet::new();
+    let mut reaches = BTreeMap::<String, usize>::new();
+    for (root, ..) in targets {
+        for path in reached_modules(input, inventory, originals, configurations, [root.clone()]) {
+            *reaches.entry(path).or_default() += 1;
+        }
+    }
+    reaches
+        .into_iter()
+        .filter_map(|(path, count)| (count > 1).then_some(path))
+        .collect()
+}
+
+/// Kinds of Cargo targets other than a library and the build script: the manifest array
+/// that declares them, the folder Cargo discovers them in, and the package key that turns
+/// that discovery off.
+const TARGET_KINDS: [(&str, &str, &str); 4] = [
+    ("bin", "src/bin", "autobins"),
+    ("example", "examples", "autoexamples"),
+    ("test", "tests", "autotests"),
+    ("bench", "benches", "autobenches"),
+];
+
+/// Crate roots of the captured Cargo targets other than a library, each with the crate
+/// name Cargo gives to the target: its name with `-` written `_`. A binary Cargo infers
+/// from `src/main.rs` is named after its package, one from `src/bin/tool.rs` or
+/// `src/bin/tool/main.rs` is named `tool`, and examples, integration tests and benchmarks
+/// follow their own folders. The build script, a target without a valid crate name, and a
+/// root two targets name differently have none.
+fn cargo_targets(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+) -> BTreeMap<String, Option<String>> {
+    let mut targets = BTreeMap::new();
     for source in input.files().iter().chain(input.context_sources()) {
         let manifest = source.path().as_str();
         let parent = if manifest == "Cargo.toml" {
@@ -984,45 +1080,115 @@ fn target_roots(
         let Some(package) = metadata.get("package").and_then(toml::Value::as_table) else {
             continue;
         };
+        let package_name = package.get("name").and_then(toml::Value::as_str);
         let joined = |relative: &str| target_path(parent, relative);
-        let explicit = SECTIONS
-            .iter()
-            .filter_map(|section| metadata.get(*section).and_then(toml::Value::as_array))
-            .flatten()
-            .filter_map(|target| target.get("path").and_then(toml::Value::as_str))
-            .chain(package.get("build").and_then(toml::Value::as_str))
-            .chain(["build.rs", "src/main.rs"]);
-        roots.extend(explicit.filter_map(joined));
-        for directory in DIRECTORIES {
-            let Some(directory) = joined(directory) else {
+        for build in package
+            .get("build")
+            .and_then(toml::Value::as_str)
+            .into_iter()
+            .chain(["build.rs"])
+        {
+            claim_target(&mut targets, joined(build), None);
+        }
+        for (section, directory, discovery) in TARGET_KINDS {
+            let mut named = std::collections::BTreeSet::new();
+            let mut rooted = std::collections::BTreeSet::new();
+            for target in metadata
+                .get(section)
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let name = target.get("name").and_then(toml::Value::as_str);
+                let root = match target.get("path").and_then(toml::Value::as_str) {
+                    Some(path) => joined(path),
+                    None => name.and_then(|name| {
+                        let main = (section == "bin" && Some(name) == package_name)
+                            .then_some("src/main.rs".to_owned());
+                        main.into_iter()
+                            .chain([
+                                format!("{directory}/{name}.rs"),
+                                format!("{directory}/{name}/main.rs"),
+                            ])
+                            .filter_map(|relative| joined(&relative))
+                            .find(|root| inventory.contains_key(root.as_str()))
+                    }),
+                };
+                named.extend(name);
+                rooted.extend(root.clone());
+                claim_target(&mut targets, root, name.and_then(target_crate_name));
+            }
+            if package.get(discovery).and_then(toml::Value::as_bool) == Some(false) {
+                continue;
+            }
+            let main = (section == "bin")
+                .then(|| Some((joined("src/main.rs")?, package_name?.to_owned())))
+                .flatten();
+            let Some(folder) = joined(directory) else {
                 continue;
             };
-            let prefix = format!("{directory}/");
-            roots.extend(
-                inventory
-                    .range(prefix.as_str()..)
-                    .map(|(path, _)| *path)
-                    .take_while(|path| path.starts_with(&prefix))
-                    .filter(|path| {
-                        let relative = &path[prefix.len()..];
-                        relative
-                            .strip_suffix(".rs")
-                            .is_some_and(|stem| !stem.contains('/'))
-                            || relative
-                                .strip_suffix("/main.rs")
-                                .is_some_and(|stem| !stem.contains('/'))
-                    })
-                    .map(|path| (*path).to_owned()),
-            );
+            let prefix = format!("{folder}/");
+            let discovered = inventory
+                .range(prefix.as_str()..)
+                .map(|(path, _)| *path)
+                .take_while(|path| path.starts_with(&prefix))
+                .filter_map(|path| {
+                    let relative = &path[prefix.len()..];
+                    let name = [
+                        relative.strip_suffix("/main.rs"),
+                        relative.strip_suffix(".rs"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|stem| !stem.contains('/'))?;
+                    Some((path.to_owned(), name.to_owned()))
+                });
+            for (root, name) in main.into_iter().chain(discovered) {
+                if named.contains(name.as_str()) || rooted.contains(&root) {
+                    continue;
+                }
+                let name = target_crate_name(&name);
+                claim_target(&mut targets, Some(root), name);
+            }
         }
     }
-    roots.retain(|root| inventory.contains_key(root.as_str()));
-    roots
+    targets.retain(|root, _| inventory.contains_key(root.as_str()));
+    targets
 }
 
-type Pending = VecDeque<(String, Vec<String>, String, macros::Scope, bool)>;
+/// Records that a target with crate name `name` has its root at `root`. A root two
+/// targets name differently keeps no name.
+fn claim_target(
+    targets: &mut BTreeMap<String, Option<String>>,
+    root: Option<String>,
+    name: Option<String>,
+) {
+    let Some(root) = root else {
+        return;
+    };
+    match targets.entry(root) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(name);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            if *entry.get() != name {
+                entry.insert(None);
+            }
+        }
+    }
+}
+
+/// The crate name Cargo gives to a target named `name`.
+fn target_crate_name(name: &str) -> Option<String> {
+    let name = name.replace('-', "_");
+    crate_name_is_valid(&name).then_some(name)
+}
+
+type PendingRoot = (String, Vec<String>, String, macros::Scope, bool);
+type Pending = VecDeque<PendingRoot>;
 type LibraryRoots = (
     BTreeMap<String, Vec<String>>,
+    Pending,
     Pending,
     Option<String>,
     BTreeMap<String, rift_syntax::RustPreludeMacros>,
@@ -1055,7 +1221,8 @@ fn file_prelude(
 }
 
 /// The selected library roots, assigned to their crate namespaces and queued for the
-/// module walk. Two roots of one path refuse the whole inventory.
+/// module walk, and the roots of the other Cargo targets of a project, queued for the walk
+/// that follows. Two library roots of one path refuse the whole inventory.
 fn library_roots_pending(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -1064,13 +1231,8 @@ fn library_roots_pending(
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
     let mut preludes = BTreeMap::<String, rift_syntax::RustPreludeMacros>::new();
-    for (root, name) in selected_libraries(input, inventory) {
-        let Some((namespace, directory, library)) = library_root(input, &root, name) else {
-            continue;
-        };
-        if assigned.insert(root.clone(), namespace.clone()).is_some() {
-            return None;
-        }
+    let queued = |root: String, name: String, preludes: &mut BTreeMap<_, _>| {
+        let (namespace, directory, library) = crate_root(input, &root, name)?;
         let file = inventory.get(root.as_str());
         let scope = file.map_or_else(macros::Scope::default, |file| {
             macros::Scope::crate_root(file, &configurations.file(root.as_str()))
@@ -1078,20 +1240,54 @@ fn library_roots_pending(
         if let Some(facts) = file.and_then(|file| file.syntax.static_facts())
             && let Some(name) = namespace.first()
         {
-            let prelude = preludes.entry(name.clone()).or_default();
+            let prelude: &mut rift_syntax::RustPreludeMacros =
+                preludes.entry(name.clone()).or_default();
             *prelude = prelude.union(facts.rust_crate_prelude());
         }
-        pending.push_back((root, namespace, directory, scope, library));
+        Some((root, namespace, directory, scope, library))
+    };
+    for (root, name) in selected_libraries(input, inventory) {
+        let Some(root) = queued(root, name, &mut preludes) else {
+            continue;
+        };
+        if assigned.insert(root.0.clone(), root.1.clone()).is_some() {
+            return None;
+        }
+        pending.push_back(root);
     }
+    let targets = selected_targets(input, inventory)
+        .into_iter()
+        .filter(|(root, _)| !assigned.contains_key(root))
+        .filter_map(|(root, name)| queued(root, name, &mut preludes))
+        .collect();
     let package_root = pending
         .front()
         .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
         .map(|(path, ..)| path.clone());
     let walks = PackageWalks::of(input, &assigned);
-    Some((assigned, pending, package_root, preludes, walks))
+    Some((assigned, pending, targets, package_root, preludes, walks))
 }
 
-fn library_root(
+/// The roots of the Cargo targets other than a library that establish a namespace, with
+/// their crate names: those of a project only, as a dependency and the runtime publish
+/// their libraries.
+fn selected_targets(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+) -> Vec<(String, String)> {
+    match input.namespace() {
+        SymbolNamespace::Local
+        | SymbolNamespace::NamedLocal { .. }
+        | SymbolNamespace::ProfileLocal { .. }
+        | SymbolNamespace::NamedProfileLocal { .. } => cargo_targets(input, inventory)
+            .into_iter()
+            .filter_map(|(root, name)| Some((root, name?)))
+            .collect(),
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
+    }
+}
+
+fn crate_root(
     input: &ModulePlacementInput<'_>,
     root: &str,
     name: String,
