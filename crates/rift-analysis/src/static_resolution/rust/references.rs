@@ -51,11 +51,13 @@ impl<'source> Index<'source> {
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) {
+        let start = resolution.occurrences.len();
+        self.resolve_rust_crate_contexts(namespace, work, resolution);
         if shared.is_empty() {
+            resolution.rust_shared_start = (resolution.occurrences.len() != start).then_some(start);
             return;
         }
         let configurations = RustConfigurations::new(namespace);
-        let start = resolution.occurrences.len();
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -76,6 +78,68 @@ impl<'source> Index<'source> {
             self.rust_shared_references(&file, work, resolution);
         }
         resolution.rust_shared_start = (resolution.occurrences.len() != start).then_some(start);
+    }
+
+    /// Resolves the calls of a module file several crates of one package declare in each
+    /// other crate's module tree, as Cargo compiles the file once per crate. A call whose
+    /// declaration there differs from the one in the file's own crate adds that declaration.
+    fn resolve_rust_crate_contexts(
+        &self,
+        namespace: &ModulePlacementInput<'_>,
+        work: &mut Work,
+        resolution: &mut StaticResolution,
+    ) {
+        let rust = self.rust();
+        let mut paths = rust.crate_context_files().peekable();
+        if paths.peek().is_none() {
+            return;
+        }
+        let configurations = RustConfigurations::new(namespace);
+        let admitted = |target| {
+            Self::admitted_binding(
+                self.graph,
+                Some((&self.provider, self.syntax_publication)),
+                target,
+            )
+        };
+        for path in paths {
+            work.charge();
+            let Some(primary) = self.files.0.get(path) else {
+                continue;
+            };
+            let configuration = configurations.file(path);
+            for context in 0..rust.crate_context_count(path) {
+                let Some(mut file) = File::new(
+                    primary.document,
+                    primary.facts,
+                    Some(&configuration),
+                    &admitted,
+                    work,
+                ) else {
+                    return;
+                };
+                file.rust_crate_context = Some(context);
+                for call in file.facts.calls() {
+                    work.charge();
+                    if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
+                        continue;
+                    }
+                    let Some(occurrence) = self.call_occurrence(&file, call, work) else {
+                        continue;
+                    };
+                    if self
+                        .call_occurrence(primary, call, work)
+                        .is_some_and(|own| {
+                            own.target == occurrence.target
+                                && own.target_binding == occurrence.target_binding
+                        })
+                    {
+                        continue;
+                    }
+                    resolution.record(Some(occurrence));
+                }
+            }
+        }
     }
 
     fn rust_shared_references(

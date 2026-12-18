@@ -95,8 +95,11 @@ pub(super) struct Namespaces<'source> {
     /// The crate root of each crate name: `None` when roots of several packages share it.
     crate_roots: BTreeMap<String, Option<&'source str>>,
     /// The crate keys of the files of a target that shares the package library's crate
-    /// name, its own first: see [`local_crates::crate_keys`].
+    /// name, its own first: see [`local_crates::crate_modules`].
     crate_keys: BTreeMap<&'source str, Vec<String>>,
+    /// The module paths of a file in each crate that declares it other than its own, in
+    /// the order of its crate keys after the first.
+    crate_contexts: BTreeMap<&'source str, Vec<FileModulePaths<'source>>>,
     local_crates: local_crates::LocalCrates,
     pub(super) emissions: Arc<Emissions>,
     pub(super) imports: Arc<Imports>,
@@ -352,13 +355,13 @@ impl<'source> Namespaces<'source> {
                     component = "analysis",
                     operation = "analysis.static_rust_module_selection",
                     {
-                        let mut alternatives = unadmitted_alternatives(files, work);
-                        alternatives.extend(unadmitted_chain_modules(files, work));
+                        let chain = unadmitted_chain_modules(files, work);
+                        let (alternatives, keys) =
+                            local_crates::crate_modules(input, files, chain, &targets, work);
+                        namespaces.crate_keys = keys;
                         alternatives
                     }
                 );
-                namespaces.crate_keys =
-                    local_crates::crate_keys(input, files, &alternatives, &targets, work);
                 let mut emissions = Emissions::default();
                 for file in files
                     .values()
@@ -863,7 +866,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let path = self.module(file, range.start, work)?;
-        let namespace = self.files.get(file.document.path.as_str())?;
+        let namespace = self.file_module_paths(file)?;
         let scope = namespace
             .inline
             .iter()
@@ -1644,7 +1647,7 @@ impl<'source> Namespaces<'source> {
             && self.key_path(target).as_deref() == Some(local.as_slice())
             && let Binding::Found(imported) = binding
         {
-            let namespace = self.files.get(file.document.path.as_str())?;
+            let namespace = self.file_module_paths(file)?;
             let scope = namespace
                 .inline
                 .iter()
@@ -1804,16 +1807,29 @@ impl<'source> Namespaces<'source> {
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
 
-    fn file_module_paths(
-        &self,
-        document: &StaticSource<'source>,
-    ) -> Option<&FileModulePaths<'source>> {
+    /// The module paths of `file` in the crate it is read in: a shared placement's own,
+    /// the crate context the file was opened in, or its own crate's.
+    fn file_module_paths(&self, file: &File<'source>) -> Option<&FileModulePaths<'source>> {
+        let document = file.document;
         let path = document.path.as_str();
+        if let Some(context) = file.rust_crate_context {
+            return self.crate_contexts.get(path)?.get(context);
+        }
         document
             .placement
             .module()
             .and_then(|module| self.shared_files.get(&(path, module)))
             .or_else(|| self.files.get(path))
+    }
+
+    /// The number of other crates whose module tree declares the file at `path`.
+    pub(super) fn crate_context_count(&self, path: &str) -> usize {
+        self.crate_contexts.get(path).map_or(0, Vec::len)
+    }
+
+    /// The files other crates' module trees declare as well.
+    pub(super) fn crate_context_files(&self) -> impl Iterator<Item = &'source str> + '_ {
+        self.crate_contexts.keys().copied()
     }
 
     fn module_scope(
@@ -1832,7 +1848,7 @@ impl<'source> Namespaces<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<(&[String], Option<ByteRange>)> {
-        self.module_in(self.file_module_paths(file.document)?, position, work)
+        self.module_in(self.file_module_paths(file)?, position, work)
     }
 
     fn module_in<'scope>(
@@ -1999,12 +2015,6 @@ fn inherent_member<'source>(
     })
 }
 
-/// Files of a module that several `#[path]` alternatives declare, other than the one the
-/// admitted configuration selects.
-///
-/// Each alternative file keeps its declarations, but only the file an active `mod` item
-/// names contributes resolved facts and endpoints. A module whose selection is unknown
-/// (no active item, an unknown condition, or a path relative to an inline module) admits
 /// A declaration's qualified path under its file's own crate key: the address path, with
 /// the crate name of a target that shares the package library's name replaced by its key.
 fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
@@ -2017,79 +2027,6 @@ fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<
         first.clone_from(&keys[0]);
     }
     Some(path)
-}
-
-/// none of its alternatives.
-fn unadmitted_alternatives<'source>(
-    files: &BTreeMap<&'source str, File<'source>>,
-    work: &mut Work,
-) -> BTreeSet<&'source str> {
-    let mut modules = BTreeMap::<Vec<String>, Vec<&'source str>>::new();
-    let mut declared = Vec::new();
-    for (&path, file) in files
-        .iter()
-        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
-    {
-        for symbol in file.document.facts.symbols() {
-            work.charge();
-            if RustSymbolKind::Module.matches(symbol.kind)
-                && symbol.body_range.is_none()
-                && let Some(qualified) = (Target {
-                    file: file.document,
-                    symbol,
-                })
-                .admitted_path()
-            {
-                declared.push((file, symbol, qualified));
-            }
-        }
-        // A crate root is no `mod` item's file: a library and the binary named after its
-        // package are two crates, each under its own crate key.
-        let base = file.document.placement.module_path();
-        if base.len() > 1 {
-            modules.entry(base.to_vec()).or_default().push(path);
-        }
-    }
-    let mut unadmitted = BTreeSet::new();
-    for (module, paths) in modules.into_iter().filter(|(_, paths)| paths.len() > 1) {
-        let mut selected = BTreeSet::new();
-        let mut unknown = false;
-        for (file, symbol, _) in declared.iter().filter(|(_, _, path)| *path == module) {
-            work.charge();
-            if file.inactive(symbol.item_range) {
-                continue;
-            }
-            match &symbol.module_path {
-                Some(rift_syntax::RustModulePath::Literal { path, .. })
-                    if symbol.container.is_none() && !file.conditional(symbol.item_range) =>
-                {
-                    let directory = file
-                        .document
-                        .path
-                        .as_str()
-                        .rsplit_once('/')
-                        .map_or("", |(directory, _)| directory);
-                    selected.insert(if directory.is_empty() {
-                        path.as_str().to_owned()
-                    } else {
-                        format!("{directory}/{}", path.as_str())
-                    });
-                }
-                _ => unknown = true,
-            }
-        }
-        let admitted = paths
-            .iter()
-            .copied()
-            .filter(|path| !unknown && selected.contains(*path))
-            .collect::<Vec<_>>();
-        if let [admitted] = admitted.as_slice() {
-            unadmitted.extend(paths.iter().copied().filter(|path| path != admitted));
-        } else {
-            unadmitted.extend(paths);
-        }
-    }
-    unadmitted
 }
 
 /// Files of modules a conditional item chain declares whose branch the configuration does
