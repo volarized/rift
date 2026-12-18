@@ -658,6 +658,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         Some(address.as_str()),
         "{edges_example}"
     );
+    check_local_edges(&address, edges_example, listing)?;
     let projected = &queries["local-symbol-selection"];
     let projected_json = &projected["json"]["symbols"][0];
     let projected_source = &projected_json["candidates"][0]["sources"][0];
@@ -695,6 +696,79 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         invalid_text.lines().all(|line| !line.starts_with('\t')),
         "{invalid}"
     );
+    Ok(())
+}
+
+/// Checks the edges of `load_config`: two incoming edges named by their source symbol and six
+/// outgoing edges from its one source, each a static claim with evidence, listed in the text.
+fn check_local_edges(address: &str, example: &Value, listing: &str) -> TestResult<()> {
+    let candidate = &example["json"]["symbols"][0]["candidates"][0];
+    let edges = candidate["edges"].as_array().ok_or("local edges")?;
+    let source = &candidate["sources"][0];
+    assert!(source.is_string(), "{example}");
+    let incoming = [
+        (
+            "calls",
+            "rift://symbol/rust/example_project/config#load_default_config",
+        ),
+        ("contains", "rift://symbol/rust/example_project/config"),
+    ];
+    let outgoing = [
+        (
+            "calls",
+            "rift://symbol/rust/example_project/config#parse_config",
+        ),
+        ("calls", "rift://symbol/rust/std/fs#read_to_string"),
+        (
+            "has_type",
+            "rift://symbol/rust/example_project/config#Config",
+        ),
+        (
+            "has_type",
+            "rift://symbol/rust/example_project/error#ConfigError",
+        ),
+        ("has_type", "rift://symbol/rust/core/result#Result"),
+        ("has_type", "rift://symbol/rust/std/path#Path"),
+    ];
+    assert_eq!(edges.len(), incoming.len() + outgoing.len(), "{example}");
+    let claimed = |edge: &Value, kind: &str| {
+        edge["kind"] == kind
+            && edge["kinds"] == json!([kind])
+            && edge["providers"] == json!(["static"])
+            && edge["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+    };
+    for (kind, from) in incoming {
+        assert!(
+            edges.iter().any(|edge| claimed(edge, kind)
+                && edge["from_symbol"] == from
+                && edge["to"] == address),
+            "incoming {kind} from {from}: {example}"
+        );
+        assert!(
+            listing
+                .lines()
+                .any(|line| line == format!("\t{kind} | {from} | {address} | static")),
+            "incoming {kind} from {from}: {listing}"
+        );
+    }
+    for (kind, to) in outgoing {
+        assert!(
+            edges.iter().any(|edge| claimed(edge, kind)
+                && edge["from"] == *source
+                && edge.get("from_symbol").is_none()
+                && edge["to"] == to),
+            "outgoing {kind} to {to}: {example}"
+        );
+        let from = source.as_str().ok_or("candidate source")?;
+        assert!(
+            listing
+                .lines()
+                .any(|line| line == format!("\t{kind} | {from} | {to} | static")),
+            "outgoing {kind} to {to}: {listing}"
+        );
+    }
     Ok(())
 }
 
