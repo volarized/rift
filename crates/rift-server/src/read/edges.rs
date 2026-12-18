@@ -117,6 +117,7 @@ impl ReadService {
         };
         let mut pagination: Option<Pagination> = None;
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, CandidateEdgeProjection>::new();
+        let mut uncovered = Vec::new();
         for direction in directions {
             let selection = OccurrenceSelection {
                 symbol: request.clone(),
@@ -129,13 +130,7 @@ impl ReadService {
                 Err(reason) => return unavailable(reason),
             };
             if !read.complete {
-                rift_tracing::warn!(
-                    component = "server",
-                    operation = "read.edges",
-                    symbol = %request.fqdn,
-                    direction = ?direction,
-                    "analysis did not cover every edge kind of the read"
-                );
+                uncovered.push(*direction);
             }
             pagination.get_or_insert(read.pagination);
             for candidate in read.candidates {
@@ -146,6 +141,15 @@ impl ReadService {
                     return unavailable(reason);
                 }
             }
+        }
+        if !uncovered.is_empty() {
+            rift_tracing::warn!(
+                component = "server",
+                operation = "read.edges",
+                symbol = %request.fqdn,
+                directions = ?uncovered,
+                "analysis did not cover every edge kind of the read"
+            );
         }
         let Some(pagination) = pagination else {
             return unavailable(SymbolUnavailableReason::Selection);
