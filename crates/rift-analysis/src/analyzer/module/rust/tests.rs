@@ -3767,16 +3767,53 @@ fn a_target_at_a_path_no_build_script_uses_keeps_its_namespace() {
     );
 }
 
+/// The addresses the projections of `path` give to the declaration `name`.
+fn projected_addresses(
+    prepared: &super::super::PreparedModule,
+    path: &str,
+    name: &str,
+) -> Vec<String> {
+    prepared
+        .shared_rust_modules
+        .get(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|projection| projection.anchors().get(name))
+        .map(|address| address.as_str().to_owned())
+        .collect()
+}
+
+fn assert_projected(
+    prepared: &super::super::PreparedModule,
+    path: &str,
+    name: &str,
+    expected: &[&str],
+) {
+    assert_eq!(
+        projected_addresses(prepared, path, name),
+        expected
+            .iter()
+            .map(|address| format!("rift://symbol/rust/{address}"))
+            .collect::<Vec<_>>(),
+        "{path} {name}"
+    );
+}
+
 #[test]
-fn a_module_two_targets_declare_under_two_paths_stays_outside_every_namespace() {
+fn a_module_two_targets_declare_under_two_paths_has_an_address_in_each() {
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n",
         &[
             ("tests/first.rs", "mod common;\nfn first() {}\n"),
             ("tests/second.rs", "mod common;\nfn second() {}\n"),
-            ("tests/common/mod.rs", "pub fn helper() {}\n"),
+            (
+                "tests/common/mod.rs",
+                "pub mod fixtures;\npub fn helper() {}\n",
+            ),
+            ("tests/common/fixtures.rs", "pub struct Fixture;\n"),
         ],
     );
+    assert!(prepared.outside_modules.is_empty());
     assert_addresses(
         &prepared,
         &[
@@ -3784,10 +3821,52 @@ fn a_module_two_targets_declare_under_two_paths_stays_outside_every_namespace() 
             ("tests/second.rs", "second", "second#second"),
         ],
     );
-    assert!(!prepared.anchors.contains_key("tests/common/mod.rs"));
-    assert_eq!(
-        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
-        ["tests/common/mod.rs"]
+    assert_projected(
+        &prepared,
+        "tests/common/mod.rs",
+        "helper",
+        &["first/common#helper", "second/common#helper"],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/mod.rs",
+        "fixtures",
+        &["first/common/fixtures", "second/common/fixtures"],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/fixtures.rs",
+        "Fixture",
+        &[
+            "first/common/fixtures#Fixture",
+            "second/common/fixtures#Fixture",
+        ],
+    );
+}
+
+#[test]
+fn targets_of_two_names_at_one_root_address_it_under_each_name() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n\
+         [[bin]]\nname='first'\npath='src/main.rs'\n\
+         [[bin]]\nname='second-tool'\npath='src/main.rs'\n",
+        &[
+            ("src/main.rs", "mod cli;\nfn main() {}\n"),
+            ("src/cli.rs", "pub fn parse() {}\n"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_projected(
+        &prepared,
+        "src/main.rs",
+        "main",
+        &["first#main", "second_tool#main"],
+    );
+    assert_projected(
+        &prepared,
+        "src/cli.rs",
+        "parse",
+        &["first/cli#parse", "second_tool/cli#parse"],
     );
 }
 
