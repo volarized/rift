@@ -1143,6 +1143,39 @@
         "isError": true
       }
     },
+    "change": {
+      "tool": "change",
+      "arguments": {
+        "from": {
+          "revision": "baseline"
+        },
+        "to": {
+          "revision": "HEAD"
+        }
+      },
+      "text": "1 result\n{\"kind\":\"modified\",\"before\":{\"fqdn\":\"rift://symbol/rust/example_project/config#load_config\",\"source\":\"rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361\"},\"after\":{\"fqdn\":\"rift://symbol/rust/example_project/config#load_config\",\"source\":\"rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361\"}}\n",
+      "json": {
+        "changes": [
+          {
+            "kind": "modified",
+            "before": {
+              "fqdn": "rift://symbol/rust/example_project/config#load_config",
+              "source": "rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361"
+            },
+            "after": {
+              "fqdn": "rift://symbol/rust/example_project/config#load_config",
+              "source": "rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361"
+            }
+          }
+        ],
+        "pagination": {
+          "page": 1,
+          "pages": 1,
+          "max_results": 10,
+          "total": 1
+        }
+      }
+    },
     "source-bytes": {
       "arguments": {
         "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361"

@@ -90,9 +90,8 @@ Use `:pattern` in the service to select every regex match:
 
 <ReadExample name="regex" />
 
-Matching uses Rust regex syntax and the existing trigram index, then verifies the selected
-text. File results keep each physical match and its UTF-8 byte range. Producer bounds
-remain in effect. A truncated acquisition cannot establish a complete SPARQL answer.
+Matching uses Rust regex syntax. File results keep each physical match and its UTF-8 byte
+range.
 
 ### Paths and package scope [#search-scope]
 
@@ -186,17 +185,14 @@ Use `DISTINCT` when the question needs distinct endpoints.
 ### Language-engine references [#search-engine-references]
 
 Local reference and call questions use the configured
-[language engine](/docs/developer/configuration#languages-and-lsp) when required facts
-are absent from the captured publication. Acquisition preserves physical locations and
-continues through admitted dependency sources. These facts belong to the request and do
-not enter global collection. Captured static calls and references answer first. The server logs
-`engine_analysis_unavailable` for a language whose engine analysis is missing.
+[language engine](/docs/developer/configuration#languages-and-lsp) when the index holds no
+such facts. Calls and references from static analysis answer first.
 
 ### Changes and commits [#search-change]
 
 Revision comparisons use `SERVICE :search` with a `:change` JSON literal. Project the
-returned change record's kind and before/after source identities. The comparison producer preserves
-its existing revision, history, and change bounds.
+returned change record's kind and before/after source identities. The [`change`](#tool-change)
+tool reads the same comparison without a query.
 
 <ReadExample name="changes" />
 
@@ -215,7 +211,6 @@ SELECT ?other ?count {
 
 Use `:target "commit"` and `:query` inside the service. Commit records retain their message,
 author, timestamp, revision, and ordered paths. SPARQL chooses which fields to project.
-The server records missing history evidence and history bounds in its operator logs.
 
 <ReadExample name="commits" />
 
@@ -235,9 +230,9 @@ The answer holds one entry per address, in request order. Each entry contains in
 candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
 independent declarations remain separate.
 
-`symbols` answers declarations of programming languages, which have public symbol addresses.
-Markdown headings and JSON, YAML, and TOML keys belong to their file and have no symbol
-address; find them with [`search`](#tool-search).
+Markdown headings and the keys of JSON, YAML, and TOML files are symbols too. Their address
+names the file and the heading or key, as `rift://symbol/markdown/README.md#Example%20project`
+in the [first search example](#tool-search) shows.
 
 <ReadExample name="local-symbol" />
 
@@ -274,8 +269,7 @@ A list shares one `context` and revision selection. Use separate requests to rea
 in different projects.
 
 Use `resources/read` for source bytes and [`edges`](#tool-edges) for edges. The local `symbols`
-result contains candidates and sources. Public HTTP symbol transport and release reads have
-their own contract.
+result contains candidates and sources.
 
 `max_results` bounds candidates. `page` selects a page after source and full binding selection.
 Readable output labels these pages `sources 1/2:` and `sources 2/2:` and lists each
@@ -322,11 +316,6 @@ SELECT ?kind ?source {
   ?symbol :name "load_config" .
 }
 ```
-
-The global HTTP `POST /v1/sources` route accepts a source `uri` and optional `include: ["syntax"]`.
-The response carries `contents` and metadata for syntax elements entirely in range. Element offsets
-refer to the full file. The same route accepts `positions` with `position_encoding` for declaration
-lookup by language engines.
 
 ## Edges [#tool-edges]
 
@@ -380,7 +369,7 @@ resume that enters it.
 When providers disagree on a target, or one symbol address has several targets, that branch
 stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
 that disagree answer `unavailable` with `selection`. An endpoint or walk that finds nothing
-answers `unavailable` with `no_results_found`. The server logs stopped branches for the operator.
+answers `unavailable` with `no_results_found`.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer
@@ -391,6 +380,23 @@ steps, each with a zero-based `:index` and a `:value` naming the symbol. The des
 call can carry several `:evidence` occurrences, each with a `:range` for the call site.
 
 <McpTool name="flows" />
+
+## Change [#tool-change]
+
+`change` lists the symbols that differ between two states of the repository, as `git diff`
+compares two commits. `from` and `to` each select a state with the selectors of a source
+address, such as `revision`. An omitted state reads the current files.
+
+This request compares the `baseline` branch with `HEAD`, where the documentation of
+`load_config` changed:
+
+<ReadExample name="change" />
+
+Each entry names its `kind`, `modified`, `added`, or `removed`, with the `before` and `after`
+sources that exist. `page` and `max_results` select a page of entries. Use the
+[`:change` service](#search-change) to filter or join the comparison in SPARQL.
+
+<McpTool name="change" />
 
 ## Feedback [#tool-feedback]
 
@@ -424,8 +430,7 @@ RDF triples for a graph query. `page` and `max_results` select answer rows. `sym
 reads select candidates with the same pair at the reported revision.
 
 A query answers from the facts the selected analyses established. A read that finds no answer
-reports `no_results_found`. The server records missing source evidence in its operator logs.
-Run `rift server logs` to inspect those records.
+reports `no_results_found`.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.
