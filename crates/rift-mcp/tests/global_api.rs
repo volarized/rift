@@ -169,6 +169,8 @@ pub(crate) struct FixtureOptions {
     pub(crate) symbol: SymbolFixture,
     /// The named symbol whose exact read the fixture refuses.
     pub(crate) refused_symbol: Option<&'static NamedPosition>,
+    /// The typed failure returned by the flows endpoint.
+    pub(crate) flows_unavailable: Option<rift_protocol::symbol_read::SymbolUnavailableReason>,
     /// The answer the fixture holds before it sends it, and for how long.
     pub(crate) hold: Option<Hold>,
     /// The `page_limit_max` the capabilities advertise.
@@ -196,6 +198,7 @@ impl Default for FixtureOptions {
             changed_pattern: None,
             symbol: SymbolFixture::Valid,
             refused_symbol: None,
+            flows_unavailable: None,
             hold: None,
             page_limit_max: PAGE_LIMIT_ADVERTISED,
             dependency_entries_max: DEPENDENCY_ENTRIES_ADVERTISED,
@@ -402,6 +405,19 @@ async fn global_handler(
         }
         return problem_response(StatusCode::NOT_FOUND);
     }
+    if path.ends_with("/flows")
+        && let Some(reason) = options.flows_unavailable
+    {
+        let request = serde_json::from_value(body).expect("flow request");
+        let revision = rift_protocol::revision::Revision::parse("rift://revision/cargo/demo@1.0.0")
+            .expect("fixture release");
+        return state.response(
+            serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
+                &request, revision, reason,
+            ))
+            .expect("flow failure"),
+        );
+    }
     if path.ends_with("/search") && body.get("pattern").is_some() {
         return pattern_page(&body).map_or_else(
             || StatusCode::BAD_REQUEST.into_response(),
@@ -480,6 +496,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
     ]
     .into_iter()
     .chain((options.edges == EdgeFixture::Outgoing).then_some("edges"))
+    .chain(options.flows_unavailable.is_some().then_some("flows"))
     .filter(|feature| !withheld.contains(feature))
     .collect();
     let mut advertised = json!({
