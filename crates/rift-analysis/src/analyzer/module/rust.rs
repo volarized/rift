@@ -1216,10 +1216,10 @@ const TARGET_KINDS: [(&str, &str, &str); 4] = [
 /// that kind discovers none, and a later edition discovers them. A root several targets
 /// name differently has each of their names; the build script and a target without a
 /// valid crate name have none.
-fn cargo_targets(
+pub(crate) fn cargo_targets<File>(
     input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    inventory: &BTreeMap<&str, File>,
+) -> BTreeMap<String, CargoTarget> {
     let (manifests, workspaces) = cargo_manifests(input);
     let mut targets = BTreeMap::new();
     for (parent, metadata) in &manifests {
@@ -1258,7 +1258,7 @@ fn cargo_targets(
                 };
                 named.extend(name);
                 rooted.extend(root.clone());
-                claim_target(&mut targets, root, name.and_then(target_crate_name));
+                claim_target(&mut targets, parent, root, name.and_then(target_crate_name));
             }
             let discovers = package
                 .get(discovery)
@@ -1294,12 +1294,12 @@ fn cargo_targets(
                     continue;
                 }
                 let name = target_crate_name(&name);
-                claim_target(&mut targets, Some(root), name);
+                claim_target(&mut targets, parent, Some(root), name);
             }
         }
         // A root another target names keeps that target's namespace.
         for build in build_scripts(package).into_iter().filter_map(joined) {
-            targets.entry(build).or_default();
+            claim_target(&mut targets, parent, Some(build), None);
         }
     }
     targets.retain(|root, _| inventory.contains_key(root.as_str()));
@@ -1350,15 +1350,32 @@ fn build_scripts(package: &toml::Table) -> Vec<&str> {
     }
 }
 
-/// Records that a target with crate name `name` has its root at `root`. A root keeps the
-/// names of every target that names it.
+/// A crate root of a Cargo target other than a library.
+#[derive(Debug, Default)]
+pub(crate) struct CargoTarget {
+    /// Folder of the manifest that first declares the target.
+    pub(crate) package: String,
+    /// The crate names of every target with this root.
+    pub(crate) crates: std::collections::BTreeSet<String>,
+}
+
+/// Records that a target of the package in `package` with crate name `name` has its root
+/// at `root`. A root keeps the names of every target that names it.
 fn claim_target(
-    targets: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+    targets: &mut BTreeMap<String, CargoTarget>,
+    package: &str,
     root: Option<String>,
     name: Option<String>,
 ) {
     if let Some(root) = root {
-        targets.entry(root).or_default().extend(name);
+        targets
+            .entry(root)
+            .or_insert_with(|| CargoTarget {
+                package: package.to_owned(),
+                crates: std::collections::BTreeSet::new(),
+            })
+            .crates
+            .extend(name);
     }
 }
 
@@ -1465,7 +1482,12 @@ fn selected_targets(
         | SymbolNamespace::ProfileLocal { .. }
         | SymbolNamespace::NamedProfileLocal { .. } => cargo_targets(input, inventory)
             .into_iter()
-            .flat_map(|(root, names)| names.into_iter().map(move |name| (root.clone(), name)))
+            .flat_map(|(root, target)| {
+                target
+                    .crates
+                    .into_iter()
+                    .map(move |name| (root.clone(), name))
+            })
             .collect(),
         SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
     }

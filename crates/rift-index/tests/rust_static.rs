@@ -3521,3 +3521,46 @@ fn test_rust_reference_receivers_probe_the_type_their_method_receives() {
         "#&Value/len"
     ));
 }
+
+#[test]
+fn test_rust_binary_calls_reach_its_own_items_and_the_package_library() {
+    // Cargo links the package library into each binary under the library crate name, so
+    // `use example_project::config::load_default_config` in `src/main.rs` and the written
+    // path in `src/bin/tool.rs` reach the library item, and a call to an item of the binary
+    // itself stays in the binary.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", "pub mod config;\n"),
+            (
+                "src/config.rs",
+                "pub fn load_default_config() -> u32 { load_config() }\nfn load_config() -> u32 { 1 }\n",
+            ),
+            (
+                "src/main.rs",
+                "use example_project::config::load_default_config;\n\nfn main() {\n    load_default_config();\n    print_root();\n}\n\nfn print_root() {}\n",
+            ),
+            (
+                "src/bin/tool.rs",
+                "fn main() { example_project::config::load_default_config(); }\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        (
+            "/example_project#main",
+            "/example_project/config#load_default_config",
+        ),
+        ("/example_project#main", "/example_project#print_root"),
+        ("/tool#main", "/example_project/config#load_default_config"),
+        (
+            "/example_project/config#load_default_config",
+            "/example_project/config#load_config",
+        ),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}

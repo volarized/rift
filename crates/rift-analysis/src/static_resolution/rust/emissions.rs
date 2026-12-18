@@ -263,10 +263,10 @@ impl<'source> Namespaces<'source> {
             }
         }
         if let [crate_name] = ns.base.as_slice() {
-            self.crate_roots
+            self.root_files
                 .entry(crate_name.clone())
-                .and_modify(|root| *root = None)
-                .or_insert(Some(file.document.path.as_str()));
+                .or_default()
+                .insert(file.document.path.as_str());
         }
         self.bases.insert(ns.base.clone());
         self.files.insert(file.document.path.as_str(), ns);

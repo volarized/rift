@@ -999,3 +999,70 @@ fn rust_calls_through_a_renamed_import_select_the_imported_function() {
         ["pub fn helper() -> u8 { 1 }"]
     );
 }
+
+#[test]
+fn rust_binaries_link_the_package_library_under_its_crate_name() {
+    // Cargo links the package library into each other target under the library crate
+    // name: `src/main.rs` shares that name, `src/bin/tool.rs` is the crate `tool`.
+    const MAIN: &str = "fn main() {\n    example_project::config::load_default_config();\n    print_root();\n}\nfn print_root() {}\n";
+    const TOOL: &str =
+        "fn main() { example_project::config::load_default_config(); helper(); }\nfn helper() {}\n";
+    let files = [
+        ("src/lib.rs", "pub mod config;\n"),
+        (
+            "src/config.rs",
+            "pub fn load_default_config() -> u32 { 1 }\n",
+        ),
+        ("src/main.rs", MAIN),
+        ("src/bin/tool.rs", TOOL),
+    ];
+    let manifests = [(
+        "Cargo.toml",
+        "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )];
+    let result = resolution("rust", &files, &manifests);
+    let calls = |path: &str, source: &str| {
+        let unit = format!("rift://source?namespace=local&path={path}");
+        result
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.role == ReferenceRole::Call
+                    && occurrence.binding.unit().to_string() == unit
+            })
+            .map(|occurrence| {
+                (
+                    source_of(occurrence, source).to_owned(),
+                    target(occurrence).to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let library = "rift://symbol/rust/example_project/config#load_default_config";
+    assert_eq!(
+        calls("src/main.rs", MAIN),
+        [
+            (
+                "example_project::config::load_default_config()".to_owned(),
+                library.to_owned()
+            ),
+            (
+                "print_root()".to_owned(),
+                "rift://symbol/rust/example_project#print_root".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        calls("src/bin/tool.rs", TOOL),
+        [
+            (
+                "example_project::config::load_default_config()".to_owned(),
+                library.to_owned()
+            ),
+            (
+                "helper()".to_owned(),
+                "rift://symbol/rust/tool#helper".to_owned()
+            ),
+        ]
+    );
+}
