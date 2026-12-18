@@ -3426,7 +3426,7 @@ fn cold_serde_original_public_reexports_keep_serde_core_owner() {
 }
 
 #[test]
-fn files_outside_the_library_and_their_modules_sit_outside_namespaces() {
+fn build_scripts_and_files_no_target_reaches_sit_outside_namespaces() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3478,20 +3478,229 @@ fn files_outside_the_library_and_their_modules_sit_outside_namespaces() {
         [
             "crates/app/benches/deep/nested/main.rs",
             "crates/app/build.rs",
-            "crates/app/checks/all.rs",
             "crates/app/scripts/generate.rs",
-            "crates/app/src/bin/named.rs",
-            "crates/app/src/bin/tool/helper.rs",
-            "crates/app/src/bin/tool/main.rs",
             "crates/app/src/bin/tool/unused.rs",
-            "crates/app/src/cli.rs",
-            "crates/app/src/cli/flags.rs",
-            "crates/app/src/main.rs",
             "crates/app/src/orphan.rs",
             "crates/broken/src/main.rs",
         ]
     );
-    assert!(prepared.anchors.contains_key("crates/app/src/shared.rs"));
+    for (path, name, address) in [
+        ("crates/app/src/shared.rs", "shared", "app/shared#shared"),
+        ("crates/app/src/main.rs", "main", "app#main"),
+        (
+            "crates/app/src/cli/flags.rs",
+            "parse",
+            "app/cli/flags#parse",
+        ),
+        ("crates/app/src/bin/named.rs", "main", "named#main"),
+        (
+            "crates/app/src/bin/tool/helper.rs",
+            "help",
+            "tool/helper#help",
+        ),
+        ("crates/app/checks/all.rs", "checks", "checks#checks"),
+    ] {
+        assert_eq!(
+            prepared.anchors[path][name].as_str(),
+            format!("rift://symbol/rust/{address}"),
+            "{path}"
+        );
+    }
+}
+
+fn prepared_project(manifest: &str, selected: &[(&str, &str)]) -> super::super::PreparedModule {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    prepared_for_context(
+        &[("Cargo.toml", manifest)],
+        selected,
+        None,
+        false,
+        &SymbolNamespace::Local,
+        &origin,
+        false,
+    )
+}
+
+fn assert_addresses(prepared: &super::super::PreparedModule, expected: &[(&str, &str, &str)]) {
+    for (path, name, address) in expected {
+        assert_eq!(
+            prepared
+                .anchors
+                .get(*path)
+                .and_then(|anchors| anchors.get(*name))
+                .map(SymbolAddress::as_str),
+            Some(format!("rift://symbol/rust/{address}").as_str()),
+            "{path} {name}"
+        );
+    }
+}
+
+#[test]
+fn a_package_with_only_a_binary_addresses_every_declaration() {
+    let prepared = prepared_project(
+        "[package]\nname='example-project'\nversion='0.1.0'\n",
+        &[
+            (
+                "src/main.rs",
+                "mod cli;\nstruct Root;\nimpl Root { fn path(&self) {} }\n\
+                 fn print_root() {}\nfn main() { print_root(); }\n",
+            ),
+            (
+                "src/cli.rs",
+                "pub enum Command { Run }\npub fn parse() {}\n",
+            ),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_eq!(prepared.anchors["src/main.rs"].len(), 5);
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/main.rs", "cli", "example_project/cli"),
+            ("src/main.rs", "Root", "example_project#Root"),
+            ("src/main.rs", "Root::path", "example_project#Root/path"),
+            ("src/main.rs", "print_root", "example_project#print_root"),
+            ("src/main.rs", "main", "example_project#main"),
+            ("src/cli.rs", "Command", "example_project/cli#Command"),
+            ("src/cli.rs", "parse", "example_project/cli#parse"),
+        ],
+    );
+    assert_eq!(prepared.rust_crates["src/cli.rs"], "example_project");
+}
+
+#[test]
+fn each_target_kind_takes_the_crate_name_cargo_gives_it() {
+    let prepared = prepared_project(
+        "[package]\nname='example-project'\nversion='0.1.0'\n",
+        &[
+            ("src/main.rs", "fn main() {}"),
+            ("src/bin/tool.rs", "fn main() {}"),
+            ("src/bin/split-tool/main.rs", "mod part;\nfn main() {}"),
+            ("src/bin/split-tool/part.rs", "pub fn part() {}"),
+            ("tests/it.rs", "#[test]\nfn works() {}"),
+            ("examples/demo.rs", "fn main() {}"),
+            ("benches/speed.rs", "fn measure() {}"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/main.rs", "main", "example_project#main"),
+            ("src/bin/tool.rs", "main", "tool#main"),
+            ("src/bin/split-tool/main.rs", "main", "split_tool#main"),
+            ("src/bin/split-tool/part.rs", "part", "split_tool/part#part"),
+            ("tests/it.rs", "works", "it#works"),
+            ("examples/demo.rs", "main", "demo#main"),
+            ("benches/speed.rs", "measure", "speed#measure"),
+        ],
+    );
+}
+
+#[test]
+fn manifest_targets_name_their_roots_and_turn_discovery_off() {
+    let manifest = "[package]\nname='app'\nversion='0.1.0'\nautotests=false\n\
+                    [[bin]]\nname='cli-tool'\npath='front/cli.rs'\n\
+                    [[example]]\nname='walk'\n\
+                    [[bench]]\nname='app'\npath='benches/main.rs'\n";
+    let prepared = prepared_project(
+        manifest,
+        &[
+            ("front/cli.rs", "fn main() {}"),
+            ("examples/walk/main.rs", "fn main() {}"),
+            ("benches/main.rs", "fn measure() {}"),
+            ("tests/skipped.rs", "fn skipped() {}"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("front/cli.rs", "main", "cli_tool#main"),
+            ("examples/walk/main.rs", "main", "walk#main"),
+            ("benches/main.rs", "measure", "app#measure"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("tests/skipped.rs"));
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["tests/skipped.rs"]
+    );
+}
+
+#[test]
+fn a_library_and_a_binary_of_one_name_give_one_symbol_two_sources() {
+    let prepared = prepared_project(
+        "[package]\nname='example-project'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "pub mod shared;\npub fn run() {}\n"),
+            (
+                "src/main.rs",
+                "mod shared;\nfn run() {}\nfn main() { println!(\"run\"); }\n",
+            ),
+            ("src/shared.rs", "pub struct Sender;\n"),
+            ("fixtures/orphan.rs", "pub struct Orphan;\n"),
+        ],
+    );
+    assert_eq!(
+        prepared.outside_modules.iter().collect::<Vec<_>>(),
+        ["fixtures/orphan.rs"]
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "run", "example_project#run"),
+            ("src/main.rs", "run", "example_project#run"),
+            ("src/main.rs", "main", "example_project#main"),
+            ("src/shared.rs", "Sender", "example_project/shared#Sender"),
+        ],
+    );
+}
+
+#[test]
+fn a_binary_keeps_a_module_its_library_reaches_under_the_library_name() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "pub mod shared;\n"),
+            ("src/main.rs", "mod shared;\nfn main() {}\n"),
+            ("src/shared.rs", "pub struct Sender;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/main.rs", "main", "app#main"),
+            ("src/shared.rs", "Sender", "engine/shared#Sender"),
+        ],
+    );
+}
+
+#[test]
+fn a_module_two_targets_declare_stays_outside_every_namespace() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("tests/first.rs", "mod common;\nfn first() {}\n"),
+            ("tests/second.rs", "mod common;\nfn second() {}\n"),
+            ("tests/common/mod.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("tests/first.rs", "first", "first#first"),
+            ("tests/second.rs", "second", "second#second"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("tests/common/mod.rs"));
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["tests/common/mod.rs"]
+    );
 }
 
 #[test]
@@ -3653,7 +3862,7 @@ fn files_no_target_reaches_sit_outside_namespaces() {
 }
 
 #[test]
-fn a_target_with_parse_errors_reaches_its_valid_modules() {
+fn a_binary_with_parse_errors_keeps_identities_of_its_valid_modules() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3672,13 +3881,10 @@ fn a_target_with_parse_errors_reaches_its_valid_modules() {
         &origin,
         false,
     );
+    assert!(prepared.outside_modules.is_empty());
     assert_eq!(
-        prepared
-            .outside_modules
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["src/a.rs", "src/a/b.rs", "src/main.rs"]
+        prepared.anchors["src/a/b.rs"]["run"].as_str(),
+        "rift://symbol/rust/crate_root/a/b#run"
     );
 }
 
@@ -3759,19 +3965,20 @@ fn modules_inside_error_subtrees_are_not_followed() {
             &origin,
             false,
         );
-        assert!(!prepared.anchors.contains_key("src/hidden.rs"));
-        if root == "src/lib.rs" {
-            assert!(!prepared.outside_modules.contains("src/hidden.rs"));
-            assert!(prepared.anchors.contains_key("src/a.rs"));
-        } else {
-            assert!(prepared.outside_modules.contains("src/hidden.rs"));
-            assert!(prepared.outside_modules.contains("src/a.rs"));
-        }
+        assert!(!prepared.anchors.contains_key("src/hidden.rs"), "{root}");
+        assert!(prepared.anchors.contains_key("src/a.rs"), "{root}");
+        // Only a library walk can hide library items, so a module hidden in the binary
+        // stays exempt.
+        assert_eq!(
+            prepared.outside_modules.contains("src/hidden.rs"),
+            root == "src/main.rs",
+            "{root}"
+        );
     }
 }
 
 #[test]
-fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity() {
+fn library_and_binary_with_parse_errors_share_one_crate_namespace() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3794,10 +4001,7 @@ fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity(
         prepared.anchors["src/shared.rs"]["Sender"].as_str(),
         "rift://symbol/rust/crate_root/shared#Sender"
     );
-    assert_eq!(
-        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
-        ["src/main.rs"]
-    );
+    assert!(prepared.outside_modules.is_empty());
 }
 
 #[test]
