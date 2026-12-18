@@ -136,7 +136,6 @@ impl ReadService {
                     direction = ?direction,
                     "analysis did not cover every edge kind of the read"
                 );
-                return unavailable(SymbolUnavailableReason::NoResultsFound);
             }
             pagination.get_or_insert(read.pagination);
             for candidate in read.candidates {

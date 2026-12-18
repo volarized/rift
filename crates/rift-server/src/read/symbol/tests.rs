@@ -1034,6 +1034,91 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
     Ok(())
 }
 
+/// One call without a resolved target leaves the edges of its language answered: the read
+/// returns the edges it has, and the gap is one warning line in the log.
+#[test]
+fn edges_answer_beside_a_call_without_a_target() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_edges::EdgesInclude,
+        read::TraversalDirection,
+    };
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function caller() { first(); missing(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let read = |name: &str, direction| -> TestResult<(SymbolEdgesResult, Vec<String>)> {
+        let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/typescript/index#{name}")
+        }))?;
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()?;
+        let answer = service.symbol_edges_in_context(
+            &request,
+            &[direction],
+            EdgesInclude::default(),
+            None,
+            &context,
+            &rift_index::ProviderClaims::default(),
+        );
+        drop(recorder);
+        let warnings = drain
+            .queued_records()
+            .into_iter()
+            .filter(|record| record.operation() == "read.edges")
+            .map(|record| record.message().to_owned())
+            .collect();
+        Ok((answer?, warnings))
+    };
+    let targets = |answer: &SymbolEdgesResult, kind: &str, incoming: bool| {
+        answer
+            .candidates
+            .iter()
+            .flat_map(|candidate| &candidate.edges)
+            .filter(|edge| edge.kind.0 == kind)
+            .map(|edge| {
+                if incoming {
+                    edge.from_symbol.as_ref().map(ToString::to_string)
+                } else {
+                    Some(edge.to.to_string())
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let (outgoing, warnings) = read("caller", TraversalDirection::Out)?;
+    assert_eq!(
+        targets(&outgoing, "calls", false),
+        [Some("rift://symbol/typescript/index#first".to_owned())],
+        "{outgoing:?}"
+    );
+    assert_eq!(
+        warnings,
+        ["analysis did not cover every edge kind of the read"]
+    );
+    let (incoming, warnings) = read("first", TraversalDirection::In)?;
+    assert_eq!(
+        targets(&incoming, "calls", true),
+        [Some("rift://symbol/typescript/index#caller".to_owned())],
+        "{incoming:?}"
+    );
+    assert_eq!(
+        warnings,
+        ["analysis did not cover every edge kind of the read"]
+    );
+    Ok(())
+}
+
 fn assert_ordered_edge_pages(
     candidates: &[rift_protocol::mcp_edges::CandidateEdges],
     read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
