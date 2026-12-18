@@ -1057,7 +1057,9 @@ fn edges_answer_beside_a_call_without_a_target() -> TestResult {
         ResolverInputs::default(),
     )
     .map_err(|error| format!("{error:?}"))?;
-    let read = |name: &str, direction| -> TestResult<(SymbolEdgesResult, Vec<String>)> {
+    let read = |name: &str,
+                directions: &[TraversalDirection]|
+     -> TestResult<(SymbolEdgesResult, Vec<String>)> {
         let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
             "fqdn": format!("rift://symbol/typescript/index#{name}")
         }))?;
@@ -1066,7 +1068,7 @@ fn edges_answer_beside_a_call_without_a_target() -> TestResult {
             .install()?;
         let answer = service.symbol_edges_in_context(
             &request,
-            &[direction],
+            directions,
             EdgesInclude::default(),
             None,
             &context,
@@ -1096,7 +1098,7 @@ fn edges_answer_beside_a_call_without_a_target() -> TestResult {
             })
             .collect::<Vec<_>>()
     };
-    let (outgoing, warnings) = read("caller", TraversalDirection::Out)?;
+    let (outgoing, warnings) = read("caller", &[TraversalDirection::Out])?;
     assert_eq!(
         targets(&outgoing, "calls", false),
         [Some("rift://symbol/typescript/index#first".to_owned())],
@@ -1106,11 +1108,21 @@ fn edges_answer_beside_a_call_without_a_target() -> TestResult {
         warnings,
         ["analysis did not cover every edge kind of the read"]
     );
-    let (incoming, warnings) = read("first", TraversalDirection::In)?;
+    let (incoming, warnings) = read("first", &[TraversalDirection::In])?;
     assert_eq!(
         targets(&incoming, "calls", true),
         [Some("rift://symbol/typescript/index#caller".to_owned())],
         "{incoming:?}"
+    );
+    assert_eq!(
+        warnings,
+        ["analysis did not cover every edge kind of the read"]
+    );
+    let (both, warnings) = read("caller", &[TraversalDirection::In, TraversalDirection::Out])?;
+    assert_eq!(
+        targets(&both, "calls", false),
+        [Some("rift://symbol/typescript/index#first".to_owned())],
+        "{both:?}"
     );
     assert_eq!(
         warnings,
