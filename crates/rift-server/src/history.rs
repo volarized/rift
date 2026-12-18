@@ -110,10 +110,12 @@ impl StoredHistory {
                 )
             },
         );
-        errors::server::read_unavailable()
-            .operation("history read")
-            .detail(detail)
-            .fail()
+        Err(
+            rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed.read_error(
+                "history read",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::new(&detail, "max_results"),
+            ),
+        )
     }
 }
 

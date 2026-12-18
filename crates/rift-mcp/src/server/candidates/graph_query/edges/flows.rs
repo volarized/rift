@@ -57,22 +57,24 @@ impl<'request> FlowAcquisition<'request> {
                 .server
                 .blocking
                 .run("ranked candidate claims", move || {
+                    let revision = reads.served_revision()?;
+                    let failure = |reason| flow_failure(reason, &revision);
                     let context = reads.local_context()?;
                     let mut evidence =
                         OccurrenceFlowEvidence::new(reads.workspace_index(), &context)
                             .and_then(|evidence| evidence.with_claims(&claims_read))
-                            .map_err(flow_failure)?;
+                            .map_err(failure)?;
                     let mut selected = Vec::new();
                     for (symbol, score) in seeds {
                         selected.extend(
                             evidence
                                 .fqdn_visits(&symbol)
-                                .map_err(flow_failure)?
+                                .map_err(failure)?
                                 .into_iter()
                                 .map(|visit| RankedSeed { visit, score }),
                         );
                     }
-                    RankedTraversal::read(selected, &mut evidence).map_err(flow_failure)
+                    RankedTraversal::read(selected, &mut evidence).map_err(failure)
                 })
                 .await?;
             let addresses = traversal
@@ -108,34 +110,45 @@ impl<'request> FlowAcquisition<'request> {
                 *claims.coverage.entry(provider).or_insert(true) &= covered;
             }
         };
+        let revision = self.resolved.published.reads.served_revision()?;
         let flows = self
             .server
             .blocking
             .run("ranked flow page", move || {
-                let mut cursor = None;
-                for current in 1..=page {
-                    let mut flows = traversal
-                        .page(FlowWalkLimits {
-                            flows_max: limit,
-                            cursor: cursor.as_deref(),
-                        })
-                        .map_err(flow_failure)?;
-                    if current == page {
-                        return Ok(flows);
-                    }
-                    if flows.next_cursor.is_none() {
-                        flows.paths.clear();
-                        return Ok(flows);
-                    }
-                    cursor = flows.next_cursor;
-                }
-                Err(flow_failure(
-                    rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
-                ))
+                flow_page(&traversal, limit, page, &revision)
             })
             .await?;
         Ok(AcquiredFlows { flows })
     }
+}
+
+fn flow_page(
+    traversal: &RankedTraversal,
+    limit: usize,
+    page: u64,
+    revision: &rift_protocol::revision::Revision,
+) -> Result<QueryFlows, RiftError> {
+    let failure = |reason| flow_failure(reason, revision);
+    let mut cursor = None;
+    for current in 1..=page {
+        let mut flows = traversal
+            .page(FlowWalkLimits {
+                flows_max: limit,
+                cursor: cursor.as_deref(),
+            })
+            .map_err(failure)?;
+        if current == page {
+            return Ok(flows);
+        }
+        if flows.next_cursor.is_none() {
+            flows.paths.clear();
+            return Ok(flows);
+        }
+        cursor = flows.next_cursor;
+    }
+    Err(failure(
+        rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
+    ))
 }
 
 impl AcquiredFlows {
@@ -150,9 +163,18 @@ impl AcquiredFlows {
     }
 }
 
-fn flow_failure(reason: rift_protocol::symbol_read::SymbolUnavailableReason) -> RiftError {
-    rift_error::errors::server::read_unavailable()
-        .operation("ranked flows")
-        .detail(format!("{reason:?}"))
-        .error()
+fn flow_failure(
+    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+    revision: &rift_protocol::revision::Revision,
+) -> RiftError {
+    reason.read_error(
+        "ranked flows",
+        &rift_protocol::symbol_read::SymbolReadErrorContext {
+            release: Some(revision.to_string()),
+            ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                "ranked flow occurrence claims",
+                "query (:max_results in SERVICE :flows)",
+            )
+        },
+    )
 }

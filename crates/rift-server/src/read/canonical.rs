@@ -421,8 +421,13 @@ impl LocalSymbolViewInput {
             let catalog = symbol_contributions(reads, id)?;
             if !catalog.is_complete() {
                 return Err(
-                    rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound
-                        .read_error("source syntax"),
+                    rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound.read_error(
+                        "source syntax",
+                        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                            id.as_str(),
+                            "max_results",
+                        ),
+                    ),
                 );
             }
             for contribution in catalog.contributions() {

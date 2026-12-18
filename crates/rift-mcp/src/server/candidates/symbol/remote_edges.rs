@@ -258,10 +258,15 @@ async fn acquire(
         let bounds = client
             .edge_bounds(capabilities, direction, &feature.kinds)
             .map_err(read_failure)?;
-        ids_max =
-            ids_max.min(usize::try_from(bounds.max_ids).map_err(|_| {
-                read_failure(SymbolUnavailableReason::ResultBound.read_error("edges"))
-            })?);
+        ids_max = ids_max.min(usize::try_from(bounds.max_ids).map_err(|_| {
+            read_failure(SymbolUnavailableReason::CorruptPublication.read_error(
+                "edges",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                    "remote max_ids does not fit in usize",
+                    "symbol",
+                ),
+            ))
+        })?);
     }
     let ids = group
         .members
@@ -273,22 +278,39 @@ async fn acquire(
     let mut answers = Vec::new();
     for ids in ids.chunks(ids_max) {
         let mut request = params.clone();
-        request.fqdn = rift_protocol::symbol_read::SymbolFqdns::new(ids.to_vec())
-            .map_err(|_| read_failure(SymbolUnavailableReason::ResultBound.read_error("edges")))?;
+        request.fqdn =
+            rift_protocol::symbol_read::SymbolFqdns::new(ids.to_vec()).map_err(|_| {
+                read_failure(SymbolUnavailableReason::ResultBound.read_error(
+                    "edges",
+                    &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                        "requested symbol list",
+                        "symbol",
+                    ),
+                ))
+            })?;
         request.revision = Some(group.revision.clone());
         let answer =
             within_deadline(deadline, "edges", client.edges_with_evidence(&request)).await?;
-        agreement
-            .observe(&answer.evidence)
-            .map_err(|_| read_failure(SymbolUnavailableReason::ViewContext.read_error("edges")))?;
+        agreement.observe(&answer.evidence).map_err(|_| {
+            read_failure(SymbolUnavailableReason::ViewContext.read_error(
+                "edges",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                    "the released publication",
+                    "max_results",
+                ),
+            ))
+        })?;
         answers.extend(answer.value.symbols);
     }
     Ok(answers)
 }
 
 fn invalid() -> RiftError {
-    errors::server::read_unavailable()
-        .operation("edges")
-        .detail("the released candidate or occurrence selection is unavailable")
-        .error()
+    SymbolUnavailableReason::CorruptPublication.read_error(
+        "edges",
+        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+            "the released symbol or occurrence selection failed validation",
+            "symbol",
+        ),
+    )
 }

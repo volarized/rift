@@ -215,12 +215,13 @@ fn package_ends(
 }
 
 fn reach_failure(reason: SymbolUnavailableReason) -> RiftError {
-    errors::server::read_unavailable()
-        .operation("search traversal")
-        .detail(format!(
-            "the occurrence claims could not be read: {reason:?}"
-        ))
-        .error()
+    reason.read_error(
+        "search traversal",
+        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+            "occurrence claims of the search traversal",
+            "depth",
+        ),
+    )
 }
 
 /// One traversal step's wire edge from the claims of the physical occurrence the reach
