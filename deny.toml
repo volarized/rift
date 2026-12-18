@@ -38,7 +38,7 @@ allow = [
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
-# rmcp 3.11.0 enables tracing-attributes 0.1.31, whose proc macro still uses syn 2.
+# rmcp 3.16.0 enables tracing-attributes 0.1.31, whose proc macro still uses syn 2.
 # gix-pack's clru 0.6.3 still pins hashbrown 0.16 while indexmap is on 0.17.
 # hyper-util 0.1 and reqwest's hyper-tls still pin base64 0.22 while rmcp's
 # HTTP transports are on 0.23.
@@ -54,8 +54,19 @@ skip = [
   { name = "hashbrown", version = "0.15.5" },
   { name = "foldhash", version = "0.1.5" },
 
-  # process-wrap 10 requires nix 0.31 while Rift and zip use 0.32.
-  { name = "nix", version = "=0.31.4" },
+  # process-wrap 11 (through rmcp's child-process transport) is on the windows 0.101
+  # family while sysinfo and chrono are still on windows 0.62 and windows-link 0.2.
+  { name = "windows", version = "=0.101.0" },
+  { name = "windows-collections", version = "=0.101.0" },
+  { name = "windows-core", version = "=0.101.0" },
+  { name = "windows-future", version = "=0.101.0" },
+  { name = "windows-implement", version = "=0.101.0" },
+  { name = "windows-interface", version = "=0.101.0" },
+  { name = "windows-link", version = "=0.101.0" },
+  { name = "windows-numerics", version = "=0.101.0" },
+  { name = "windows-result", version = "=0.101.0" },
+  { name = "windows-strings", version = "=0.101.0" },
+  { name = "windows-threading", version = "=0.101.0" },
 
   # gix 0.91 is on parking_lot 0.13 while salsa, get-size2, the embedded ty
   # stack and gix's own prodash still require 0.12; lock_api, parking_lot_core and
