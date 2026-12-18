@@ -20,7 +20,8 @@
 //! the test behind `live_engine_gate::engine_live` when it needs a real
 //! engine. `proxy_client` is the one entry point that spawns the real
 //! `rift mcp` binary - `relayed_proxy_client` when a case asserts on the
-//! proxy's stderr - and every case shares it: both relay that stderr onto
+//! proxy's stderr, `raw_proxy` when it asserts on the bytes the proxy writes -
+//! and every case shares it: each relays that stderr onto
 //! the test's own, so a failed or timed-out case prints it, and no case may
 //! spawn a process of its own to stand in for the server or the engine.
 //!
