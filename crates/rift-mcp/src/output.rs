@@ -20,6 +20,7 @@ use text::TextError;
 
 pub(crate) use failure::{ToolFailure, completed_failure};
 pub use policy::OutputPolicy;
+pub(crate) use policy::{LISTING_TTL_MS, ServedResults, result_metadata};
 pub(crate) use render::{QueryDisplay, QueryOutput};
 pub(crate) use warnings::{log_warnings, record_warnings};
 

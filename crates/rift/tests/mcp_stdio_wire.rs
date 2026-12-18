@@ -29,7 +29,15 @@ fn with_meta(mut params: Value) -> Value {
     params
 }
 
-/// The result of `answer`, which must carry `resultType: "complete"`.
+fn assert_server_info(method: &str, result: &Value) {
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+        "{method} carries serverInfo: {result}"
+    );
+}
+
+/// The result of `answer`, which must carry `resultType: "complete"` and serverInfo.
 fn complete_result<'a>(method: &str, answer: &'a Value) -> TestResult<&'a Value> {
     let Some(result) = answer.get("result") else {
         return Err(format!("{method} answered no result: {answer}").into());
@@ -37,6 +45,7 @@ fn complete_result<'a>(method: &str, answer: &'a Value) -> TestResult<&'a Value>
     if result["resultType"] != "complete" {
         return Err(format!("{method} result has no resultType \"complete\": {answer}").into());
     }
+    assert_server_info(method, result);
     Ok(result)
 }
 
@@ -61,8 +70,7 @@ fn search_arguments() -> Value {
     json!({"name": "search", "arguments": {"query": "ASK { ?subject a :Symbol }"}})
 }
 
-/// A client on revision 2026-07-28 finds `resultType` on the result of every request
-/// kind `rift mcp` forwards to the workspace server, and on `server/discover`.
+/// A client on revision 2026-07-28 finds `resultType` and serverInfo on every result.
 #[tokio::test]
 async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
     let directory = workspace()?;
@@ -75,6 +83,8 @@ async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
         .request(1, "server/discover", with_meta(json!({})))
         .await?;
     let discovered = complete_result("server/discover", &discovered)?;
+    assert_eq!(discovered["ttlMs"], 3_600_000, "{discovered}");
+    assert_eq!(discovered["cacheScope"], "private", "{discovered}");
     assert!(
         discovered["supportedVersions"]
             .as_array()
@@ -90,8 +100,8 @@ async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
             .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "search")),
         "tools/list names search: {tools}"
     );
-    // The proxy rebuilds missing cache hints as private; public ones come from the
-    // workspace server, so the result reached stdout as the server answered it.
+    assert_eq!(tools["ttlMs"], 3_600_000, "{tools}");
+    // The proxy forwards the tool listing's cache hints from the workspace server.
     assert_eq!(
         tools["cacheScope"], "public",
         "tools/list keeps the server's cache hints: {tools}"
@@ -127,6 +137,25 @@ async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
         "resources/read of {uri} has contents: {read}"
     );
 
+    let templates = proxy
+        .request(22, "resources/templates/list", with_meta(json!({})))
+        .await?;
+    complete_result("resources/templates/list", &templates)?;
+
+    let skills = proxy
+        .request(23, "skills/list", with_meta(json!({})))
+        .await?;
+    let skills = complete_result("skills/list", &skills)?;
+    let uri = skills["skills"]
+        .as_array()
+        .and_then(|skills| skills.first())
+        .and_then(|skill| skill["uri"].as_str())
+        .ok_or("skills/list names no skill")?;
+    let skill = proxy
+        .request(24, "skills/get", with_meta(json!({"uri": uri})))
+        .await?;
+    complete_result("skills/get", &skill)?;
+
     proxy.close().await?;
     failure_window.passed();
     Ok(())
@@ -156,6 +185,7 @@ async fn a_client_that_opens_with_initialize_still_connects() -> TestResult {
     let Some(initialized) = initialized.get("result") else {
         return Err(format!("initialize answered no result: {initialized}").into());
     };
+    assert_server_info("initialize", initialized);
     assert_eq!(
         initialized["protocolVersion"], "2025-11-25",
         "{initialized}"
@@ -165,6 +195,7 @@ async fn a_client_that_opens_with_initialize_still_connects() -> TestResult {
         .await?;
 
     let tools = proxy.request(2, "tools/list", json!({})).await?;
+    assert_server_info("tools/list", &tools["result"]);
     assert!(
         tools["result"]["tools"]
             .as_array()
@@ -172,9 +203,11 @@ async fn a_client_that_opens_with_initialize_still_connects() -> TestResult {
         "tools/list names search: {tools}"
     );
     search(&mut proxy, 3, search_arguments, |answer| {
-        answer
+        let result = answer
             .get("result")
-            .ok_or_else(|| format!("tools/call answered no result: {answer}").into())
+            .ok_or_else(|| format!("tools/call answered no result: {answer}"))?;
+        assert_server_info("tools/call", result);
+        Ok(result)
     })
     .await?;
 

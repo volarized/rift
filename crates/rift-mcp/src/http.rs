@@ -938,6 +938,7 @@ fn authenticated_router(
         .with_state(compactions);
     Router::new()
         .nest_service(MCP_PATH, mcp_service)
+        .layer(middleware::map_response(server_result_metadata))
         .route(STOP_PATH, post(stop_server))
         .route(
             STATUS_PATH,
@@ -963,6 +964,31 @@ fn authenticated_router(
         .layer(middleware::from_fn_with_state(gate, authorize_request))
         .layer(middleware::from_fn(guard_loopback_boundary))
         .layer(middleware::from_fn(problem_details))
+}
+
+/// rmcp's HTTP service requires a `ServerHandler`, so results receive the same
+/// metadata as stdio at the HTTP response boundary.
+async fn server_result_metadata(response: Response) -> Response {
+    if response.headers().get(header::CONTENT_TYPE)
+        != Some(&HeaderValue::from_static("application/json"))
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(mut message) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let Some(result) = message.get_mut("result") else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if crate::output::result_metadata(result).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(message.to_string()))
 }
 
 /// Media type of an RFC 9457 problem details body.
@@ -1464,6 +1490,51 @@ mod tests {
         bearer_authorized, bind_first_free, classify_serve_outcome, mint_token, server_status,
         status_document, stop_outcome_label, unauthorized, watch_idle,
     };
+
+    #[tokio::test]
+    async fn http_results_carry_server_info_and_keep_their_metadata() {
+        use axum::response::IntoResponse as _;
+        use serde_json::json;
+
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"resultType": "complete", "tools": [], "_meta": {"page": true}}
+        });
+        let response = (
+            [(header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response();
+        let response = super::server_result_metadata(response).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("HTTP result body");
+        let result: serde_json::Value = serde_json::from_slice(&bytes).expect("HTTP result JSON");
+        let mut expected = body;
+        expected["result"]["_meta"]["io.modelcontextprotocol/serverInfo"] =
+            json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")});
+        assert_eq!(result, expected);
+
+        let body = json!({
+            "jsonrpc": "2.0", "id": 2,
+            "error": {"code": -32602, "message": "invalid params"}
+        });
+        let response = (
+            [(header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response();
+        let response = super::server_result_metadata(response).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("HTTP error body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("HTTP error JSON"),
+            body
+        );
+    }
 
     #[test]
     fn minted_token_satisfies_the_advertised_lock_contract() {
