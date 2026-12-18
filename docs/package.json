@@ -6,7 +6,8 @@
   "scripts": {
     "artifacts": "cd .. && cargo xtask docs",
     "build": "bun run artifacts && bun run build:static",
-    "build:static": "next build",
+    "build:static": "bun run test && next build",
+    "test": "bun test",
     "pack": "node scripts/pack.mjs",
     "deploy": "bun run build && bun run pack && wrangler deploy",
     "dev": "bun run artifacts && next dev --turbo --disable-source-maps",
@@ -22,6 +23,7 @@
     "@base-ui/react": "^1.9.0",
     "@fontsource-variable/instrument-sans": "5.3.0",
     "@fontsource-variable/jetbrains-mono": "5.3.0",
+    "@mdx-js/mdx": "3.1.1",
     "@modelcontextprotocol/client": "2.4.0",
     "@phosphor-icons/react": "^2.1.10",
     "@react-spring/three": "^10.1.2",
