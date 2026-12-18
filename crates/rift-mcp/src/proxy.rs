@@ -189,11 +189,14 @@ where
     Transport: rmcp::transport::IntoTransport<RoleServer, TransportError, Adapter>,
     TransportError: std::error::Error + Send + Sync + 'static,
 {
-    let service = proxy.serve(transport).await.map_err(|error| {
-        errors::mcp::proxy_initialization_failed()
-            .source(error)
-            .error()
-    })?;
+    let service = crate::output::ServedResults(proxy)
+        .serve(transport)
+        .await
+        .map_err(|error| {
+            errors::mcp::proxy_initialization_failed()
+                .source(error)
+                .error()
+        })?;
     rift_tracing::info!(
         component = "mcp",
         transport = "stdio",
@@ -3404,6 +3407,46 @@ mod tests {
             json!({"state":"unread"}),
         );
         meta
+    }
+
+    #[tokio::test]
+    async fn forwarded_results_carry_server_info() -> TestResult {
+        let proxied = proxied_client(OutputPolicy::All).await?;
+        let client = &proxied.client;
+        let results = [
+            serde_json::to_value(client.list_tools(None).await?)?,
+            serde_json::to_value(
+                client
+                    .call_tool(CallToolRequestParams::new("search"))
+                    .await?,
+            )?,
+            serde_json::to_value(
+                client
+                    .call_tool(CallToolRequestParams::new("failing"))
+                    .await?,
+            )?,
+            serde_json::to_value(
+                client
+                    .read_resource(ReadResourceRequestParams::new(TWO_CONTENT_URI))
+                    .await?,
+            )?,
+            serde_json::to_value(client.list_skills(None).await?)?,
+            serde_json::to_value(
+                client
+                    .get_skill(rmcp::model::GetSkillRequestParams::new(
+                        "skill://rift/SKILL.md",
+                    ))
+                    .await?,
+            )?,
+        ];
+        for result in results {
+            assert_eq!(
+                result["_meta"]["io.modelcontextprotocol/serverInfo"],
+                json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+                "{result}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

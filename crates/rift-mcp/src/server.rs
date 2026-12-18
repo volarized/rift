@@ -4695,14 +4695,10 @@ impl ServerHandler for RiftMcp {
         McpRequest::method(TOOLS_LIST)
             .served(context.protocol_version().as_ref())
             .record(&MCP_SERVER_OPERATION_DURATION, elapsed, Ending::Answered);
-        Ok(rmcp::model::ListToolsResult {
-            result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools,
-            meta: None,
-            next_cursor: None,
-            ttl_ms: supports_cache_hints.then_some(0),
-            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
-        })
+        let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
+        result.ttl_ms = supports_cache_hints.then_some(crate::output::LISTING_TTL_MS);
+        result.cache_scope = supports_cache_hints.then_some(rmcp::model::CacheScope::Public);
+        Ok(result)
     }
 
     fn list_resources(
@@ -4850,7 +4846,8 @@ impl ServerHandler for RiftMcp {
         Ok(rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             info,
-        ))
+        )
+        .with_ttl_ms(crate::output::LISTING_TTL_MS))
     }
 
     /// Carries no instructions: `initialize` and `discover` add the ones the published
