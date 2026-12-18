@@ -54,9 +54,7 @@ export function ExampleTabs({
   json: ReactNode;
   visualization?: ReactNode;
 }) {
-  const [section, setSection] = useState<"request" | "response">(
-    visualization ? "response" : "request",
-  );
+  const [section, setSection] = useState<"request" | "response">("response");
   const [requestFormat, setRequestFormat] = useState<"sparql" | "mcp">(sparql ? "sparql" : "mcp");
   const [responseFormat, setResponseFormat] = useState<ResponseFormat>(
     visualization ? "map" : "text",
@@ -71,11 +69,11 @@ export function ExampleTabs({
     >
       <div className="flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1 border-b border-fd-border bg-fd-secondary px-2 sm:gap-x-3 sm:px-3">
         <TabsList aria-label="Example view" className="min-h-10 gap-3 bg-transparent p-0">
-          <TabsTrigger value="request" className={tabStyle}>
-            request
-          </TabsTrigger>
           <TabsTrigger value="response" className={tabStyle}>
             response
+          </TabsTrigger>
+          <TabsTrigger value="request" className={tabStyle}>
+            request
           </TabsTrigger>
         </TabsList>
 
