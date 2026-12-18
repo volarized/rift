@@ -3432,8 +3432,8 @@ fn build_scripts_and_files_no_target_reaches_sit_outside_namespaces() {
         SourceKind::Authored,
     )
     .expect("selected project origin");
-    let manifest = "[package]\nname='app'\nversion='1.0.0'\nbuild='scripts/generate.rs'\n\
-                    [[test]]\nname='checks'\npath='checks/all.rs'\n[[bin]]\nname='named'\n";
+    let manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n\
+                    build='scripts/generate.rs'\n[[test]]\nname='checks'\npath='checks/all.rs'\n[[bin]]\nname='named'\n";
     let prepared = prepared_for_context(
         &[
             ("Cargo.toml", "[workspace]\nmembers=['crates/*']\n"),
@@ -3680,7 +3680,95 @@ fn a_binary_keeps_a_module_its_library_reaches_under_the_library_name() {
 }
 
 #[test]
-fn a_module_two_targets_declare_stays_outside_every_namespace() {
+fn targets_of_one_crate_name_share_the_namespace_of_a_module_both_declare() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+         [[example]]\nname='suite'\npath='demos/suite.rs'\n",
+        &[
+            ("tests/suite.rs", "mod common;\nfn check() {}\n"),
+            (
+                "demos/suite.rs",
+                "#[path = \"../tests/common/mod.rs\"]\nmod common;\nfn main() {}\n",
+            ),
+            ("tests/common/mod.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("tests/suite.rs", "check", "suite#check"),
+            ("demos/suite.rs", "main", "suite#main"),
+            ("tests/common/mod.rs", "helper", "suite/common#helper"),
+        ],
+    );
+}
+
+#[test]
+fn an_edition_2015_package_that_declares_a_target_discovers_none_of_its_kind() {
+    let files = [
+        ("src/main.rs", "fn main() {}"),
+        ("src/tool.rs", "fn main() {}"),
+        ("src/bin/extra.rs", "fn main() {}"),
+        ("tests/it.rs", "fn works() {}"),
+    ];
+    let declared = "[[bin]]\nname='tool'\npath='src/tool.rs'\n";
+    let prepared = prepared_project(
+        &format!("[package]\nname='app'\nversion='0.1.0'\n{declared}"),
+        &files,
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/tool.rs", "main", "tool#main"),
+            ("tests/it.rs", "works", "it#works"),
+        ],
+    );
+    for path in ["src/main.rs", "src/bin/extra.rs"] {
+        assert!(!prepared.anchors.contains_key(path), "{path}");
+    }
+    for package in [
+        "[package]\nname='app'\nversion='0.1.0'\nautobins=true\n",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2018'\n",
+    ] {
+        let prepared = prepared_project(&format!("{package}{declared}"), &files);
+        assert_addresses(
+            &prepared,
+            &[
+                ("src/tool.rs", "main", "tool#main"),
+                ("src/main.rs", "main", "app#main"),
+                ("src/bin/extra.rs", "main", "extra#main"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_target_at_a_path_no_build_script_uses_keeps_its_namespace() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nbuild=false\n\
+         [[bin]]\nname='tool'\npath='build.rs'\n",
+        &[("build.rs", "fn main() {}")],
+    );
+    assert_addresses(&prepared, &[("build.rs", "main", "tool#main")]);
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+         build='tools/generate.rs'\n[[bin]]\nname='gen'\npath='build.rs'\n",
+        &[
+            ("build.rs", "fn main() {}"),
+            ("tools/generate.rs", "fn main() {}"),
+        ],
+    );
+    assert_addresses(&prepared, &[("build.rs", "main", "gen#main")]);
+    assert!(!prepared.anchors.contains_key("tools/generate.rs"));
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["tools/generate.rs"]
+    );
+}
+
+#[test]
+fn a_module_two_targets_declare_under_two_paths_stays_outside_every_namespace() {
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n",
         &[

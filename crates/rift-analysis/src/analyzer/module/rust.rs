@@ -967,41 +967,50 @@ fn target_paths(
         inventory,
         originals,
         &configurations,
-        cargo_targets(input, inventory).into_keys(),
-    );
+        cargo_targets(input, inventory)
+            .into_keys()
+            .map(|root| (root, Vec::new())),
+    )
+    .into_keys()
+    .collect::<std::collections::BTreeSet<_>>();
     reached.retain(|path| !assigned.contains_key(path));
     reached.extend(unreached);
     reached
 }
 
 /// The files the module trees of `roots` reach through `mod` items, each root read in
-/// its own folder. A file whose source is not valid ends its branch.
+/// its own folder with its own module path, and the module path that first reaches each
+/// file. A file whose source is not valid ends its branch.
 fn reached_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
-    roots: impl IntoIterator<Item = String>,
-) -> std::collections::BTreeSet<String> {
-    let mut reached = std::collections::BTreeSet::new();
+    roots: impl IntoIterator<Item = (String, Vec<String>)>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut reached = BTreeMap::new();
     let mut pending = roots
         .into_iter()
-        .map(|root| {
+        .map(|(root, module)| {
             let directory = root
                 .rsplit_once('/')
                 .map_or("", |(parent, _)| parent)
                 .to_owned();
-            (root, directory)
+            (root, directory, module)
         })
         .collect::<VecDeque<_>>();
-    while let Some((path, directory)) = pending.pop_front() {
+    while let Some((path, directory, module)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        if !reached.insert(path.clone()) || !original_source_is_valid(file, originals) {
+        if reached.contains_key(&path) {
             continue;
         }
-        for (child, _, _) in module_children(
+        reached.insert(path.clone(), module.clone());
+        if !original_source_is_valid(file, originals) {
+            continue;
+        }
+        for (child, local, _) in module_children(
             file,
             &directory,
             inventory,
@@ -1013,15 +1022,17 @@ fn reached_modules(
                 .or_else(|| child.strip_suffix(".rs"))
                 .unwrap_or(&child)
                 .to_owned();
-            pending.push_back((child, child_directory));
+            let child_module = module.iter().chain(&local).cloned().collect();
+            pending.push_back((child, child_directory, child_module));
         }
     }
     reached
 }
 
-/// Files the module trees of two or more target roots reach, such as a module two
-/// integration tests declare. Cargo compiles such a file once per target, so no single
-/// crate namespace holds it.
+/// Files the module trees of two or more target roots reach under different module paths,
+/// such as a module two integration tests declare. Cargo compiles such a file once per
+/// target, so no single crate namespace holds it. Targets that reach a file under one
+/// module path, such as two targets of one crate name, share its namespace.
 fn contested_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -1029,15 +1040,22 @@ fn contested_modules(
     configurations: &configuration::Configurations<'_>,
     targets: &Pending,
 ) -> std::collections::BTreeSet<String> {
-    let mut reaches = BTreeMap::<String, usize>::new();
-    for (root, ..) in targets {
-        for path in reached_modules(input, inventory, originals, configurations, [root.clone()]) {
-            *reaches.entry(path).or_default() += 1;
+    let mut modules = BTreeMap::<String, std::collections::BTreeSet<Vec<String>>>::new();
+    for (root, namespace, ..) in targets {
+        let reached = reached_modules(
+            input,
+            inventory,
+            originals,
+            configurations,
+            [(root.clone(), namespace.clone())],
+        );
+        for (path, module) in reached {
+            modules.entry(path).or_default().insert(module);
         }
     }
-    reaches
+    modules
         .into_iter()
-        .filter_map(|(path, count)| (count > 1).then_some(path))
+        .filter_map(|(path, modules)| (modules.len() > 1).then_some(path))
         .collect()
 }
 
@@ -1055,50 +1073,35 @@ const TARGET_KINDS: [(&str, &str, &str); 4] = [
 /// name Cargo gives to the target: its name with `-` written `_`. A binary Cargo infers
 /// from `src/main.rs` is named after its package, one from `src/bin/tool.rs` or
 /// `src/bin/tool/main.rs` is named `tool`, and examples, integration tests and benchmarks
-/// follow their own folders. The build script, a target without a valid crate name, and a
-/// root two targets name differently have none.
+/// follow their own folders. Discovery follows Cargo for each kind: an `auto*` key decides
+/// when the manifest sets it; otherwise a package of edition 2015 that declares a target of
+/// that kind discovers none, and a later edition discovers them. The build script, a
+/// target without a valid crate name, and a root two targets name differently have none.
 fn cargo_targets(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
 ) -> BTreeMap<String, Option<String>> {
+    let (manifests, workspaces) = cargo_manifests(input);
     let mut targets = BTreeMap::new();
-    for source in input.files().iter().chain(input.context_sources()) {
-        let manifest = source.path().as_str();
-        let parent = if manifest == "Cargo.toml" {
-            ""
-        } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
-            parent
-        } else {
-            continue;
-        };
-        if source.text().len() > input.syntax().source_bytes_max() {
-            continue;
-        }
-        let Ok(metadata) = toml::from_str::<toml::Table>(source.text()) else {
-            continue;
-        };
+    for (parent, metadata) in &manifests {
         let Some(package) = metadata.get("package").and_then(toml::Value::as_table) else {
             continue;
         };
+        let (_, edition) = configuration::Configurations::workspace_edition(
+            parent,
+            package,
+            &workspaces,
+            &mut || {},
+        );
+        // Cargo reads a manifest that names no edition as edition 2015.
+        let edition_2015 = !package.contains_key("edition") || edition == Some("2015");
         let package_name = package.get("name").and_then(toml::Value::as_str);
         let joined = |relative: &str| target_path(parent, relative);
-        for build in package
-            .get("build")
-            .and_then(toml::Value::as_str)
-            .into_iter()
-            .chain(["build.rs"])
-        {
-            claim_target(&mut targets, joined(build), None);
-        }
         for (section, directory, discovery) in TARGET_KINDS {
             let mut named = std::collections::BTreeSet::new();
             let mut rooted = std::collections::BTreeSet::new();
-            for target in metadata
-                .get(section)
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            let declared = metadata.get(section).and_then(toml::Value::as_array);
+            for target in declared.into_iter().flatten() {
                 let name = target.get("name").and_then(toml::Value::as_str);
                 let root = match target.get("path").and_then(toml::Value::as_str) {
                     Some(path) => joined(path),
@@ -1118,7 +1121,11 @@ fn cargo_targets(
                 rooted.extend(root.clone());
                 claim_target(&mut targets, root, name.and_then(target_crate_name));
             }
-            if package.get(discovery).and_then(toml::Value::as_bool) == Some(false) {
+            let discovers = package
+                .get(discovery)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(declared.is_none() || !edition_2015);
+            if !discovers {
                 continue;
             }
             let main = (section == "bin")
@@ -1151,9 +1158,57 @@ fn cargo_targets(
                 claim_target(&mut targets, Some(root), name);
             }
         }
+        // A root another target names keeps that target's namespace.
+        for build in build_scripts(package).into_iter().filter_map(joined) {
+            targets.entry(build).or_insert(None);
+        }
     }
     targets.retain(|root, _| inventory.contains_key(root.as_str()));
     targets
+}
+
+/// The parsed Cargo manifests of the input, each with its folder, and those that declare a
+/// `[workspace]`, so a member can read the edition it inherits. A later manifest at the
+/// same path replaces an earlier one.
+fn cargo_manifests<'a>(
+    input: &'a ModulePlacementInput<'_>,
+) -> (Vec<(&'a str, toml::Table)>, BTreeMap<&'a str, toml::Table>) {
+    let mut manifests = Vec::new();
+    let mut workspaces = BTreeMap::new();
+    for source in input.files().iter().chain(input.context_sources()) {
+        let manifest = source.path().as_str();
+        let parent = if manifest == "Cargo.toml" {
+            ""
+        } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
+            parent
+        } else {
+            continue;
+        };
+        if source.text().len() > input.syntax().source_bytes_max() {
+            continue;
+        }
+        let Ok(metadata) = toml::from_str::<toml::Table>(source.text()) else {
+            continue;
+        };
+        if metadata.contains_key("workspace") {
+            workspaces.insert(parent, metadata.clone());
+        } else {
+            workspaces.remove(parent);
+        }
+        manifests.push((parent, metadata));
+    }
+    (manifests, workspaces)
+}
+
+/// The build scripts of `package`: `build.rs` unless `package.build` turns the build script
+/// off or names other paths.
+fn build_scripts(package: &toml::Table) -> Vec<&str> {
+    match package.get("build") {
+        None | Some(toml::Value::Boolean(true)) => vec!["build.rs"],
+        Some(toml::Value::String(path)) => vec![path.as_str()],
+        Some(toml::Value::Array(paths)) => paths.iter().filter_map(toml::Value::as_str).collect(),
+        Some(_) => Vec::new(),
+    }
 }
 
 /// Records that a target with crate name `name` has its root at `root`. A root two
