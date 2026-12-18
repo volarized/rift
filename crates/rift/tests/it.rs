@@ -8,6 +8,7 @@ mod end_to_end;
 mod index_cli;
 mod logs_cli;
 mod mcp_proxy;
+mod mcp_stdio_wire;
 mod output_cli;
 mod server_cli;
 mod update_cli;

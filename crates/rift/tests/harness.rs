@@ -1594,6 +1594,112 @@ async fn relayed_proxy(
     Ok((().serve(transport).await?, stderr))
 }
 
+/// One `rift mcp` child spoken to over its own pipes: each frame a line written to its
+/// stdin, each answer the line it wrote to stdout, parsed as written. Its stderr is
+/// relayed like [`proxy_client`]'s.
+///
+/// A case that asserts on the bytes `rift mcp` writes uses it in place of an rmcp
+/// client, which reads every answer into typed results first.
+pub(crate) struct RawProxy {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    stderr: RelayedStderr,
+}
+
+/// Starts [`RawProxy`]: `rift mcp --output all` inside the fixture workspace.
+pub(crate) fn raw_proxy(root: &Path) -> TestResult<RawProxy> {
+    let arguments = ["--output", "all"];
+    let (reader, writer) = std::io::pipe()?;
+    let mut child = base_command(root, &arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(writer)
+        .kill_on_drop(true)
+        .spawn()?;
+    let copy = child.id().and_then(|pid| {
+        register_process(pid, &format!("rift mcp {}", arguments.join(" ")));
+        stderr_copy(pid)
+    });
+    let stdin = child.stdin.take().ok_or("the child's stdin is piped")?;
+    let stdout = child.stdout.take().ok_or("the child's stdout is piped")?;
+    Ok(RawProxy {
+        child,
+        stdin,
+        stdout: tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stdout)),
+        stderr: RelayedStderr::spawn(reader, copy),
+    })
+}
+
+impl RawProxy {
+    /// Writes `frame` as one line to the child's stdin.
+    pub(crate) async fn send(&mut self, frame: &serde_json::Value) -> TestResult {
+        use tokio::io::AsyncWriteExt as _;
+        let mut line = serde_json::to_vec(frame)?;
+        line.push(b'\n');
+        self.stdin.write_all(&line).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    /// The answer to request `id`, parsed from the line the child wrote; lines that
+    /// answer no request, such as notifications, are skipped. Bounded by
+    /// [`PROXIED_CALL_MAX`].
+    pub(crate) async fn answer(&mut self, id: u64) -> TestResult<serde_json::Value> {
+        let stderr = &self.stderr;
+        let stdout = &mut self.stdout;
+        within(&format!("the answer to request {id}"), async {
+            loop {
+                let Some(line) = stdout.next_line().await? else {
+                    return Err(format!(
+                        "rift mcp closed stdout before answering request {id}; stderr:\n{}",
+                        bounded_tail(&stderr.snapshot())
+                    )
+                    .into());
+                };
+                let frame: serde_json::Value = serde_json::from_str(&line)?;
+                if frame["id"] == id {
+                    return Ok(frame);
+                }
+            }
+        })
+        .await?
+    }
+
+    /// Sends request `id` and returns its answer.
+    pub(crate) async fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> TestResult<serde_json::Value> {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        self.answer(id).await
+    }
+
+    /// Closes stdin and waits for the child to exit, as an MCP client ends the session.
+    pub(crate) async fn close(self) -> TestResult {
+        let Self {
+            mut child,
+            stdin,
+            stdout: _stdout,
+            stderr: _stderr,
+        } = self;
+        let pid = child.id();
+        drop(stdin);
+        let status = within("rift mcp to exit after stdin closed", child.wait()).await??;
+        if let Some(pid) = pid {
+            record_exit(pid, status);
+        }
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("rift mcp exited with {status} after stdin closed").into())
+        }
+    }
+}
+
 /// Takes the piped stderr of `child`, a `rift` process the test spawned, registers the
 /// child in the test's failure window under `label`, and relays the stream like a
 /// `rift mcp` child's.

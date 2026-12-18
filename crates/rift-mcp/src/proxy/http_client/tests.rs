@@ -547,37 +547,23 @@ impl rmcp::ServerHandler for HttpHandler {
     }
 }
 
-async fn response_value(
-    answer: StreamableHttpPostResponse,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    match answer {
-        StreamableHttpPostResponse::Json(message, _) => Ok(serde_json::to_value(message)?),
-        StreamableHttpPostResponse::Sse(mut events, _) => {
-            while let Some(event) = events.next().await {
-                let event = event?;
-                if let Some(data) = event.data {
-                    return Ok(serde_json::from_str(&data)?);
-                }
-            }
-            Err("SSE reply is missing".into())
-        }
-        _ => Err("JSON-RPC reply is missing".into()),
-    }
-}
-
+/// The proxy's upstream connection: `server/discover` through this client, then a
+/// forwarded `tools/list`, over JSON and SSE answers. Each result keeps its `resultType`,
+/// which the pinned service strips from a peer that connected with `initialize`.
 #[tokio::test]
-async fn initialize_and_list_tools_accept_json_and_sse_from_pinned_http_service() -> TestResult {
+async fn discover_and_list_tools_keep_result_type_from_pinned_http_service() -> TestResult {
+    use rmcp::model::{ClientRequest, ListToolsRequest, ProtocolVersion, ResultType, ServerResult};
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
     use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService,
     };
+    use rmcp::{ClientLifecycleMode, ClientServiceExt as _};
 
     for json_response in [true, false] {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let uri: Arc<str> = Arc::from(format!(
-            "http://127.0.0.1:{}/",
-            listener.local_addr()?.port()
-        ));
+        let uri = format!("http://127.0.0.1:{}/", listener.local_addr()?.port());
         let service = StreamableHttpService::new(
             || Ok(HttpHandler),
             Arc::new(NeverSessionManager::default()),
@@ -586,48 +572,36 @@ async fn initialize_and_list_tools_accept_json_and_sse_from_pinned_http_service(
                 .with_json_response(json_response),
         );
         let router = axum::Router::new().fallback_service(service);
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        let served = Fixture {
-            uri,
+        let _served = Fixture {
+            uri: Arc::from(uri.as_str()),
             received: Arc::new(Mutex::new(Vec::new())),
-            task,
+            task: tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            }),
         };
-        let initialize = serde_json::from_value(json!({
-            "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
-                "protocolVersion":"2025-11-25", "capabilities":{},
-                "clientInfo":{"name":"transport-test-client", "version":"0.0.0"}
-            }
-        }))?;
-        let answer = client()
-            .post_message(
-                Arc::clone(&served.uri),
-                initialize,
-                None,
-                None,
-                HashMap::new(),
+        let transport = StreamableHttpClientTransport::with_client(
+            client(),
+            StreamableHttpClientTransportConfig::with_uri(uri),
+        );
+        let running = ()
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
             )
             .await?;
-        let answer = response_value(answer).await?;
-        assert_eq!(answer["id"], 1);
-        assert!(answer.get("error").is_none(), "initialize: {answer}");
-        assert_eq!(answer["result"]["protocolVersion"], "2025-11-25");
-        let tools =
-            serde_json::from_value(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}))?;
-        let headers = HashMap::from([(
-            HeaderName::from_static("mcp-protocol-version"),
-            HeaderValue::from_static("2025-11-25"),
-        )]);
-        let answer = response_value(
-            client()
-                .post_message(Arc::clone(&served.uri), tools, None, None, headers)
-                .await?,
-        )
-        .await?;
-        assert_eq!(answer["id"], 2);
-        assert!(answer.get("error").is_none(), "list tools: {answer}");
-        assert_eq!(answer["result"]["tools"], json!([]));
+        let peer_info = running.peer_info().ok_or("discover records the server")?;
+        assert_eq!(peer_info.protocol_version, ProtocolVersion::V_2026_07_28);
+        let answer = running
+            .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
+            .await?;
+        let ServerResult::ListToolsResult(tools) = answer else {
+            return Err(format!("tools/list answered {answer:?}").into());
+        };
+        assert_eq!(tools.result_type, Some(ResultType::COMPLETE), "{tools:?}");
+        assert!(tools.tools.is_empty(), "{tools:?}");
+        running.cancel().await?;
     }
     Ok(())
 }
