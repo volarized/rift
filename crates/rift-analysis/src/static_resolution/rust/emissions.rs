@@ -180,6 +180,25 @@ impl Emissions {
     }
 }
 
+/// The module paths of a file at `base` in each other crate that declares it: every
+/// crate key after the file's own.
+fn other_crates<'source>(
+    base: &[String],
+    keys: Option<&[String]>,
+) -> Vec<FileModulePaths<'source>> {
+    keys.into_iter()
+        .flat_map(|keys| keys.iter().skip(1))
+        .map(|key| {
+            let mut base = base.to_vec();
+            base[0].clone_from(key);
+            FileModulePaths {
+                base,
+                inline: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 impl<'source> Namespaces<'source> {
     pub(super) fn index_file(
         &mut self,
@@ -198,6 +217,7 @@ impl<'source> Namespaces<'source> {
         if let (Some(keys), Some(first)) = (&keys, ns.base.first_mut()) {
             first.clone_from(&keys[0]);
         }
+        let mut others = other_crates(&ns.base, keys.as_deref());
         let before = work.used;
         let room = if capture
             && file
@@ -221,7 +241,7 @@ impl<'source> Namespaces<'source> {
                     row.path(target),
                     row.emission,
                     &mut ns,
-                    keys.as_deref(),
+                    &mut others,
                 );
             }
             work.used = work.used.saturating_add(prior.used);
@@ -261,7 +281,7 @@ impl<'source> Namespaces<'source> {
                         current.push(Saved::new(ordinal, id.as_str(), &path, emission));
                     }
                 }
-                self.emit_keyed(file, target, path, emission, &mut ns, keys.as_deref());
+                self.emit_keyed(file, target, path, emission, &mut ns, &mut others);
             }
             if let Some(rows) = rows {
                 saved.retain(
@@ -281,6 +301,12 @@ impl<'source> Namespaces<'source> {
         }
         self.bases.insert(ns.base.clone());
         self.files.insert(file.document.path.as_str(), ns);
+        if !others.is_empty() {
+            self.bases
+                .extend(others.iter().map(|other| other.base.clone()));
+            self.crate_contexts
+                .insert(file.document.path.as_str(), others);
+        }
     }
 
     fn select(file: &File<'source>, target: Target<'source>) -> Option<Emission> {
@@ -346,7 +372,8 @@ impl<'source> Namespaces<'source> {
         })
     }
 
-    /// Emits a declaration under each crate key of its file, the file's own key first.
+    /// Emits a declaration under each crate key of its file, into the module paths of each
+    /// other crate that declares the file, then under its own key.
     fn emit_keyed(
         &mut self,
         file: &File<'source>,
@@ -354,27 +381,22 @@ impl<'source> Namespaces<'source> {
         path: Vec<String>,
         emission: Emission,
         ns: &mut FileModulePaths<'source>,
-        keys: Option<&[String]>,
+        others: &mut [FileModulePaths<'source>],
     ) {
-        let Some((own, others)) = keys.and_then(<[String]>::split_first) else {
-            self.emit(file, target, path, emission, ns);
-            return;
-        };
-        let keyed = |key: &String| {
-            let mut path = path.clone();
-            if let Some(first) = path.first_mut() {
-                first.clone_from(key);
+        for other in others.iter_mut() {
+            let mut keyed = path.clone();
+            if let Some(first) = keyed.first_mut() {
+                first.clone_from(&other.base[0]);
             }
-            path
-        };
-        for key in others {
-            let mut detached = FileModulePaths {
-                base: Vec::new(),
-                inline: Vec::new(),
-            };
-            self.emit(file, target, keyed(key), emission, &mut detached);
+            self.emit(file, target, keyed, emission, other);
         }
-        self.emit(file, target, keyed(own), emission, ns);
+        let mut path = path;
+        if self.crate_keys.contains_key(file.document.path.as_str())
+            && let (Some(first), Some(own)) = (path.first_mut(), ns.base.first())
+        {
+            first.clone_from(own);
+        }
+        self.emit(file, target, path, emission, ns);
     }
 
     fn emit(

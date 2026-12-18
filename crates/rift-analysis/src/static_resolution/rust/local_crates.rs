@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_syntax::{RustAttribute, StaticCall};
+use rift_syntax::{RustAttribute, StaticCall, SyntaxSymbol};
 
 use super::{ArgumentSite, File, Namespaces, Target, Work};
 use crate::ModulePlacementInput;
@@ -34,22 +34,125 @@ pub(super) fn crate_roots<'source>(
         .collect()
 }
 
-/// The crate keys each file is declared under, its own crate first, for the files of a
-/// target that shares its crate name with the package library.
+/// The module files no crate admits, and the crate keys each admitted file is declared
+/// under, its own crate first, for the files of a target that shares its crate name with
+/// the package library. `unadmitted` holds the files of conditional chains the
+/// configuration does not admit; the result adds the unselected `#[path]` alternatives.
 ///
 /// Cargo gives the package name to the library and to the binary at `src/main.rs`. Both
 /// crates keep that name in their addresses, but each one resolves `crate::` paths in its
 /// own module tree and reaches the other only through the library's name. Files of the
 /// binary's tree are looked up under a key that no crate name spells; a file both trees
 /// declare with `mod` stays in each. Files under the library's own name have no entry.
-pub(super) fn crate_keys<'source>(
+///
+/// Several files at one module path are `#[path]` alternatives. Each crate selects among
+/// them with its own `mod` items: only the file an active item of that crate names
+/// contributes resolved facts and endpoints there, and a file no crate selects keeps its
+/// declarations alone. A crate whose selection is unknown (no active item, an unknown
+/// condition, or a path relative to an inline module) admits none of the alternatives.
+pub(super) fn crate_modules<'source>(
     input: &ModulePlacementInput<'_>,
     files: &BTreeMap<&'source str, File<'source>>,
-    alternatives: &BTreeSet<&str>,
+    mut unadmitted: BTreeSet<&'source str>,
+    targets: &BTreeMap<String, CargoTarget>,
+    work: &mut Work,
+) -> (BTreeSet<&'source str>, BTreeMap<&'source str, Vec<String>>) {
+    let mut keys = binary_root_keys(input, files, targets, work);
+    let rust = files
+        .iter()
+        .filter(|(_, file)| file.language == Some(rift_syntax::ShippedLanguage::Rust))
+        .collect::<Vec<_>>();
+    let mut declarers = BTreeMap::<Vec<String>, Vec<Declaration<'_, 'source>>>::new();
+    let mut modules = BTreeMap::<&[String], Vec<&'source str>>::new();
+    for &(&path, file) in &rust {
+        for symbol in file.document.facts.symbols() {
+            work.charge();
+            if rift_syntax::RustSymbolKind::Module.matches(symbol.kind)
+                && symbol.body_range.is_none()
+                && !file.inactive(symbol.item_range)
+                && let Some(module) = (Target {
+                    file: file.document,
+                    symbol,
+                })
+                .admitted_path()
+            {
+                declarers
+                    .entry(module)
+                    .or_default()
+                    .push((path, file, symbol));
+            }
+        }
+        // A crate root is no `mod` item's file: a library and the binary named after its
+        // package are two crates, each under its own crate key.
+        let base = file.document.placement.module_path();
+        if base.len() > 1 && !keys.contains_key(path) {
+            modules.entry(base).or_default().push(path);
+        }
+    }
+    let mut ordered = modules.into_iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(base, _)| base.len());
+    for (base, paths) in ordered {
+        work.charge();
+        let library = &base[0];
+        // Each crate key reaching this module, with the files its `mod` items select.
+        let mut selections = BTreeMap::<String, Option<BTreeSet<String>>>::new();
+        for &(parent, file, symbol) in declarers.get(base).into_iter().flatten() {
+            work.charge();
+            let selected = selected_file(file, symbol);
+            let reached = keys
+                .get(parent)
+                .filter(|_| !unadmitted.contains(parent))
+                .map_or_else(|| vec![library.clone()], Clone::clone);
+            for key in reached {
+                let selection = selections
+                    .entry(key)
+                    .or_insert_with(|| Some(BTreeSet::new()));
+                match (selection.as_mut(), &selected) {
+                    (Some(files), Some(path)) => {
+                        files.insert(path.clone());
+                    }
+                    _ => *selection = None,
+                }
+            }
+        }
+        let mut admitted = BTreeMap::<&'source str, BTreeSet<String>>::new();
+        if let [path] = paths.as_slice() {
+            let reached = admitted.entry(path).or_default();
+            reached.extend(selections.into_keys());
+            reached.insert(library.clone());
+        } else {
+            for (key, selection) in selections {
+                let chosen = selection
+                    .iter()
+                    .flatten()
+                    .filter(|selected| paths.contains(&selected.as_str()))
+                    .collect::<Vec<_>>();
+                if let [chosen] = chosen.as_slice()
+                    && let Some(&path) = paths.iter().find(|path| **path == chosen.as_str())
+                {
+                    admitted.entry(path).or_default().insert(key);
+                }
+            }
+            unadmitted.extend(paths.iter().filter(|path| !admitted.contains_key(*path)));
+        }
+        for (path, mut reached) in admitted {
+            if reached.iter().any(|key| key != library) {
+                let own = reached.take(library);
+                keys.insert(path, own.into_iter().chain(reached).collect());
+            }
+        }
+    }
+    (unadmitted, keys)
+}
+
+/// The crate key of each binary root that shares its crate name with its package library.
+fn binary_root_keys<'source>(
+    input: &ModulePlacementInput<'_>,
+    files: &BTreeMap<&'source str, File<'source>>,
     targets: &BTreeMap<String, CargoTarget>,
     work: &mut Work,
 ) -> BTreeMap<&'source str, Vec<String>> {
-    let mut keys = BTreeMap::<&'source str, Vec<String>>::new();
+    let mut keys = BTreeMap::new();
     if targets.is_empty() {
         return keys;
     }
@@ -70,53 +173,33 @@ pub(super) fn crate_keys<'source>(
             keys.insert(path, vec![format!("{library}@{root}")]);
         }
     }
-    if keys.is_empty() {
-        return keys;
-    }
-    let rust = || {
-        files.iter().filter(|(path, file)| {
-            file.language == Some(rift_syntax::ShippedLanguage::Rust)
-                && !alternatives.contains(**path)
-        })
-    };
-    let mut declarers = BTreeMap::<Vec<String>, Vec<&'source str>>::new();
-    for (&path, file) in rust() {
-        for symbol in file.document.facts.symbols() {
-            work.charge();
-            if rift_syntax::RustSymbolKind::Module.matches(symbol.kind)
-                && symbol.body_range.is_none()
-                && let Some(module) = (Target {
-                    file: file.document,
-                    symbol,
-                })
-                .admitted_path()
-            {
-                declarers.entry(module).or_default().push(path);
-            }
-        }
-    }
-    let mut modules = rust()
-        .map(|(&path, file)| (file.document.placement.module_path(), path))
-        .filter(|(base, path)| base.len() > 1 && !keys.contains_key(path))
-        .collect::<Vec<_>>();
-    modules.sort_by_key(|(base, _)| base.len());
-    for (base, path) in modules {
-        work.charge();
-        let mut reached = BTreeSet::new();
-        for parent in declarers.get(base).into_iter().flatten() {
-            match keys.get(parent) {
-                Some(parent) => reached.extend(parent.iter().cloned()),
-                None => {
-                    reached.insert(base[0].clone());
-                }
-            }
-        }
-        if reached.iter().any(|key| *key != base[0]) {
-            let own = reached.take(&base[0]);
-            keys.insert(path, own.into_iter().chain(reached).collect());
-        }
-    }
     keys
+}
+
+/// A `mod` item without a body, with the file that declares it.
+type Declaration<'a, 'source> = (&'source str, &'a File<'source>, &'source SyntaxSymbol);
+
+/// The file a `mod` item selects with a literal `#[path]` outside any inline module, or
+/// `None` when its selection is unknown.
+fn selected_file(file: &File<'_>, symbol: &SyntaxSymbol) -> Option<String> {
+    match &symbol.module_path {
+        Some(rift_syntax::RustModulePath::Literal { path, .. })
+            if symbol.container.is_none() && !file.conditional(symbol.item_range) =>
+        {
+            let directory = file
+                .document
+                .path
+                .as_str()
+                .rsplit_once('/')
+                .map_or("", |(directory, _)| directory);
+            Some(if directory.is_empty() {
+                path.as_str().to_owned()
+            } else {
+                format!("{directory}/{}", path.as_str())
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The folder and library crate name of each library root the input's manifests declare.
