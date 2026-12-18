@@ -884,6 +884,10 @@ The flags narrow what prints:
 - `--level` selects one severity
 - `--component` selects records from one component
 
+Reads log what their answers leave out. `flows` logs each branch it stopped, a language engine
+read logs `engine_analysis_unavailable` for a language whose engine analysis is missing, and
+history reads log history bounds and missing source evidence.
+
 The [`[logs]`](/docs/developer/configuration#logs) table bounds how many the server keeps.
 
 `rift-tracing` holds a record from its capture to its row. The `LogSink` layer publishes each

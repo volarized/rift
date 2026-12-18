@@ -570,6 +570,12 @@ async fn capture_local_symbol_examples(
             json!({"fqdn": "load_config"}),
             true,
         ),
+        (
+            "change",
+            "change",
+            json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+            false,
+        ),
     ] {
         let example = capture_tool(client, tool, arguments, expected_error).await?;
         queries.insert(name.to_owned(), example);
@@ -688,6 +694,10 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     assert!(!syntax.is_empty());
     assert_eq!(syntax[0]["index"]["value"], "0");
     assert_eq!(syntax[0]["source"]["value"], text);
+    let change = &queries["change"]["json"]["changes"];
+    assert_eq!(change.as_array().map(Vec::len), Some(1), "{change}");
+    assert_eq!(change[0]["kind"], "modified", "{change}");
+    assert_eq!(change[0]["after"]["fqdn"], address, "{change}");
     let invalid = &queries["malformed-symbol"];
     let invalid_text = invalid["text"].as_str().ok_or("invalid request text")?;
     assert_eq!(
