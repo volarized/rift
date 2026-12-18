@@ -90,6 +90,9 @@ pub(super) struct Namespaces<'source> {
     /// Module path of each selected file.
     bases: BTreeSet<Vec<String>>,
     modules: BTreeMap<Vec<String>, Option<Target<'source>>>,
+    /// The files at the root of each crate name's module tree.
+    root_files: BTreeMap<String, BTreeSet<&'source str>>,
+    /// The crate root of each crate name: `None` when roots of several packages share it.
     crate_roots: BTreeMap<String, Option<&'source str>>,
     local_crates: local_crates::LocalCrates,
     pub(super) emissions: Arc<Emissions>,
@@ -379,9 +382,17 @@ impl<'source> Namespaces<'source> {
             component = "analysis",
             operation = "analysis.static_rust_imports",
             {
+                let targets = crate::analyzer::module::cargo_targets(input, files);
+                namespaces.crate_roots = local_crates::crate_roots(
+                    input,
+                    std::mem::take(&mut namespaces.root_files),
+                    &targets,
+                    work,
+                );
                 namespaces.local_crates = local_crates::LocalCrates::from_manifests(
                     input,
                     &namespaces.crate_roots,
+                    &targets,
                     files,
                     work,
                 )?;
@@ -2011,8 +2022,10 @@ fn unadmitted_alternatives<'source>(
                 declared.push((file, symbol, qualified));
             }
         }
+        // A crate root is no `mod` item's file: [`crate_roots`] decides between roots of one
+        // crate name, such as a library and the binary named after its package.
         let base = file.document.placement.module_path();
-        if !base.is_empty() {
+        if base.len() > 1 {
             modules.entry(base.to_vec()).or_default().push(path);
         }
     }
