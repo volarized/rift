@@ -4160,3 +4160,64 @@ fn test_rust_a_binary_root_reads_a_function_field_in_the_crate_of_its_value() {
         ])
     );
 }
+
+const LIBRARY_HOLDER_STATE: &str =
+    "pub struct Holder;\nimpl Holder { pub fn root(&self) -> crate::Root { crate::Root } }\n";
+
+#[test]
+fn test_rust_a_factory_a_glob_imports_from_the_library_returns_the_library_type() {
+    // `use crate::*` brings `build` into the shared module in both crates, and `build`
+    // names the factory of the library in both: the binary root imports it from there.
+    let (_directory, index) = shared_root_index(
+        "pub use state::make as build;\n",
+        "pub use app::state::make as build;\nfn main() {}\n",
+        "pub fn make() -> crate::Root { crate::Root }\n",
+        "use crate::*;\npub fn invoke() { let value = build(); value.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_returned_library_value_keeps_the_crate_of_its_declared_type() {
+    // `crate::LibHolder` names the `Holder` of the library in both crates, so the
+    // value `wrap` returns has the `root` method that returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "pub fn wrap() -> crate::LibHolder { todo!() }\npub fn invoke() { let value = wrap(); let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/shared#wrap"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_typed_library_receiver_keeps_the_crate_of_its_type() {
+    // The parameter type names the `Holder` of the library in both crates, so
+    // `value.root()` returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "pub fn invoke(value: &crate::LibHolder) { let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
