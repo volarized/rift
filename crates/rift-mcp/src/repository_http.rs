@@ -1052,10 +1052,8 @@ fn started_settings(
 /// [`CONFIGURATION_RESTART_SETTLE`] marks the restart and stops the process; a stop that
 /// arrives first ends the watch without one. An invalid file restarts nothing: the process
 /// keeps its settings until the file is valid again. Server-start values a
-/// `rift config set --no-restart` held for this process keep the settings too, as long as
-/// the file holds them: a later edit of a live table leaves the hold in place, and an edit
-/// that moves a server-start value away from them ends it. A `rift.toml` in a linked
-/// worktree is never read here.
+/// `rift config set --no-restart` held for this process keep the settings too, as
+/// [`HeldSettings`] decides. A `rift.toml` in a linked worktree is never read here.
 async fn watch_main_configuration(
     registry: Arc<RepositoryWorkspaceRegistry>,
     started: (ConfigurationFingerprint, Option<Vec<serde_json::Value>>),
@@ -1064,8 +1062,7 @@ async fn watch_main_configuration(
     let (mut seen, kept) = started;
     let root = registry.authority_root.clone();
     let common_directory = registry.common_directory.clone();
-    // The holds that ended: a file that moved away from held values restarts on its way back.
-    let mut ended: Option<ConfigurationHold> = None;
+    let mut held_settings = HeldSettings::new(kept);
     let read = |root: PathBuf, common_directory: PathBuf| async move {
         tokio::task::spawn_blocking(move || {
             let fingerprint = configuration_fingerprint(&root);
@@ -1074,22 +1071,6 @@ async fn watch_main_configuration(
         })
         .await
         .ok()
-    };
-    // Whether the file's server-start settings differ from the ones the process kept and
-    // from a hold still in place; ends a hold the settings moved away from.
-    let mut restarts = |settings: Option<Vec<serde_json::Value>>,
-                        hold: Option<ConfigurationHold>| {
-        let Some(settings) = settings else {
-            return false;
-        };
-        let hold = hold.filter(|hold| Some(hold) != ended.as_ref());
-        if let Some(hold) = hold {
-            if hold.settings == settings {
-                return false;
-            }
-            ended = Some(hold);
-        }
-        Some(&settings) != kept.as_ref()
     };
     let mut tick = tokio::time::interval(CONFIGURATION_WATCH_TICK);
     loop {
@@ -1106,7 +1087,7 @@ async fn watch_main_configuration(
             continue;
         };
         seen = fingerprint;
-        if !restarts(settings, hold) {
+        if !held_settings.restarts(settings, hold) {
             continue;
         }
         tokio::select! {
@@ -1121,7 +1102,7 @@ async fn watch_main_configuration(
             continue;
         };
         seen = fingerprint;
-        if !restarts(settings, hold) || stop.is_cancelled() {
+        if !held_settings.restarts(settings, hold) || stop.is_cancelled() {
             continue;
         }
         rift_tracing::info!(
@@ -1134,6 +1115,64 @@ async fn watch_main_configuration(
         registry.restart.request();
         stop.cancel();
         return;
+    }
+}
+
+/// The server-start settings one repository process keeps, and the hold of a
+/// `rift config set --no-restart` that keeps them while the file moves.
+///
+/// The command publishes its hold before it writes `rift.toml`, so a read can meet the hold
+/// with the file it replaces: the hold stays pending until a read finds the file at its
+/// values. From then on it keeps the settings while the file holds those values, whatever
+/// live table a later edit changes; the first read that finds a server-start value away
+/// from them ends it for good.
+struct HeldSettings {
+    /// The settings the process started with.
+    kept: Option<Vec<serde_json::Value>>,
+    /// The hold a read found the file at, until a read finds the file away from it.
+    active: Option<ConfigurationHold>,
+    /// The last hold that ended: a file back at its values restarts.
+    ended: Option<ConfigurationHold>,
+}
+
+impl HeldSettings {
+    fn new(kept: Option<Vec<serde_json::Value>>) -> Self {
+        Self {
+            kept,
+            active: None,
+            ended: None,
+        }
+    }
+
+    /// Whether the file's server-start `settings` restart the process, with `hold` the hold
+    /// file's current record for it. An invalid file (`None`) restarts nothing.
+    fn restarts(
+        &mut self,
+        settings: Option<Vec<serde_json::Value>>,
+        hold: Option<ConfigurationHold>,
+    ) -> bool {
+        let Some(settings) = settings else {
+            return false;
+        };
+        let hold = hold.filter(|hold| Some(hold) != self.ended.as_ref());
+        if let Some(hold) = hold
+            && hold.settings == settings
+        {
+            if self.active.as_ref() != Some(&hold)
+                && let Some(replaced) = self.active.replace(hold)
+            {
+                self.ended = Some(replaced);
+            }
+            return false;
+        }
+        if let Some(active) = self.active.take() {
+            if active.settings == settings {
+                self.active = Some(active);
+                return false;
+            }
+            self.ended = Some(active);
+        }
+        Some(&settings) != self.kept.as_ref()
     }
 }
 
@@ -1894,6 +1933,63 @@ mod tests {
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
         Ok(())
+    }
+
+    /// A hold published before its `rift.toml` write stays pending while the watch reads a
+    /// live edit made before it: the held file that follows restarts nothing.
+    #[tokio::test]
+    async fn a_hold_read_before_its_file_keeps_the_settings_once_the_file_holds_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+
+        std::fs::write(main.join("rift.toml"), "[source]\nexclude = [\"vendor\"]\n")?;
+        crate::repository::hold_configuration(&main, std::process::id(), HELD)?;
+        // The watch reads the live edit with the hold in place before the held file lands.
+        tokio::time::sleep(super::CONFIGURATION_WATCH_TICK * 4).await;
+        std::fs::write(main.join("rift.toml"), HELD)?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "a hold read before its file keeps the settings once the file holds it"
+        );
+        assert!(!server.restart().requested());
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A hold activates when a read finds the file at its values, keeps the settings through
+    /// live edits and through a newer pending hold, and ends at the first read away from it.
+    #[test]
+    fn held_settings_keep_a_hold_from_the_read_that_finds_its_values() {
+        let started = vec![serde_json::json!(1)];
+        let held = vec![serde_json::json!(3)];
+        let other = vec![serde_json::json!(5)];
+        let hold_of =
+            |settings: &Vec<serde_json::Value>, seconds| crate::repository::ConfigurationHold {
+                server: std::process::id(),
+                written: std::time::UNIX_EPOCH + Duration::from_secs(seconds),
+                settings: settings.clone(),
+            };
+        let mut watch = super::HeldSettings::new(Some(started.clone()));
+
+        // Published before the file: pending while the file holds the started values.
+        assert!(!watch.restarts(Some(started.clone()), Some(hold_of(&held, 1))));
+        assert!(!watch.restarts(Some(held.clone()), Some(hold_of(&held, 1))));
+        // A newer hold, still pending, leaves the active one in place.
+        assert!(!watch.restarts(Some(held.clone()), Some(hold_of(&other, 2))));
+        assert!(!watch.restarts(Some(other.clone()), Some(hold_of(&other, 2))));
+        // Away from the active hold: it ends, and the file back at its values restarts.
+        assert!(!watch.restarts(Some(started.clone()), Some(hold_of(&other, 2))));
+        assert!(watch.restarts(Some(other.clone()), Some(hold_of(&other, 2))));
+        assert!(watch.restarts(Some(held), None));
+        assert!(
+            !watch.restarts(None, None),
+            "an invalid file restarts nothing"
+        );
     }
 
     /// A hold ends with the process it was written for and with an edit that moves a
