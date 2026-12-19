@@ -1531,13 +1531,14 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
 /// second the record was written: on unix a terminate signal runs the server's own stop,
 /// which cancels its start and any index build, and a kill follows after
 /// [`PROCESS_END_WAIT`]. Its exit releases the election, so a restart's spawn wins it.
-/// `attempt_count` bounds the wait for the record; a record that never reads, or one naming
-/// this process, leaves the outcome starting.
+/// `attempt_count` bounds the wait for the record. A claim succeeds only once its record is
+/// written, so the record reads within that wait; a record naming this process leaves the
+/// outcome starting.
 ///
 /// # Errors
 ///
-/// Returns `server_election_unreleased` when the process fails a check or outlives every
-/// signal.
+/// Returns `server_holder_unknown` when no record reads within the wait, and
+/// `server_election_unreleased` when the process fails a check or outlives every signal.
 async fn stop_starting(
     root: &Path,
     state_directory: &Path,
@@ -1554,7 +1555,9 @@ async fn stop_starting(
             _ => return Box::pin(stop(root, attempt_count)).await,
         }
         if tokio::time::Instant::now() >= deadline {
-            return Ok(ServerOutcome::Starting { pid: None });
+            return errors::cli::server_holder_unknown()
+                .waited(poll_window(attempt_count))
+                .fail();
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     };
@@ -3838,6 +3841,19 @@ mod tests {
                 pid: Some(std::process::id())
             }
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_refuses_a_starting_holder_it_cannot_name() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let _guard = rift_mcp::claim(directory.path())?;
+        std::fs::remove_file(directory.path().join(".rift").join("server.pid"))?;
+        let refused = stop(directory.path(), 2)
+            .await
+            .err()
+            .ok_or("a holder with no record is no stop target")?;
+        assert_eq!(refused.slug(), errors::cli::server_holder_unknown::SLUG);
         Ok(())
     }
 

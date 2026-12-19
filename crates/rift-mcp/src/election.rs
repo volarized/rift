@@ -167,7 +167,9 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
             // now, before serving starts, so a concurrent probe cannot pair
             // the previous holder's document with this holder's lock.
             guard.retire();
-            guard.record_holder();
+            // A holder no stop can name is no holder: a failed record drops the guard,
+            // which releases the election again.
+            guard.record_holder()?;
             rift_tracing::info!(
                 component = "mcp",
                 operation = "server.start",
@@ -397,21 +399,23 @@ impl ElectionGuard {
 }
 
 impl ElectionGuard {
-    /// Writes this process's id as the election record, best effort.
+    /// Writes this process's id as the election record.
     ///
-    /// A server that published no document yet has no stop route; the record lets a stop
-    /// find its process. A record that cannot be written leaves that stop to wait for the
-    /// publication instead.
-    fn record_holder(&self) {
+    /// A server that published no document yet has no stop route; the record is how a
+    /// stop finds its process, so a claim succeeds only once it is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns `election_storage_failed` when the record cannot be written.
+    fn record_holder(&self) -> Result<(), RiftError> {
         let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
-        if let Err(error) = std::fs::write(&path, std::process::id().to_string()) {
-            rift_tracing::warn!(
-                component = "mcp",
-                path = %path.display(),
-                %error,
-                "election record could not be written"
-            );
-        }
+        std::fs::write(&path, std::process::id().to_string()).map_err(|source| {
+            errors::mcp::election_storage_failed()
+                .operation("write election record")
+                .path(&path)
+                .source(source)
+                .error()
+        })
     }
 
     /// Removes the election record, best effort: a leftover record beside a free election
@@ -2095,6 +2099,20 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_whose_record_cannot_be_written_fails_and_releases_the_election() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        // A folder in the record's place refuses the write.
+        std::fs::create_dir_all(state_directory.join(ELECTION_RECORD_FILE_NAME))?;
+        let refused = claim(directory.path())
+            .err()
+            .ok_or("a claim without its record fails")?;
+        assert_eq!(refused.slug(), errors::mcp::election_storage_failed::SLUG);
+        assert!(!probe_state_directory(&state_directory).election_held());
+        Ok(())
+    }
+
+    #[test]
     fn probe_reports_a_held_election_without_a_document_as_starting() -> TestResult {
         let directory = tempfile::tempdir()?;
         let _guard = claim(directory.path())?;
@@ -2128,6 +2146,9 @@ mod tests {
         };
         let previous_bytes = serde_json::to_vec(&previous)?;
         fs::write(document_path(directory.path()), previous_bytes)?;
+        // The election record already exists, so the claim rewrites it in the read-only
+        // folder; only the document's removal is refused.
+        fs::write(state_directory.join(ELECTION_RECORD_FILE_NAME), b"")?;
         let saved = fs::metadata(&state_directory)?.permissions();
         fs::set_permissions(&state_directory, fs::Permissions::from_mode(0o500))?;
 
