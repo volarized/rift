@@ -496,7 +496,7 @@ async fn map_packages(files: &[(&str, &str)]) -> TestResult<(Value, String)> {
 }
 
 /// A language version names its kind and the file that states it; a library no file
-/// declares says so, and the map never shows the requirement every release admits.
+/// declares lists as not declared.
 #[tokio::test]
 async fn the_map_names_each_language_version_kind_and_its_file() -> TestResult {
     let (packages, text) = map_packages(&[
@@ -596,7 +596,8 @@ async fn the_map_names_each_language_version_kind_and_its_file() -> TestResult {
 /// A Python version names the pin file or manifest that states it, and a range every
 /// release admits lists as not declared.
 #[tokio::test]
-async fn the_map_names_python_pins_and_never_the_range_every_release_admits() -> TestResult {
+async fn the_map_names_python_pins_and_lists_the_range_every_release_admits_as_not_declared()
+-> TestResult {
     let (_, text) = map_packages(&[
         (".python-version", "3.12.3\n"),
         ("probe.py", "def beacon():\n    pass\n"),
@@ -638,18 +639,28 @@ async fn the_map_names_python_pins_and_never_the_range_every_release_admits() ->
         ("web/main.js", "export function beacon() {}\n"),
     ])
     .await?;
-    assert!(!text.contains(">=0"), "{text}");
-    assert!(
-        text.contains("\tnode (stdlib) | Version: not declared\n"),
+    assert_eq!(
+        packages,
+        json!([
+            {
+                "manager": "npm",
+                "name": "typescript",
+                "kind": "not_declared",
+                "availability": "canonical"
+            },
+            {
+                "manager": "stdlib",
+                "name": "node",
+                "kind": "not_declared",
+                "availability": "canonical"
+            }
+        ]),
         "{text}"
     );
-    assert!(
-        packages
-            .as_array()
-            .ok_or("map packages are an array")?
-            .iter()
-            .all(|package| package.get("version") != Some(&json!(">=0"))),
-        "{packages}"
+    assert_eq!(
+        text,
+        "\ttypescript (npm) | Version: not declared\n\
+         \tnode (stdlib) | Version: not declared\n"
     );
     Ok(())
 }
