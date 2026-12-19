@@ -107,28 +107,80 @@ mod tests {
     }
 
     #[test]
-    fn map_text_lists_the_dependency_context() {
-        use rift_protocol::dependencies::{
-            PackageAvailability, PackageContextEntry, PackageSelector,
+    fn map_text_lists_each_version_kind_with_its_file() {
+        use rift_protocol::dependencies::PackageAvailability;
+        use rift_protocol::map::{MapPackage, MapVersionKind};
+        use rift_protocol::read::ProjectPath;
+        let package = |manager: &str,
+                       name: &str,
+                       kind: MapVersionKind,
+                       version: Option<&str>,
+                       file: Option<&str>,
+                       availability: PackageAvailability| MapPackage {
+            manager: manager.to_owned(),
+            name: name.to_owned(),
+            registry: None,
+            kind,
+            version: version.map(str::to_owned),
+            file: file.map(|file| ProjectPath(file.to_owned())),
+            availability,
         };
         let mut map = empty_map();
         map.packages = vec![
-            PackageContextEntry::new(
+            package(
                 "cargo",
                 "tokio",
-                PackageSelector::Requirement("^1.53.1".to_owned()),
+                MapVersionKind::Requirement,
+                Some("^1.53.1"),
+                None,
                 PackageAvailability::Canonical,
             ),
-            PackageContextEntry::new(
+            package(
                 "cargo",
                 "local",
-                PackageSelector::Requirement("0.4".to_owned()),
+                MapVersionKind::Requirement,
+                Some("0.4"),
+                None,
                 PackageAvailability::Path,
             ),
-            PackageContextEntry::new(
+            package(
+                "npm",
+                "typescript",
+                MapVersionKind::Requirement,
+                Some("~5.9"),
+                Some("package.json"),
+                PackageAvailability::Canonical,
+            ),
+            package(
+                "stdlib",
+                "java",
+                MapVersionKind::Channel,
+                Some("stable"),
+                Some(".sdkmanrc"),
+                PackageAvailability::Canonical,
+            ),
+            package(
+                "stdlib",
+                "node",
+                MapVersionKind::NotDeclared,
+                None,
+                None,
+                PackageAvailability::Canonical,
+            ),
+            package(
+                "stdlib",
+                "python",
+                MapVersionKind::Minimum,
+                Some("3.11"),
+                Some("pyproject.toml"),
+                PackageAvailability::Canonical,
+            ),
+            package(
                 "stdlib",
                 "rust",
-                PackageSelector::Version("1.98.1".to_owned()),
+                MapVersionKind::Version,
+                Some("1.98.1"),
+                Some("rust-toolchain.toml"),
                 PackageAvailability::Canonical,
             ),
         ];
@@ -136,8 +188,15 @@ mod tests {
         let (compact, _) = contents(&answer, MAP_URI);
         assert_eq!(
             compact,
-            "workspace map\npackages:\n\ttokio ^1.53.1 (cargo)\n\tlocal 0.4 (cargo | path)\n\
-             \trust@1.98.1 (stdlib)\nNo indexed files.\n"
+            "workspace map\npackages:\n\
+             \ttokio (cargo) | Version requirement: ^1.53.1\n\
+             \tlocal (cargo | path) | Version requirement: 0.4\n\
+             \ttypescript (npm) | Version requirement: ~5.9 | package.json\n\
+             \tjava (stdlib) | Channel: stable | .sdkmanrc\n\
+             \tnode (stdlib) | Version: not declared\n\
+             \tpython (stdlib) | Minimum version: 3.11 | pyproject.toml\n\
+             \trust (stdlib) | Version: 1.98.1 | rust-toolchain.toml\n\
+             No indexed files.\n"
         );
     }
 
