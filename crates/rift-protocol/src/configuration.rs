@@ -2187,8 +2187,9 @@ pub struct LanguageConfiguration {
     pub execution: bool,
     /// Whether the package context names this language's standard library: `stdlib/rust`
     /// for `rust`, `stdlib/node` and npm `typescript` for `javascript`, `typescript`, and
-    /// `typescript:tsx`, and `stdlib/python` for `python`. A library stays in the context
-    /// while any language the workspace uses that names it keeps this key on.
+    /// `typescript:tsx`, `stdlib/python` for `python`, `stdlib/java` for `java`, and
+    /// `stdlib/kotlin` and `stdlib/java` for `kotlin` and `kotlin:kts`. A library stays in
+    /// the context while any language the workspace uses that names it keeps this key on.
     pub stdlib: bool,
     /// Inline LSP process or name of one shared process.
     #[serde(skip_serializing_if = "Option::is_none")]

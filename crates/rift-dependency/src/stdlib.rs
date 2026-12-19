@@ -2350,6 +2350,18 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
     }
 
     #[test]
+    fn test_java_context_uses_sdkman_release() {
+        let mut inputs =
+            RecordedInspector::default().with_file(format!("{ROOT}/.sdkmanrc"), "java=21.0.2-tem");
+        let answer = answer(&[StandardLibrary::Java], false, &mut inputs);
+        assert_eq!(selector_of(&answer, "java"), version("21.0.2"));
+        assert_eq!(
+            answer.versions[&StandardLibrary::Java].file,
+            Some(ProjectPath(".sdkmanrc".to_owned()))
+        );
+    }
+
+    #[test]
     fn test_kotlin_context_records_library_and_jdk() {
         let mut inputs = RecordedInspector::default().with_file(
             format!("{ROOT}/build.gradle.kts"),
