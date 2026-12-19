@@ -25,6 +25,7 @@ async fn main_only_rust_symbols_answer_search_symbols_edges_and_flows() -> TestR
     let request = json!({
         "query": "SELECT ?symbol ?name { ?symbol a :Symbol; :name ?name } ORDER BY ?name",
     });
+    // served_workspace waits for search readiness; keep the full response to check text.
     let search = client.call_tool(tool_request("search", &request)).await?;
     assert_eq!(search.is_error, Some(false), "{search:?}");
     let answer = search.structured_content.as_ref().ok_or("search answer")?;
