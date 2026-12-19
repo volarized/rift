@@ -372,10 +372,10 @@ target its analysis established. A closure or generator body runs only through t
 resume that enters it.
 
 When providers disagree on a target, or one symbol address has several targets, that branch
-stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
-that disagree fail with `invalid_request` naming the selector. An endpoint that does not exist
-fails with `resource_not_found` and lists the closest names, when any exist. A walk that finds no
-flow answers `unavailable` with `no_results_found`.
+stops. A branch also ends at the project boundary. Selectors that disagree fail with
+`invalid_request` naming the selector. An endpoint that does not exist fails with
+`resource_not_found` and lists the closest names, when any exist. A walk that finds no flow
+answers `unavailable` with `no_results_found`.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer

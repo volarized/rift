@@ -2366,7 +2366,8 @@ impl RiftMcp {
     /// Finds the paths from one symbol to another along their edges, shortest first. Each step
     /// names the kind of the edge that reaches it. `from` and `to` are symbol or source
     /// addresses; a source selects a contribution or a callable scope inside it. `page` and
-    /// `max_results` page the flows. Use `edges` for the direct edges of one symbol.
+    /// `max_results` page the flows. A branch ends at the project boundary. Use `edges` for the
+    /// direct edges of one symbol.
     #[tool(title = "Find flows", annotations(read_only_hint = true))]
     async fn flows(
         &self,
