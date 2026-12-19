@@ -373,7 +373,7 @@ fn not_running_line(folder: &str) -> StatusLine {
 }
 
 /// The final component of the workspace folder `root`, or `root` itself when it has none.
-fn folder_name(root: &Path) -> String {
+pub(super) fn folder_name(root: &Path) -> String {
     std::path::absolute(root)
         .ok()
         .and_then(|path| {
@@ -1939,15 +1939,40 @@ fn discard_stale_document(root: &Path) {
 
 /// Stops the serving server, then starts a fresh detached one.
 async fn restart(root: &Path, output: &Output) -> Result<ServerOutcome, RiftError> {
-    let stopped = stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
-    let started = {
-        let _spinner = output.spinner(&starting_line());
-        start_detached(root, STOP_POLL_ATTEMPT_COUNT).await?
-    };
+    let (stopped, started) = restart_then(root, output, |_| {}).await?;
     Ok(ServerOutcome::Restarted {
         stopped: Box::new(stopped),
         started: Box::new(started),
     })
+}
+
+/// Stops the server of the workspace at `root`, hands the stop's outcome to `stopped`, then
+/// starts a fresh detached server; answers what the stop and the start each reported.
+///
+/// # Errors
+///
+/// Returns the stop's refusal, or the start's, when that half did not reach its state.
+pub(super) async fn restart_then(
+    root: &Path,
+    output: &Output,
+    stopped: impl FnOnce(&ServerOutcome),
+) -> Result<(ServerOutcome, ServerOutcome), RiftError> {
+    let stop_outcome = stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
+    stopped(&stop_outcome);
+    let started = {
+        let _spinner = output.spinner(&starting_line());
+        start_detached(root, STOP_POLL_ATTEMPT_COUNT).await?
+    };
+    Ok((stop_outcome, started))
+}
+
+/// Whether a server serves the workspace at `root`, or holds its election and is still
+/// starting.
+pub(super) fn serves(root: &Path) -> bool {
+    matches!(
+        probe(root),
+        ServerPresence::Serving(_) | ServerPresence::Starting
+    )
 }
 
 /// The spinner line a detached start draws while it waits.

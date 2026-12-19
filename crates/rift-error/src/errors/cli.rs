@@ -18,6 +18,14 @@ error_namespace! {
         },
     }
 
+    config_restart_failed {
+        message = "the configuration was written, but the rift server did not restart",
+        action = "fix the value, for example `rift config set server.port 39123`, which starts the server again",
+        fields = {
+            source: required(cause, hidden),
+        },
+    }
+
     config_write_failed {
         message = "configuration could not be written: {path}",
         action = "check the file and directory permissions, then retry the config command",

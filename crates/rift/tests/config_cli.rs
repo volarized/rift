@@ -1,5 +1,6 @@
 //! Real-binary checks of `rift config set <property> <value>`.
 
+use crate::harness;
 use crate::test_case;
 
 use std::fs;
@@ -336,5 +337,265 @@ fn test_config_cli_equal_value_prints_only_the_unchanged_report() -> TestResult 
         ["✨ server.workspaces is already 19. Nothing written, nothing restarted."]
     );
     assert_eq!(fs::read(&path)?, written);
+    Ok(())
+}
+
+/// Runs the real binary in `folder` under the [`harness::test_home`], where a server it starts
+/// registers, with plain output.
+fn rift_in(folder: &Path, arguments: &[&str]) -> std::io::Result<Output> {
+    let mut command = Command::new(harness::rift_binary());
+    harness::with_test_home(test_case::with_test_case_name(&mut command));
+    command
+        .args(arguments)
+        .current_dir(folder)
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+}
+
+/// The pid of the server that serves `root`, from its lock document.
+fn serving_pid(root: &Path) -> Result<u32, Box<dyn std::error::Error>> {
+    let document: rift_protocol::lock::ServerLock =
+        serde_json::from_slice(&fs::read(root.join(".rift/server.json"))?)?;
+    Ok(document.pid)
+}
+
+/// The `--json` document of a completed `rift config set`.
+fn document(output: &Output) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    assert!(output.status.success(), "{output:?}");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// The lines of stdout, without the last line break.
+fn said(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned()
+}
+
+/// With a server running: `--no-restart` writes only and the server keeps its pid; a live
+/// property is applied by the running server; a property the server reads at its start
+/// restarts it, from the folder itself and through `--path`.
+#[test]
+fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResult {
+    let directory = harness::workspace()?;
+    let root = directory.path();
+    let _cleanup = harness::StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift_in(root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let first = serving_pid(root)?;
+
+    let skipped = rift_in(
+        root,
+        &["config", "set", "server.workspaces", "19", "--no-restart"],
+    )?;
+    assert!(skipped.status.success(), "{skipped:?}");
+    // A command run in the folder names the file below the folder the process runs in.
+    let file = fs::canonicalize(root)?.join("rift.toml");
+    assert_eq!(
+        said(&skipped),
+        format!(
+            "✨ configuration written: {}\n💡 The running server keeps server.workspaces = {} until it restarts:\n\n    rift server restart",
+            file.display(),
+            rift_protocol::configuration::SERVER_WORKSPACES_DEFAULT,
+        )
+    );
+    assert_eq!(serving_pid(root)?, first, "--no-restart keeps the server");
+    let skipped = document(&rift_in(
+        root,
+        &[
+            "--json",
+            "config",
+            "set",
+            "server.workspaces",
+            "18",
+            "--no-restart",
+        ],
+    )?)?;
+    assert_eq!(skipped["server"]["action"], "skipped", "{skipped}");
+
+    let live = rift_in(
+        root,
+        &["config", "set", "source.exclude", r#"["target/**"]"#],
+    )?;
+    assert!(live.status.success(), "{live:?}");
+    assert!(
+        said(&live).ends_with(
+            "💡 The running server applies source.exclude now and rebuilds the index. No restart is needed."
+        ),
+        "{}",
+        said(&live)
+    );
+    let live = document(&rift_in(
+        root,
+        &["--json", "config", "set", "source.exclude", r#"["out/**"]"#],
+    )?)?;
+    assert_eq!(live["server"]["action"], "applies_live", "{live}");
+    assert_eq!(
+        serving_pid(root)?,
+        first,
+        "a live property keeps the server"
+    );
+
+    let restarted = rift_in(root, &["config", "set", "server.workspaces", "19"])?;
+    assert!(restarted.status.success(), "{restarted:?}");
+    let text = said(&restarted);
+    let second = serving_pid(root)?;
+    assert_ne!(second, first, "the restart starts a new server");
+    assert!(
+        text.starts_with(&format!(
+            "✨ configuration written: {}\n⏳ Restarting the rift server, so that it uses server.workspaces = 19\n🛑 rift server stopped\n🚀 rift server listening on 127.0.0.1:",
+            file.display()
+        )),
+        "{text}"
+    );
+    assert!(text.ends_with(&format!(" (pid {second})")), "{text}");
+
+    let parent = root.parent().ok_or("the fixture has a parent folder")?;
+    let folder = root.to_str().ok_or("the fixture path is UTF-8")?;
+    let restarted = document(&rift_in(
+        parent,
+        &[
+            "--json",
+            "config",
+            "set",
+            "--path",
+            folder,
+            "server.workspaces",
+            "17",
+        ],
+    )?)?;
+    let third = serving_pid(root)?;
+    assert_ne!(third, second, "--path restarts the server of that folder");
+    assert_eq!(restarted["outcome"], "written", "{restarted}");
+    let named = root.join("rift.toml");
+    assert_eq!(
+        restarted["path"],
+        named.display().to_string(),
+        "{restarted}"
+    );
+    assert_eq!(restarted["server"]["action"], "restarted", "{restarted}");
+    assert_eq!(
+        restarted["server"]["stopped"],
+        serde_json::json!({ "outcome": "stopped" })
+    );
+    assert_eq!(restarted["server"]["started"]["outcome"], "listening");
+    assert_eq!(restarted["server"]["started"]["pid"], third);
+    assert!(fs::read_to_string(&file)?.contains("workspaces = 17"));
+    failure_window.passed();
+    Ok(())
+}
+
+/// A start that fails after the stop exits 1 with `config_restart_failed`, and the new value
+/// stays in the file.
+#[test]
+fn test_config_cli_failed_restart_exits_one_and_keeps_the_value() -> TestResult {
+    let directory = harness::workspace()?;
+    let root = directory.path();
+    let _cleanup = harness::StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift_in(root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = held.local_addr()?.port().to_string();
+    let failed = rift_in(root, &["config", "set", "server.port", &port])?;
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("the configuration was written, but the rift server did not restart"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("code: config_restart_failed"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "hint: fix the value, for example `rift config set server.port 39123`, which starts the server again"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        said(&failed).contains("🛑 rift server stopped"),
+        "{}",
+        said(&failed)
+    );
+    let configuration = rift_server::load_configuration(root)?;
+    assert_eq!(
+        configuration.server.port.map(|port| port.to_string()),
+        Some(port)
+    );
+    drop(held);
+    failure_window.passed();
+    Ok(())
+}
+
+/// Without a server: a start property and a live property name the next start, `[projects]`
+/// asks to reconnect, telemetry says nothing more, and an equal value is unchanged; no server
+/// starts.
+#[test]
+fn test_config_cli_without_a_server_starts_nothing() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let folder = fs::canonicalize(root.path())?;
+    let name = folder
+        .file_name()
+        .ok_or("the fixture has a name")?
+        .to_string_lossy()
+        .into_owned();
+    let file = folder.join("rift.toml");
+    fs::create_dir(root.path().join("web"))?;
+    fs::create_dir(root.path().join("app"))?;
+
+    let output = run(
+        root.path(),
+        home.path(),
+        &["config", "set", "server.workspaces", "19"],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        said(&output),
+        format!(
+            "✨ configuration written: {}\n💤 No rift server runs for {name}. Its next start reads server.workspaces = 19.",
+            file.display()
+        )
+    );
+    let cases: [(&[&str], &str); 5] = [
+        (&["server.workspaces", "18"], "not_running"),
+        (&["source.exclude", r#"["target/**"]"#], "not_running"),
+        (&["projects.web", "web"], "reconnect_clients"),
+        (&["telemetry.disabled", "true"], "applies_live"),
+        (&["telemetry.disabled", "true"], "unchanged"),
+    ];
+    for (arguments, action) in cases {
+        let mut command = vec!["--json", "config", "set"];
+        command.extend_from_slice(arguments);
+        let answer = document(&run(root.path(), home.path(), &command)?)?;
+        assert_eq!(
+            answer["server"]["action"], action,
+            "{arguments:?}: {answer}"
+        );
+    }
+    let projects = run(
+        root.path(),
+        home.path(),
+        &["config", "set", "projects.web", "app"],
+    )?;
+    assert!(
+        said(&projects).ends_with(
+            "💡 Agents read [projects] when rift mcp starts. Reconnect the MCP client of each agent."
+        ),
+        "{}",
+        said(&projects)
+    );
+    let telemetry = run(
+        root.path(),
+        home.path(),
+        &["config", "set", "telemetry.disabled", "false"],
+    )?;
+    assert_eq!(
+        said(&telemetry),
+        format!("✨ configuration written: {}", file.display())
+    );
+    assert!(!root.path().join(".rift/server.json").exists());
     Ok(())
 }
