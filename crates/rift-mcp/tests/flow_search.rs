@@ -71,6 +71,16 @@ const RUST_ENGINE: &str =
     "[languages.rust.lsp]\ncommand = ['rustup', 'run', '1.98', 'rust-analyzer']\n";
 const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
+fn fixture_context(root: &std::path::Path) -> Value {
+    let name = rift_history::Repository::open(root)
+        .ok()
+        .and_then(|repository| repository.worktree_name());
+    serde_json::json!({
+        "value": format!("worktree={}", name.as_deref().unwrap_or(".")),
+        "worktree": root.display().to_string()
+    })
+}
+
 fn sparql(query: String) -> QueryParams {
     QueryParams {
         context: rift_protocol::identity::SymbolNamespace::Local,
@@ -217,6 +227,15 @@ async fn flows_tool_lists_every_path_through_a_branching_pair() -> TestResult {
 
 #[tokio::test]
 async fn flows_tool_reads_paths_from_a_subfolder_of_a_checkout() -> TestResult {
+    flows_from_subfolder(false).await
+}
+
+#[tokio::test]
+async fn flows_tool_reads_paths_from_a_subfolder_of_a_linked_worktree() -> TestResult {
+    flows_from_subfolder(true).await
+}
+
+async fn flows_from_subfolder(linked: bool) -> TestResult {
     let repository = tempfile::tempdir()?;
     let root = repository.path().join("packages/app");
     std::fs::create_dir_all(&root)?;
@@ -230,6 +249,24 @@ async fn flows_tool_reads_paths_from_a_subfolder_of_a_checkout() -> TestResult {
     )?;
     rift_history::fixture::init(repository.path());
     rift_history::fixture::commit_all(repository.path(), "fixture");
+    let linked_parent = tempfile::tempdir()?;
+    let root = if linked {
+        let worktree = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            repository.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().ok_or("worktree path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        worktree.join("packages/app")
+    } else {
+        root
+    };
     let (client, task) = workspace_client::served_root(&root).await?;
     let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
     let middle = captured_seed(&client, "middle", JAVASCRIPT_PATH).await?;
@@ -240,23 +277,34 @@ async fn flows_tool_reads_paths_from_a_subfolder_of_a_checkout() -> TestResult {
         &serde_json::json!({ "from": entry, "to": finish }),
     )
     .await?;
+    let expected_flows = ["calls", "reads"]
+        .into_iter()
+        .flat_map(|middle_kind| {
+            let (entry, middle, finish) = (&entry, &middle, &finish);
+            ["calls", "reads"].map(|finish_kind| {
+                serde_json::json!({"steps": [
+                    {"symbol": entry, "path": JAVASCRIPT_PATH, "line": 2},
+                    {"symbol": middle, "kind": middle_kind, "path": JAVASCRIPT_PATH, "line": 3},
+                    {"symbol": finish, "kind": finish_kind, "path": JAVASCRIPT_PATH, "line": 4}
+                ]})
+            })
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         answer,
         serde_json::json!({
             "from": entry,
             "to": finish,
             "revision": answer["revision"],
-            "context": {"value": "worktree=.", "worktree": root.display().to_string()},
-            "flows": [{"steps": [
-                {"symbol": entry, "path": JAVASCRIPT_PATH, "line": 2},
-                {"symbol": middle, "kind": "calls", "path": JAVASCRIPT_PATH, "line": 3},
-                {"symbol": finish, "kind": "calls", "path": JAVASCRIPT_PATH, "line": 4}
-            ]}]
+            "context": {"value": if linked {"worktree=agent-a"} else {"worktree=."}, "worktree": root.display().to_string()},
+            "flows": expected_flows
         })
     );
-    for step in answer["flows"][0]["steps"]
+    for step in answer["flows"]
         .as_array()
-        .ok_or("a flow lists steps")?
+        .ok_or("the answer lists flows")?
+        .iter()
+        .flat_map(|flow| flow["steps"].as_array().into_iter().flatten())
     {
         let worktree = answer["context"]["worktree"]
             .as_str()
@@ -275,29 +323,57 @@ async fn flows_tool_reads_paths_from_a_subfolder_of_a_checkout() -> TestResult {
 #[tokio::test]
 #[cfg(unix)]
 async fn flows_tool_names_the_caller_of_a_call_with_several_targets() -> TestResult {
-    let manifest = format!("{RUST_MANIFEST}[lib]\npath = \"lib.rs\"\n");
-    let files = [
-        ("Cargo.toml", manifest.as_str()),
-        ("Cargo.lock", RUST_LOCK),
-        (
-            "lib.rs",
-            "pub fn beacon() {}\npub fn second() {}\npub fn caller() {\n    beacon();\n}\npub fn unreached() {}\n",
-        ),
-    ];
-    // The engine names `second` at the call site where static analysis names `beacon`.
+    let source = "export function run(value: string): void;\nexport function run(value: number): void;\nexport function run(value: unknown) {}\nexport function caller() { indirect(); }\nexport function unreached() {}\n";
+    let files = [("flow.ts", source)];
+    let lines = source.lines().collect::<Vec<_>>();
+    let item = |name: &str, line: usize| {
+        serde_json::json!({
+            "name": name, "kind": 12, "uri": "$uri",
+            "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": lines[line].len()}},
+            "selectionRange": {"start": {"line": line, "character": 16}, "end": {"line": line, "character": 16 + name.len()}}
+        })
+    };
+    let at = lines[3].find("indirect").ok_or("the caller holds a call")?;
+    let calls = [0, 1].map(|line| serde_json::json!({
+        "to": item("run", line),
+        "fromRanges": [{"start": {"line": 3, "character": at}, "end": {"line": 3, "character": at + "indirect".len()}}]
+    }));
+    let frame = |result: Value| {
+        format!(
+            r#"      frame "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}}" ;;"#,
+            result.to_string().replace('"', r#"\""#),
+        )
+    };
+    // Both engine targets share an address, but name different overload contributions.
     let script = crate::fake_engine::SCRIPTED_CALLS_ENGINE
         .replace("PROGRESS", crate::fake_engine::UNANNOUNCED_WORK)
-        .replace("CALLEE_LINE", "1")
         .replace("CALLER_LINE", "3")
-        .replace("beacon", "second")
         .replace(
-            r#"\"fromRanges\":[]"#,
-            r#"\"fromRanges\":[{\"start\":{\"line\":3,\"character\":4},\"end\":{\"line\":3,\"character\":10}}]"#,
-        );
+            r#"\"referencesProvider\":true"#,
+            r#"\"referencesProvider\":false"#,
+        )
+        .lines()
+        .map(|line| {
+            if line.contains(r#"\"name\":\"caller\""#) {
+                frame(serde_json::json!([item("caller", 3)]))
+            } else if line.contains(r#"\"to\""#) {
+                frame(serde_json::json!(calls))
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let (_engine, configuration) = crate::fake_engine::rust_engine(&script)?;
+    let configuration = configuration.replace("[languages.rust.lsp]", "[languages.typescript.lsp]");
     let (fixture, client, task) = served_workspace(&files, Some(configuration)).await?;
-    let caller = captured_seed(&client, "caller", "lib.rs").await?;
-    let unreached = captured_seed(&client, "unreached", "lib.rs").await?;
+    workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("search_retrieval", &serde_json::json!({"query": "caller"})),
+    )
+    .await?;
+    let caller = captured_seed(&client, "caller", "flow.ts").await?;
+    let unreached = captured_seed(&client, "unreached", "flow.ts").await?;
     let (answer, _warnings) = populated_answer(
         &client,
         "flows",
@@ -311,7 +387,7 @@ async fn flows_tool_names_the_caller_of_a_call_with_several_targets() -> TestRes
             "from": caller,
             "to": unreached,
             "revision": answer["revision"],
-            "context": {"value": "worktree=.", "worktree": fixture.path().display().to_string()},
+            "context": fixture_context(fixture.path()),
             "reason": "no_results_found",
             "several_targets": [{"symbol": caller, "calls": 1}]
         })
@@ -351,7 +427,7 @@ fn unreached() {}
             "from": entry,
             "to": finish,
             "revision": answer["revision"],
-            "context": {"value": "worktree=.", "worktree": fixture.path().display().to_string()},
+            "context": fixture_context(fixture.path()),
             "flows": [{"steps": [
                 {"symbol": entry, "path": RUST_PATH, "line": 2},
                 {"symbol": middle, "kind": "calls", "path": RUST_PATH, "line": 3},
@@ -382,7 +458,7 @@ fn unreached() {}
             "from": entry,
             "to": unreached,
             "revision": answer["revision"],
-            "context": {"value": "worktree=.", "worktree": fixture.path().display().to_string()},
+            "context": fixture_context(fixture.path()),
             "reason": "no_results_found"
         })
     );
