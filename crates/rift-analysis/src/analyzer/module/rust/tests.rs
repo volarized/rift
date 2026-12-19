@@ -4114,8 +4114,8 @@ fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
 
 #[test]
 fn declarations_of_another_target_leave_the_budget_of_a_walk_alone() {
-    // Eight levels give the leaf 256 module paths in the library, its whole budget there.
-    // The two declarations of the tool belong to its own walk.
+    // Eight levels give the leaf 256 module paths in the library. The two declarations of
+    // the tool belong to its own walk, which counts its repeated module paths apart.
     let prepared = path_diamond_with(
         "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='tool'\npath='src/tool.rs'\n",
         8,
@@ -4206,8 +4206,8 @@ fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
             "rift://symbol/rust/app/right/left#Leaf",
         ]
     );
-    // Six levels that each include the next file three times give the leaf 729 module
-    // paths, past the 256 one walk holds of a file: the walk refuses the inventory instead
+    // Eight levels that each include the next file three times give the walk 9840 module
+    // paths, past the 4096 repeated ones it holds: the walk refuses the inventory instead
     // of placing every path.
     let include = |level: usize| {
         (0..3)
@@ -4216,14 +4216,60 @@ fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
             .concat()
     };
     let mut files = vec![("src/lib.rs".to_owned(), include(0))];
-    files.extend((0..5).map(|level| (format!("src/t{level}.rs"), include(level + 1))));
-    files.push(("src/t5.rs".to_owned(), "pub struct Leaf;\n".to_owned()));
+    files.extend((0..7).map(|level| (format!("src/t{level}.rs"), include(level + 1))));
+    files.push(("src/t7.rs".to_owned(), "pub struct Leaf;\n".to_owned()));
     let selected = files
         .iter()
         .map(|(path, source)| (path.as_str(), source.as_str()))
         .collect::<Vec<_>>();
     let tripled = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
     assert!(tripled.anchors.is_empty());
+}
+
+#[test]
+fn circular_examples_cost_one_more_walk_whatever_their_count() {
+    // Half of the examples declare themselves through `#[path]`, the other half through
+    // a `mod` item a transparent macro passes on, which only the walk itself reads. One
+    // walk finds every one of them, and one more walks the library without them.
+    let wrapped = |name: &str| {
+        format!(
+            "macro_rules! keep {{ ($($item:item)*) => {{ $( #[cfg(all())] $item )* }} }}\n\
+             keep! {{ mod {name}; }}\nfn main() {{}}\n"
+        )
+    };
+    for count in [4_usize, 8, 16] {
+        let mut files = vec![(
+            "src/lib.rs".to_owned(),
+            "pub struct Root;\nmod inner;\n".to_owned(),
+        )];
+        files.push(("src/inner.rs".to_owned(), "pub struct Inner;\n".to_owned()));
+        for index in 0..count {
+            let name = format!("e{index}");
+            let source = if index % 2 == 0 {
+                format!("#[path = \"{name}.rs\"]\nmod again;\nfn main() {{}}\n")
+            } else {
+                wrapped(&name)
+            };
+            files.push((format!("examples/{name}.rs"), source));
+        }
+        let selected = files
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect::<Vec<_>>();
+        let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+        assert_addresses(
+            &prepared,
+            &[
+                ("src/lib.rs", "Root", "app#Root"),
+                ("src/inner.rs", "Inner", "app/inner#Inner"),
+            ],
+        );
+        let (passes, steps) = super::WALK_WORK.get();
+        assert_eq!(passes, 2, "{count} examples");
+        // The first pass takes the two library files and the root of each example the
+        // walk itself refuses, the second the library files alone.
+        assert_eq!(steps, count / 2 + 4, "{count} examples");
+    }
 }
 
 #[test]

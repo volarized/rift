@@ -94,29 +94,13 @@ pub(super) fn prepare(
     else {
         return super::PreparedModule::default();
     };
-    let mut targets = targets;
-    // A target whose module tree is refused leaves the walk; every other crate is walked
-    // again without it, so nothing the refused walk placed remains.
-    let walk = loop {
-        let contested =
-            contested_modules(input, &inventory, &originals, &configurations, &mut targets);
-        let mut walk = ModuleWalk::new(
-            assigned.clone(),
-            (pending.clone(), targets.clone()),
-            contested,
-            walks.clone(),
-        );
-        match walk.run(
-            input,
-            &inventory,
-            &originals,
-            &configurations,
-            &crate_preludes,
-        ) {
-            Ok(()) => break walk,
-            Err(Some(refused)) => targets.retain(|(root, ..)| *root != refused),
-            Err(None) => return super::PreparedModule::default(),
-        }
+    let Some(walk) = walked(
+        input,
+        (&inventory, &originals),
+        (&configurations, &crate_preludes),
+        (assigned, pending, targets, walks),
+    ) else {
+        return super::PreparedModule::default();
     };
     let ModuleWalk {
         assigned,
@@ -185,6 +169,73 @@ pub(super) fn prepare(
     prepared
 }
 
+/// Module walks of one inventory: one with every target, one without the targets that
+/// walk refused, and one over the libraries alone.
+const WALK_PASSES_MAX: usize = 3;
+
+#[cfg(test)]
+thread_local! {
+    /// The passes and the steps of the last module walk of this thread.
+    static WALK_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The module walk of the inventory without the targets whose module trees are refused.
+/// One pass finds every refused target, and the next walks every other crate without
+/// them, so nothing a refused walk placed remains. The count of passes is fixed: targets
+/// the second pass refuses leave the libraries to walk alone. Answers `None` when a
+/// library's module tree is refused.
+fn walked(
+    input: &ModulePlacementInput<'_>,
+    (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
+    (configurations, crate_preludes): (
+        &configuration::Configurations<'_>,
+        &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ),
+    (assigned, pending, mut targets, walks): (
+        BTreeMap<String, Vec<String>>,
+        Pending,
+        Pending,
+        PackageWalks,
+    ),
+) -> Option<ModuleWalk> {
+    let mut steps = 0_usize;
+    for pass in 1..=WALK_PASSES_MAX {
+        let contested =
+            contested_modules(input, inventory, originals, configurations, &mut targets);
+        let mut walk = ModuleWalk::new(
+            assigned.clone(),
+            (pending.clone(), targets.clone()),
+            contested,
+            walks.clone(),
+        );
+        walk.run(input, inventory, originals, configurations, crate_preludes)?;
+        steps = steps.saturating_add(walk.steps);
+        if walk.refused.is_empty() {
+            rift_tracing::info!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                passes = pass,
+                steps = steps,
+                "Walked the Rust module trees of every crate"
+            );
+            #[cfg(test)]
+            WALK_WORK.set((pass, steps));
+            return Some(walk);
+        }
+        if pass + 1 == WALK_PASSES_MAX {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                "Left out every Rust target other than a library: a second walk refused more module trees"
+            );
+            targets.clear();
+        } else {
+            targets.retain(|(root, ..)| !walk.refused.contains(root));
+        }
+    }
+    None
+}
+
 /// The module walk over every selected library root, then over the roots of the other
 /// Cargo targets, and what it accumulates.
 struct ModuleWalk {
@@ -207,6 +258,10 @@ struct ModuleWalk {
     in_targets: bool,
     /// The target root whose module tree the walk follows.
     target: Option<String>,
+    /// The target roots whose module trees the walk refused.
+    refused: std::collections::BTreeSet<String>,
+    /// The module files the walk took from its queues.
+    steps: usize,
     walks: PackageWalks,
     routes: shared::Routes,
     files: FileProducts,
@@ -232,6 +287,8 @@ impl ModuleWalk {
             projected: BTreeMap::new(),
             in_targets: false,
             target: None,
+            refused: std::collections::BTreeSet::new(),
+            steps: 0,
             walks,
             routes: shared::Routes::default(),
             files: FileProducts::default(),
@@ -344,10 +401,21 @@ impl ModuleWalk {
         )
     }
 
+    /// Ends the walk of the target root whose module tree is refused: the root joins
+    /// `refused`, and what its walk queued is left unread. Answers `None` for the module
+    /// tree of a library, which refuses the whole inventory.
+    fn refuse(&mut self) -> Option<()> {
+        let target = self.target.take()?;
+        self.pending.clear();
+        self.retraced.clear();
+        self.refused.insert(target);
+        Some(())
+    }
+
     /// Walks the module tree of each queued root in queue order, then of each target
-    /// root. A refused module tree ends the walk: one of a target answers its root, so the
-    /// other crates can be walked without it, and one of a library, or a child module
-    /// without a valid name, answers `None`, which refuses the whole inventory.
+    /// root. A refused module tree of a target ends the walk of that target alone, and
+    /// the walk goes on with the next one. A refused module tree of a library answers
+    /// `None`, which refuses the whole inventory.
     #[rift_tracing::timed("analysis.rust_prepare_walk", component = "analysis")]
     fn run(
         &mut self,
@@ -356,7 +424,7 @@ impl ModuleWalk {
         originals: &Originals<'_>,
         configurations: &configuration::Configurations<'_>,
         crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
-    ) -> Result<(), Option<String>> {
+    ) -> Option<()> {
         let mut steps = WalkSteps::default();
         loop {
             let (next, retraced) = match self.pending.pop_front() {
@@ -369,6 +437,7 @@ impl ModuleWalk {
             let Some((path, namespace, directory, scope, library, walk)) = next else {
                 break;
             };
+            self.steps = self.steps.saturating_add(1);
             self.routes.enter(walk, &path, &namespace);
             if retraced {
                 if !self.retrace(
@@ -376,7 +445,7 @@ impl ModuleWalk {
                     (inventory, originals, configurations),
                     (path, namespace, directory, scope, library, walk),
                 ) {
-                    return Err(self.target.take());
+                    self.refuse()?;
                 }
                 continue;
             }
@@ -434,7 +503,7 @@ impl ModuleWalk {
                     (&mut self.assigned, &mut self.routes),
                     (&mut self.pending, &mut self.retraced),
                 ) {
-                    return Err(self.target.take());
+                    self.refuse()?;
                 }
                 continue;
             }
@@ -513,11 +582,11 @@ impl ModuleWalk {
                 )
             });
             if !queued {
-                return Err(self.target.take());
+                self.refuse()?;
             }
         }
         steps.report();
-        Ok(())
+        Some(())
     }
 }
 
@@ -849,7 +918,7 @@ fn queue_module_children(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %child,
-                "Refused a Rust module tree that reaches one file under more module paths than one walk holds"
+                "Refused a Rust module tree that repeats more module paths than one walk holds"
             );
             return false;
         }
@@ -1378,7 +1447,7 @@ fn reached_modules(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %path,
-                "Refused a Rust module tree that reaches one file under more module paths than one walk holds"
+                "Refused a Rust module tree that repeats more module paths than one walk holds"
             );
             return None;
         }
