@@ -181,7 +181,7 @@ pub struct WalkStep {
 pub struct StoppedOccurrence {
     /// The visit the branch stopped at: the owner outgoing, the target incoming.
     pub visit: OccurrenceTarget,
-    /// The competing or unresolved claims, in publication order.
+    /// The competing claims, in publication order.
     pub claims: Vec<StoredOccurrence>,
 }
 
