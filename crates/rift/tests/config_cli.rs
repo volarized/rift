@@ -447,10 +447,13 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
         &["--json", "config", "set", "source.exclude", r#"["out/**"]"#],
     )?)?;
     assert_eq!(live["server"]["action"], "applies_live", "{live}");
+    // The server's watch of rift.toml reads the file every second and restarts two seconds
+    // after a change: past both, the held value and the live edits after it keep the server.
+    std::thread::sleep(std::time::Duration::from_secs(4));
     assert_eq!(
         serving_pid(root)?,
         first,
-        "a live property keeps the server"
+        "a live property written after a held one keeps the server"
     );
 
     let restarted = rift_in(root, &["config", "set", "server.workspaces", "19"])?;
