@@ -751,10 +751,10 @@ fn queue_module_children(
         {
             continue;
         }
-        let previous = assigned.get(&child);
-        if previous == Some(&child_namespace) || routes.reached(&child, &child_namespace) {
-            continue;
-        }
+        // The walk judges its own cycles and budget before any walk's placement of the
+        // file at this module path ends the step: another target may already hold it there.
+        let placed = assigned.get(&child) == Some(&child_namespace)
+            || routes.reached(&child, &child_namespace);
         // A module path below one the walk of this target root already holds the file at
         // is a module cycle; rustc refuses it as circular modules. Another target may hold
         // the file above this path: its module tree is a separate crate.
@@ -775,6 +775,9 @@ fn queue_module_children(
                 "Refused a Rust module tree that reaches one file under more module paths than its declarations allow"
             );
             return false;
+        }
+        if placed {
+            continue;
         }
         if contested.is_some_and(|contested| contested.contains_key(&child))
             && !assigned.contains_key(&child)
