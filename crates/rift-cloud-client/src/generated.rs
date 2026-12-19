@@ -1925,6 +1925,12 @@ impl<'de> serde::Deserialize<'de> for KnownRegistry {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolsResult {
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Candidates for each requested address.
@@ -1934,6 +1940,31 @@ pub struct SymbolsResult {
     /// Corpus revision covering the selected releases, artifacts and resolver inputs.
     pub corpus_revision: String,
 }
+/// What one answer read: the context value and the checkout behind it.
+///
+/// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+/// value that names the main worktree. Passed back as `context`, the value reads the same
+/// worktree or branch.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerContext {
+    /// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.
+    pub value: String,
+    /// Folder of the worktree.
+    pub worktree: String,
+    /// Branch the worktree has checked out. Absent when detached or for a revision.
+    pub branch: Option<String>,
+    /// Commit `HEAD` of the worktree names. Absent for a revision.
+    pub head: Option<String>,
+    /// Full reference name the revision names, such as `refs/heads/main`. Absent for a
+    /// commit id or a parent such as `HEAD~1`.
+    #[serde(rename = "ref")]
+    pub r#ref: Option<String>,
+    /// Commit the revision names.
+    pub commit: Option<String>,
+}
+/// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.
+pub type Context = String;
 /// Candidates of one requested symbol address.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -2585,6 +2616,12 @@ pub struct EdgesInclude {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgesResult {
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Candidate edges for each requested address.
@@ -3990,6 +4027,12 @@ pub struct DeclarationPositionResultSourcePosition {
 pub struct FlowsToolResultObject {
     #[default("unavailable".to_string())]
     pub outcome: String,
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
@@ -4005,6 +4048,12 @@ pub struct FlowsToolResultObject {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsToolResultObject2 {
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.

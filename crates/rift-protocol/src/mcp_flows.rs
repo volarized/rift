@@ -246,6 +246,9 @@ pub struct CandidateFlow {
 pub enum FlowsToolResult {
     /// An endpoint selection failed, or the read found no flow.
     Unavailable {
+        /// What the answer read, as its context line names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<crate::context::AnswerContext>,
         /// The requested start.
         from: FlowEndpoint,
         /// The requested end.
@@ -265,6 +268,9 @@ pub enum FlowsToolResult {
     /// Both endpoints are selected and the walk ran.
     #[serde(untagged)]
     Flows {
+        /// What the answer read, as its context line names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<crate::context::AnswerContext>,
         /// The requested start.
         from: FlowEndpoint,
         /// The requested end.
@@ -299,6 +305,7 @@ impl FlowsToolResult {
         reason: SymbolUnavailableReason,
     ) -> Self {
         Self::Unavailable {
+            context: None,
             from: request.from.clone(),
             to: request.to.clone(),
             revision,
@@ -335,6 +342,23 @@ impl FlowsToolResult {
     pub const fn unresolved_mut(&mut self) -> &mut Vec<CandidateEdge> {
         match self {
             Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
+        }
+    }
+
+    /// What the answer read, as its context line names it.
+    #[must_use]
+    pub const fn context(&self) -> Option<&crate::context::AnswerContext> {
+        match self {
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => context.as_ref(),
+        }
+    }
+
+    /// Sets what the answer read.
+    pub fn set_context(&mut self, answer: crate::context::AnswerContext) {
+        match self {
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => {
+                *context = Some(answer);
+            }
         }
     }
 

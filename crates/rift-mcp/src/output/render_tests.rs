@@ -2662,6 +2662,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
         })
         .collect();
     rift_protocol::mcp_symbol::SymbolsResult {
+        context: None,
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![SymbolCandidatesResult {
             fqdn: fixture.fqdn.clone(),
@@ -3151,6 +3152,7 @@ fn local_symbols_render_plural_sources_with_one_based_pages() {
         let rift_protocol::symbol_read::SymbolCandidatesResult { pagination, .. } = &mut candidate;
         pagination.page = page;
         let answer = rift_protocol::mcp_symbol::SymbolsResult {
+            context: None,
             revision: tree_revision(),
             symbols: vec![candidate],
             warnings: Vec::new(),
@@ -3216,6 +3218,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     let address = |value: &str| SymbolAddress::parse(value).expect("public address");
     let source = |value: &str| SourceAddress::parse(value).expect("source address");
     let answer = EdgesResult {
+        context: None,
         revision: tree_revision(),
         symbols: vec![
             SymbolEdgesResult {
@@ -3324,6 +3327,7 @@ fn unavailable_search(
 #[test]
 fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
     let mut answer = rift_protocol::mcp_symbol::SymbolsResult {
+        context: None,
         revision: tree_revision(),
         symbols: vec![candidate_example(
             "rift://source?namespace=local&path=a.rs#0-9",
@@ -3404,6 +3408,7 @@ fn walked_flows(
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Flows {
+        context: None,
         page: 1,
         more: false,
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
@@ -3471,6 +3476,7 @@ fn unavailable_flows(
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Unavailable {
+        context: None,
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
@@ -3560,4 +3566,103 @@ fn empty_documentation_keeps_the_candidate_symbol_label() {
     let text = rendered(&candidate);
     assert!(text.contains("struct A;"), "{text}");
     assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
+}
+
+/// An answer context with the value `value` in the main or the agent-a worktree.
+fn answer_context(value: &str) -> rift_protocol::context::AnswerContext {
+    let value = rift_protocol::context::ReadContext::parse(value).expect("a context value");
+    let worktree = if value.reads_main_worktree() {
+        "/work/example-project"
+    } else {
+        "/work/example-project/.claude/worktrees/agent-a"
+    };
+    rift_protocol::context::AnswerContext {
+        value,
+        worktree: worktree.to_owned(),
+        branch: None,
+        head: None,
+        reference: None,
+        commit: None,
+    }
+}
+
+#[test]
+fn every_element_writes_its_context_line_as_the_mocks_do() {
+    let address = "rift://symbol/rust/example_project/config#load_config";
+    let tabs = [
+        (
+            "worktree=.",
+            address,
+            "rift://source?namespace=local&path=src/config.rs#218-361",
+            "context: worktree=. (main worktree)",
+        ),
+        (
+            "worktree=agent-a",
+            address,
+            "rift://source?namespace=local&worktree=agent-a&path=src/config.rs#290-451",
+            "context: worktree=agent-a",
+        ),
+        (
+            "revision=main",
+            address,
+            "rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=src/config.rs#171-314",
+            "context: worktree=.&revision=main (main worktree)",
+        ),
+        (
+            "worktree=agent-a&revision=HEAD~1",
+            address,
+            "rift://source?namespace=local&revision=91c2f00a6b3d4e8c9f1a2b7d5e0c3f4a8b6d9e21&path=src/config.rs#290-447",
+            "context: worktree=agent-a&revision=HEAD~1",
+        ),
+        (
+            "package=pkg:cargo/serde@1.0.228",
+            "rift://symbol/rust/serde#Serialize",
+            "rift://source?namespace=cargo&registry=crates.io&package=serde&revision=1.0.228&path=...",
+            "context: worktree=.&package=pkg:cargo/serde@1.0.228 (main worktree)",
+        ),
+    ];
+
+    for (value, head, source, line) in tabs {
+        let context = answer_context(value);
+        let mut out = crate::output::text::TextWriter::new();
+        super::layout::element(
+            &mut out,
+            head,
+            &[(rift_protocol::context::CONTEXT_LABEL, &context)],
+        )
+        .expect("element head");
+        out.raw_lines(0, &format!("sources (1/1):\n  {source} :\n    ..."))
+            .expect("element content");
+
+        assert_eq!(
+            out.finish(),
+            format!("{head}\n{line}\n\nsources (1/1):\n  {source} :\n    ...\n")
+        );
+        assert_eq!(
+            rift_protocol::context::ReadContext::parse(line).expect("the line parses"),
+            context.value
+        );
+    }
+}
+
+#[test]
+fn a_change_answer_names_both_states_under_its_title() {
+    let answer = rift_protocol::change::ChangeResult {
+        from: Some(answer_context("revision=HEAD")),
+        to: Some(answer_context("worktree=.")),
+        changes: Vec::new(),
+        pagination: rift_protocol::read::Pagination {
+            page: 1,
+            pages: 0,
+            max_results: 10,
+            total: 0,
+        },
+    };
+
+    let text = super::text_of(&answer).expect("change text");
+
+    assert_eq!(
+        text,
+        "0 results\nfrom: worktree=.&revision=HEAD (main worktree)\nto: worktree=. (main worktree)\n\n"
+    );
 }

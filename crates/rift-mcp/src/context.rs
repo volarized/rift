@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rift_error::{RiftError, errors};
 use rift_history::{GitWorktree, NamedRevision, Repository};
-use rift_protocol::context::{PackageUrl, ReadContext, Worktree};
+use rift_protocol::context::{AnswerContext, PackageUrl, ReadContext, Worktree};
 
 /// Branch column of a worktree row whose `HEAD` is detached.
 const DETACHED: &str = "detached";
@@ -126,6 +126,33 @@ impl ResolvedContext {
     pub(crate) const fn profile(&self) -> Option<&ContextProfile> {
         self.profile.as_ref()
     }
+
+    /// The context as an answer names it: its value, the worktree folder, and the branch
+    /// and `HEAD` of live or staged files, or the reference name and commit of a revision.
+    pub(crate) fn answer(&self) -> AnswerContext {
+        let (branch, head, reference, commit) = match &self.reads {
+            ContextReads::Live | ContextReads::Staged { .. } => (
+                self.worktree.branch.clone(),
+                self.worktree.head.clone(),
+                None,
+                None,
+            ),
+            ContextReads::Commit(named) => (
+                None,
+                None,
+                named.reference().map(str::to_owned),
+                Some(named.revision().commit_id()),
+            ),
+        };
+        AnswerContext {
+            value: self.context.clone(),
+            worktree: self.worktree.root.display().to_string(),
+            branch,
+            head,
+            reference,
+            commit,
+        }
+    }
 }
 
 /// Resolves `context` in the repository that holds `start`.
@@ -178,7 +205,7 @@ pub(crate) fn resolve_context(
 }
 
 /// Resolves the two contexts of a change call, each on its own, to the Source selectors
-/// one comparison reads.
+/// one comparison reads and the `from` and `to` contexts its answer names.
 ///
 /// # Errors
 /// Returns the refusal of [`resolve_context`] for either side, and `read_invalid` naming
@@ -186,7 +213,14 @@ pub(crate) fn resolve_context(
 pub(crate) fn change_selection(
     start: &Path,
     params: rift_protocol::change::ChangeParams,
-) -> Result<rift_protocol::change::ChangeSelection, RiftError> {
+) -> Result<
+    (
+        rift_protocol::change::ChangeSelection,
+        AnswerContext,
+        AnswerContext,
+    ),
+    RiftError,
+> {
     let side = |field: &str, context: Option<ReadContext>| {
         let context = context.unwrap_or_default();
         if context.package().is_some() {
@@ -222,14 +256,17 @@ pub(crate) fn change_selection(
                 state.revision = Some(named.revision().commit_id());
             }
         }
-        Ok(state)
+        Ok((state, resolved.answer()))
     };
-    Ok(rift_protocol::change::ChangeSelection {
-        from: side("from", params.from)?,
-        to: side("to", params.to)?,
+    let (from, from_context) = side("from", params.from)?;
+    let (to, to_context) = side("to", params.to)?;
+    let selection = rift_protocol::change::ChangeSelection {
+        from,
+        to,
         max_results: params.max_results,
         page: params.page,
-    })
+    };
+    Ok((selection, from_context, to_context))
 }
 
 /// One row per worktree, as an error that lists them writes it:

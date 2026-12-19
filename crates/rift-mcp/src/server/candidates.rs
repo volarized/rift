@@ -574,37 +574,43 @@ impl RiftMcp {
 }
 
 impl RiftMcp {
-    /// The commit the `revision` of `context` names, resolved inside the worktree the context
-    /// names as Git resolves it, so `HEAD` is that worktree's own. Absent without a revision.
+    /// What `context` reads, resolved against the repository of this server: the commit its
+    /// `revision` names, resolved inside the worktree the context names as Git resolves it so
+    /// `HEAD` is that worktree's own, and the context the answer names. No context reads the
+    /// main worktree.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::context::resolve_context`], such as a history refusal
     /// for a revision that names no commit.
-    pub(in crate::server) async fn context_commit(
+    pub(in crate::server) async fn call_context(
         &self,
         context: Option<&rift_protocol::context::ReadContext>,
-    ) -> Result<Option<rift_protocol::revision::Revision>, RiftError> {
-        let Some(context) = context.filter(|context| context.revision().is_some()) else {
-            return Ok(None);
-        };
-        let (root, context) = (self.root.clone(), context.clone());
+    ) -> Result<
+        (
+            Option<rift_protocol::revision::Revision>,
+            rift_protocol::context::AnswerContext,
+        ),
+        RiftError,
+    > {
+        let (root, context) = (self.root.clone(), context.cloned().unwrap_or_default());
         let resolved =
             tokio::task::spawn_blocking(move || crate::context::resolve_context(&root, &context))
                 .await
                 .map_err(|error| {
                     errors::server::read_task()
-                        .operation("context revision resolution")
+                        .operation("context resolution")
                         .detail(error.to_string())
                         .error()
                 })??;
-        match resolved.reads() {
-            crate::context::ContextReads::Commit(named) => {
-                rift_protocol::revision::Revision::commit(&named.revision().commit_id()).map(Some)
-            }
+        let commit = match resolved.reads() {
+            crate::context::ContextReads::Commit(named) => Some(
+                rift_protocol::revision::Revision::commit(&named.revision().commit_id())?,
+            ),
             crate::context::ContextReads::Live | crate::context::ContextReads::Staged { .. } => {
-                Ok(None)
+                None
             }
-        }
+        };
+        Ok((commit, resolved.answer()))
     }
 }
 

@@ -551,6 +551,7 @@ fn candidate_read(
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
     Ok(SymbolsResult {
+        context: None,
         revision: served,
         symbols,
         warnings: Vec::new(),
@@ -584,6 +585,7 @@ fn edge_read(
         symbols.push(answer);
     }
     Ok(EdgesResult {
+        context: None,
         revision: served,
         symbols,
         warnings: Vec::new(),

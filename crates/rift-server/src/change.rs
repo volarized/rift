@@ -1034,6 +1034,8 @@ pub fn local_change(
     warn_comparison(complete);
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
+        from: None,
+        to: None,
         changes,
         pagination,
     })

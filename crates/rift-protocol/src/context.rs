@@ -1,11 +1,13 @@
 //! The context argument of a read, and context selection and publication agreement.
 
+mod answer;
 mod argument;
 mod local;
 mod publication;
 mod selection;
 mod source;
 
+pub use answer::{AnswerContext, CONTEXT_LABEL};
 pub use argument::{
     CONTEXT_BYTES_MAX, CONTEXT_DESCRIPTION, CONTEXT_KEYS, MAIN_WORKTREE_NOTE, PackageUrl,
     ReadContext, Worktree,

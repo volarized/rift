@@ -78,6 +78,12 @@ impl Render for rift_protocol::change::ChangeResult {
             pagination: &self.pagination,
         };
         layout::answer_of(out, &page, self.changes.len(), |out| {
+            let contexts = [("from", self.from.as_ref()), ("to", self.to.as_ref())];
+            let contexts = contexts
+                .iter()
+                .filter_map(|(label, context)| context.map(|context| (*label, context)))
+                .collect::<Vec<_>>();
+            layout::context_lines(out, &contexts)?;
             for change in &self.changes {
                 let value = serde_json::to_string(change)
                     .map_err(|error| TextError::Custom(error.to_string()))?;
@@ -171,7 +177,7 @@ mod resource_tests;
 
 impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        symbol::canonical(out, self)
+        symbol::canonical(out, self, None)
     }
 }
 
@@ -184,7 +190,7 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
             if index > 0 {
                 out.blank_line()?;
             }
-            symbol.render(out)?;
+            symbol::canonical(out, symbol, self.context.as_ref())?;
         }
         Ok(())
     }
@@ -202,7 +208,7 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
             if index > 0 {
                 out.blank_line()?;
             }
-            symbol::edges(out, symbol)?;
+            symbol::edges(out, symbol, self.context.as_ref())?;
         }
         Ok(())
     }

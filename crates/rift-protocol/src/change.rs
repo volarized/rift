@@ -174,6 +174,12 @@ pub struct ContributionChange {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [{"changes":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]))]
 pub struct ChangeResult {
+    /// The first state, as its `from:` line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<crate::context::AnswerContext>,
+    /// The second state, as its `to:` line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<crate::context::AnswerContext>,
     /// Shared comparison records in stable order.
     pub changes: Vec<ContributionChange>,
     /// The requested page and full comparison size.

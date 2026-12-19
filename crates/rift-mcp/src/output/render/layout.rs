@@ -247,3 +247,39 @@ pub(super) fn selected_revision(
         _ => Ok(()),
     }
 }
+
+/// Writes the head of one answer element: its first line, a `label: value` line for each
+/// context it read, then one empty line. The content follows from the left margin.
+///
+/// An element with no context writes its first line alone.
+///
+/// # Errors
+///
+/// Returns the first failure of the writer.
+pub(super) fn element(
+    out: &mut TextWriter,
+    head: &str,
+    contexts: &[(&str, &rift_protocol::context::AnswerContext)],
+) -> Result<(), TextError> {
+    out.raw_line(0, head)?;
+    context_lines(out, contexts)
+}
+
+/// Writes a `label: value` line for each context an answer read, then one empty line.
+/// No context writes nothing.
+///
+/// # Errors
+///
+/// Returns the first failure of the writer.
+pub(super) fn context_lines(
+    out: &mut TextWriter,
+    contexts: &[(&str, &rift_protocol::context::AnswerContext)],
+) -> Result<(), TextError> {
+    for (label, context) in contexts {
+        out.raw_line(0, &format!("{label}: {context}"))?;
+    }
+    if contexts.is_empty() {
+        return Ok(());
+    }
+    out.blank_line()
+}

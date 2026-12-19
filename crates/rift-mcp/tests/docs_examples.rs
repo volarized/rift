@@ -448,6 +448,12 @@ async fn capture_paged_examples(
     );
     let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
     assert_eq!(lines.next(), Some(address), "{next}");
+    assert_eq!(
+        lines.next(),
+        Some("context: worktree=. (main worktree)"),
+        "{next}"
+    );
+    assert_eq!(lines.next(), Some(""), "{next}");
     assert_eq!(lines.next().map(str::trim), Some("sources 2/2:"), "{next}");
     assert!(lines.any(|line| line == "candidate:"), "{next}");
     for (name, example) in [
@@ -772,6 +778,26 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
 /// content digest. Normalize these transient fields while keeping stores distinct,
 /// equal revisions equal, and serial order within each store intact. Commits,
 /// releases, and all fixture content remain exact.
+/// Writes the folder of every answer context as the example project, since each capture
+/// serves a temporary folder.
+fn normalize_context_worktrees(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            let answer_context = object
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|context| context.starts_with("worktree="))
+                && object.get("worktree").is_some_and(Value::is_string);
+            if answer_context {
+                object.insert("worktree".to_owned(), json!("/work/example-project"));
+            }
+            object.values_mut().for_each(normalize_context_worktrees);
+        }
+        Value::Array(values) => values.iter_mut().for_each(normalize_context_worktrees),
+        _ => {}
+    }
+}
+
 fn normalize_tree_revisions(value: &mut Value) {
     let mut stores: Vec<(String, Vec<u64>)> = Vec::new();
     visit_revisions(value, &mut |revision| {
@@ -1029,6 +1055,7 @@ async fn capture_docs_examples() -> TestResult {
         .collect();
     let mut capture = json!({ "map": map, "queries": queries, "files": files });
     normalize_tree_revisions(&mut capture);
+    normalize_context_worktrees(&mut capture);
     let generated = serde_json::to_string_pretty(&capture)? + "\n";
     assert!(
         !generated
