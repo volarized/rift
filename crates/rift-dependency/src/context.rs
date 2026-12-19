@@ -343,6 +343,25 @@ impl DependencyContext {
         self.typescript_version.as_ref()
     }
 
+    /// The language version read for one entry: a standard library's own, or the
+    /// TypeScript library version for the npm `typescript` package. `None` for every other
+    /// entry, and for a library whose version no file states and no probe reported.
+    #[must_use]
+    pub fn declared_version(&self, entry: &PackageContextEntry) -> Option<&LanguageVersion> {
+        if entry.manager == crate::stdlib::STANDARD_LIBRARY_MANAGER {
+            self.versions
+                .iter()
+                .find(|(library, _)| library.name() == entry.name)
+                .map(|(_, version)| version)
+        } else if entry.manager == crate::node::NPM_MANAGER
+            && entry.name == crate::stdlib::TYPESCRIPT_PACKAGE
+        {
+            self.typescript_version.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Everything the resolvers and probes could not read, in resolver order.
     #[must_use]
     pub fn degradations(&self) -> &[Degradation] {

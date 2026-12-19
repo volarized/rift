@@ -52,7 +52,7 @@ const MISE_AUTO_INSTALL_OFF: (&str, &str) = ("MISE_AUTO_INSTALL", "0");
 /// toolchain file, so a server started under `cargo` would report its own toolchain.
 const RUSTUP_TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 /// The npm package whose `lib.*.d.ts` files declare the ECMAScript built-ins.
-const TYPESCRIPT_PACKAGE: &str = "typescript";
+pub(crate) const TYPESCRIPT_PACKAGE: &str = "typescript";
 /// The npm package whose major version names the Node.js release it declares.
 const NODE_TYPES_PACKAGE: &str = "@types/node";
 
