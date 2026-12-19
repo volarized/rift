@@ -15,9 +15,9 @@ use super::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const LIMITS: FlowWalkLimits<'static> = FlowWalkLimits {
+const LIMITS: FlowWalkLimits = FlowWalkLimits {
     flows_max: 8,
-    cursor: None,
+    skip: 0,
 };
 
 fn source(path: &str, start: u64, end: u64) -> Result<SourceAddress, rift_error::RiftError> {
@@ -177,7 +177,7 @@ fn run(
     claims: &mut Claims,
     from: &OccurrenceTarget,
     to: &FlowEnd,
-    limits: FlowWalkLimits<'_>,
+    limits: FlowWalkLimits,
 ) -> Result<FlowWalk, String> {
     walk_with(claims, from, to, limits, &FlowFilter::outgoing())
 }
@@ -186,7 +186,7 @@ fn walk_with(
     claims: &mut Claims,
     from: &OccurrenceTarget,
     to: &FlowEnd,
-    limits: FlowWalkLimits<'_>,
+    limits: FlowWalkLimits,
     filter: &FlowFilter,
 ) -> Result<FlowWalk, String> {
     walk(vec![from.clone()], to, claims, limits, filter).map_err(|reason| format!("{reason:?}"))
@@ -728,20 +728,17 @@ fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
         vec![vec!["main".to_owned(), "end0".to_owned()]]
     );
 
-    let cursor = first.next_cursor.as_deref().ok_or("next page")?;
+    assert!(first.more);
     let second = run(
         &mut claims,
         &caller,
         &every,
-        FlowWalkLimits {
-            cursor: Some(cursor),
-            ..LIMITS
-        },
+        FlowWalkLimits { skip: 1, ..LIMITS },
     )?;
     assert_ne!(first.flows[0], second.flows[0]);
     let full = run(&mut claims, &caller, &every, LIMITS)?;
     assert_eq!([first.flows, second.flows].concat(), full.flows);
-    assert!(second.next_cursor.is_none());
+    assert!(!second.more);
     Ok(())
 }
 
@@ -1004,25 +1001,23 @@ fn a_page_walks_a_long_branching_graph_without_listing_every_path() -> TestResul
         &end(&[&leaf]),
         FlowWalkLimits {
             flows_max: 1,
-            cursor: None,
+            skip: 0,
         },
     )?;
     assert_eq!(page.flows.len(), 1);
     assert_eq!(page.flows[0].len(), 22);
-    assert!(page.next_cursor.is_some());
-    for cursor in ["invalid", "1.0.0", "2.0.0.0", "ffffffffffffffff.0.0"] {
-        let result = walk(
-            vec![caller.clone()],
-            &end(&[&leaf]),
-            &mut claims,
-            FlowWalkLimits {
-                flows_max: 1,
-                cursor: Some(cursor),
-            },
-            &FlowFilter::outgoing(),
-        );
-        assert_eq!(result, Err(SymbolUnavailableReason::Selection));
-    }
+    assert!(page.more);
+    let empty = walk(
+        vec![caller.clone()],
+        &end(&[&leaf]),
+        &mut claims,
+        FlowWalkLimits {
+            flows_max: 0,
+            skip: 0,
+        },
+        &FlowFilter::outgoing(),
+    );
+    assert_eq!(empty, Err(SymbolUnavailableReason::Selection));
     Ok(())
 }
 
@@ -1083,7 +1078,7 @@ fn ranked_flows_keep_both_directions_original_evidence_and_scores() -> TestResul
     let page = graph
         .page(FlowWalkLimits {
             flows_max: 32,
-            cursor: None,
+            skip: 0,
         })
         .map_err(|reason| format!("{reason:?}"))?;
     assert_eq!(ranked_names(&page), vec![("abc".to_owned(), 4.0)]);
@@ -1107,7 +1102,7 @@ fn ranked_flow_pages_are_disjoint_ordered_and_cover_the_full_set() -> TestResult
     let full = graph
         .page(FlowWalkLimits {
             flows_max: 32,
-            cursor: None,
+            skip: 0,
         })
         .map_err(|reason| format!("{reason:?}"))?;
     assert_eq!(
@@ -1120,20 +1115,18 @@ fn ranked_flow_pages_are_disjoint_ordered_and_cover_the_full_set() -> TestResult
         ]
     );
     for size in [1, 2] {
-        let mut cursor = None;
         let mut found = Vec::new();
         loop {
             let page = graph
                 .page(FlowWalkLimits {
                     flows_max: size,
-                    cursor: cursor.as_deref(),
+                    skip: found.len(),
                 })
                 .map_err(|reason| format!("{reason:?}"))?;
             let names = ranked_names(&page);
             assert!(names.iter().all(|path| !found.contains(path)));
             found.extend(names);
-            cursor = page.next_cursor;
-            if cursor.is_none() {
+            if !page.more {
                 break;
             }
         }
@@ -1153,7 +1146,7 @@ fn ranked_flows_keep_every_seed_and_long_chain_and_guard_cycles() -> TestResult 
     let page = graph
         .page(FlowWalkLimits {
             flows_max: 1,
-            cursor: None,
+            skip: 0,
         })
         .map_err(|reason| format!("{reason:?}"))?;
     assert!(!page.paths.is_empty());
@@ -1164,7 +1157,7 @@ fn ranked_flows_keep_every_seed_and_long_chain_and_guard_cycles() -> TestResult 
     let page = cycle
         .page(FlowWalkLimits {
             flows_max: 32,
-            cursor: None,
+            skip: 0,
         })
         .map_err(|reason| format!("{reason:?}"))?;
     assert_eq!(
@@ -1187,7 +1180,7 @@ fn ranked_flows_keep_stable_ties_and_every_three_symbol_graph() -> TestResult {
     let page = graph
         .page(FlowWalkLimits {
             flows_max: 32,
-            cursor: None,
+            skip: 0,
         })
         .map_err(|reason| format!("{reason:?}"))?;
     assert_eq!(
@@ -1232,7 +1225,7 @@ fn ranked_flows_keep_stable_ties_and_every_three_symbol_graph() -> TestResult {
         let page = graph
             .page(FlowWalkLimits {
                 flows_max: 32,
-                cursor: None,
+                skip: 0,
             })
             .map_err(|reason| format!("{reason:?}"))?;
         assert_eq!(ranked_names(&page), expected, "edge mask {mask}");
@@ -1277,12 +1270,12 @@ fn ranked_pages_walk_a_branching_graph_without_listing_every_path() -> TestResul
     let page = graph
         .page(FlowWalkLimits {
             flows_max: 1,
-            cursor: None,
+            skip: 0,
         })
         .map_err(|reason| format!("{reason:?}"))?;
     assert_eq!(graph.inputs().count(), 41);
     assert_eq!(page.paths.len(), 1);
     assert_eq!(page.paths[0].steps.len(), 21);
-    assert!(page.next_cursor.is_some());
+    assert!(page.more);
     Ok(())
 }

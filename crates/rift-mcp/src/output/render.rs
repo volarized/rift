@@ -231,7 +231,7 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
-                flows, next_cursor, ..
+                flows, page, more, ..
             } => {
                 if flows.is_empty() {
                     out.raw_line(0, &format!("no flow from {from} to {to}"))?;
@@ -242,8 +242,8 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                     }
                     flow::candidate(out, index.saturating_add(1), candidate)?;
                 }
-                if let Some(cursor) = next_cursor {
-                    out.raw_line(0, &format!("next_cursor {cursor}"))?;
+                if *more {
+                    out.raw_line(0, &format!("next page {}", page.saturating_add(1)))?;
                 }
             }
         }

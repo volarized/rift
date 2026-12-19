@@ -31,8 +31,8 @@ pub struct RankedFlow {
 pub struct RankedFlows {
     /// Paths in descending score and then candidate order.
     pub paths: Vec<RankedFlow>,
-    /// Opaque continuation over the same publication and seeds.
-    pub next_cursor: Option<String>,
+    /// Whether a path follows the last one of this page.
+    pub more: bool,
     /// Original claims at stopped branches.
     pub stopped: Vec<StoppedOccurrence>,
     /// Whether every visited provider answered.
@@ -43,7 +43,7 @@ pub struct RankedFlows {
 /// ranked page with a depth-first continuation. Enumeration retains only the current path.
 ///
 /// # Errors
-/// Refuses unreadable evidence or a cursor outside this graph.
+/// Refuses unreadable evidence.
 pub struct RankedTraversal {
     graph: Reach,
     scores: BTreeMap<VisitKey, f64>,
@@ -112,12 +112,12 @@ impl RankedTraversal {
     /// Enumerates one ranked page from the retained full graph.
     ///
     /// # Errors
-    /// Refuses a malformed continuation.
-    pub fn page(&self, page: FlowWalkLimits<'_>) -> Result<RankedFlows, SymbolUnavailableReason> {
-        let (paths, next_cursor) = ranked_page(&self.graph, &self.scores, page)?;
+    /// Refuses an empty page.
+    pub fn page(&self, page: FlowWalkLimits) -> Result<RankedFlows, SymbolUnavailableReason> {
+        let (paths, more) = ranked_page(&self.graph, &self.scores, page)?;
         Ok(RankedFlows {
             paths,
-            next_cursor,
+            more,
             stopped: self.graph.stopped.clone(),
             covered: self.graph.covered,
         })
@@ -157,8 +157,8 @@ fn maximal(path: &[usize], graph: &Reach, seeds: &BTreeMap<VisitKey, f64>) -> bo
 fn ranked_page(
     graph: &Reach,
     seeds: &BTreeMap<VisitKey, f64>,
-    page: FlowWalkLimits<'_>,
-) -> Result<(Vec<RankedFlow>, Option<String>), SymbolUnavailableReason> {
+    page: FlowWalkLimits,
+) -> Result<(Vec<RankedFlow>, bool), SymbolUnavailableReason> {
     if page.flows_max == 0 {
         return Err(SymbolUnavailableReason::Selection);
     }
@@ -174,21 +174,9 @@ fn ranked_page(
     levels.dedup();
     let mut origins = (0..graph.nodes.len()).collect::<Vec<_>>();
     origins.sort_by_key(|node| graph.nodes[*node].visit.key());
-    let mut state = match page.cursor {
-        Some(cursor) => cursor
-            .split('.')
-            .map(|part| usize::from_str_radix(part, 16))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| SymbolUnavailableReason::Selection)?,
-        None => vec![0, 0, 0],
-    };
-    if state.len() < 3
-        || state.len() > graph.nodes.len() + 2
-        || state[0] > levels.len()
-        || state[1] > origins.len()
-    {
-        return Err(SymbolUnavailableReason::Selection);
-    }
+    // The enumeration state: the score level, the origin, then the hop chosen at each step.
+    let mut state = vec![0, 0, 0];
+    let mut skipped = 0;
     let mut paths = Vec::new();
     while state[0] < levels.len() {
         if state[1] >= origins.len() {
@@ -235,24 +223,19 @@ fn ranked_page(
         if path_score(&extended.nodes, graph, seeds) == Some(levels[state[0]])
             && maximal(&extended.nodes, graph, seeds)
         {
+            if paths.len() == page.flows_max {
+                return Ok((paths, true));
+            }
+            if skipped < page.skip {
+                skipped += 1;
+                continue;
+            }
             paths.push(RankedFlow {
                 steps: extended.steps(graph),
                 score: levels[state[0]],
                 claims,
             });
-            if paths.len() == page.flows_max {
-                return Ok((
-                    paths,
-                    Some(
-                        state
-                            .iter()
-                            .map(|value| format!("{value:x}"))
-                            .collect::<Vec<_>>()
-                            .join("."),
-                    ),
-                ));
-            }
         }
     }
-    Ok((paths, None))
+    Ok((paths, false))
 }
