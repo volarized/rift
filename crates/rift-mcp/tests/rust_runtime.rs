@@ -20,8 +20,6 @@ use rift_protocol::{
 /// The Rust release whose rust-src lines the docs answers name.
 pub(crate) const VERSION: &str = "1.98.1";
 
-const INSTALL: &str = "rustup toolchain install 1.98.1 --profile minimal --component rust-src";
-
 /// The files of the slice, relative to rust-src's `library/` folder.
 const FILES: [&str; 5] = [
     "std/src/lib.rs",
@@ -116,17 +114,20 @@ pub(crate) fn primary_declarations(
 /// rust-src's `library/` folder and the exact release pinned by the docs project.
 pub(crate) fn toolchain() -> (PathBuf, String) {
     let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docs-example");
+    let install =
+        format!("rustup toolchain install {VERSION} --profile minimal --component rust-src");
     let rustc = |arguments: &[&str]| {
         let output = Command::new("rustc")
             .args(arguments)
             .current_dir(&project)
             // Cargo sets this for its own toolchain; the docs project owns this pin.
             .env_remove("RUSTUP_TOOLCHAIN")
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .output()
-            .unwrap_or_else(|error| panic!("rustc {arguments:?}: {error}; run {INSTALL}"));
+            .unwrap_or_else(|error| panic!("rustc {arguments:?}: {error}; run {install}"));
         assert!(
             output.status.success(),
-            "rustc {arguments:?} failed in {}: {}; run {INSTALL}",
+            "rustc {arguments:?} failed in {}: {}; run {install}",
             project.display(),
             String::from_utf8_lossy(&output.stderr).trim(),
         );
@@ -143,14 +144,14 @@ pub(crate) fn toolchain() -> (PathBuf, String) {
         .to_owned();
     assert_eq!(
         release, VERSION,
-        "rustc --version printed {version:?}; the docs project requires {VERSION}; run {INSTALL}"
+        "rustc --version printed {version:?}; the docs project requires {VERSION}; run {install}"
     );
     let library =
         PathBuf::from(rustc(&["--print", "sysroot"])).join("lib/rustlib/src/rust/library");
     for file in FILES.into_iter().chain(MANIFESTS) {
         assert!(
             library.join(file).is_file(),
-            "rust-src file {file} is missing from {}; run {INSTALL}",
+            "rust-src file {file} is missing from {}; run {install}",
             library.display()
         );
     }
