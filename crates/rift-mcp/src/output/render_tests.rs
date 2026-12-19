@@ -2627,6 +2627,7 @@ fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
     );
     assert!(bindings.iter().all(|row| row.contains_key("source")));
     QueryReadResult::Results(Box::new(QueryResult {
+        context: None,
         answer,
         view: None,
         pagination: Some(Pagination::new(1, count as u64, count as u64)),
@@ -3385,18 +3386,24 @@ fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
         (Some("imports"), "rift://symbol/rust/app/io#read"),
         (None, "rift://symbol/rust/app/io#close"),
     ];
-    super::flow::chain(&mut out, 3, "rift://symbol/rust/app#main", hops.into_iter())
-        .expect("flow renders");
+    super::flow::chain(
+        &mut out,
+        3,
+        None,
+        "rift://symbol/rust/app#main",
+        hops.into_iter(),
+    )
+    .expect("flow renders");
     assert_eq!(
         out.finish(),
         text(&[
             "flow 3 (5 hops):",
-            "\trift://symbol/rust/app#main",
-            "\t↳ [calls] rift://symbol/rust/app#run",
-            "\t↳ [has_type] rift://symbol/rust/app#Config",
-            "\t↳ [extends] rift://symbol/rust/app#Base",
-            "\t↳ [imports] rift://symbol/rust/app/io#read",
-            "\t↳ [edge] rift://symbol/rust/app/io#close",
+            "rift://symbol/rust/app#main",
+            "↳ [calls] rift://symbol/rust/app#run",
+            "↳ [has_type] rift://symbol/rust/app#Config",
+            "↳ [extends] rift://symbol/rust/app#Base",
+            "↳ [imports] rift://symbol/rust/app/io#read",
+            "↳ [edge] rift://symbol/rust/app/io#close",
         ])
     );
 }
@@ -3457,13 +3464,13 @@ fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
         &answer,
         &[
             "flow 1 (1 hop):",
-            "\trift://symbol/rust/example_project/config#load_default_config",
-            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "rift://symbol/rust/example_project/config#load_default_config",
+            "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
             "",
             "flow 2 (2 hops):",
-            "\trift://symbol/rust/example_project/config#load_default_config",
-            "\t↳ [references] rift://symbol/rust/example_project/config#load_config",
-            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "rift://symbol/rust/example_project/config#load_default_config",
+            "↳ [references] rift://symbol/rust/example_project/config#load_config",
+            "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
             "commit 1f2080e4",
         ],
     );
@@ -3609,61 +3616,131 @@ fn answer_context(value: &str) -> rift_protocol::context::AnswerContext {
     }
 }
 
+/// The five tabs of the mocks context line: the requested context, the address an element
+/// starts with, and the context line under it.
+const CONTEXT_TABS: [(&str, &str, &str); 5] = [
+    (
+        "worktree=.",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=. (main worktree)",
+    ),
+    (
+        "worktree=agent-a",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=agent-a",
+    ),
+    (
+        "revision=main",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=.&revision=main (main worktree)",
+    ),
+    (
+        "worktree=agent-a&revision=HEAD~1",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=agent-a&revision=HEAD~1",
+    ),
+    (
+        "package=pkg:cargo/serde@1.0.228",
+        "rift://symbol/rust/serde#Serialize",
+        "context: worktree=.&package=pkg:cargo/serde@1.0.228 (main worktree)",
+    ),
+];
+
+/// Asserts that `text` starts with the element head `head`, the context line `line` and one
+/// empty line, and that the content after them starts at the left margin.
+fn assert_element_head(tool: &str, text: &str, head: &str, line: &str) {
+    let prefix = format!("{head}\n{line}\n\n");
+    assert!(text.starts_with(&prefix), "{tool}: {text}");
+    let content = &text[prefix.len()..];
+    assert!(
+        !content.is_empty() && !content.starts_with(char::is_whitespace),
+        "{tool}: content from the left margin: {text}"
+    );
+}
+
 #[test]
-fn every_element_writes_its_context_line_as_the_mocks_do() {
-    let address = "rift://symbol/rust/example_project/config#load_config";
-    let tabs = [
-        (
-            "worktree=.",
-            address,
-            "rift://source?namespace=local&path=src/config.rs#218-361",
-            "context: worktree=. (main worktree)",
-        ),
-        (
-            "worktree=agent-a",
-            address,
-            "rift://source?namespace=local&worktree=agent-a&path=src/config.rs#290-451",
-            "context: worktree=agent-a",
-        ),
-        (
-            "revision=main",
-            address,
-            "rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=src/config.rs#171-314",
-            "context: worktree=.&revision=main (main worktree)",
-        ),
-        (
-            "worktree=agent-a&revision=HEAD~1",
-            address,
-            "rift://source?namespace=local&revision=91c2f00a6b3d4e8c9f1a2b7d5e0c3f4a8b6d9e21&path=src/config.rs#290-447",
-            "context: worktree=agent-a&revision=HEAD~1",
-        ),
-        (
-            "package=pkg:cargo/serde@1.0.228",
-            "rift://symbol/rust/serde#Serialize",
-            "rift://source?namespace=cargo&registry=crates.io&package=serde&revision=1.0.228&path=...",
-            "context: worktree=.&package=pkg:cargo/serde@1.0.228 (main worktree)",
-        ),
-    ];
+fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
+    use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep};
+    use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
+    use rift_protocol::read::ExactKind;
 
-    for (value, head, source, line) in tabs {
+    for (value, head, line) in CONTEXT_TABS {
         let context = answer_context(value);
-        let mut out = crate::output::text::TextWriter::new();
-        super::layout::element(
-            &mut out,
-            head,
-            &[(rift_protocol::context::CONTEXT_LABEL, &context)],
-        )
-        .expect("element head");
-        out.raw_lines(0, &format!("sources (1/1):\n  {source} :\n    ..."))
-            .expect("element content");
-
-        assert_eq!(
-            out.finish(),
-            format!("{head}\n{line}\n\nsources (1/1):\n  {source} :\n    ...\n")
-        );
         assert_eq!(
             rift_protocol::context::ReadContext::parse(line).expect("the line parses"),
-            context.value
+            context.value,
+            "{line}"
+        );
+        let pagination = json!({"page": 1, "pages": 1, "max_results": 10, "total": 1});
+
+        let mut symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
+            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "symbols": [{"fqdn": head, "candidates": [], "pagination": pagination}],
+        }))
+        .expect("a symbols answer");
+        symbols.context = Some(context.clone());
+        let symbol_text = rendered(&symbols);
+        assert_element_head("symbols", &symbol_text, head, line);
+        assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources 1/1:\n"));
+
+        let mut edges: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(json!({
+            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "symbols": [{
+                "fqdn": head,
+                "candidates": [],
+                "pagination": {"page": 1, "pages": 2, "max_results": 1, "total": 2},
+            }],
+        }))
+        .expect("an edges answer");
+        edges.context = Some(context.clone());
+        assert_element_head("edges", &rendered(&edges), head, line);
+
+        let step = |name: &str, kind: Option<&str>| CandidateFlowStep {
+            symbol: config_address(name),
+            kind: kind.map(|kind| ExactKind(kind.to_owned())),
+            source: None,
+            binding: None,
+        };
+        let mut flows = walked_flows(vec![CandidateFlow {
+            steps: vec![
+                step("load_default_config", None),
+                step("parse_config", Some("calls")),
+            ],
+        }]);
+        *flows.context_mut() = Some(context.clone());
+        let flow_text = rendered(&flows);
+        assert_element_head("flows", &flow_text, "flow 1 (1 hop):", line);
+        assert_eq!(
+            flow_text,
+            text(&[
+                "flow 1 (1 hop):",
+                line,
+                "",
+                "rift://symbol/rust/example_project/config#load_default_config",
+                "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+                "commit 1f2080e4",
+            ])
+        );
+        let mut empty = walked_flows(Vec::new());
+        *empty.context_mut() = Some(context.clone());
+        let no_flow = "no flow from rift://symbol/rust/example_project/config#load_default_config \
+                       to rift://symbol/rust/example_project/config#parse_config";
+        assert_element_head("no flow", &rendered(&empty), no_flow, line);
+
+        let search: crate::output::QueryOutput = QueryReadResult::Results(Box::new(QueryResult {
+            context: Some(context.clone()),
+            answer: QueryAnswer::Boolean { value: true },
+            view: None,
+            pagination: None,
+            revision: None,
+            warnings: Vec::new(),
+        }))
+        .into();
+        assert_element_head("search", &rendered(&search), "row 1 | page 1/1", line);
+        let json = serde_json::to_value(&search).expect("search JSON");
+        assert_eq!(
+            json["context"],
+            serde_json::to_value(&context).expect("context JSON")
         );
     }
 }

@@ -17,7 +17,7 @@ pub(super) fn canonical(
         candidates,
         pagination,
     } = result;
-    super::layout::element(out, fqdn.as_str(), &context_label(context))?;
+    super::layout::element(out, fqdn.as_str(), &super::layout::context_label(context))?;
     if pagination.pages > 0 || pagination.page > 1 {
         out.raw_line(
             0,
@@ -93,7 +93,7 @@ pub(super) fn edges(
         pagination,
         next_cursor,
     } = result;
-    super::layout::element(out, fqdn.as_str(), &context_label(context))?;
+    super::layout::element(out, fqdn.as_str(), &super::layout::context_label(context))?;
     if pagination.pages > 1 || pagination.page > 1 {
         out.raw_line(
             0,
@@ -150,14 +150,4 @@ pub(super) fn edges(
         }
     }
     Ok(())
-}
-
-/// The context line of an element, labelled `context`, when the answer names one.
-fn context_label(
-    context: Option<&rift_protocol::context::AnswerContext>,
-) -> Vec<(&'static str, &rift_protocol::context::AnswerContext)> {
-    context
-        .map(|context| (rift_protocol::context::CONTEXT_LABEL, context))
-        .into_iter()
-        .collect()
 }

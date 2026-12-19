@@ -159,6 +159,9 @@ impl Default for QueryParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryResult {
+    /// What the answer read, as its context line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::context::AnswerContext>,
     /// The result form selected by the query.
     pub answer: QueryAnswer,
     /// The captured read and its expiry.

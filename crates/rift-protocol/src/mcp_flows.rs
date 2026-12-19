@@ -353,12 +353,10 @@ impl FlowsToolResult {
         }
     }
 
-    /// Sets what the answer read.
-    pub fn set_context(&mut self, answer: crate::context::AnswerContext) {
+    /// What the answer read, to set or amend.
+    pub const fn context_mut(&mut self) -> &mut Option<crate::context::AnswerContext> {
         match self {
-            Self::Unavailable { context, .. } | Self::Flows { context, .. } => {
-                *context = Some(answer);
-            }
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => context,
         }
     }
 
