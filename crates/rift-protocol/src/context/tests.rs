@@ -465,3 +465,244 @@ fn artifact_filenames_select_independent_publications() {
         Err(SelectionUnavailable::Stale)
     );
 }
+
+mod read_context {
+    use rift_error::errors;
+
+    use super::{MAIN_WORKTREE_NOTE, PackageUrl, ReadContext, Worktree};
+
+    fn parsed(value: &str) -> ReadContext {
+        ReadContext::parse(value).unwrap_or_else(|error| panic!("{value}: {error}"))
+    }
+
+    fn refused(value: &str) -> rift_error::RiftError {
+        ReadContext::parse(value).expect_err(value)
+    }
+
+    /// Every example row of the context table, the Git table and the branch table.
+    const EXAMPLES: [&str; 18] = [
+        "",
+        "worktree=/work/example-project/.claude/worktrees/agent-a/src",
+        "worktree=agent-a",
+        "revision=main",
+        "worktree=agent-a&revision=HEAD~1",
+        "staged=true",
+        "package=pkg:cargo/serde@1.0.228",
+        "profile=docs",
+        "worktree=.&staged=true",
+        "worktree=.&revision=HEAD",
+        "worktree=.",
+        "revision=origin/main",
+        "revision=v0.0.126",
+        "revision=5b0e1c7d",
+        "revision=main~3",
+        "revision=HEAD^2",
+        "revision=feat%2312",
+        "worktree=codex-1",
+    ];
+
+    #[test]
+    fn every_example_parses() {
+        for example in EXAMPLES {
+            parsed(example);
+        }
+        assert_eq!(parsed(""), ReadContext::default());
+        let path = parsed("worktree=/work/example-project/.claude/worktrees/agent-a/src");
+        assert_eq!(
+            path.worktree(),
+            Some(&Worktree::Path(
+                "/work/example-project/.claude/worktrees/agent-a/src".into()
+            ))
+        );
+        let head = parsed("worktree=agent-a&revision=HEAD~1");
+        assert_eq!(head.worktree(), Some(&Worktree::Name("agent-a".into())));
+        assert_eq!(head.revision(), Some("HEAD~1"));
+        assert_eq!(parsed("worktree=.").worktree(), Some(&Worktree::Main));
+        assert!(parsed("worktree=.&staged=true").staged());
+        assert!(!parsed("staged=false").staged());
+        assert_eq!(parsed("profile=docs").profile(), Some("docs"));
+        let package = parsed("package=pkg:cargo/serde@1.0.228");
+        let package = package.package().expect("package");
+        assert_eq!(
+            (package.manager(), package.name(), package.version()),
+            ("cargo", "serde", "1.0.228")
+        );
+    }
+
+    #[test]
+    fn values_are_percent_decoded() {
+        assert_eq!(parsed("revision=feat%2312").revision(), Some("feat#12"));
+        assert_eq!(parsed("revision=a%26b%3Dc%25d").revision(), Some("a&b=c%d"));
+        let scoped = parsed("package=pkg:npm/%40scope/name@2.0.0");
+        let scoped: &PackageUrl = scoped.package().expect("package");
+        assert_eq!((scoped.manager(), scoped.name()), ("npm", "@scope/name"));
+    }
+
+    #[test]
+    fn display_spells_the_default_worktree_and_the_note() {
+        let cases = [
+            ("", "worktree=. (main worktree)"),
+            ("worktree=.", "worktree=. (main worktree)"),
+            ("revision=main", "worktree=.&revision=main (main worktree)"),
+            (
+                "package=pkg:cargo/serde@1.0.228",
+                "worktree=.&package=pkg:cargo/serde@1.0.228 (main worktree)",
+            ),
+            ("worktree=agent-a", "worktree=agent-a"),
+            (
+                "worktree=agent-a&revision=HEAD~1",
+                "worktree=agent-a&revision=HEAD~1",
+            ),
+            (
+                "revision=feat%2312",
+                "worktree=.&revision=feat%2312 (main worktree)",
+            ),
+            (
+                "staged=true&worktree=.",
+                "worktree=.&staged=true (main worktree)",
+            ),
+            ("staged=false", "worktree=. (main worktree)"),
+            ("profile=docs", "worktree=.&profile=docs (main worktree)"),
+        ];
+        for (value, written) in cases {
+            assert_eq!(parsed(value).to_string(), written, "{value}");
+        }
+        assert_eq!(parsed("revision=main").value(), "worktree=.&revision=main");
+    }
+
+    #[test]
+    fn display_parses_back_to_the_same_value() {
+        for example in EXAMPLES {
+            let context = parsed(example);
+            let written = context.to_string();
+            let again = parsed(&written);
+            let expected = match context.worktree() {
+                Some(_) => context.clone(),
+                None => context.clone().with_worktree(Worktree::Main),
+            };
+            assert_eq!(again, expected, "{example}");
+            assert_eq!(again.to_string(), written, "{example}");
+            assert_eq!(parsed(&context.value()), expected, "{example}");
+        }
+    }
+
+    #[test]
+    fn a_copied_context_line_parses() {
+        let line = parsed("context: worktree=.&revision=main (main worktree)");
+        assert_eq!(line, parsed("worktree=.&revision=main"));
+        assert_eq!(parsed("worktree=. (main worktree)"), parsed("worktree=."));
+        assert_eq!(
+            parsed(&format!("revision=main {MAIN_WORKTREE_NOTE}")),
+            parsed("revision=main")
+        );
+        assert_eq!(
+            parsed("context: worktree=agent-a&revision=HEAD~1"),
+            parsed("worktree=agent-a&revision=HEAD~1")
+        );
+    }
+
+    #[test]
+    fn serde_carries_the_written_value() {
+        let context: ReadContext =
+            serde_json::from_str("\"worktree=agent-a&revision=HEAD~1\"").expect("context");
+        assert_eq!(
+            serde_json::to_string(&context).expect("json"),
+            "\"worktree=agent-a&revision=HEAD~1\""
+        );
+        let error = serde_json::from_str::<ReadContext>("\"branch=main\"").expect_err("key");
+        assert!(error.to_string().contains("branch"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_with_the_keys() {
+        let error = refused("branch=main");
+        assert_eq!(error.slug(), errors::server::context_key_unknown::SLUG);
+        assert_eq!(
+            error.message(),
+            "context has no key branch; the keys are worktree, revision, staged, package, profile"
+        );
+        assert_eq!(
+            refused("worktree=agent-a&rev=main").slug(),
+            errors::server::context_key_unknown::SLUG
+        );
+        assert_eq!(
+            refused("Revision=main").slug(),
+            errors::server::context_key_unknown::SLUG
+        );
+    }
+
+    #[test]
+    fn staged_with_revision_is_refused() {
+        for value in ["staged=true&revision=main", "revision=HEAD&staged=true"] {
+            let error = refused(value);
+            assert_eq!(
+                error.slug(),
+                errors::server::context_staged_with_revision::SLUG
+            );
+            assert_eq!(
+                error.message(),
+                "context names staged=true and revision; the staged files and a commit are two places"
+            );
+        }
+        parsed("staged=false&revision=main");
+    }
+
+    #[test]
+    fn a_revision_range_is_refused() {
+        for value in [
+            "main..feature",
+            "main...feature",
+            "^main",
+            "HEAD^@",
+            "HEAD^!",
+        ] {
+            let error = refused(&format!("revision={value}"));
+            assert_eq!(
+                error.slug(),
+                errors::server::context_revision_range::SLUG,
+                "{value}"
+            );
+            assert_eq!(
+                error.message(),
+                format!("context revision {value} is a range, not one commit")
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_pairs_are_refused_by_key() {
+        let cases = [
+            ("main", "main", "pair"),
+            ("revision=", "revision", "empty"),
+            ("worktree=a&worktree=b", "worktree", "duplicate"),
+            ("staged=yes", "staged", "boolean"),
+            ("package=serde@1.0.228", "package", "package_url"),
+            ("package=pkg:cargo/serde", "package", "package_url"),
+            ("profile=Docs", "profile", "profile_name"),
+            ("worktree=src/lib", "worktree", "relative_path"),
+            ("revision=%FF", "revision", "encoding"),
+            ("revision=a%0Ab", "revision", "control"),
+            (
+                "worktree=agent-a (main worktree)",
+                "worktree",
+                "main_worktree_note",
+            ),
+            ("worktree=.&", "", "pair"),
+        ];
+        for (value, key, violation) in cases {
+            let error = refused(value);
+            assert_eq!(
+                error.slug(),
+                errors::server::context_invalid::SLUG,
+                "{value}"
+            );
+            assert_eq!(
+                error.message(),
+                format!(
+                    "context is not key=value pairs joined by &: key {key}, violation {violation}"
+                ),
+                "{value}"
+            );
+        }
+    }
+}
