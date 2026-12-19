@@ -11,6 +11,74 @@ use toml_edit::Value;
 /// Top-level table the user configuration file holds.
 const USER_TABLE: &str = "telemetry";
 
+/// When a running server applies a property that `rift config set` writes.
+///
+/// Ordered from the least to the most demanding, so a key that names a whole table takes the
+/// most demanding class of the properties inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Application {
+    /// Read before every request: nothing to apply.
+    EveryRequest,
+    /// The running server applies it and rebuilds the index.
+    Live,
+    /// `rift mcp` reads it when it starts: each agent reconnects its MCP client. A server
+    /// restart does not apply it.
+    ClientReconnect,
+    /// The server reads it once, when it starts: a restart applies it.
+    ServerStart,
+}
+
+/// How each property of `rift.toml` applies, by its leading keys; the longest matching row
+/// decides. Every table of the file has a row.
+const APPLICATIONS: &[(&[&str], Application)] = &[
+    (&["server"], Application::ServerStart),
+    (&["logs"], Application::ServerStart),
+    // The search tier and the index database pool open once, with the workspace.
+    (&["search", "pool_slots"], Application::ServerStart),
+    (&["search", "busy_timeout"], Application::ServerStart),
+    (&["search", "journal_size_limit"], Application::ServerStart),
+    (&["search", "lexical"], Application::ServerStart),
+    (&["search"], Application::Live),
+    (&["source"], Application::Live),
+    (&["languages"], Application::Live),
+    (&["lsp"], Application::Live),
+    (&["documentation"], Application::Live),
+    (&["dependencies"], Application::Live),
+    (&["global"], Application::Live),
+    (&["providers"], Application::Live),
+    (&["execution"], Application::Live),
+    (&["package"], Application::Live),
+    (&["projects"], Application::ClientReconnect),
+    (&["profiles"], Application::ClientReconnect),
+    (&[USER_TABLE], Application::EveryRequest),
+];
+
+/// How the property at `keys` applies once written; every property of the user file is read
+/// before each request.
+///
+/// A key outside every row takes the most demanding class, as a restart applies anything.
+pub(super) fn application(keys: &[String], user: bool) -> Application {
+    if user {
+        return Application::EveryRequest;
+    }
+    let named = APPLICATIONS
+        .iter()
+        .filter(|(row, _)| row.len() <= keys.len() && leads(row, keys))
+        .max_by_key(|(row, _)| row.len())
+        .map_or(Application::ServerStart, |(_, application)| *application);
+    let inside = APPLICATIONS
+        .iter()
+        .filter(|(row, _)| row.len() > keys.len() && leads(row, keys))
+        .map(|(_, application)| *application)
+        .max();
+    inside.map_or(named, |inside| inside.max(named))
+}
+
+/// Whether the shorter of `row` and `keys` starts the longer one.
+fn leads(row: &[&str], keys: &[String]) -> bool {
+    row.iter().zip(keys).all(|(row, key)| row == key)
+}
+
 /// The keys of `property` and its value typed by the schema, or the refusal naming both.
 pub(super) fn resolve(
     path: &Path,
@@ -253,4 +321,73 @@ fn distance(left: &str, right: &str) -> usize {
         }
     }
     row[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(property: &str) -> Application {
+        let keys: Vec<String> = property.split('.').map(str::to_owned).collect();
+        application(&keys, false)
+    }
+
+    #[test]
+    fn test_server_and_logs_apply_at_server_start() {
+        for property in [
+            "server.workspaces",
+            "server.port",
+            "logs.retained",
+            "search.pool_slots",
+            "search.lexical.mmap_size",
+            "search",
+        ] {
+            assert_eq!(class(property), Application::ServerStart, "{property}");
+        }
+    }
+
+    #[test]
+    fn test_indexing_tables_apply_live() {
+        for property in [
+            "source.exclude",
+            "languages.rust.lsp",
+            "search.text.max_lines",
+            "search.ranking.lexical",
+            "documentation.include",
+            "dependencies.probes",
+            "lsp.rust-analyzer.command",
+        ] {
+            assert_eq!(class(property), Application::Live, "{property}");
+        }
+    }
+
+    #[test]
+    fn test_projects_and_profiles_need_a_client_reconnect() {
+        for property in ["projects.web", "profiles.docs.root", "profiles"] {
+            assert_eq!(class(property), Application::ClientReconnect, "{property}");
+        }
+    }
+
+    #[test]
+    fn test_telemetry_and_the_user_file_apply_before_every_request() {
+        assert_eq!(class("telemetry.disabled"), Application::EveryRequest);
+        assert_eq!(
+            application(&["telemetry".to_owned(), "disabled".to_owned()], true),
+            Application::EveryRequest
+        );
+    }
+
+    #[test]
+    fn test_every_table_of_the_configuration_has_a_class() -> Result<(), serde_json::Error> {
+        let schema = serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration))?;
+        let tables = known_keys(&schema, &schema);
+        assert!(tables.len() > 10, "{tables:?}");
+        for table in tables {
+            assert!(
+                APPLICATIONS.iter().any(|(row, _)| *row == [table.as_str()]),
+                "{table} has no class"
+            );
+        }
+        Ok(())
+    }
 }
