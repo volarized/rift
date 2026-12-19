@@ -70,9 +70,12 @@ impl Lockfile {
             .get_key_value(&hoisted)
             .into_iter()
             .chain(self.packages.iter())
-            .filter_map(|(key, package)| installed_package(key, package))
-            .find(|package| package.name == name && is_whole_version(package.version))
-            .map(|package| package.version)
+            .find_map(|(key, package)| {
+                let installed = installed_package(key, package)?;
+                let installed_name = package.name.as_deref().unwrap_or(installed.name);
+                (installed_name == name && is_whole_version(installed.version))
+                    .then_some(installed.version)
+            })
     }
 }
 
@@ -83,6 +86,7 @@ impl Lockfile {
 /// workspace's own packages and pins no version of its own.
 #[derive(Deserialize)]
 struct LockedPackage {
+    name: Option<String>,
     version: Option<String>,
     link: Option<bool>,
     /// The locator the package was fetched from. Absent for one the default registry
@@ -142,6 +146,7 @@ mod tests {
     #[test]
     fn test_installed_package_names_the_text_after_the_last_node_modules_segment() {
         let pinned = LockedPackage {
+            name: None,
             version: Some("1.0.0".to_owned()),
             link: None,
             resolved: None,
