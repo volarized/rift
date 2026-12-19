@@ -1084,3 +1084,53 @@ fn test_config_cli_failed_hold_writes_nothing_and_keeps_the_server() -> TestResu
     failure_window.passed();
     Ok(())
 }
+
+/// A failed configuration write restores the hold of the last successful write, so the
+/// server keeps its settings after the watch settles.
+#[cfg(unix)]
+#[test]
+fn test_config_cli_failed_write_restores_the_previous_hold() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = harness::workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    rift_history::fixture::init(&root);
+    rift_history::fixture::commit_all(&root, "add the workspace");
+    let _cleanup = harness::StopOnDrop::new(&root);
+    let failure_window = harness::FailureWindow::begin(&root);
+    let started = rift_in(&root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let first = serving_pid(&root)?;
+    let held = rift_in(
+        &root,
+        &["config", "set", "server.workspaces", "19", "--no-restart"],
+    )?;
+    assert!(held.status.success(), "{held:?}");
+    let hold_file = rift_mcp::repository::serving_state_directory(&root)
+        .join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME);
+    let previous_hold = fs::read(&hold_file)?;
+    let file = root.join("rift.toml");
+    let previous_file = fs::read(&file)?;
+    let permissions = fs::metadata(&root)?.permissions();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
+    let refused = rift_in(
+        &root,
+        &["config", "set", "server.workspaces", "20", "--no-restart"],
+    );
+    // Restore directory access before any assertion or error returns to fixture cleanup.
+    fs::set_permissions(&root, permissions)?;
+    let refused = refused?;
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("code: internal_error"), "{stderr}");
+    assert!(
+        stderr.contains("configuration could not be written: ./rift.toml:"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&file)?, previous_file);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(serving_pid(&root)?, first, "the server keeps running");
+    assert_eq!(fs::read(&hold_file)?, previous_hold);
+    failure_window.passed();
+    Ok(())
+}
