@@ -216,6 +216,76 @@ async fn flows_tool_lists_every_path_through_a_branching_pair() -> TestResult {
 }
 
 #[tokio::test]
+async fn flows_tool_reads_project_paths_beside_standard_library_calls() -> TestResult {
+    let files = rust_files(
+        r#"
+pub fn entry() { middle(); }
+fn middle() {
+    let _ = std::fs::read_to_string("zebraquartz");
+    finish();
+}
+fn finish() {}
+"#,
+    );
+    let (_fixture, client, task) = served_workspace(&files, None).await?;
+    let entry = captured_seed(&client, "entry", RUST_PATH).await?;
+    let middle = captured_seed(&client, "middle", RUST_PATH).await?;
+    let finish = captured_seed(&client, "finish", RUST_PATH).await?;
+    let (answer, _warnings) = populated_answer(
+        &client,
+        "flows",
+        &serde_json::json!({ "from": entry, "to": finish }),
+    )
+    .await?;
+    let answer: rift_protocol::mcp_flows::FlowsToolResult = serde_json::from_value(answer)?;
+    let rift_protocol::mcp_flows::FlowsToolResult::Flows { flows, .. } = answer else {
+        return Err(format!("expected a project flow: {answer:?}").into());
+    };
+    let steps = flows
+        .iter()
+        .map(|flow| {
+            flow.steps
+                .iter()
+                .map(|step| {
+                    (
+                        step.symbol.as_str(),
+                        step.kind.as_ref().map(|kind| kind.0.as_str()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        steps,
+        vec![vec![
+            (entry.as_str(), None),
+            (middle.as_str(), Some("calls")),
+            (finish.as_str(), Some("calls")),
+        ]]
+    );
+    let (answer, _warnings) = populated_answer(
+        &client,
+        "flows",
+        &serde_json::json!({ "from": finish, "to": entry }),
+    )
+    .await?;
+    let answer: rift_protocol::mcp_flows::FlowsToolResult = serde_json::from_value(answer)?;
+    assert!(
+        matches!(
+            answer,
+            rift_protocol::mcp_flows::FlowsToolResult::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn static_rust_finds_a_flow_across_a_renamed_path_dependency() -> TestResult {
     let app_path = "app/src/lib.rs";
     let stage_path = "stage/src/lib.rs";

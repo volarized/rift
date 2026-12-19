@@ -361,8 +361,8 @@ target its analysis established. A closure or generator body runs only through t
 resume that enters it.
 
 When providers disagree on a target, or one symbol address has several targets, that branch
-stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
-that disagree answer `unavailable` with `selection`. An endpoint or walk that finds nothing
+stops. A branch also ends at the project boundary. Selectors that disagree answer `unavailable`
+with `selection`. An endpoint or walk that finds nothing
 answers `unavailable` with `no_results_found`.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched

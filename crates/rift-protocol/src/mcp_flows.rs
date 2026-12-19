@@ -4,7 +4,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SymbolAddress};
-use crate::mcp_edges::CandidateEdge;
 use crate::read::{ExactKind, ReadWarning};
 use crate::revision::Revision;
 use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
@@ -163,9 +162,6 @@ pub enum FlowsToolResult {
         /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
         /// selection or read failure.
         reason: SymbolUnavailableReason,
-        /// Competing claims where a branch stopped, one edge per claim.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unresolved: Vec<CandidateEdge>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -185,10 +181,6 @@ pub enum FlowsToolResult {
         /// Opaque continuation for the next page. Absence means enumeration ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_cursor: Option<String>,
-
-        /// Competing claims where a branch stopped, one edge per claim.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unresolved: Vec<CandidateEdge>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -208,7 +200,6 @@ impl FlowsToolResult {
             to: request.to.clone(),
             revision,
             reason,
-            unresolved: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -225,21 +216,6 @@ impl FlowsToolResult {
     pub const fn endpoints(&self) -> (&FlowEndpoint, &FlowEndpoint) {
         match self {
             Self::Unavailable { from, to, .. } | Self::Flows { from, to, .. } => (from, to),
-        }
-    }
-
-    /// Competing claims where a branch stopped, one edge per claim.
-    #[must_use]
-    pub fn unresolved(&self) -> &[CandidateEdge] {
-        match self {
-            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
-        }
-    }
-
-    /// Competing claims where a branch stopped, for rewriting their sources.
-    pub const fn unresolved_mut(&mut self) -> &mut Vec<CandidateEdge> {
-        match self {
-            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
         }
     }
 
