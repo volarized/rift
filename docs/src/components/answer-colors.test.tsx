@@ -119,3 +119,17 @@ test("answer component renders color spans and escapes code", () => {
     /class="answer-error"/,
   );
 });
+
+test("answer colors set the variables fumadocs code blocks color spans with", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const fumadocs = read("../../node_modules/fumadocs-ui/css/lib/shiki.css");
+  assert.match(fumadocs, /code span \{\s*color: var\(--shiki-light\);/);
+  assert.match(fumadocs, /code span \{\s*color: var\(--shiki-dark\);/);
+  const global = read("../app/global.css");
+  for (const color of ["address", "header", "kind", "place", "error"]) {
+    const rule = global.match(new RegExp(`\\.answer-text \\.answer-${color} \\{([^}]*)\\}`))?.[1];
+    assert.ok(rule, color);
+    assert.match(rule, new RegExp(`--shiki-light: var\\(--answer-${color}\\);`));
+    assert.match(rule, new RegExp(`--shiki-dark: var\\(--answer-${color}\\);`));
+  }
+});
