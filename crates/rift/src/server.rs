@@ -1966,15 +1966,6 @@ pub(super) async fn restart_then(
     Ok((stop_outcome, started))
 }
 
-/// Whether a server serves the workspace at `root`, or holds its election and is still
-/// starting.
-pub(super) fn serves(root: &Path) -> bool {
-    matches!(
-        probe(root),
-        ServerPresence::Serving(_) | ServerPresence::Starting
-    )
-}
-
 /// The spinner line a detached start draws while it waits.
 pub(crate) fn starting_line() -> StatusLine {
     StatusLine::new(Glyph::Wait).text("Starting the rift server for this workspace...")

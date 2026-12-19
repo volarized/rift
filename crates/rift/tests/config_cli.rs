@@ -1,6 +1,7 @@
 //! Real-binary checks of `rift config set <property> <value>`.
 
 use crate::harness;
+use crate::server_cli;
 use crate::test_case;
 
 use std::fs;
@@ -402,6 +403,20 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
         )
     );
     assert_eq!(serving_pid(root)?, first, "--no-restart keeps the server");
+    // A second write names the value the server started with, not the one the file held.
+    let again = rift_in(
+        root,
+        &["config", "set", "server.workspaces", "18", "--no-restart"],
+    )?;
+    assert!(again.status.success(), "{again:?}");
+    assert!(
+        said(&again).ends_with(&format!(
+            "💡 The running server keeps server.workspaces = {} until it restarts:\n\n    rift server restart",
+            rift_protocol::configuration::SERVER_WORKSPACES_DEFAULT,
+        )),
+        "{}",
+        said(&again)
+    );
     let skipped = document(&rift_in(
         root,
         &[
@@ -409,7 +424,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
             "config",
             "set",
             "server.workspaces",
-            "18",
+            "17",
             "--no-restart",
         ],
     )?)?;
@@ -440,7 +455,12 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
 
     let restarted = rift_in(root, &["config", "set", "server.workspaces", "19"])?;
     assert!(restarted.status.success(), "{restarted:?}");
-    let text = said(&restarted);
+    // The live exclude above starts a rebuild, which the restart may still find running.
+    let text = said(&restarted)
+        .lines()
+        .filter(|line| !line.starts_with("✋ Index build stopped"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let second = serving_pid(root)?;
     assert_ne!(second, first, "the restart starts a new server");
     assert!(
@@ -483,6 +503,42 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     assert_eq!(restarted["server"]["started"]["outcome"], "listening");
     assert_eq!(restarted["server"]["started"]["pid"], third);
     assert!(fs::read_to_string(&file)?.contains("workspaces = 17"));
+    failure_window.passed();
+    Ok(())
+}
+
+/// A restart while the server builds its first index names the stopped build between the
+/// restart and the stop.
+#[test]
+fn test_config_cli_restart_during_the_first_build_names_the_stopped_build() -> TestResult {
+    let directory = server_cli::slow_first_build_repository()?;
+    let root = directory.path();
+    let _cleanup = harness::StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift_in(root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let first = server_cli::serving_document(root).ok_or("the started server serves")?;
+    server_cli::require_first_build_running(&first)?;
+
+    let restarted = rift_in(root, &["config", "set", "server.workspaces", "19"])?;
+    assert!(restarted.status.success(), "{restarted:?}");
+    let text = said(&restarted);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(
+        lines[1], "⏳ Restarting the rift server, so that it uses server.workspaces = 19",
+        "{text}"
+    );
+    assert!(lines[2].starts_with("✋ Index build stopped"), "{text}");
+    assert!(
+        lines[2].ends_with("; the new server starts it again"),
+        "{text}"
+    );
+    assert_eq!(lines[3], "🛑 rift server stopped", "{text}");
+    assert!(
+        lines[4].starts_with("🚀 rift server listening on 127.0.0.1:"),
+        "{text}"
+    );
     failure_window.passed();
     Ok(())
 }
