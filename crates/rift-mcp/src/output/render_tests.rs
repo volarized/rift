@@ -3374,51 +3374,20 @@ fn tree_revision() -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
 }
 
-#[test]
-fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
-    let mut out = TextWriter::new();
-    let hops = [
-        (Some("calls"), "rift://symbol/rust/app#run"),
-        (Some("has_type"), "rift://symbol/rust/app#Config"),
-        (Some("extends"), "rift://symbol/rust/app#Base"),
-        (Some("imports"), "rift://symbol/rust/app/io#read"),
-        (None, "rift://symbol/rust/app/io#close"),
-    ];
-    super::flow::chain(
-        &mut out,
-        3,
-        None,
-        "rift://symbol/rust/app#main",
-        hops.into_iter(),
-    )
-    .expect("flow renders");
-    assert_eq!(
-        out.finish(),
-        text(&[
-            "flow 3 (5 hops):",
-            "rift://symbol/rust/app#main",
-            "↳ [calls] rift://symbol/rust/app#run",
-            "↳ [has_type] rift://symbol/rust/app#Config",
-            "↳ [extends] rift://symbol/rust/app#Base",
-            "↳ [imports] rift://symbol/rust/app/io#read",
-            "↳ [edge] rift://symbol/rust/app/io#close",
-        ])
-    );
-}
-
-/// A walked flows answer from `load_default_config` to `parse_config` over `flows`.
+/// A walked flows answer from `load_default_config` to `parse_config` over `flows`, read in
+/// the live files of the main worktree.
 fn walked_flows(
     flows: Vec<rift_protocol::mcp_flows::CandidateFlow>,
 ) -> rift_protocol::mcp_flows::FlowsToolResult {
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Flows {
-        context: None,
+        context: Some(answer_context("worktree=.")),
         page: 1,
         more: false,
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
-        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        revision: tree_revision(),
         flows,
         warnings: Vec::new(),
     }
@@ -3431,29 +3400,62 @@ fn config_address(name: &str) -> rift_protocol::identity::SymbolAddress {
     .expect("a symbol address")
 }
 
-#[test]
-fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
-    use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep};
-    use rift_protocol::read::ExactKind;
-
-    let step = |name: &str, kind: Option<&str>| CandidateFlowStep {
+/// A step at `name` in `src/config.rs` on `line`, reached over `kind`.
+fn config_step(
+    name: &str,
+    kind: Option<&str>,
+    line: Option<u64>,
+) -> rift_protocol::mcp_flows::CandidateFlowStep {
+    rift_protocol::mcp_flows::CandidateFlowStep {
         symbol: config_address(name),
-        kind: kind.map(|kind| ExactKind(kind.to_owned())),
+        kind: kind.map(|kind| rift_protocol::read::ExactKind(kind.to_owned())),
         source: None,
         binding: None,
-    };
+        path: Some(rift_protocol::read::ProjectPath("src/config.rs".to_owned())),
+        line,
+    }
+}
+
+/// The text of the mock: the title, the context line, an empty line, then one step per line.
+#[test]
+fn a_flow_names_each_step_with_its_kind_and_place() {
+    use rift_protocol::mcp_flows::CandidateFlow;
+
+    let answer = walked_flows(vec![CandidateFlow {
+        steps: vec![
+            config_step("load_default_config", None, Some(17)),
+            config_step("load_config", Some("calls"), Some(11)),
+            config_step("parse_config", Some("calls"), Some(21)),
+        ],
+    }]);
+    golden(
+        &answer,
+        &[
+            "flow 1 (2 hops):",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
+            "↳ calls | rift://symbol/rust/example_project/config#load_config | src/config.rs:11",
+            "↳ calls | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
+        ],
+    );
+}
+
+#[test]
+fn two_flows_each_carry_their_context_a_blank_line_between_them() {
+    use rift_protocol::mcp_flows::CandidateFlow;
+
+    let mut outside = config_step("parse_config", Some("calls"), None);
+    outside.path = None;
     let answer = walked_flows(vec![
         CandidateFlow {
-            steps: vec![
-                step("load_default_config", None),
-                step("parse_config", Some("calls")),
-            ],
+            steps: vec![config_step("load_default_config", None, Some(17)), outside],
         },
         CandidateFlow {
             steps: vec![
-                step("load_default_config", None),
-                step("load_config", Some("references")),
-                step("parse_config", Some("calls")),
+                config_step("load_default_config", None, Some(17)),
+                config_step("load_config", Some("references"), None),
+                config_step("parse_config", None, Some(21)),
             ],
         },
     ]);
@@ -3461,80 +3463,79 @@ fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
         &answer,
         &[
             "flow 1 (1 hop):",
-            "rift://symbol/rust/example_project/config#load_default_config",
-            "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
+            "↳ calls | rift://symbol/rust/example_project/config#parse_config",
             "",
             "flow 2 (2 hops):",
-            "rift://symbol/rust/example_project/config#load_default_config",
-            "↳ [references] rift://symbol/rust/example_project/config#load_config",
-            "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
-            "commit 1f2080e4",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
+            "↳ references | rift://symbol/rust/example_project/config#load_config | src/config.rs",
+            "↳ edge | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
         ],
     );
 }
 
-/// An unavailable flows answer from `load_default_config` to `parse_config`.
+/// An unavailable flows answer from `parse_config` to `load_default_config`.
 fn unavailable_flows(
     reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+    several_targets: Vec<rift_protocol::mcp_flows::SeveralTargets>,
 ) -> rift_protocol::mcp_flows::FlowsToolResult {
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Unavailable {
-        context: None,
-        from: FlowEndpoint::Symbol(config_address("load_default_config")),
-        to: FlowEndpoint::Symbol(config_address("parse_config")),
-        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        context: Some(answer_context("worktree=.")),
+        from: FlowEndpoint::Symbol(config_address("parse_config")),
+        to: FlowEndpoint::Symbol(config_address("load_default_config")),
+        revision: tree_revision(),
         reason,
+        several_targets,
         warnings: Vec::new(),
     }
 }
 
 #[test]
-fn no_flow_names_the_requested_pair() {
+fn no_flow_names_the_requested_pair_and_its_context() {
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
     golden(
-        &walked_flows(Vec::new()),
+        &unavailable_flows(SymbolUnavailableReason::NoResultsFound, Vec::new()),
         &[
-            "no flow from rift://symbol/rust/example_project/config#load_default_config \
-             to rift://symbol/rust/example_project/config#parse_config",
-            "commit 1f2080e4",
+            "no flow from rift://symbol/rust/example_project/config#parse_config \
+             to rift://symbol/rust/example_project/config#load_default_config",
+            "context: worktree=. (main worktree)",
         ],
     );
 }
 
 #[test]
-fn no_flow_counts_competing_calls_once_per_occurrence() {
-    let mut answer = walked_flows(Vec::new());
-    let rift_protocol::mcp_flows::FlowsToolResult::Flows {
-        unresolved,
-        warnings,
-        ..
-    } = &mut answer
-    else {
-        unreachable!()
-    };
-    for target in ["load_config", "parse_config"] {
-        unresolved.push(
-            serde_json::from_value(json!({
-                "from": "rift://source?namespace=local&path=src/config.rs#0-100",
-                "from_symbol": config_address("load_default_config"),
-                "to": config_address(target),
-                "kind": "calls",
-                "kinds": ["calls"],
-                "entries": [{"range": {"start": 10, "end": 20}, "derivation": "resolution"}]
-            }))
-            .expect("competing call"),
-        );
-    }
-    warnings.push(rift_protocol::read::ReadWarning::EdgeCoverageMissing {
-        kinds: Vec::new(),
-        detail: "competing claims".to_owned(),
-    });
+fn no_flow_names_each_caller_whose_calls_have_several_targets() {
+    use rift_protocol::mcp_flows::SeveralTargets;
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+    let several = vec![
+        SeveralTargets {
+            symbol: config_address("load_config"),
+            calls: 1,
+        },
+        SeveralTargets {
+            symbol: config_address("parse_config"),
+            calls: 2,
+        },
+    ];
     golden(
-        &answer,
+        &unavailable_flows(SymbolUnavailableReason::NoResultsFound, several),
         &[
-            "no flow from rift://symbol/rust/example_project/config#load_default_config to rift://symbol/rust/example_project/config#parse_config",
-            "commit 1f2080e4",
-            "1 call in rift://symbol/rust/example_project/config#load_default_config has several possible targets. Read its edges to see them.",
+            "no flow from rift://symbol/rust/example_project/config#parse_config \
+             to rift://symbol/rust/example_project/config#load_default_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "1 call in rift://symbol/rust/example_project/config#load_config has several \
+             possible targets. Read its edges to see them.",
+            "2 calls in rift://symbol/rust/example_project/config#parse_config have several \
+             possible targets. Read its edges to see them.",
         ],
     );
 }
@@ -3544,12 +3545,30 @@ fn an_empty_flow_walk_names_the_requested_pair() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
 
     golden(
-        &unavailable_flows(SymbolUnavailableReason::NoResultsFound),
+        &unavailable_flows(SymbolUnavailableReason::Selection, Vec::new()),
         &[
-            "no flow from rift://symbol/rust/example_project/config#load_default_config \
-             to rift://symbol/rust/example_project/config#parse_config",
-            "commit 1f2080e4",
+            "flows from rift://symbol/rust/example_project/config#parse_config \
+             to rift://symbol/rust/example_project/config#load_default_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "unavailable | Selection",
         ],
+    );
+}
+
+#[test]
+fn the_context_line_names_a_commit_or_a_package_release() {
+    let commit = "1f2080e4".repeat(5);
+    assert_eq!(
+        super::layout::context_of(&Revision::commit(&commit).expect("a hex commit id")),
+        format!("revision={commit}")
+    );
+    let owner =
+        rift_protocol::identity::SymbolNamespace::registry_package("cargo", "crates.io", "serde")
+            .expect("a package");
+    assert_eq!(
+        super::layout::context_of(&Revision::release(&owner, "1.0.228").expect("a release")),
+        "package=pkg:cargo/serde@1.0.228"
     );
 }
 

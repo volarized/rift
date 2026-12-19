@@ -676,9 +676,9 @@ async fn capture_flows_example(
     assert_eq!(
         example["json"]["flows"],
         json!([{"steps": [
-            {"symbol": from},
-            {"symbol": through, "kind": "calls"},
-            {"symbol": to, "kind": "calls"}
+            {"symbol": from, "path": "src/config.rs", "line": 17},
+            {"symbol": through, "kind": "calls", "path": "src/config.rs", "line": 11},
+            {"symbol": to, "kind": "calls", "path": "src/config.rs", "line": 21}
         ]}]),
         "{example}"
     );
