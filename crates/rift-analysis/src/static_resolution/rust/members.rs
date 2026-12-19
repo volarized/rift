@@ -7,30 +7,64 @@ use get_size2::{GetSize, GetSizeTracker};
 use rift_core::ProjectPath;
 use rift_protocol::{retained_arc_material, retained_map_material};
 
-use super::{File, Namespaces, Target, Work};
+use super::{FieldType, File, Namespaces, ReadCrate, Target, Work};
 
 /// A symbol selected while preparing this exact source set.
 #[derive(Debug)]
 struct FieldOwner {
     file: ProjectPath,
     ordinal: usize,
+    ended: Ended,
+}
+
+/// The crate a field's type resolves in, among those that compile the owner's file.
+#[derive(Debug, Clone, Copy)]
+enum Ended {
+    /// The crate that reads the field's type.
+    Reader,
+    /// The own crate of the owner's file.
+    Own,
+    /// The crate at this position among the crate contexts of the owner's file.
+    Context(usize),
 }
 
 impl FieldOwner {
-    fn capture(target: Target<'_>) -> Option<Self> {
+    fn capture(declared: FieldType<'_>) -> Option<Self> {
+        let target = declared.owner;
+        if declared
+            .ended
+            .is_some_and(|ended| ended.path != target.file.path.as_str())
+        {
+            return None;
+        }
         Some(Self {
             file: target.file.path.clone(),
             ordinal: target.file.facts.symbols().element_offset(target.symbol)?,
+            ended: match declared.ended {
+                None => Ended::Reader,
+                Some(ended) => ended.context.map_or(Ended::Own, Ended::Context),
+            },
         })
     }
 
     fn bind<'source>(
         &self,
         files: &BTreeMap<&'source str, File<'source>>,
-    ) -> Option<Target<'source>> {
+    ) -> Option<FieldType<'source>> {
         let file = files.get(self.file.as_str())?.document;
         let symbol = file.facts.symbols().get(self.ordinal)?;
-        Some(Target { file, symbol })
+        Some(FieldType {
+            owner: Target { file, symbol },
+            ended: match self.ended {
+                Ended::Reader => None,
+                Ended::Own => Some(None),
+                Ended::Context(context) => Some(Some(context)),
+            }
+            .map(|context| ReadCrate {
+                path: file.path.as_str(),
+                context,
+            }),
+        })
     }
 }
 

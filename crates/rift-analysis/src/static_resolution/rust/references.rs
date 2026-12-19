@@ -1118,15 +1118,15 @@ impl<'source> Namespaces<'source> {
             };
             let mut path = self.key_path(self.field_owner(target))?;
             path.push(member.trim().to_owned());
-            self.fields.get(&path).copied().flatten().filter(|target| {
+            let field = self.fields.get(&path).copied().flatten().filter(|target| {
                 self.available(*target)
                     && self.declaration_visible(file, range.start, *target, work)
             })?;
+            // The field's type is read in the crate that declares the field for the
+            // value; its members belong to the crate that type resolves in.
             return self
-                .field_types
-                .get(&path)
-                .copied()
-                .map(|owner| ReceiverOwner::Target(owner, declared));
+                .field_type(declared, field, &path)
+                .map(|(owner, ended)| ReceiverOwner::Target(owner, ended));
         }
         let receiver = file.text(range)?.trim();
         let read = |owner| ReceiverOwner::Target(owner, ReadCrate::reader(file));
