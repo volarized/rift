@@ -307,6 +307,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::InternalError,
             Retry::SameRequest,
             &[
+                "rift.cli.config_hold_failed",
                 "rift.cli.config_home_unresolved",
                 "rift.cli.config_restart_failed",
                 "rift.cli.config_write_failed",

@@ -1853,6 +1853,9 @@ mod tests {
         Ok(())
     }
 
+    /// The main worktree's `rift.toml` the holds of these tests hold.
+    const HELD: &str = "[server]\nworkspaces = 3\n";
+
     /// A main worktree edit that leaves every server-start property as it was, that leaves
     /// the file invalid, or that `rift config set --no-restart` held, restarts nothing; a
     /// live edit written right after a held one keeps the hold.
@@ -1873,8 +1876,9 @@ mod tests {
             !stops_within(&server, quiet).await,
             "an invalid file restarts nothing"
         );
-        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
-        crate::repository::hold_configuration(&main, std::process::id())?;
+        // The hold comes first, as `rift config set --no-restart` publishes it.
+        crate::repository::hold_configuration(&main, std::process::id(), HELD)?;
+        std::fs::write(main.join("rift.toml"), HELD)?;
         // A live edit that follows before the watch reads the file keeps the hold.
         std::fs::write(
             main.join("rift.toml"),
@@ -1903,8 +1907,8 @@ mod tests {
         // A replaced server: the hold names the process before it.
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
-        crate::repository::hold_configuration(&main, std::process::id().wrapping_add(1))?;
+        crate::repository::hold_configuration(&main, std::process::id().wrapping_add(1), HELD)?;
+        std::fs::write(main.join("rift.toml"), HELD)?;
         assert!(
             stops_within(&server, Duration::from_secs(10)).await,
             "a hold written for another process keeps nothing"
@@ -1917,8 +1921,8 @@ mod tests {
         // values again.
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
-        crate::repository::hold_configuration(&main, std::process::id())?;
+        crate::repository::hold_configuration(&main, std::process::id(), HELD)?;
+        std::fs::write(main.join("rift.toml"), HELD)?;
         assert!(
             !stops_within(&server, quiet).await,
             "a held edit restarts nothing"
