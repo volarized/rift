@@ -182,7 +182,13 @@ pub struct PreparedProjectSemantics<'source> {
     prepared: PreparedSemantics,
     input: ModulePlacementInput<'source>,
     documents: Vec<&'source IndexedFile>,
-    placements: Vec<PlacedFacts<'source>>,
+    placements: Vec<DocumentPlacement>,
+    /// The facts of each document whose module holds declarations a macro generates:
+    /// its own facts with those declarations added.
+    generated: Vec<Option<Arc<rift_syntax::SyntaxFacts>>>,
+    /// The placements of each Rust source several crates or module paths reach, each
+    /// with the index of its document.
+    shared: Vec<(usize, DocumentPlacement)>,
     admitted: Vec<SourceAdmission>,
     outside_modules: BTreeSet<rift_core::SourceUnitId>,
     rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
@@ -253,11 +259,11 @@ impl PreparedProjectSemantics<'_> {
             .placements
             .into_iter()
             .zip(&self.admitted)
-            .map(|(placed, admission)| {
+            .map(|(placement, admission)| {
                 admission
                     .held
                     .as_ref()
-                    .map_or_else(|| Arc::new(placed.placement), Arc::clone)
+                    .map_or_else(|| Arc::new(placement), Arc::clone)
             })
             .collect::<Vec<_>>();
         let publications = Arc::clone(&self.prepared.publications);
@@ -266,14 +272,22 @@ impl PreparedProjectSemantics<'_> {
                 .iter()
                 .zip(&placements)
                 .zip(&self.admitted)
-                .map(|((document, placement), admission)| {
-                    admission.static_source(document, placement, &publications)
+                .zip(&self.generated)
+                .map(|(((document, placement), admission), generated)| {
+                    let source = admission.static_source(document, placement, &publications);
+                    with_generated(source, generated.as_ref())
                 })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        let static_inputs = resolve_static.then_some((sources.as_slice(), &[][..], &self.input));
+        let shared = if admitted_all {
+            shared_sources(&self.documents, &self.generated, &self.shared)
+        } else {
+            Vec::new()
+        };
+        let static_inputs =
+            resolve_static.then_some((sources.as_slice(), shared.as_slice(), &self.input));
         let source_publication = self
             .held_definitions
             .as_ref()
@@ -409,6 +423,17 @@ impl WorkspaceSemantics {
         Self::prepare_captured_project_facts_after(input, documents, revision, None)
     }
 
+    /// The admitted sources of a previous captured workspace, with the publication and
+    /// revisions that hold their rows.
+    fn held_admission(&self) -> Option<HeldAdmission<'_>> {
+        let publication = self.graph.publications().provider(&self.syntax_provider)?;
+        Some((
+            &self.captured_sources.files,
+            publication,
+            (self.graph.source_revision(), self.graph.tree_revision()),
+        ))
+    }
+
     /// Admits current project declarations using unchanged syntax and placement from a
     /// previous captured workspace when available.
     ///
@@ -445,7 +470,7 @@ impl WorkspaceSemantics {
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
-        let (placed, outside_modules, rust_crates) = rift_tracing::traced!(
+        let (placements, shared, generated, outside_modules, rust_crates) = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.project_placements",
             {
@@ -464,17 +489,8 @@ impl WorkspaceSemantics {
                 )
             }
         )?;
-        let held = previous.and_then(|prior| {
-            let publication = prior
-                .graph
-                .publications()
-                .provider(&prior.syntax_provider)?;
-            Some((
-                &prior.captured_sources.files,
-                publication,
-                (prior.graph.source_revision(), prior.graph.tree_revision()),
-            ))
-        });
+        let placed = placed_facts(documents, &generated, placements, &shared);
+        let held = previous.and_then(Self::held_admission);
         let mut admitted = Vec::with_capacity(documents.len());
         let mut prepared = rift_tracing::traced!(
             component = "analysis",
@@ -486,12 +502,12 @@ impl WorkspaceSemantics {
                     true,
                     held.map(|(_, publication, _)| publication),
                     |index, placed, builder| {
-                        admitted.push(SourceAdmission::prepare(
-                            placed,
-                            documents[index],
-                            held,
-                            builder,
-                        )?);
+                        // The placements past the documents are the other module paths
+                        // of shared Rust sources: declarations without an admission.
+                        let Some(document) = documents.get(index) else {
+                            return builder.add_facts_placed(placed.facts, &placed.placement);
+                        };
+                        admitted.push(SourceAdmission::prepare(placed, document, held, builder)?);
                         Ok(())
                     },
                 )
@@ -500,11 +516,18 @@ impl WorkspaceSemantics {
         prepared.previous_usages = previous.map(|index| Arc::clone(&index.static_occurrence_order));
         prepared.previous_static =
             previous.and_then(|index| index.static_resolution.replay.clone());
+        let placements = placed
+            .into_iter()
+            .take(documents.len())
+            .map(|placed| placed.placement)
+            .collect();
         Ok(PreparedProjectSemantics {
             prepared,
             input,
             documents: documents.to_vec(),
-            placements: placed,
+            placements,
+            generated,
+            shared,
             admitted,
             outside_modules,
             rust_crates,
@@ -521,14 +544,89 @@ impl WorkspaceSemantics {
     }
 }
 
-fn project_placements<'source>(
+/// The facts of a document, with the declarations macros generate in it when it has any.
+fn document_facts<'a>(
+    document: &'a IndexedFile,
+    generated: Option<&'a Arc<rift_syntax::SyntaxFacts>>,
+) -> &'a rift_syntax::SyntaxFacts {
+    generated.map_or_else(|| document.syntax(), |facts| facts.as_ref())
+}
+
+/// `source` reading the facts that hold the declarations macros generate in its file.
+fn with_generated<'a>(
+    source: StaticSource<'a>,
+    generated: Option<&'a Arc<rift_syntax::SyntaxFacts>>,
+) -> StaticSource<'a> {
+    match generated {
+        Some(facts) => StaticSource {
+            facts,
+            replay_facts: Some(facts),
+            ..source
+        },
+        None => source,
+    }
+}
+
+/// The static sources of shared Rust sources at their other module paths.
+fn shared_sources<'a>(
+    documents: &'a [&'a IndexedFile],
+    generated: &'a [Option<Arc<rift_syntax::SyntaxFacts>>],
+    shared: &'a [(usize, DocumentPlacement)],
+) -> Vec<StaticSource<'a>> {
+    shared
+        .iter()
+        .map(|(index, placement)| {
+            let document = documents[*index];
+            StaticSource {
+                path: document.path(),
+                source: document.source(),
+                facts: document_facts(document, generated[*index].as_ref()),
+                captured: None,
+                placement,
+                replay_facts: None,
+                replay_placement: None,
+                replay_content: None,
+                capture_identity: None,
+                identity: document.file_key().clone(),
+            }
+        })
+        .collect()
+}
+
+/// The placed facts of each document, then those of shared Rust sources at their other
+/// module paths. The source unit has no single module owner there; only its declarations
+/// do.
+fn placed_facts<'a>(
+    documents: &'a [&'a IndexedFile],
+    generated: &'a [Option<Arc<rift_syntax::SyntaxFacts>>],
+    placements: Vec<DocumentPlacement>,
+    shared: &[(usize, DocumentPlacement)],
+) -> Vec<PlacedFacts<'a>> {
+    let placed = |index: usize, placement| PlacedFacts {
+        facts: document_facts(documents[index], generated[index].as_ref()),
+        path: documents[index].path(),
+        placement,
+    };
+    placements
+        .into_iter()
+        .enumerate()
+        .map(|(index, placement)| placed(index, placement))
+        .chain(
+            shared
+                .iter()
+                .map(|(index, placement)| placed(*index, placement.clone().with_module(None))),
+        )
+        .collect()
+}
+
+fn project_placements(
     input: &ModulePlacementInput<'_>,
-    documents: &[&'source IndexedFile],
+    documents: &[&IndexedFile],
     selected: &[SelectedFile<'_>],
     namespace: &mut crate::analyzer::module::PreparedModule,
     capture: crate::static_resolution::ReexportCapture<'_>,
     previous: Option<&AdmittedSources>,
-) -> Result<ProjectPlacements<'source>, RiftError> {
+) -> Result<ProjectPlacements, RiftError> {
     let placed = documents
         .iter()
         .map(|document| {
@@ -556,17 +654,34 @@ fn project_placements<'source>(
     )?;
     let mut outside_modules = BTreeSet::new();
     let mut rust_crates = BTreeMap::new();
+    let mut shared = Vec::new();
+    let mut generated = Vec::with_capacity(documents.len());
     let placed = placed
         .into_iter()
-        .map(|document| {
+        .enumerate()
+        .map(|(index, document)| {
             let path = document.path.as_str();
+            generated.push(
+                namespace
+                    .rust_macro_items
+                    .remove(path)
+                    .map(|items| Arc::new(document.facts.clone().with_rust_macro_items(items))),
+            );
+            shared.extend(
+                namespace
+                    .shared_rust_modules
+                    .remove(path)
+                    .into_iter()
+                    .flatten()
+                    .map(|module| (index, module.placement(&document.placement))),
+            );
             if namespace.outside_modules.contains(path) {
                 outside_modules.insert(document.placement.unit().clone());
             }
             if let Some(name) = namespace.rust_crates.remove(path) {
                 rust_crates.insert(document.placement.unit().clone(), name);
             }
-            let placement = document
+            document
                 .placement
                 .with_shared_identity_anchors(
                     namespace.anchors.remove(path),
@@ -574,19 +689,19 @@ fn project_placements<'source>(
                 )
                 .with_module(namespace.rust_modules.remove(path))
                 .with_logical_declarations(namespace.mappings.remove(path).unwrap_or_default())
-                .with_aliases(aliases.remove(path).unwrap_or_default());
-            PlacedFacts {
-                placement,
-                ..document
-            }
+                .with_aliases(aliases.remove(path).unwrap_or_default())
         })
         .collect();
-    Ok((placed, outside_modules, rust_crates))
+    Ok((placed, shared, generated, outside_modules, rust_crates))
 }
 
-/// The placed documents, the units no namespace reaches, and the crate of each Rust unit.
-type ProjectPlacements<'source> = (
-    Vec<PlacedFacts<'source>>,
+/// The placement of each document, the other placements of shared Rust sources with the
+/// index of their document, the facts of each document with the declarations macros
+/// generate in it, the units no namespace reaches, and the crate of each Rust unit.
+type ProjectPlacements = (
+    Vec<DocumentPlacement>,
+    Vec<(usize, DocumentPlacement)>,
+    Vec<Option<Arc<rift_syntax::SyntaxFacts>>>,
     BTreeSet<rift_core::SourceUnitId>,
     BTreeMap<rift_core::SourceUnitId, String>,
 );

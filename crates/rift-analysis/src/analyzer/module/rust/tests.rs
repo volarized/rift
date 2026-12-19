@@ -3907,9 +3907,8 @@ fn a_module_two_library_routes_and_a_binary_reach_has_every_address() {
 }
 
 #[test]
-fn files_that_include_each_other_through_path_attributes_have_bounded_addresses() {
-    // Cargo refuses the cycle as circular modules; each walk stops where a file would
-    // reach itself again.
+fn files_that_include_each_other_through_path_attributes_refuse_the_inventory() {
+    // rustc refuses the cycle as circular modules.
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
         &[
@@ -3925,15 +3924,93 @@ fn files_that_include_each_other_through_path_attributes_have_bounded_addresses(
             ),
         ],
     );
-    assert_addresses(
-        &prepared,
+    assert!(prepared.anchors.is_empty());
+    assert!(prepared.shared_rust_modules.is_empty());
+}
+
+#[test]
+fn a_module_five_integration_tests_declare_has_an_address_in_each() {
+    let names = ["alpha", "beta", "delta", "gamma", "omega"];
+    let mut files = names
+        .iter()
+        .map(|name| (format!("tests/{name}.rs"), "mod common;\n".to_owned()))
+        .collect::<Vec<_>>();
+    files.push((
+        "tests/common/mod.rs".to_owned(),
+        "pub fn helper() {}\n".to_owned(),
+    ));
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    let mut helpers = projected_addresses(&prepared, "tests/common/mod.rs", "helper");
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        names.map(|name| format!("rift://symbol/rust/{name}/common#helper"))
+    );
+}
+
+#[test]
+fn a_module_one_target_declares_twice_and_another_once_has_every_address() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
         &[
-            ("src/a.rs", "A", "engine/a#A"),
-            ("src/b.rs", "B", "engine/a/b#B"),
+            (
+                "tests/first.rs",
+                "#[path = \"support/shared.rs\"]\nmod left;\n#[path = \"support/shared.rs\"]\nmod right;\n",
+            ),
+            (
+                "tests/second.rs",
+                "#[path = \"support/shared.rs\"]\nmod only;\n",
+            ),
+            ("tests/support/shared.rs", "pub fn helper() {}\n"),
         ],
     );
-    assert_projected(&prepared, "src/a.rs", "A", &["app/a#A"]);
-    assert_projected(&prepared, "src/b.rs", "B", &["app/a/b#B"]);
+    let mut helpers = projected_addresses(&prepared, "tests/support/shared.rs", "helper");
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        [
+            "rift://symbol/rust/first/left#helper",
+            "rift://symbol/rust/first/right#helper",
+            "rift://symbol/rust/second/only#helper",
+        ]
+    );
+}
+
+#[test]
+fn a_thread_local_static_has_an_address_in_each_placement_of_its_module() {
+    let single = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[(
+            "src/lib.rs",
+            "thread_local! { static VALUE: u8 = 0; }\npub struct Root;\n",
+        )],
+    );
+    assert_addresses(&single, &[("src/lib.rs", "VALUE", "app#VALUE")]);
+    let binary = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[(
+            "src/main.rs",
+            "thread_local! { static VALUE: u8 = 0; }\nfn main() {}\n",
+        )],
+    );
+    assert_addresses(&binary, &[("src/main.rs", "VALUE", "app#VALUE")]);
+    let shared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "thread_local! { static VALUE: u8 = 0; }\npub struct State;\n",
+            ),
+        ],
+    );
+    assert_addresses(&shared, &[("src/state.rs", "VALUE", "engine/state#VALUE")]);
+    assert_projected(&shared, "src/state.rs", "VALUE", &["app/state#VALUE"]);
 }
 
 /// A library whose module tree is a diamond of `#[path]` includes `depth` levels deep: two

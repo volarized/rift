@@ -56,14 +56,18 @@ pub(super) struct Routes {
     projecting: BTreeSet<RouteKey>,
     /// Every module path each file is reached at by any walk.
     reached: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// The declarations that reach each file: the declaring file and the module name it
+    /// gives, for plain `mod` items, `#[path]` items and modules a macro declares.
+    declared: BTreeMap<String, BTreeSet<(String, Vec<String>)>>,
 }
 
-/// Module paths one file may be reached at per distinct literal route that declares it.
+/// Module paths one crate may reach one file at per declaration that reaches the file.
 const PLACEMENTS_PER_ROUTE: usize = 4;
 
 impl Routes {
     /// Whether `namespace` lies below a module path `path` is already reached at: a module
-    /// cycle through `#[path]` or `mod` declarations, which Cargo refuses as circular.
+    /// cycle through `#[path]` or `mod` declarations, which rustc refuses as circular
+    /// modules.
     pub(super) fn cycles(&self, path: &str, namespace: &[String]) -> bool {
         self.reached.get(path).is_some_and(|held| {
             held.iter()
@@ -71,23 +75,33 @@ impl Routes {
         })
     }
 
+    /// Records the declarations of `parent` that reach each of `children`.
+    pub(super) fn declare(
+        &mut self,
+        parent: &str,
+        children: &[(String, Vec<String>, macros::Scope)],
+    ) {
+        for (child, local, _) in children {
+            self.declared
+                .entry(child.clone())
+                .or_default()
+                .insert((parent.to_owned(), local.clone()));
+        }
+    }
+
     /// Records that a walk reaches `path` at module `namespace`. Answers `false` once the
-    /// file is reached at more module paths than its budget allows: four for each distinct
-    /// literal route that declares it, so diamonds of `#[path]` includes cannot grow the
-    /// placements without end.
+    /// crate of that walk reaches the file at more module paths than its budget allows:
+    /// four for each declaration that reaches the file, so diamonds of includes cannot
+    /// grow the placements without end. Each crate has its own budget, so a module many
+    /// targets declare is reached once under each.
     pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
-        self.reached
-            .entry(path.to_owned())
-            .or_default()
-            .insert(namespace.to_vec());
-        let held = self.reached.get(path).map_or(0, BTreeSet::len);
-        let routes = self
-            .literals
-            .range((path.to_owned(), Vec::new())..)
-            .take_while(|((child, _), _)| child == path)
-            .filter_map(|(_, route)| route.as_ref().map(|(parent, item, _)| (parent, *item)))
-            .collect::<BTreeSet<_>>()
-            .len();
+        let reached = self.reached.entry(path.to_owned()).or_default();
+        reached.insert(namespace.to_vec());
+        let held = reached
+            .iter()
+            .filter(|module| module.first() == namespace.first())
+            .count();
+        let routes = self.declared.get(path).map_or(0, BTreeSet::len);
         held <= routes.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
     }
 

@@ -3614,7 +3614,8 @@ fn test_rust_a_module_only_the_binary_declares_calls_into_the_binary() {
 #[test]
 fn test_rust_a_module_the_library_and_binary_declare_calls_into_each_crate() {
     // Cargo compiles `src/config.rs` once in the library and once in the binary, so
-    // `crate::helper()` there names both `helper` functions.
+    // `crate::helper()` there names both `helper` functions, and `value.run()` the method of
+    // each one's return type.
     let (_directory, index) = fixture_index(
         "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
         &[
@@ -3640,10 +3641,124 @@ fn test_rust_a_module_the_library_and_binary_declare_calls_into_each_crate() {
         ),
         ["src/lib.rs", "src/main.rs"]
     );
+    for to in [
+        "/example_project#Library/run",
+        "/example_project#Binary/run",
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/example_project/config#go", to),
+            "missing call to {to}"
+        );
+    }
+}
+
+/// Whether the index holds a declaration whose address ends in `suffix`.
+fn has_address(index: &WorkspaceIndex, suffix: &str) -> bool {
+    let view = index.symbol_view().expect("symbols");
+    view.normalized_graph().records().iter().any(|record| {
+        record
+            .identity()
+            .is_some_and(|identity| identity.as_str().ends_with(suffix))
+    })
+}
+
+#[test]
+fn test_rust_a_module_the_library_and_binary_declare_is_addressed_in_each_crate() {
+    // Cargo compiles `src/state.rs` once in the library `engine` and once in the binary
+    // `app`, so its declarations have an address in each crate.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() { state::load(); }\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\npub fn load() -> State { State }\n",
+            ),
+        ],
+    );
+    for address in [
+        "/engine/state#State",
+        "/engine/state#load",
+        "/app/state#State",
+        "/app/state#load",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "/example_project/config#go",
-        "/example_project#Library/run"
+        "/app#main",
+        "/app/state#load"
     ));
+}
+
+#[test]
+fn test_rust_a_module_five_integration_tests_declare_is_addressed_in_each() {
+    let names = ["alpha", "beta", "delta", "gamma", "omega"];
+    let mut files = names
+        .iter()
+        .map(|name| (format!("tests/{name}.rs"), "mod common;\n".to_owned()))
+        .collect::<Vec<_>>();
+    files.push(("src/lib.rs".to_owned(), "pub fn run() {}\n".to_owned()));
+    files.push((
+        "tests/common/mod.rs".to_owned(),
+        "pub fn helper() {}\n".to_owned(),
+    ));
+    let files = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index(PLAIN_MANIFEST, &files);
+    for name in names {
+        let address = format!("/{name}/common#helper");
+        assert!(has_address(&index, &address), "missing {address}");
+    }
+}
+
+#[test]
+fn test_rust_a_module_one_target_declares_twice_and_another_once_keeps_every_address() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn run() {}\n"),
+            (
+                "tests/first.rs",
+                "#[path = \"support/shared.rs\"]\nmod left;\n#[path = \"support/shared.rs\"]\nmod right;\n",
+            ),
+            (
+                "tests/second.rs",
+                "#[path = \"support/shared.rs\"]\nmod only;\n",
+            ),
+            ("tests/support/shared.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    for address in [
+        "/first/left#helper",
+        "/first/right#helper",
+        "/second/only#helper",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+}
+
+#[test]
+fn test_rust_thread_local_statics_are_addressed_in_each_placement_of_their_module() {
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='engine'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod state;\nthread_local! { static ROOT: u8 = 0; }\n",
+            ),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "thread_local! { static VALUE: u8 = 0; }\npub struct State;\n",
+            ),
+        ],
+    );
+    for address in ["/engine#ROOT", "/engine/state#VALUE", "/app/state#VALUE"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
 }
