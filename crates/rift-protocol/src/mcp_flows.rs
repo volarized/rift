@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::context::ReadContext;
 use crate::identity::{SourceAddress, SymbolAddress};
 use crate::mcp_edges::CandidateEdge;
 use crate::read::{ExactKind, ReadWarning};
@@ -48,6 +49,74 @@ impl FlowEndpoint {
     }
 }
 
+/// One end of a flow in a `flows` call: a symbol address or a source address.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum FlowAddress {
+    /// Every source of a symbol.
+    Symbol(SymbolAddress),
+    /// The source at this address, or the callable scope its range selects.
+    Source(SourceAddress),
+}
+
+impl From<FlowAddress> for FlowEndpoint {
+    fn from(address: FlowAddress) -> Self {
+        match address {
+            FlowAddress::Symbol(symbol) => Self::Symbol(symbol),
+            FlowAddress::Source(source) => Self::Source(source),
+        }
+    }
+}
+
+/// Finds the paths from one symbol or source to another along their edges.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.109"))]
+#[schemars(extend("examples" = [
+    {"from": "rift://symbol/rust/example_project/config#load_default_config", "to": "rift://symbol/rust/example_project/config#parse_config"},
+    {"from": "rift://source?namespace=local&path=src/config.rs#412-515", "to": "rift://symbol/rust/example_project/config#parse_config", "context": "worktree=agent-a"}
+]))]
+pub struct FlowsParams {
+    /// What to read. Absent, the live files of the main worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ReadContext>,
+    /// Address of a symbol or a source.
+    pub from: FlowAddress,
+    /// Address of a symbol or a source.
+    pub to: FlowAddress,
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Flows per page, at most 32.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
+    pub max_results: u64,
+}
+
+impl FlowsParams {
+    /// The flow read this call selects: the namespace of its context, and the release of
+    /// its package or `commit`, the commit its `revision` names, resolved by the caller.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::identity::candidate_context`].
+    pub fn request(
+        &self,
+        commit: Option<Revision>,
+    ) -> Result<FlowsToolParams, rift_error::RiftError> {
+        let (context, release) = crate::identity::candidate_context(self.context.as_ref())?;
+        Ok(FlowsToolParams {
+            context,
+            registry: None,
+            from: self.from.clone().into(),
+            to: self.to.clone().into(),
+            revision: release.or(commit),
+            page: self.page,
+            max_results: self.max_results,
+        })
+    }
+}
+
 /// A symbol address with the `symbols` candidate selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +134,8 @@ pub struct FlowSelection {
     pub binding: Option<SymbolBinding>,
 }
 
-/// Reads the paths of edges that lead from one endpoint to another in one read context.
+/// Reads the paths of edges that lead from one endpoint to another at one namespace and
+/// revision: the request of the global API and of a resolved `flows` call.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
@@ -94,13 +164,14 @@ pub struct FlowsToolParams {
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
-    /// Flows to return, at most 32.
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Flows per page, at most 32.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
     pub max_results: u64,
-    /// Opaque continuation from the preceding page with the same endpoints and revision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
 }
 
 /// One step of a candidate flow: the symbol it reaches and the exact kind that reached it.
@@ -182,9 +253,12 @@ pub enum FlowsToolResult {
         /// Distinct flows, shortest first.
         #[schemars(length(max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
-        /// Opaque continuation for the next page. Absence means enumeration ended.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_cursor: Option<String>,
+        /// Page of the answer. Starts at 1.
+        #[serde(default = "default_page")]
+        page: u64,
+        /// Whether a flow follows the last one of this page.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
 
         /// Competing claims where a branch stopped, one edge per claim.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -306,6 +380,10 @@ fn default_max_results() -> u64 {
     FLOWS_MAX_RESULTS_DEFAULT
 }
 
+const fn default_page() -> u64 {
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,20 +479,58 @@ mod tests {
     }
 
     #[test]
-    fn selected_flow_pages_retain_sources_bindings_and_cursor()
+    fn selected_flow_pages_retain_sources_bindings_and_page()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-20";
         let request: FlowsToolParams = serde_json::from_value(json!({
             "from": {"fqdn": FROM, "source": source, "binding": {"resolver":"selected"}},
-            "to": source, "cursor":"page-one"
+            "to": source, "page": 2
         }))?;
         let answer = json!({"from":request.from,"to":request.to,"revision":"rift://revision/cargo/demo@1.0.0",
             "flows":[{"steps":[{"symbol":FROM,"source":source,"binding":{"resolver":"selected"}}, {"symbol":TO,"kind":"calls","source":source}]}],
-            "next_cursor":"page-two"});
+            "page": 2, "more": true});
         let decoded: FlowsToolResult = serde_json::from_value(answer.clone())?;
         assert!(decoded.is_valid_for_request(&request));
         assert_eq!(serde_json::to_value(decoded)?, answer);
-        assert_eq!(serde_json::to_value(request)?["cursor"], "page-one");
+        assert_eq!(serde_json::to_value(request)?["page"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_flows_call_takes_addresses_a_context_and_a_page() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let call: FlowsParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
+        assert_eq!(
+            (call.page, call.max_results),
+            (1, FLOWS_MAX_RESULTS_DEFAULT)
+        );
+        let request = call.request(None)?;
+        assert_eq!(
+            request.from,
+            FlowEndpoint::Symbol(SymbolAddress::parse(FROM)?)
+        );
+        assert!(request.context.is_local() && request.revision.is_none());
+        let source = "rift://source?namespace=local&path=src/app.rs#0-20";
+        let call: FlowsParams = serde_json::from_value(json!({
+            "from": source, "to": TO, "page": 3, "max_results": 32, "context": "package=pkg:cargo/demo@1.0.0"
+        }))?;
+        let request = call.request(None)?;
+        assert!(matches!(request.from, FlowEndpoint::Source(_)));
+        assert_eq!((request.page, request.max_results), (3, 32));
+        assert!(!request.context.is_local() && request.revision.is_some());
+        let schema = serde_json::to_value(schemars::schema_for!(FlowsParams))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        for example in schema["examples"].as_array().ok_or("examples")? {
+            assert!(validator.is_valid(example), "{example}");
+            serde_json::from_value::<FlowsParams>(example.clone())?;
+        }
+        for refused in [
+            json!({"from": FROM, "to": TO, "max_results": 33}),
+            json!({"from": FROM, "to": TO, "page": 0}),
+            json!({"from": {"fqdn": FROM}, "to": TO}),
+        ] {
+            assert!(!validator.is_valid(&refused), "{refused}");
+        }
         Ok(())
     }
 

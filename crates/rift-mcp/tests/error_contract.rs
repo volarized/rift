@@ -221,8 +221,7 @@ async fn a_failed_flow_read_is_temporarily_unavailable() -> TestResult {
                 &json!({
                     "from": "rift://symbol/rust/demo#helper_beacon",
                     "to": "rift://symbol/rust/demo#beacon",
-                    "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
-                    "revision": "rift://revision/cargo/demo@1.0.0",
+                    "context": "package=pkg:cargo/demo@1.0.0",
                 }),
             ))
             .await,

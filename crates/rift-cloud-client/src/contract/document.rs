@@ -405,7 +405,7 @@ fn edges() -> Value {
 fn flows() -> Value {
     json!({
         "summary": "Read flows between selected endpoints.",
-        "description": "Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `cursor` continues the same read. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
+        "description": "Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `page` selects one page of the flows. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
         "requestBody": {
             "description": "The pair of symbols and the release to read.",
             "required": true,

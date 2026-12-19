@@ -546,7 +546,7 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
                 to: to.clone(),
                 revision: None,
                 max_results: rift_protocol::mcp_flows::FLOWS_MAX_RESULTS,
-                cursor: None,
+                page: 1,
             };
             assert!(result.is_valid_for_request(&request));
         }

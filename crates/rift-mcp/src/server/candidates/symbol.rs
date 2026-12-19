@@ -1384,27 +1384,23 @@ mod tests {
         let FlowsToolResult::Flows {
             flows: full,
             revision,
-            next_cursor,
+            more,
             ..
         } = full
         else {
             return Err("full flow set".into());
         };
-        assert!(next_cursor.is_none());
+        assert!(!more);
         assert!(u64::try_from(full.len())? < params.max_results);
         assert!(!full.is_empty());
         params.revision = Some(revision);
-        let mut first_cursor = None;
         for size in [1, 2] {
             params.max_results = size;
-            params.cursor = None;
             let mut collected = Vec::new();
-            for _ in 0..=full.len() {
-                let Json(page) = server.read_flows(params.clone()).await?;
-                let FlowsToolResult::Flows {
-                    flows, next_cursor, ..
-                } = page
-                else {
+            for page in 1..=u64::try_from(full.len())? {
+                params.page = page;
+                let Json(answer) = server.read_flows(params.clone()).await?;
+                let FlowsToolResult::Flows { flows, more, .. } = answer else {
                     return Err("flow page continues".into());
                 };
                 assert!(u64::try_from(flows.len())? <= size);
@@ -1412,25 +1408,12 @@ mod tests {
                 let end = collected.len() + flows.len();
                 assert_eq!(flows, full[collected.len()..end]);
                 collected.extend(flows);
-                first_cursor = first_cursor.or_else(|| next_cursor.clone());
-                params.cursor = next_cursor;
-                if params.cursor.is_none() {
+                if !more {
                     break;
                 }
             }
-            assert!(params.cursor.is_none(), "enumeration ends");
             assert_eq!(collected, full);
         }
-        params.cursor = Some(first_cursor.ok_or("first page has a continuation")?);
-        std::mem::swap(&mut params.from, &mut params.to);
-        let failure = server
-            .read_flows(params)
-            .await
-            .err()
-            .ok_or("cursor selects another flow")?;
-        assert!(
-            matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "invalid_request")
-        );
         Ok(())
     }
 

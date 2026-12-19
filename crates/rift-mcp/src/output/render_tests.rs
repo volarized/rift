@@ -3404,7 +3404,8 @@ fn walked_flows(
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Flows {
-        next_cursor: None,
+        page: 1,
+        more: false,
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),

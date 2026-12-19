@@ -2277,18 +2277,20 @@ impl RiftMcp {
         Box::pin(self.read_edges(request)).await
     }
 
-    /// Reads the flows from `from` to `to`: paths of established edges, shortest first, each
-    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
-    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
-    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
-    /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
-    /// direct edges of one symbol.
+    /// Finds the paths from one symbol to another along their edges, shortest first. Each step
+    /// names the kind of the edge that reaches it. `from` and `to` are symbol or source
+    /// addresses; a source selects a contribution or a callable scope inside it. `page` and
+    /// `max_results` page the flows. Use `edges` for the direct edges of one symbol.
     #[tool(title = "Find flows", annotations(read_only_hint = true))]
     async fn flows(
         &self,
-        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
+        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
-        Box::pin(self.read_flows(params)).await
+        let commit = self.context_commit(params.context.as_ref()).await;
+        let request = commit
+            .and_then(|commit| params.request(commit))
+            .map_err(candidates::read_failure)?;
+        Box::pin(self.read_flows(request)).await
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges

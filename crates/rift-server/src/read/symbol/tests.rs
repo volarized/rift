@@ -1966,7 +1966,7 @@ fn walk_between(
     };
     let limits = FlowWalkLimits {
         flows_max: 4,
-        cursor: None,
+        skip: 0,
     };
     let filter = FlowFilter {
         direction,
