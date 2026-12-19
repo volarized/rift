@@ -50,17 +50,51 @@ impl SharedRustModule {
 /// The module paths the walk of one target root holds each file at. Cargo compiles each
 /// target as its own crate, so module cycles and the placement budget are judged inside
 /// one walk; a library and the binary named after its package walk apart.
-#[derive(Default)]
 pub(super) struct Reach {
     held: BTreeMap<String, BTreeSet<Vec<String>>>,
     /// Module paths the walk holds beside the first one of each file.
     repeated: usize,
+    /// Repeated module paths the walk may hold.
+    budget: usize,
+    /// Whether the walk already left a module path out for its budget.
+    spent: bool,
 }
 
-/// Module paths one walk may hold beside the first one of each of its files.
-const REPEATED_PLACEMENTS_MAX: usize = 4096;
+/// Repeated module paths every walk may hold, whatever the size of its inventory.
+const REPEATED_PLACEMENTS_BASE: usize = 32_768;
+/// Repeated module paths a walk may hold more for each file of its inventory.
+const REPEATED_PLACEMENTS_PER_FILE: usize = 64;
+
+/// The module paths one walk over an inventory of `files` files may hold beside the first
+/// one of each file. The budget bounds the work of a walk, not what Cargo builds: it
+/// grows with the inventory, so module trees that repeat a few files at several levels
+/// stay within it.
+pub(super) fn placement_budget(files: usize) -> usize {
+    REPEATED_PLACEMENTS_BASE.saturating_add(files.saturating_mul(REPEATED_PLACEMENTS_PER_FILE))
+}
+
+/// Whether a walk took a module path it reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reached {
+    /// The walk holds the module path.
+    Held,
+    /// The module path is the first one past the budget of the walk.
+    Past,
+    /// The walk left out a module path before this one.
+    PastAgain,
+}
 
 impl Reach {
+    /// A walk that holds nothing and may hold `budget` repeated module paths.
+    pub(super) fn new(budget: usize) -> Self {
+        Self {
+            held: BTreeMap::new(),
+            repeated: 0,
+            budget,
+            spent: false,
+        }
+    }
+
     /// Records that the walk holds `path` at module `namespace`, as it holds its root.
     pub(super) fn hold(&mut self, path: &str, namespace: &[String]) {
         let held = self.held.entry(path.to_owned()).or_default();
@@ -91,21 +125,28 @@ impl Reach {
         self.held
     }
 
-    /// Records that the walk reaches `path` at module `namespace`. Answers `false` once
-    /// the walk holds more repeated module paths than its budget. A file takes one module
-    /// path for each one of each file that declares it, so includes repeated at several
-    /// levels multiply, and diamonds of includes double the module paths at each level.
-    /// The module paths of the declaring files do not bound that growth, so the budget
-    /// counts the repeated module paths of the whole walk; a module tree that places each
-    /// file once spends none of it.
-    pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
-        self.hold(path, namespace);
-        self.repeated <= REPEATED_PLACEMENTS_MAX
+    /// Records that the walk reaches `path` at module `namespace`, unless that module
+    /// path is a repeated one past the budget of the walk, which the walk does not hold.
+    /// A file takes one module path for each one of each file that declares it, so
+    /// includes repeated at several levels multiply, and diamonds of includes double the
+    /// module paths at each level. The module paths of the declaring files do not bound
+    /// that growth, so the budget counts the repeated module paths of the whole walk; a
+    /// module tree that places each file once spends none of it.
+    pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> Reached {
+        let first = self.held.get(path).is_none_or(BTreeSet::is_empty);
+        if first || self.holds(path, namespace) || self.repeated < self.budget {
+            self.hold(path, namespace);
+            return Reached::Held;
+        }
+        if std::mem::replace(&mut self.spent, true) {
+            Reached::PastAgain
+        } else {
+            Reached::Past
+        }
     }
 }
 
 /// Direct literal declarations are the only supported authority for projecting a unit twice.
-#[derive(Default)]
 pub(super) struct Routes {
     literals: BTreeMap<RouteKey, Option<Route>>,
     alternatives: BTreeMap<String, BTreeSet<Vec<String>>>,
@@ -115,12 +156,32 @@ pub(super) struct Routes {
     reached: BTreeSet<RouteKey>,
     /// What each target-root walk holds, by the ordinal of its root.
     walks: BTreeMap<usize, Reach>,
+    /// Repeated module paths each walk may hold.
+    budget: usize,
 }
 
 impl Routes {
+    /// Routes of walks that each may hold `budget` repeated module paths.
+    pub(super) fn new(budget: usize) -> Self {
+        Self {
+            literals: BTreeMap::new(),
+            alternatives: BTreeMap::new(),
+            projecting: BTreeSet::new(),
+            reached: BTreeSet::new(),
+            walks: BTreeMap::new(),
+            budget,
+        }
+    }
+
+    /// What `walk` holds.
+    fn walk(&mut self, walk: usize) -> &mut Reach {
+        let budget = self.budget;
+        self.walks.entry(walk).or_insert_with(|| Reach::new(budget))
+    }
+
     /// Records that `walk` holds its root `path` at module `namespace`.
     pub(super) fn enter(&mut self, walk: usize, path: &str, namespace: &[String]) {
-        self.walks.entry(walk).or_default().hold(path, namespace);
+        self.walk(walk).hold(path, namespace);
     }
 
     /// Whether `walk` reaches `path` at `namespace` below a module path it already holds
@@ -138,11 +199,14 @@ impl Routes {
             .is_some_and(|reach| reach.holds(path, namespace))
     }
 
-    /// Records that `walk` reaches `path` at module `namespace`, and answers whether that
-    /// stays within the budget of the walk.
-    pub(super) fn reach(&mut self, walk: usize, path: &str, namespace: &[String]) -> bool {
-        self.reached.insert((path.to_owned(), namespace.to_vec()));
-        self.walks.entry(walk).or_default().reach(path, namespace)
+    /// Records that `walk` reaches `path` at module `namespace`, unless that passes the
+    /// budget of the walk.
+    pub(super) fn reach(&mut self, walk: usize, path: &str, namespace: &[String]) -> Reached {
+        let reached = self.walk(walk).reach(path, namespace);
+        if reached == Reached::Held {
+            self.reached.insert((path.to_owned(), namespace.to_vec()));
+        }
+        reached
     }
 
     /// Whether any walk already reached `path` at module `namespace`.

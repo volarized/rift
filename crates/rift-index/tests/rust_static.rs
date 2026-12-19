@@ -4699,3 +4699,130 @@ fn test_rust_three_levels_of_five_includes_keep_every_address_and_call() {
         );
     }
 }
+
+#[test]
+fn test_rust_six_levels_of_five_includes_keep_the_library_addresses() {
+    // Each level declares the next file five times, so the library holds 19530 module
+    // paths beside its root. cargo builds it, and the walk keeps it within its budget.
+    let include = |file: &str| {
+        (0..5)
+            .map(|index| format!("#[path = \"{file}\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let root = format!(
+        "{}pub fn root() {{ leaf(); }}\nfn leaf() {{}}\n",
+        include("a.rs")
+    );
+    let levels = ["b.rs", "c.rs", "d.rs", "e.rs", "f.rs"].map(include);
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/a.rs", levels[0].as_str()),
+            ("src/b.rs", levels[1].as_str()),
+            ("src/c.rs", levels[2].as_str()),
+            ("src/d.rs", levels[3].as_str()),
+            ("src/e.rs", levels[4].as_str()),
+            ("src/f.rs", "pub fn end() {}\n"),
+        ],
+    );
+    for address in [
+        "/fixture#root",
+        "/fixture/m0/m0/m0/m0/m0/m0#end",
+        "/fixture/m4/m4/m4/m4/m4/m4#end",
+        "/fixture/m2/m3/m1/m4/m0/m2#end",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+}
+
+#[test]
+fn test_rust_an_example_that_repeats_includes_past_its_budget_leaves_the_other_crates() {
+    // The example includes one file 200 times, and that file includes 260 others once:
+    // no file has more than 200 module paths, and the example 52200. It alone leaves the
+    // index; the library and the other example keep their addresses.
+    let repeated = (0..200)
+        .map(|index| format!("#[path = \"wide/hub.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let hub = (0..260)
+        .map(|index| format!("#[path = \"n{index}.rs\"]\npub mod n{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "pub fn root() { leaf(); }\nfn leaf() {}\n".to_owned(),
+        ),
+        ("examples/sound.rs".to_owned(), "fn main() {}\n".to_owned()),
+        (
+            "examples/wide.rs".to_owned(),
+            format!("{repeated}fn main() {{}}\n"),
+        ),
+        ("examples/wide/hub.rs".to_owned(), hub),
+    ];
+    files.extend((0..260).map(|index| {
+        (
+            format!("examples/wide/n{index}.rs"),
+            "pub fn end() {}\n".to_owned(),
+        )
+    }));
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &selected,
+    );
+    for address in ["/fixture#root", "/fixture#leaf", "/sound#main"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(!has_address(&index, "/wide#main"));
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+}
+
+#[test]
+fn test_rust_examples_refused_on_successive_walks_leave_a_sound_example_its_addresses() {
+    // `first` and `third` declare themselves through the `mod` item a transparent macro
+    // passes on, and both include `ex/t.rs`: the first walk refuses both. Without them
+    // the walk of `second` follows `ex/t.rs` back to its own root, and the second walk
+    // refuses it. `cargo check --example sound` succeeds, and `sound` keeps its address.
+    let keep = "macro_rules! keep { ($($item:item)*) => { $( #[cfg(all())] $item )* } }\n";
+    let (first, second, third) = (
+        format!("{keep}keep! {{ mod a; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod mid; }}\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod c; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+    );
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\nautoexamples=false\n\
+         [[example]]\nname='first'\npath='ex/a.rs'\n\
+         [[example]]\nname='second'\npath='ex/b.rs'\n\
+         [[example]]\nname='third'\npath='ex/c.rs'\n\
+         [[example]]\nname='sound'\npath='ex/sound.rs'\n",
+        &[
+            ("src/lib.rs", "pub fn root() {}\n"),
+            ("ex/a.rs", first.as_str()),
+            ("ex/b.rs", second.as_str()),
+            ("ex/c.rs", third.as_str()),
+            ("ex/mid.rs", "#[path = \"t.rs\"]\npub mod u;\n"),
+            ("ex/t.rs", "#[path = \"b.rs\"]\npub mod back;\n"),
+            ("ex/sound.rs", "fn main() {}\n"),
+        ],
+    );
+    for address in ["/fixture#root", "/sound#main"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+}
