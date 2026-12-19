@@ -292,6 +292,7 @@ async fn map_packages(files: &[(&str, &str)]) -> TestResult<(Value, String)> {
     Ok((body["packages"].clone(), block))
 }
 
+/// Rust row: reads the exact version from `rust-toolchain.toml`.
 #[tokio::test]
 async fn the_map_reads_the_rust_version_project() -> TestResult {
     let (packages, text) = map_packages(&[
@@ -324,6 +325,7 @@ async fn the_map_reads_the_rust_version_project() -> TestResult {
     Ok(())
 }
 
+/// Python row: reads the exact version from `.python-version`.
 #[tokio::test]
 async fn the_map_reads_the_python_version_project() -> TestResult {
     let (packages, text) = map_packages(&[
@@ -349,6 +351,7 @@ async fn the_map_reads_the_python_version_project() -> TestResult {
     Ok(())
 }
 
+/// Node row: reads the exact version from `.nvmrc`.
 #[tokio::test]
 async fn the_map_reads_the_node_version_project() -> TestResult {
     let (packages, text) = map_packages(&[
@@ -372,9 +375,11 @@ async fn the_map_reads_the_node_version_project() -> TestResult {
     Ok(())
 }
 
+/// TypeScript row: lockfile version `5.9.3` takes precedence over manifest range `~5.9.0`.
 #[tokio::test]
 async fn the_map_reads_the_typescript_version_project() -> TestResult {
     let (packages, text) = map_packages(&[
+        // The explicit registry keeps the npm row canonical for the version assertion.
         (
             ".npmrc",
             include_str!("fixtures/versions/typescript/.npmrc"),
@@ -409,6 +414,7 @@ async fn the_map_reads_the_typescript_version_project() -> TestResult {
     Ok(())
 }
 
+/// Java row: reads the Maven release from `pom.xml`.
 #[tokio::test]
 async fn the_map_reads_the_java_version_project() -> TestResult {
     let (packages, text) = map_packages(&[
@@ -431,6 +437,7 @@ async fn the_map_reads_the_java_version_project() -> TestResult {
     Ok(())
 }
 
+/// Kotlin row: stdlib `2.0.21` takes precedence over plugin `2.1.0`; `jvmToolchain` sets Java.
 #[tokio::test]
 async fn the_map_reads_the_kotlin_version_project() -> TestResult {
     let (packages, text) = map_packages(&[
