@@ -1,0 +1,2 @@
+def beacon():
+    pass
