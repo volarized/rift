@@ -323,6 +323,7 @@ impl ModuleWalk {
                     input.syntax(),
                     (library, &ordinary, configurations),
                 );
+                self.routes.declare(&path, &children);
                 for (child, ..) in &children {
                     self.binding_dependents
                         .entry(path.clone())
@@ -371,6 +372,7 @@ impl ModuleWalk {
             });
             WalkSteps::time(&mut steps.routes, || {
                 self.routes.record(file, &namespace, &ordinary, &children);
+                self.routes.declare(&path, &children);
             });
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
             if !self.in_targets {
@@ -734,20 +736,26 @@ fn queue_module_children(
         if previous == Some(&child_namespace) || routes.reached(&child, &child_namespace) {
             continue;
         }
-        // A module path below one the file already holds is a module cycle; Cargo refuses
+        // A module path below one the file already holds is a module cycle; rustc refuses
         // it as circular modules.
         if previous.is_some_and(|module| {
             module.len() < child_namespace.len() && child_namespace.starts_with(module)
         }) || routes.cycles(&child, &child_namespace)
         {
-            continue;
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Refused a Rust module tree whose modules are circular"
+            );
+            return false;
         }
         if !routes.reach(&child, &child_namespace) {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %child,
-                "Refused a Rust module tree that reaches one file under more module paths than its routes allow"
+                "Refused a Rust module tree that reaches one file under more module paths than its declarations allow"
             );
             return false;
         }
@@ -1177,17 +1185,22 @@ fn target_paths(
     reached
 }
 
+/// Module paths `reached_modules` follows one file at; the module walk refuses a tree
+/// that reaches a file at more.
+const REACHED_MODULE_PATHS_MAX: usize = 64;
+
 /// The files the module trees of `roots` reach through `mod` items, each root read in
-/// its own folder with its own module path, and the module path that first reaches each
-/// file. A file whose source is not valid ends its branch.
+/// its own folder with its own module path, and every module path that reaches each
+/// file. A file whose source is not valid ends its branch, and so does a module path
+/// below one the file already holds.
 fn reached_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
     roots: impl IntoIterator<Item = (String, Vec<String>)>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut reached = BTreeMap::new();
+) -> Contested {
+    let mut reached = Contested::new();
     let mut pending = roots
         .into_iter()
         .map(|(root, module)| {
@@ -1202,10 +1215,15 @@ fn reached_modules(
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        if reached.contains_key(&path) {
+        let held = reached.entry(path.clone()).or_default();
+        if held.len() >= REACHED_MODULE_PATHS_MAX
+            || held
+                .iter()
+                .any(|known| known.len() <= module.len() && module.starts_with(known))
+        {
             continue;
         }
-        reached.insert(path.clone(), module.clone());
+        held.insert(module.clone());
         if !original_source_is_valid(file, originals) {
             continue;
         }
@@ -1248,8 +1266,8 @@ fn contested_modules(
             configurations,
             [(root.clone(), namespace.clone())],
         );
-        for (path, module) in reached {
-            modules.entry(path).or_default().insert(module);
+        for (path, reached) in reached {
+            modules.entry(path).or_default().extend(reached);
         }
     }
     modules.retain(|_, modules| modules.len() > 1);

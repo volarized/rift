@@ -689,9 +689,10 @@ impl<'source> Namespaces<'source> {
                 work.charge();
                 let file = files.get(method.target.file.path.as_str())?;
                 let range = method.implementation.type_path;
+                // The crate key tells the binary named after its package from the library.
                 let canonical = self
                     .type_target(file, range, work)
-                    .and_then(Target::admitted_path);
+                    .and_then(|owner| self.key_path(owner));
                 let canonical = if let Some(mut canonical) = canonical {
                     canonical.push(path.last()?.clone());
                     Some(canonical)
