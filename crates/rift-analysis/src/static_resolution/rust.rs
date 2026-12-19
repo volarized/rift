@@ -83,6 +83,9 @@ pub(super) struct Namespaces<'source> {
     bounds: BTreeMap<(&'source str, ByteRange), Vec<ByteRange>>,
     unavailable: BTreeSet<(&'source str, ByteRange)>,
     return_owners: BTreeMap<(&'source str, ByteRange), CallableReturn<'source>>,
+    /// The return owners of each shared placement, read in the crate of that placement.
+    shared_return_owners:
+        BTreeMap<(&'source str, &'source SymbolAddress, ByteRange), CallableReturn<'source>>,
     local_deref: BTreeMap<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
     referents: BTreeMap<(&'source str, ByteRange), (Target<'source>, Target<'source>)>,
     conditional_modules: BTreeSet<Vec<String>>,
@@ -413,14 +416,15 @@ impl<'source> Namespaces<'source> {
             previous,
             shared.is_empty() && input.namespace().is_local(),
         )?;
-        namespaces.index_shared_methods(shared, input, admitted_binding, work);
+        namespaces.index_shared_members(shared, input, admitted_binding, work);
         Some(namespaces)
     }
 
     /// Adds the inherent methods and associated functions of each shared source under the
     /// type their implementation names in the crate of that placement, so a receiver or a
-    /// type path there selects the member of its own crate.
-    fn index_shared_methods(
+    /// type path there selects the member of its own crate. The declared return type of
+    /// each callable there names its owner in that crate as well.
+    fn index_shared_members(
         &mut self,
         shared: &'source [StaticSource<'source>],
         input: &crate::ModulePlacementInput<'_>,
@@ -476,7 +480,62 @@ impl<'source> Namespaces<'source> {
                     implementation,
                 });
             }
+            let Some(module) = document.placement.module() else {
+                continue;
+            };
+            for &(name, result) in file.facts.declared_types() {
+                work.charge();
+                if let Some(returned) = self.declared_return(&file, name, result, work) {
+                    self.shared_return_owners
+                        .insert((document.path.as_str(), module, name), returned);
+                }
+            }
         }
+    }
+
+    /// The return owner of a callable: the one of its own placement for a shared source.
+    fn returned(&self, callable: Target<'source>) -> Option<&CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
+        if let Some(module) = callable.file.placement.module()
+            && self.shared_files.contains_key(&(path, module))
+        {
+            return self.shared_return_owners.get(&(path, module, name));
+        }
+        self.return_owners.get(&(path, name))
+    }
+
+    /// The owner the declared type `result` of the callable or field named at `name`
+    /// selects in the crate `file` is read in.
+    fn declared_return(
+        &self,
+        file: &File<'source>,
+        name: ByteRange,
+        result: ByteRange,
+        work: &mut Work,
+    ) -> Option<CallableReturn<'source>> {
+        if file.declared_types.get(&name).copied().flatten() != Some(result)
+            || file.conditional(result)
+        {
+            return None;
+        }
+        let callable = file.target_at(name).filter(|target| {
+            target.symbol.kinds.contains(&SymbolKind::Callable)
+                || RustSymbolKind::Field.matches(target.symbol.kind)
+        })?;
+        let owner = self.edge_type_target(file, result, work).or_else(|| {
+            if !RustKeyword::SelfType.matches(file.text(result)?) {
+                return None;
+            }
+            file.qualified_target(callable.symbol.container.as_deref()?)
+                .filter(|target| {
+                    RustSymbolKind::Trait.matches(target.symbol.kind) && self.available(*target)
+                })
+        })?;
+        Some(CallableReturn {
+            owner,
+            written: result,
+        })
     }
 
     fn prepare_members(
@@ -551,37 +610,9 @@ impl<'source> Namespaces<'source> {
         }) {
             self.admit_calls(path, file.facts, work);
             for &(name, result) in file.facts.declared_types() {
-                if file.declared_types.get(&name).copied().flatten() != Some(result) {
-                    continue;
-                }
                 work.charge();
-                if file.conditional(result) {
-                    continue;
-                }
-                let Some(callable) = file.target_at(name).filter(|target| {
-                    target.symbol.kinds.contains(&SymbolKind::Callable)
-                        || RustSymbolKind::Field.matches(target.symbol.kind)
-                }) else {
-                    continue;
-                };
-                let owner = self.edge_type_target(file, result, work).or_else(|| {
-                    if !RustKeyword::SelfType.matches(file.text(result)?) {
-                        return None;
-                    }
-                    file.qualified_target(callable.symbol.container.as_deref()?)
-                        .filter(|target| {
-                            RustSymbolKind::Trait.matches(target.symbol.kind)
-                                && self.available(*target)
-                        })
-                });
-                if let Some(owner) = owner {
-                    self.return_owners.insert(
-                        (path, name),
-                        CallableReturn {
-                            owner,
-                            written: result,
-                        },
-                    );
+                if let Some(returned) = self.declared_return(file, name, result, work) {
+                    self.return_owners.insert((path, name), returned);
                 }
             }
         }

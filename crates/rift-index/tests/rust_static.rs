@@ -3855,3 +3855,28 @@ fn test_rust_a_shared_module_method_calls_the_items_of_its_own_crate() {
     .map(|(from, to)| (from.to_owned(), to.to_owned()));
     assert_eq!(state_calls(&index), expected.into_iter().collect());
 }
+
+#[test]
+fn test_rust_a_shared_module_factory_result_calls_the_method_of_its_own_placement() {
+    // `make()` returns the `State` of the crate that compiles the placement, so
+    // `value.run()` names that crate's `State::run`.
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\nimpl State { pub fn run(&self) {} }\npub fn make() -> State { State }\npub fn invoke() { let value = make(); value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/engine/state#invoke", "/engine/state#make"),
+        ("/engine/state#invoke", "/engine/state#State/run"),
+        ("/app/state#invoke", "/app/state#make"),
+        ("/app/state#invoke", "/app/state#State/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
