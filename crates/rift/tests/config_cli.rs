@@ -712,47 +712,83 @@ fn edited_and_restarted(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        if let Ok((next, _)) = repository_server(root)
-            && next != pid
+        if let Some(next) = server_cli::serving_document(root)
+            && next.pid != pid
         {
-            return Ok(next);
+            return Ok(next.pid);
         }
     }
     Err(format!("the edit to {} restarted no server", edit.1).into())
 }
 
-/// A restart while the server builds its first index names the stopped build between the
-/// restart and the stop.
+/// The server reads an uncommitted server-start edit in the main worktree, even on
+/// another branch. The same edit in a linked worktree keeps the running server's settings.
 #[test]
-fn test_config_cli_restart_during_the_first_build_names_the_stopped_build() -> TestResult {
-    let directory = server_cli::slow_first_build_repository()?;
-    let root = directory.path();
-    let _cleanup = harness::StopOnDrop::new(root);
-    let failure_window = harness::FailureWindow::begin(root);
-    let started = rift_in(root, &["server", "start"])?;
+fn test_config_cli_uncommitted_main_edit_restarts_but_linked_edit_keeps_the_server() -> TestResult {
+    let directory = harness::workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    let file = root.join("rift.toml");
+    let original = fs::read_to_string(&file)?.replace("[server]\n", "[server]\nworkspaces = 16\n");
+    fs::write(&file, &original)?;
+    rift_history::fixture::init(&root);
+    rift_history::fixture::commit_all(&root, "add the workspace");
+    rift_history::fixture::git(&root, &["checkout", "-qb", "agent-a"]);
+    let linked_parent = tempfile::tempdir()?;
+    let linked = linked_parent.path().join("codex-1");
+    rift_history::fixture::git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().ok_or("the fixture path is UTF-8")?,
+        ],
+    );
+    let _cleanup = harness::StopOnDrop::new(&root);
+    let failure_window = harness::FailureWindow::begin(&root);
+    // Starting from the linked worktree still reads the main worktree's file.
+    let started = rift_in(&linked, &["server", "start"])?;
     assert!(started.status.success(), "{started:?}");
-    let first = server_cli::serving_document(root).ok_or("the started server serves")?;
-    server_cli::require_first_build_running(&first)?;
-
-    let restarted = rift_in(root, &["config", "set", "server.workspaces", "19"])?;
-    assert!(restarted.status.success(), "{restarted:?}");
-    let text = said(&restarted);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
+    let first = server_cli::serving_document(&root).ok_or("the started server serves")?;
+    assert_eq!(first.server.workspaces, 16);
     assert_eq!(
-        lines[1], "⏳ Restarting the rift server, so that it uses server.workspaces = 19",
-        "{text}"
+        server_cli::serving_document(&linked)
+            .ok_or("the linked worktree shares the server")?
+            .pid,
+        first.pid
     );
-    assert!(lines[2].starts_with("✋ Index build stopped"), "{text}");
-    assert!(
-        lines[2].ends_with("; the new server starts it again"),
-        "{text}"
+
+    let changed = original.replace("workspaces = 16", "workspaces = 19");
+    fs::write(linked.join("rift.toml"), &changed)?;
+    // Four seconds exceeds the one-second watch tick and two-second restart settle.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        let serving = server_cli::serving_document(&root).ok_or("the main server still serves")?;
+        assert_eq!(serving.pid, first.pid, "the linked edit keeps the process");
+        assert_eq!(serving.server.workspaces, 16);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let next = edited_and_restarted(
+        &root,
+        &file,
+        ("workspaces = 16", "workspaces = 19"),
+        first.pid,
+    )?;
+    let second = server_cli::serving_document(&root).ok_or("the replacement serves")?;
+    assert_eq!(second.pid, next);
+    assert_eq!(
+        second.server.workspaces, 19,
+        "the main edit applies without a commit"
     );
-    assert_eq!(lines[3], "🛑 rift server stopped", "{text}");
-    assert!(
-        lines[4].starts_with("🚀 rift server listening on 127.0.0.1:"),
-        "{text}"
+    assert_eq!(
+        server_cli::serving_document(&linked)
+            .ok_or("the linked worktree shares the replacement")?
+            .pid,
+        next
     );
+    assert_eq!(fs::read_to_string(&file)?, changed);
+    rift_history::fixture::git(&root, &["diff", "--exit-code", "--cached", "HEAD"]);
     failure_window.passed();
     Ok(())
 }
