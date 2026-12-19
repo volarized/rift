@@ -1,6 +1,38 @@
 error_namespace! {
     server;
 
+    context_invalid {
+        message = "context is not key=value pairs joined by &: key {key}, violation {violation}",
+        action = "correct the reported key and resend the request",
+        fields = {
+            key: required(string),
+            violation: required(string),
+        },
+    }
+
+    context_key_unknown {
+        message = "context has no key {key}; the keys are {keys}",
+        action = "name what to read with the keys worktree, revision, staged, package and profile, then resend the request",
+        fields = {
+            key: required(string),
+            keys: required(string),
+        },
+    }
+
+    context_revision_range {
+        message = "context revision {revision} is a range, not one commit",
+        action = "pass one commit in revision; the change tool compares two contexts",
+        fields = {
+            revision: required(string),
+        },
+    }
+
+    context_staged_with_revision {
+        message = "context names staged=true and revision; the staged files and a commit are two places",
+        action = "pass staged=true or revision, not both, and resend the request",
+        fields = {},
+    }
+
     read_cancelled {
         message = "workspace read was cancelled",
         action = "resend the request if the result is still needed",

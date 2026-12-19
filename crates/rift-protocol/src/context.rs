@@ -1,10 +1,15 @@
-//! Context selection and publication agreement for one read.
+//! The context argument of a read, and context selection and publication agreement.
 
+mod argument;
 mod local;
 mod publication;
 mod selection;
 mod source;
 
+pub use argument::{
+    CONTEXT_BYTES_MAX, CONTEXT_DESCRIPTION, CONTEXT_KEYS, MAIN_WORKTREE_NOTE, PackageUrl,
+    ReadContext, Worktree,
+};
 pub use local::{LocalContext, ResolverInput, ResolverInputs};
 pub use publication::{
     PublicationAgreement, PublicationEvidence, PublicationRead, ReadPublications,
