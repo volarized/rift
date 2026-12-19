@@ -80,44 +80,65 @@ pub fn linked_worktree_main(folder: &Path) -> Option<PathBuf> {
 }
 
 /// The file in the repository's serving state directory that names the server-start values
-/// of the main worktree's `rift.toml` a `rift config set --no-restart` wrote: the running
-/// server keeps its settings while the file holds those values, whatever other table a later
-/// edit changes.
+/// of the main worktree's `rift.toml` a `rift config set --no-restart` wrote, and the server
+/// process asked to keep its settings: that process keeps them while the file holds those
+/// values, whatever other table a later edit changes. A replacement process, or an edit that
+/// moves a server-start value away from the held ones, ends the hold.
 pub const CONFIGURATION_HOLD_FILE_NAME: &str = "configuration-hold.json";
 
-/// Asks the server of the repository holding `folder` to keep its settings while `folder`'s
-/// `rift.toml` holds its current values of the [`SERVER_START_PROPERTIES`]:
+/// The server-start values a `rift config set --no-restart` asked one server process to keep
+/// its settings for.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ConfigurationHold {
+    /// Process id of the server asked to keep its settings.
+    pub(crate) server: u32,
+    /// When the command wrote the hold: two holds of the same values stay distinct.
+    pub(crate) written: std::time::SystemTime,
+    /// The held values of the [`SERVER_START_PROPERTIES`].
+    pub(crate) settings: Vec<serde_json::Value>,
+}
+
+/// Asks the server process `server` of the repository holding `folder` to keep its settings
+/// while `folder`'s `rift.toml` holds its current values of the [`SERVER_START_PROPERTIES`]:
 /// `rift config set --no-restart` calls it once the file is written. Outside a Git repository
 /// it writes nothing, since no server there watches the file.
 ///
 /// # Errors
 ///
 /// Returns the failure to read or accept the file, or to write the hold file.
-pub fn hold_configuration(folder: &Path) -> std::io::Result<()> {
+pub fn hold_configuration(folder: &Path, server: u32) -> std::io::Result<()> {
     let Some(common_directory) = discover_common_directory(folder) else {
         return Ok(());
     };
     let settings = ConfigurationState::accept(folder)
         .server_start_settings()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let hold = ConfigurationHold {
+        server,
+        written: std::time::SystemTime::now(),
+        settings,
+    };
     let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
     std::fs::create_dir_all(&state_directory)?;
     std::fs::write(
         state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
-        serde_json::to_vec(&settings).map_err(std::io::Error::other)?,
+        serde_json::to_vec(&hold).map_err(std::io::Error::other)?,
     )
 }
 
-/// The server-start values a `rift config set --no-restart` asked the server of the
-/// repository at `common_directory` to keep its settings for.
-pub(crate) fn held_configuration(common_directory: &Path) -> Option<Vec<serde_json::Value>> {
+/// The hold a `rift config set --no-restart` asked this process, the server of the
+/// repository at `common_directory`, to keep its settings for; a hold written for another
+/// process is none.
+pub(crate) fn held_configuration(common_directory: &Path) -> Option<ConfigurationHold> {
     let bytes = std::fs::read(
         common_directory
             .join(RIFT_STATE_DIRECTORY)
             .join(CONFIGURATION_HOLD_FILE_NAME),
     )
     .ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice::<ConfigurationHold>(&bytes)
+        .ok()
+        .filter(|hold| hold.server == std::process::id())
 }
 
 /// Discovers the canonical common Git directory of the repository holding `workspace_root`.
