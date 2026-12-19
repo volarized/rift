@@ -4,7 +4,7 @@ use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_history::fixture::{commit_all, init};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::{
-    change::{ChangeKind, ChangeParams, LocalState},
+    change::{ChangeKind, ChangeSelection, LocalState},
     configuration::HistoryConfiguration,
 };
 use rift_server::{ReadService, local_change};
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()

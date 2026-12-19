@@ -4,16 +4,16 @@ Generated from the served tool surface.
 
 ## change
 
-Compares two independently selected local repository states. Each side carries Source
-selectors. Results retain before and after identities and stored contribution bindings.
-The server records missing source evidence in its operator logs.
+Lists the symbols that differ between two states of the repository.
+`from` and `to` are contexts, written as in the other tools. Each names its worktree as
+in the other tools; with one checkout, each defaults to its live files.
 
 Parameters:
 
-- `from` - State before the change; omitted selectors use Source defaults.
-- `to` - State after the change; omitted selectors use Source defaults.
-- `max_results` - Results per page, at most 10,000.
-- `page` - The 1-based page to show from the full comparison.
+- `from` - First state, as a context: `revision=main`.
+- `to` - Second state, as a context.
+- `page` - Page of the answer.
+- `max_results` - Entries per page.
 
 ## edges
 

@@ -16,7 +16,7 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
-        ("change", json!({"from":{"revision":"HEAD"},"to":{}})),
+        ("change", json!({"from":"revision=HEAD"})),
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),

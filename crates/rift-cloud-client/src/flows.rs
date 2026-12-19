@@ -67,5 +67,5 @@ fn validate_request(request: &FlowsToolParams) -> Result<(), RiftError> {
             "field failed validation",
         ));
     }
-    Ok(())
+    rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)
 }
