@@ -254,7 +254,7 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
 
     /// Writes one numbered block per flow, a blank line between two flows: its title, the
     /// context line and one empty line, the first step, then each further step led by the exact
-    /// kind of the edge that reaches it. Then each stopped branch and the revision the walk read.
+    /// kind of the edge that reaches it. Then the revision the walk read.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_flows::FlowsToolResult;
 
@@ -281,46 +281,9 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 }
             }
         }
-        let empty = matches!(self, FlowsToolResult::Flows { flows, .. } if flows.is_empty())
-            || matches!(self, FlowsToolResult::Unavailable { .. });
         let (FlowsToolResult::Unavailable { revision, .. }
         | FlowsToolResult::Flows { revision, .. }) = self;
         layout::selected_revision(out, Some(revision))?;
-        if empty {
-            let mut occurrences = std::collections::BTreeMap::new();
-            for edge in self.unresolved() {
-                let Some(symbol) = edge.from_symbol.as_ref() else {
-                    continue;
-                };
-                if !edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls) {
-                    continue;
-                }
-                for entry in &edge.entries {
-                    let range = entry.range.as_ref().map(|range| (range.start, range.end));
-                    let target = (&edge.to, &entry.target_source, &entry.target_binding);
-                    occurrences
-                        .entry((symbol, &edge.from, &entry.source, range))
-                        .and_modify(|(first, competing)| *competing |= *first != target)
-                        .or_insert((target, false));
-                }
-            }
-            let mut calls = std::collections::BTreeMap::new();
-            for ((symbol, ..), (_, competing)) in occurrences {
-                if competing {
-                    *calls.entry(symbol).or_insert(0_usize) += 1;
-                }
-            }
-            for (symbol, count) in calls {
-                out.raw_line(
-                    0,
-                    &format!(
-                        "{} in {symbol} {} several possible targets. Read its edges to see them.",
-                        layout::counted(count, "call"),
-                        if count == 1 { "has" } else { "have" }
-                    ),
-                )?;
-            }
-        }
         Ok(())
     }
 }

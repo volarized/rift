@@ -3420,7 +3420,6 @@ fn walked_flows(
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
         flows,
-        unresolved: Vec::new(),
         warnings: Vec::new(),
     }
 }
@@ -3486,7 +3485,6 @@ fn unavailable_flows(
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
         reason,
-        unresolved: Vec::new(),
         warnings: Vec::new(),
     }
 }

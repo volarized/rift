@@ -6,7 +6,6 @@ use rift_error::RiftError;
 use rift_index::{OccurrenceFlowEvidence, ProviderClaims};
 use rift_protocol::{
     context::LocalContext,
-    mcp_edges::CandidateEdge,
     mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult},
     occurrence::OccurrenceTarget,
     read::ReadWarning,
@@ -14,9 +13,7 @@ use rift_protocol::{
         SymbolBinding, SymbolCandidatesParams, SymbolReadErrorContext, SymbolUnavailableReason,
     },
 };
-use rift_provider::traversal::{
-    self, FlowEnd, FlowWalk, FlowWalkLimits, StoppedOccurrence, WalkStep,
-};
+use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, WalkStep};
 
 use super::ReadService;
 
@@ -111,7 +108,6 @@ impl ReadService {
         };
         let walked = walk_endpoints(self, &mut evidence, request, &served)?;
         let warnings = walk_warnings(&walked);
-        let unresolved = walked.stopped.iter().flat_map(unresolved_edges).collect();
         if walked.flows.is_empty() && request.page == 1 {
             return Ok(FlowsToolResult::Unavailable {
                 context: None,
@@ -119,7 +115,6 @@ impl ReadService {
                 to: request.to.clone(),
                 revision: served,
                 reason: SymbolUnavailableReason::NoResultsFound,
-                unresolved,
                 warnings,
             });
         }
@@ -141,7 +136,6 @@ impl ReadService {
             flows,
             page: request.page,
             more: walked.more,
-            unresolved,
             warnings,
         })
     }
@@ -382,27 +376,6 @@ fn walk_warnings(walked: &FlowWalk) -> Vec<ReadWarning> {
 
 fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
     (!binding.is_empty()).then(|| binding.clone())
-}
-
-/// The competing claims of one stopped occurrence, one edge per claim.
-fn unresolved_edges(stopped: &StoppedOccurrence) -> Vec<CandidateEdge> {
-    stopped
-        .claims
-        .iter()
-        .filter_map(|claim| {
-            let owner = claim.owner.as_ref()?;
-            Some(CandidateEdge {
-                from: owner.source.clone(),
-                from_symbol: Some(stopped.visit.symbol.clone()),
-                from_binding: binding(&owner.candidate.binding),
-                to: claim.target.symbol.clone(),
-                providers: BTreeSet::from([claim.provider]),
-                kind: claim.kind.clone(),
-                kinds: claim.kinds.clone(),
-                entries: vec![super::edges::entry(claim, &claim.source, &owner.source)],
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
