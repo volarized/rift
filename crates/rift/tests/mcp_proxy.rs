@@ -178,8 +178,8 @@ async fn wait_for<T>(
 
 fn ranked_symbol(name: &str) -> TestResult<serde_json::Value> {
     let parameters = serde_json::from_value(json!({"query":name,"target":"symbol"}))?;
-    Ok(serde_json::to_value(workspace_client::query::retrieval(
-        &parameters,
+    Ok(serde_json::to_value(workspace_client::query::tool_params(
+        &workspace_client::query::retrieval(&parameters)?,
     )?)?)
 }
 
@@ -1090,7 +1090,9 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
                 break;
             }
             request["page"] = json!(page + 1);
-            if let Some(revision) = reference.get("revision") {
+            if name != "search"
+                && let Some(revision) = reference.get("revision")
+            {
                 request["revision"] = revision.clone();
             }
         }
@@ -1109,7 +1111,9 @@ async fn await_surface_population(
     proxied_call(
         client,
         "search",
-        &serde_json::to_value(workspace_client::query::declaration("beacon", "lib.rs"))?,
+        &serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::declaration("beacon", "lib.rs"),
+        )?)?,
     )
     .await?;
     await_commit_population(client).await?;
@@ -1146,14 +1150,7 @@ async fn assert_paged_index_text(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let mut request = json!({"query":query,"page":2,"max_results":max_results});
-    if let Some(revision) = result
-        .structured_content
-        .as_ref()
-        .and_then(|answer| answer.get("revision"))
-    {
-        request["revision"] = revision.clone();
-    }
+    let request = json!({"query":query,"page":2,"max_results":max_results});
     let held = proxied_result(client, "search", &request).await?;
     assert_ne!(held.is_error, Some(true), "{held:?}");
     assert_eq!(
@@ -1622,7 +1619,9 @@ async fn assert_refused_without_a_stop(version: &str) -> TestResult {
         "the refusal from a server this proxy does not replace",
         client.call_tool(
             CallToolRequestParams::new("search").with_arguments(arguments(&serde_json::to_value(
-                workspace_client::query::declaration("beacon", "lib.rs"),
+                workspace_client::query::tool_params(&workspace_client::query::declaration(
+                    "beacon", "lib.rs",
+                ))?,
             )?)?),
         ),
     )
@@ -1754,7 +1753,9 @@ async fn held_election_without_a_server_refuses_with_operator_guidance() -> Test
         "the unserved workspace's refusal",
         client.call_tool(
             CallToolRequestParams::new("search").with_arguments(arguments(&serde_json::to_value(
-                workspace_client::query::declaration("beacon", "lib.rs"),
+                workspace_client::query::tool_params(&workspace_client::query::declaration(
+                    "beacon", "lib.rs",
+                ))?,
             )?)?),
         ),
     )
@@ -1823,7 +1824,9 @@ async fn a_spawned_server_that_cannot_bind_its_port_refuses_with_redacted_stderr
         "the refusal from a server that could not bind its port",
         client.call_tool(
             CallToolRequestParams::new("search").with_arguments(arguments(&serde_json::to_value(
-                workspace_client::query::declaration("beacon", "lib.rs"),
+                workspace_client::query::tool_params(&workspace_client::query::declaration(
+                    "beacon", "lib.rs",
+                ))?,
             )?)?),
         ),
     )
@@ -1935,7 +1938,7 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
     let target = proxied_call(
         &client,
         "search",
-        &serde_json::to_value(query::declaration("beacon", "hub.rs"))?,
+        &serde_json::to_value(query::tool_params(&query::declaration("beacon", "hub.rs"))?)?,
     )
     .await?;
     let [target] = query::rows(&target)? else {
@@ -2089,7 +2092,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         })
         .ok_or("source bytes")?;
     assert_eq!(returned, source);
-    let pinned = serde_json::to_value(query::result_page(&request, &original, 1)?)?;
+    let pinned = serde_json::to_value(query::tool_params(&query::result_page(&request, 1))?)?;
     for removed in [false, true] {
         if removed {
             fs::remove_file(root.join("lib.rs"))?;

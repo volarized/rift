@@ -2287,11 +2287,10 @@ async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() ->
     let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     {
-        let revision = "rift://revision/cargo/demo@2.0.0";
+        let context = "package=pkg:cargo/demo@2.0.0";
         let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
-            "language":"sparql",
             "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{}>; :kind ?kind }}", workspace_client::symbol_request(&id)?["symbol"].as_str().ok_or("public address")?),
-            "revision":revision,
+            "context":context,
         }))).await?;
         assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
         assert_eq!(answer["reason"], "view_context", "{answer:#}");

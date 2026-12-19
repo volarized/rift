@@ -347,7 +347,7 @@ async fn declaration_pages(
     let query = format!(
         "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
     );
-    let syntax_request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
+    let syntax_request = json!({"query":query,"page":1,"max_results":1});
     let syntax = proxied_call(client, "search", &syntax_request).await?;
     assert_eq!(syntax["pagination"], selected["pagination"]);
     assert_eq!(syntax["revision"], revision);
@@ -369,7 +369,7 @@ async fn declaration_pages(
         ),
         (
             "search",
-            json!({"query":query,"revision":revision,"page":2,"max_results":1}),
+            json!({"query":query,"page":2,"max_results":1}),
             "bindings",
         ),
     ] {

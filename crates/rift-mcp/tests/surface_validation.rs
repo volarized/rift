@@ -604,8 +604,8 @@ async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestR
         json!({"query":"helper_beacon","scope":"all","include":{}}),
         json!({"query":"helper_beacon","scope":"all","include":{},"max_results":1,"page":100}),
     ] {
-        let request = serde_json::to_value(workspace_client::query::retrieval(
-            &serde_json::from_value(request)?,
+        let request = serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::retrieval(&serde_json::from_value(request)?)?,
         )?)?;
         let answer =
             call_tool_retrying_acceptance(&client, tools_call_request("search", &request)?)
@@ -883,9 +883,6 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 expected_page = page_number + 1;
                 past_end = page_number == pages;
                 request["page"] = json!(expected_page);
-                if let Some(revision) = structured.get("revision") {
-                    request["revision"] = revision.clone();
-                }
                 continue;
             }
             break;
@@ -910,7 +907,7 @@ async fn assert_complete_remote_binding(
     let request = workspace_client::query::retrieval(&serde_json::from_value(json!({
         "query":"helper_beacon", "scope":"global", "include":{"source": true}
     }))?)?;
-    let request = serde_json::to_value(request)?;
+    let request = serde_json::to_value(workspace_client::query::tool_params(&request)?)?;
     let (input, output) = validators.get("search").ok_or("search validators")?;
     assert_validates(input, &request, "complete remote query request");
     let result =
@@ -1091,7 +1088,9 @@ async fn outgoing_walks_over_scripted_engines_match_the_served_schemas() -> Test
     )
     .await?;
     let beacon = workspace_client::captured_seed(&client, "Beacon", "lib.rs").await?;
-    let unprepared = serde_json::to_value(workspace_client::query::path(&beacon, ":calls")?)?;
+    let unprepared = serde_json::to_value(workspace_client::query::tool_params(
+        &workspace_client::query::path(&beacon, ":calls")?,
+    )?)?;
     assert_validates(
         input_validator,
         &unprepared,
@@ -1119,7 +1118,9 @@ async fn outgoing_walks_over_scripted_engines_match_the_served_schemas() -> Test
     )
     .await?;
     let caller = workspace_client::captured_seed(&client, "caller", "lib.rs").await?;
-    let unconfirmed = serde_json::to_value(workspace_client::query::path(&caller, ":calls")?)?;
+    let unconfirmed = serde_json::to_value(workspace_client::query::tool_params(
+        &workspace_client::query::path(&caller, ":calls")?,
+    )?)?;
     assert_validates(input_validator, &unconfirmed, "an outgoing walk");
     let mut diagnostics = workspace_client::ReadDiagnostics::capture()?;
     let structured = workspace_client::call_retrying_acceptance(
@@ -1229,8 +1230,8 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
     ];
     for (name, producer) in requests {
         let request = if name == "search" {
-            serde_json::to_value(workspace_client::query::retrieval(
-                &serde_json::from_value(producer.clone())?,
+            serde_json::to_value(workspace_client::query::tool_params(
+                &workspace_client::query::retrieval(&serde_json::from_value(producer.clone())?)?,
             )?)?
         } else {
             producer.clone()
@@ -1308,8 +1309,8 @@ async fn search_pattern_refusals_carry_their_codes() -> TestResult {
         ),
     ];
     for (producer, code) in refused {
-        let arguments = serde_json::to_value(workspace_client::query::retrieval(
-            &serde_json::from_value(producer)?,
+        let arguments = serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::retrieval(&serde_json::from_value(producer)?)?,
         )?)?;
         let failure = workspace_client::failed_call(
             client
@@ -1494,8 +1495,8 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     ];
     for (name, producer, field) in refused {
         let arguments = if name == "search" {
-            serde_json::to_value(workspace_client::query::retrieval(
-                &serde_json::from_value(producer)?,
+            serde_json::to_value(workspace_client::query::tool_params(
+                &workspace_client::query::retrieval(&serde_json::from_value(producer)?)?,
             )?)?
         } else {
             producer
@@ -1549,8 +1550,8 @@ async fn search_commit_refusals_name_the_field() -> TestResult {
         if let (Some(arguments), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
             arguments.extend(extra.clone());
         }
-        let arguments = serde_json::to_value(workspace_client::query::retrieval(
-            &serde_json::from_value(arguments)?,
+        let arguments = serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::retrieval(&serde_json::from_value(arguments)?)?,
         )?)?;
         let failure = workspace_client::failed_call(
             client
@@ -1743,7 +1744,6 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
-            let revision = answer["revision"].clone();
             let answer = if matches!(name, "symbols") {
                 answer["symbols"][0].clone()
             } else {
@@ -1762,9 +1762,6 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
                 rows.as_array().ok_or("answer rows")?.len(),
                 usize::from(page <= total)
             );
-            if name == "search" {
-                request["revision"] = revision;
-            }
         }
         for (field, value) in [
             ("page", 0),

@@ -363,9 +363,13 @@ pub(crate) async fn query_after_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     arguments: &rift_protocol::query::QueryParams,
 ) -> TestResult<Value> {
-    populated_answer(client, "search", &serde_json::to_value(arguments)?)
-        .await
-        .map(|(answer, _warnings)| answer)
+    populated_answer(
+        client,
+        "search",
+        &serde_json::to_value(query::tool_params(arguments)?)?,
+    )
+    .await
+    .map(|(answer, _warnings)| answer)
 }
 
 /// The settled answer and its request warnings from the server log.
@@ -590,7 +594,10 @@ pub(crate) async fn captured_seed(
     let request = query::declaration(name, path);
     let answer = call_retrying_acceptance(
         client,
-        tool_request("search", &serde_json::to_value(request)?),
+        tool_request(
+            "search",
+            &serde_json::to_value(query::tool_params(&request)?)?,
+        ),
     )
     .await?;
     let rows = query::rows(&answer)?;
@@ -715,6 +722,5 @@ pub(crate) async fn syntax_rows(
                 "syntax pages preserve state"
             );
         }
-        params.revision = Some(rift_protocol::revision::Revision::parse(revision)?);
     }
 }

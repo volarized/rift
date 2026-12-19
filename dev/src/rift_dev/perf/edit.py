@@ -291,7 +291,6 @@ async def read_edit_syntax(
         ":language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] "
         "OPTIONAL { ?element :parent ?parent_element . ?parent_element :index ?parent } } "
         "ORDER BY ?unit ?start ?index",
-        "revision": revision,
         "max_results": QUERY_MAX_RESULTS,
     }
     selection = None

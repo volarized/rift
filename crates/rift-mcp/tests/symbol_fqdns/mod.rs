@@ -68,7 +68,7 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
             Some(1),
             "{symbol}"
         );
-        let elements = workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str())
+        let elements = workspace_client::syntax_rows(&client, &id, None)
             .await
             .map_err(|error| format!("{path} syntax: {error}"))?;
         assert!(
@@ -116,7 +116,7 @@ async fn malformed_python_source_leaves_the_valid_declarations_readable() -> Tes
     let entry = &past_end["symbols"][0];
     assert_eq!(entry["candidates"], serde_json::json!([]), "{past_end}");
     assert_eq!(entry["pagination"]["total"], 1, "{past_end}");
-    let elements = workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str()).await?;
+    let elements = workspace_client::syntax_rows(&client, &id, None).await?;
     assert!(
         elements.iter().any(|element| element["source"]["value"]
             .as_str()

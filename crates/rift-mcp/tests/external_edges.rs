@@ -32,7 +32,12 @@ async fn answer_with_warnings(client: &Client, query: &str) -> TestResult<(Value
         max_results: 100,
         ..QueryParams::default()
     };
-    populated_answer(client, "search", &serde_json::to_value(params)?).await
+    populated_answer(
+        client,
+        "search",
+        &serde_json::to_value(crate::workspace_client::query::tool_params(&params)?)?,
+    )
+    .await
 }
 
 /// The `?to` column of one answered query.

@@ -199,6 +199,20 @@ impl GraphQuery {
         &self.admission.retrieval
     }
 
+    /// Selects the search argument for every service without its own `:context`.
+    #[must_use]
+    pub fn with_default_context(
+        mut self,
+        context: Option<&rift_protocol::context::ReadContext>,
+    ) -> Self {
+        for selection in &mut self.admission.retrieval {
+            if selection.context.is_none() {
+                selection.context = context.cloned();
+            }
+        }
+        self
+    }
+
     /// Selects `scope` for every `SERVICE :search` that selects no `:scope` itself.
     ///
     /// A service that selects its own `:scope` keeps it, and `SERVICE :flows` reads `local`.

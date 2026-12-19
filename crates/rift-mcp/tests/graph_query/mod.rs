@@ -85,7 +85,12 @@ async fn populated_query(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     params: &QueryParams,
 ) -> TestResult<(Value, Vec<Value>)> {
-    populated_answer(client, "search", &serde_json::to_value(params)?).await
+    populated_answer(
+        client,
+        "search",
+        &serde_json::to_value(crate::workspace_client::query::tool_params(params)?)?,
+    )
+    .await
 }
 
 async fn identity(
@@ -443,7 +448,7 @@ async fn graph_paths_and_physical_usages_select_exact_pages() -> TestResult {
         max_results: 2,
         ..Default::default()
     };
-    let parameters = query::result_page(&parameters, &first, 2)?;
+    let parameters = query::result_page(&parameters, 2);
     let second = query_after_population(&client, &parameters).await?;
     assert_eq!(second["revision"], first["revision"]);
     let mut ranges = Vec::new();
@@ -609,7 +614,7 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
                 .then_some(rift_protocol::query::QuerySection::Providers)
                 .into_iter()
                 .collect(),
-            revision: revision.clone(),
+            revision: None,
             ..Default::default()
         };
         let answer = crate::workspace_client::query_after_population(&client, &request).await?;
@@ -620,7 +625,13 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
             included.then(|| json!(["static"])).as_ref()
         );
         assert_eq!(answer["pagination"]["total"], 1);
-        revision = Some(serde_json::from_value(answer["revision"].clone())?);
+        if let Some(revision) = &revision {
+            assert_eq!(
+                &answer["revision"], revision,
+                "the context keeps its revision"
+            );
+        }
+        revision = Some(answer["revision"].clone());
     }
     client.cancel().await?;
     task.await?;

@@ -259,6 +259,50 @@ fn pattern_search(scope_input: &str) -> TestResult<CallToolRequestParams> {
         .with_arguments(serde_json::from_value(json!({"query": statement}))?))
 }
 
+#[tokio::test]
+async fn service_context_resolves_a_worktree_revision_before_forwarding() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    rift_history::fixture::init(primary.path());
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(primary.path(), "baseline");
+    let expected = rift_history::Repository::open(primary.path())?
+        .resolve_named("HEAD")?
+        .revision()
+        .commit_id();
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() { }\n")?;
+    rift_history::fixture::commit_all(primary.path(), "head");
+    let agent = primary.path().join("agent-a");
+    rift_history::fixture::git(
+        primary.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent-a",
+            agent.to_str().ok_or("worktree path")?,
+            "HEAD",
+        ],
+    );
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let (local, _connection) = connect_recording_upstream(&proxy).await?;
+    let response = proxy
+        .query_forward(&pattern_search(
+            ":context 'worktree=agent-a&revision=HEAD~1';",
+        )?)
+        .await??;
+    assert_eq!(binding_count(response)?, 1);
+    let calls = local.received();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "search_retrieval");
+    assert_eq!(
+        calls[0].1["revision"],
+        format!("rift://revision/git/{expected}")
+    );
+    Ok(())
+}
+
 /// The bindings one completed query answer carries.
 fn binding_count(response: CallToolResponse) -> TestResult<usize> {
     let CallToolResponse::Complete(answer) = response else {
@@ -358,11 +402,9 @@ async fn test_an_unnamed_scope_stays_with_the_primary_project_by_default() -> Te
     Ok(())
 }
 
-/// #743: a combined query names the revision it read and the context it read, under its
-/// heading. A later page sent with that revision pages the retained answer without asking any
-/// project again, with the same context; another revision is refused.
+/// A combined query names its context under the heading. Every page reads that context.
 #[tokio::test]
-async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult {
+async fn test_a_combined_query_pages_in_its_context() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     std::fs::write(
@@ -377,13 +419,10 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
     let (api, _api_connection) = connect_upstream(&proxy.backends["api"], revised("b")).await?;
-    let paged = |page: u64, revision: Option<&str>| -> TestResult<CallToolRequestParams> {
+    let paged = |page: u64| -> TestResult<CallToolRequestParams> {
         let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
         arguments.insert("page".to_owned(), json!(page));
         arguments.insert("max_results".to_owned(), json!(1));
-        if let Some(revision) = revision {
-            arguments.insert("revision".to_owned(), json!(revision));
-        }
         Ok(CallToolRequestParams::new("search").with_arguments(arguments))
     };
     let result = |response: CallToolResponse| -> TestResult<QueryResult> {
@@ -395,7 +434,7 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
         )?)
     };
 
-    let CallToolResponse::Complete(answered) = proxy.query_forward(&paged(1, None)?).await?? else {
+    let CallToolResponse::Complete(answered) = proxy.query_forward(&paged(1)?).await?? else {
         return Err("the query answers a complete result".into());
     };
     let text = &answered.content[0].as_text().ok_or("text answer")?.text;
@@ -425,36 +464,44 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     let pagination = first.pagination.ok_or("first page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (1, 2));
 
-    let second = result(proxy.query_forward(&paged(2, Some(&pinned))?).await??)?;
+    let retained_view = proxy
+        .query_routes
+        .retained
+        .lock()
+        .expect("retained answers")[0]
+        .view
+        .id
+        .clone();
+    let second = result(proxy.query_forward(&paged(2)?).await??)?;
     assert_eq!(second.revision.as_ref(), Some(&revision));
     assert_eq!(named(&second), Some((line.to_owned(), main)));
     let pagination = second.pagination.ok_or("second page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (2, 2));
     assert_ne!(first.answer, second.answer, "pages partition the answer");
+    let retained = proxy
+        .query_routes
+        .retained
+        .lock()
+        .expect("retained answers");
+    assert_eq!(retained.len(), 1, "both pages use one evaluated answer");
+    assert_eq!(
+        retained[0].view.id, retained_view,
+        "paging reuses the evaluated answer"
+    );
+    drop(retained);
     assert_eq!(
         tools(&local),
-        ["search_retrieval"],
-        "page 2 reads no project"
+        ["search_retrieval"; 2],
+        "each page reads the project"
     );
-    assert_eq!(tools(&api), ["search_retrieval"], "page 2 reads no project");
+    assert_eq!(tools(&api), ["search_retrieval"; 2]);
 
-    let other = "rift://revision/tree/cccccccccccccccc.1".to_owned();
-    let refusal = proxy
-        .query_forward(&paged(2, Some(&other))?)
-        .await
-        .expect_err("an unread revision is refused");
-    assert_eq!(
-        refusal.slug().as_str(),
-        "rift.server.read_revision_unserved",
-        "{refusal}"
-    );
     Ok(())
 }
 
-/// A page asked in another worktree with the revision of a retained answer never reads that
-/// answer: the proxy reads the projects again, and the page names the worktree it read.
+/// Every page names the worktree its context selects.
 #[tokio::test]
-async fn test_a_retained_combined_answer_serves_only_the_context_it_read() -> TestResult {
+async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
     let primary = tempfile::tempdir()?;
     let main = primary.path().canonicalize()?;
     rift_history::fixture::init(&main);
@@ -486,16 +533,10 @@ async fn test_a_retained_combined_answer_serves_only_the_context_it_read() -> Te
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
     let (api, _api_connection) = connect_upstream(&proxy.backends["api"], revised("b")).await?;
-    let paged = |page: u64,
-                 revision: Option<&str>,
-                 context: Option<&str>|
-     -> TestResult<CallToolRequestParams> {
+    let paged = |page: u64, context: Option<&str>| -> TestResult<CallToolRequestParams> {
         let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
         arguments.insert("page".to_owned(), json!(page));
         arguments.insert("max_results".to_owned(), json!(1));
-        if let Some(revision) = revision {
-            arguments.insert("revision".to_owned(), json!(revision));
-        }
         if let Some(context) = context {
             arguments.insert("context".to_owned(), json!(context));
         }
@@ -516,7 +557,7 @@ async fn test_a_retained_combined_answer_serves_only_the_context_it_read() -> Te
             .map(|context| (context.value.to_string(), context.worktree.clone()))
     };
 
-    let first = result(proxy.query_forward(&paged(1, None, None)?).await??)?;
+    let first = result(proxy.query_forward(&paged(1, None)?).await??)?;
     assert_eq!(
         worktree(&first),
         Some((
@@ -524,15 +565,9 @@ async fn test_a_retained_combined_answer_serves_only_the_context_it_read() -> Te
             main.display().to_string()
         ))
     );
-    let pinned = first
-        .revision
-        .as_ref()
-        .ok_or("a combined answer names its revision")?
-        .to_string();
-
     let second = result(
         proxy
-            .query_forward(&paged(2, Some(&pinned), Some("worktree=agent-a"))?)
+            .query_forward(&paged(2, Some("worktree=agent-a"))?)
             .await??,
     )?;
     assert_eq!(
@@ -639,7 +674,7 @@ async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult 
 }
 
 #[tokio::test]
-async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> TestResult {
+async fn combined_query_reads_each_page_after_another_query() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     std::fs::write(
@@ -658,12 +693,7 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
         .arguments
         .get_or_insert_default()
         .insert("max_results".to_owned(), json!(1));
-    let CallToolResponse::Complete(answer) = proxy.query_forward(&first).await?? else {
-        return Err("complete query result".into());
-    };
-    let result: QueryResult =
-        serde_json::from_value(answer.structured_content.ok_or("typed result")?)?;
-    let revision = result.revision.ok_or("combined revision")?;
+    assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
     let mut other = first.clone();
     let arguments = other.arguments.get_or_insert_default();
     let statement = format!(
@@ -674,7 +704,6 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
     assert_eq!(binding_count(proxy.query_forward(&other).await??)?, 1);
     let arguments = first.arguments.get_or_insert_default();
     arguments.insert("page".to_owned(), json!(2));
-    arguments.insert("revision".to_owned(), json!(revision));
     assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
     assert_eq!(tools(&local), ["search_retrieval"; 3]);
     assert_eq!(tools(&api), ["search_retrieval"; 3]);

@@ -21,6 +21,56 @@ const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef012345
 const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
+#[test]
+fn search_service_context_selects_worktree_and_revision() -> Result<(), RiftError> {
+    let query = GraphQuery::parse(
+        "SELECT ?symbol { SERVICE :search { ?hit :query 'load_config'; :target 'symbol'; :context 'worktree=agent-a&revision=HEAD~1'; :symbol ?symbol } }",
+        &GraphLimits::default(),
+    )?;
+    let context = query.retrieval_requests()[0]
+        .context
+        .as_ref()
+        .expect("service context");
+    assert_eq!(context.worktree().as_str(), "agent-a");
+    assert_eq!(context.revision(), Some("HEAD~1"));
+    Ok(())
+}
+
+#[test]
+fn search_service_context_defaults_and_overrides() -> Result<(), RiftError> {
+    let default = rift_protocol::context::ReadContext::parse("revision=main")?;
+    let query = GraphQuery::parse(
+        "SELECT ?symbol { SERVICE :search { ?a :query 'load_config'; :symbol ?symbol } SERVICE :search { ?b :query 'load_config'; :context 'worktree=agent-a&revision=HEAD~1'; :symbol ?symbol } }",
+        &GraphLimits::default(),
+    )?.with_default_context(Some(&default));
+    let mut contexts = query
+        .retrieval_requests()
+        .iter()
+        .map(|selection| selection.context.as_ref().expect("context").value())
+        .collect::<Vec<_>>();
+    contexts.sort();
+    assert_eq!(
+        contexts,
+        [
+            "worktree=.&revision=main",
+            "worktree=agent-a&revision=HEAD~1"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn search_service_context_refuses_unknown_keys_like_tools() {
+    let tool = rift_protocol::context::ReadContext::parse("unknown=main").expect_err("unknown key");
+    let service = GraphQuery::parse(
+        "SELECT ?hit { SERVICE :search { ?hit :query 'load_config'; :context 'unknown=main' } }",
+        &GraphLimits::default(),
+    )
+    .expect_err("unknown key");
+    assert_eq!(service.slug(), tool.slug());
+    assert_eq!(service.to_string(), tool.to_string());
+}
+
 fn symbol(id: &str) -> SymbolAddress {
     SymbolAddress::parse(id).expect("canonical symbol FQDN")
 }
