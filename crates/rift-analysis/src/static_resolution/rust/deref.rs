@@ -186,8 +186,8 @@ impl<'source> Namespaces<'source> {
         if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
             return None;
         }
-        let callee = self.call_at_depth(file, call, work, depth)?;
-        let returned = self.returned(file, callee)?;
+        let (callee, declared) = self.call_in_crate(file, call, work, depth)?;
+        let returned = self.returned(file, callee, declared)?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
         let callee_path = self.key_path(callee)?;
