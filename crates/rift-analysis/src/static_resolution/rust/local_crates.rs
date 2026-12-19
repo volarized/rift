@@ -52,8 +52,9 @@ pub(super) fn crate_roots<'source>(
 /// that share a name. Each crate selects among them with its own `mod` items: only the
 /// file an active item of that crate names, with `#[path]` or at the place rustc reads a
 /// plain `mod` item from, contributes resolved facts and endpoints there, and a file no
-/// crate selects keeps its declarations alone. A crate whose selection is unknown (no active item, an unknown
-/// condition, or a path relative to an inline module) admits none of the alternatives.
+/// crate selects keeps its declarations alone. A crate whose selection is unknown (no
+/// active item, an unknown condition, or an inline module with a `#[path]` of its own)
+/// admits none of the alternatives.
 pub(super) fn crate_modules<'source>(
     input: &ModulePlacementInput<'_>,
     files: &BTreeMap<&'source str, File<'source>>,
@@ -103,7 +104,7 @@ pub(super) fn crate_modules<'source>(
         for &(parent, file, symbol) in declarers.get(base).into_iter().flatten() {
             work.charge();
             let selected =
-                selected_file(file, symbol).or_else(|| default_file(file, symbol, &paths));
+                selected_file(file, symbol, &paths).or_else(|| default_file(file, symbol, &paths));
             let reached = keys
                 .get(parent)
                 .filter(|_| !unadmitted.contains(parent))
@@ -217,62 +218,58 @@ fn target_root_keys<'source>(
 /// A `mod` item without a body, with the file that declares it.
 type Declaration<'a, 'source> = (&'source str, &'a File<'source>, &'source SyntaxSymbol);
 
-/// The file a `mod` item selects with a literal `#[path]` outside any inline module, or
-/// `None` when its selection is unknown.
-fn selected_file(file: &File<'_>, symbol: &SyntaxSymbol) -> Option<String> {
-    match &symbol.module_path {
-        Some(rift_syntax::RustModulePath::Literal { path, .. })
-            if symbol.container.is_none() && !file.conditional(symbol.item_range) =>
-        {
-            let directory = file
-                .document
-                .path
-                .as_str()
-                .rsplit_once('/')
-                .map_or("", |(directory, _)| directory);
-            Some(if directory.is_empty() {
-                path.as_str().to_owned()
-            } else {
-                format!("{directory}/{}", path.as_str())
-            })
-        }
+/// The file a `mod` item selects with a literal `#[path]`, or `None` when its selection
+/// is unknown. Inside inline modules the path is relative to the folder those modules
+/// name, at one of the two places rustc reads it from; the one among `paths` is selected.
+fn selected_file(file: &File<'_>, symbol: &SyntaxSymbol, paths: &[&str]) -> Option<String> {
+    let Some(rift_syntax::RustModulePath::Literal { path, .. }) = &symbol.module_path else {
+        return None;
+    };
+    if file.conditional(symbol.item_range) {
+        return None;
+    }
+    let inline = inline_modules(file, symbol)?;
+    let places = module_folders(file, &inline)?
+        .into_iter()
+        .map(|folder| format!("{folder}{}", path.as_str()))
+        .collect::<Vec<_>>();
+    if inline.is_empty() {
+        return places.into_iter().next();
+    }
+    match places
+        .iter()
+        .filter(|place| paths.contains(&place.as_str()))
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => places.into_iter().next(),
+        [place] => Some((*place).clone()),
         _ => None,
     }
 }
 
-/// The file a plain `mod` item outside any inline module names among `paths`: the one at
-/// a place rustc reads the module from, beside the declaring file or in the folder named
-/// after it. `None` when the item has a `#[path]`, is conditional, or names several.
+/// The file a plain `mod` item names among `paths`: the one at a place rustc reads the
+/// module from, beside the declaring file or in the folder named after it, below the
+/// folders its inline modules name. `None` when the item has a `#[path]`, is conditional,
+/// or names several.
 fn default_file(file: &File<'_>, symbol: &SyntaxSymbol, paths: &[&str]) -> Option<String> {
     if !matches!(
         symbol.module_path,
         None | Some(rift_syntax::RustModulePath::Absent)
-    ) || symbol.container.is_some()
-        || file.conditional(symbol.item_range)
+    ) || file.conditional(symbol.item_range)
     {
         return None;
     }
-    let path = file.document.path.as_str();
-    let (directory, name) = path
-        .rsplit_once('/')
-        .map_or(("", path), |(directory, name)| (directory, name));
-    let stem = name.strip_suffix(".rs")?;
+    let inline = inline_modules(file, symbol)?;
     let module = symbol.name.as_str();
-    let beside = |folder: &str| {
-        let folder = match (directory.is_empty(), folder.is_empty()) {
-            (true, true) => String::new(),
-            (true, false) => format!("{folder}/"),
-            (false, true) => format!("{directory}/"),
-            (false, false) => format!("{directory}/{folder}/"),
-        };
-        [
-            format!("{folder}{module}.rs"),
-            format!("{folder}{module}/mod.rs"),
-        ]
-    };
-    let places = beside("")
+    let places = module_folders(file, &inline)?
         .into_iter()
-        .chain(beside(stem))
+        .flat_map(|folder| {
+            [
+                format!("{folder}{module}.rs"),
+                format!("{folder}{module}/mod.rs"),
+            ]
+        })
         .collect::<Vec<_>>();
     match paths
         .iter()
@@ -283,6 +280,51 @@ fn default_file(file: &File<'_>, symbol: &SyntaxSymbol, paths: &[&str]) -> Optio
         [path] => Some((**path).to_owned()),
         _ => None,
     }
+}
+
+/// The names of the inline modules around a `mod` item, outermost first. `None` when one
+/// of them has a `#[path]` or a condition, or is no single module of the file: the folder
+/// they name is unknown.
+fn inline_modules<'a>(file: &File<'a>, symbol: &'a SyntaxSymbol) -> Option<Vec<&'a str>> {
+    let mut names = Vec::new();
+    let mut container = symbol.container.as_deref();
+    while let Some(qualified) = container {
+        let module = file.qualified_target(qualified)?.symbol;
+        if !rift_syntax::RustSymbolKind::Module.matches(module.kind)
+            || module.body_range.is_none()
+            || !matches!(
+                module.module_path,
+                None | Some(rift_syntax::RustModulePath::Absent)
+            )
+            || file.conditional(module.item_range)
+        {
+            return None;
+        }
+        names.push(module.name.as_str());
+        container = module.container.as_deref();
+    }
+    names.reverse();
+    Some(names)
+}
+
+/// The two folders rustc may read the module files of `file` from below the inline
+/// modules `inline`, each with its trailing slash: the folder of the file, as for a crate
+/// root or a `mod.rs`, then the folder named after the file.
+fn module_folders(file: &File<'_>, inline: &[&str]) -> Option<[String; 2]> {
+    let path = file.document.path.as_str();
+    let (directory, name) = path
+        .rsplit_once('/')
+        .map_or(("", path), |(directory, name)| (directory, name));
+    let stem = name.strip_suffix(".rs")?;
+    let folder = |parts: &[&str]| {
+        parts
+            .iter()
+            .chain(inline)
+            .filter(|part| !part.is_empty())
+            .flat_map(|part| [*part, "/"])
+            .collect::<String>()
+    };
+    Some([folder(&[directory]), folder(&[directory, stem])])
 }
 
 /// The folder and library crate name of each library root the input's manifests declare.
