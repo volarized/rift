@@ -95,12 +95,7 @@ impl ReadService {
             .and_then(|evidence| evidence.with_claims(claims))
         {
             Ok(evidence) => evidence,
-            Err(reason) => {
-                return Err(reason.read_error(
-                    "flows",
-                    &SymbolReadErrorContext::new("static occurrence publication"),
-                ));
-            }
+            Err(reason) => return unwalked(request, served, reason),
         };
         let mut walked = walk_endpoints(self, &mut evidence, request, &served)?;
         walked.next_cursor = walked
@@ -216,6 +211,29 @@ fn walk_endpoints(
     })
 }
 
+/// The answer when occurrence evidence cannot be assembled: no flow when no static provider
+/// published occurrences, else the read error for `reason`.
+fn unwalked(
+    request: &FlowsToolParams,
+    served: rift_protocol::revision::Revision,
+    reason: SymbolUnavailableReason,
+) -> Result<FlowsToolResult, RiftError> {
+    if reason != SymbolUnavailableReason::NoResultsFound {
+        return Err(reason.read_error(
+            "flows",
+            &SymbolReadErrorContext::new("static occurrence publication"),
+        ));
+    }
+    Ok(FlowsToolResult::Unavailable {
+        from: request.from.clone(),
+        to: request.to.clone(),
+        revision: served,
+        reason,
+        unresolved: Vec::new(),
+        warnings: Vec::new(),
+    })
+}
+
 fn flow_cursor_error(cursor: &str) -> RiftError {
     rift_error::errors::server::read_invalid()
         .field("cursor")
@@ -245,8 +263,11 @@ fn endpoint_error(
             Ok(view) => view,
             Err(error) => return error,
         };
-        detail.push_str(". Closest:");
-        for id in closest_symbols(symbol, view.objects().map(|(id, _)| id)) {
+        let closest = closest_symbols(symbol, view.objects().map(|(id, _)| id));
+        if !closest.is_empty() {
+            detail.push_str(". Closest:");
+        }
+        for id in closest {
             detail.push_str("\n  ");
             detail.push_str(id.as_str());
         }
@@ -262,6 +283,9 @@ fn endpoint_error(
                 .zip(missing.bytes())
                 .take_while(|(left, right)| left == right)
                 .count();
+            if rank == 0 {
+                continue;
+            }
             let position = closest
                 .iter()
                 .position(|(other_rank, other): &(usize, &str)| {
@@ -273,7 +297,9 @@ fn endpoint_error(
                 closest.truncate(2);
             }
         }
-        detail.push_str(". Closest:");
+        if !closest.is_empty() {
+            detail.push_str(". Closest:");
+        }
         for (_, path) in closest {
             let mut address = rift_protocol::identity::SourceAddress::builder(
                 source.namespace(),
@@ -301,19 +327,17 @@ fn closest_symbols<'a>(
     let language = symbol.language();
     let module = symbol.path().module().to_vec();
     let mut closest = Vec::with_capacity(2);
-    for id in symbols.filter(|id| id.language() == language) {
-        let rank = (
-            id.path().module() == module,
-            id.as_str()
-                .bytes()
-                .zip(symbol.as_str().bytes())
-                .take_while(|(left, right)| left == right)
-                .count(),
-        );
+    for id in symbols.filter(|id| id.language() == language && id.path().module() == module) {
+        let rank = id
+            .as_str()
+            .bytes()
+            .zip(symbol.as_str().bytes())
+            .take_while(|(left, right)| left == right)
+            .count();
         let position = closest
             .iter()
             .position(
-                |(other_rank, other): &(_, &rift_protocol::identity::SymbolAddress)| {
+                |(other_rank, other): &(usize, &rift_protocol::identity::SymbolAddress)| {
                     rank > *other_rank || (rank == *other_rank && id < *other)
                 },
             )
@@ -421,11 +445,13 @@ fn unresolved_edges(stopped: &StoppedOccurrence) -> Vec<CandidateEdge> {
 
 #[cfg(test)]
 mod tests {
-    use super::closest_symbols;
+    use super::{
+        FlowsToolParams, FlowsToolResult, SymbolUnavailableReason, closest_symbols, unwalked,
+    };
     use rift_protocol::identity::SymbolAddress;
 
     #[test]
-    fn closest_names_prefer_the_same_language_and_module() {
+    fn closest_names_keep_the_same_language_and_module() {
         let requested =
             SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
                 .expect("symbol");
@@ -440,5 +466,48 @@ mod tests {
         let expected = vec![&names[3], &names[4]];
         assert_eq!(closest_symbols(&requested, names.iter()), expected);
         assert_eq!(closest_symbols(&requested, names.iter().rev()), expected);
+    }
+
+    #[test]
+    fn a_name_outside_every_module_has_no_closest_name() {
+        let requested =
+            SymbolAddress::parse("rift://symbol/rust/example_project/absent#load").expect("symbol");
+        let names = ["rift://symbol/rust/example_project/config#load_config"]
+            .map(|name| SymbolAddress::parse(name).expect("symbol"));
+        assert!(closest_symbols(&requested, names.iter()).is_empty());
+    }
+
+    #[test]
+    fn no_published_occurrences_answer_no_flow() -> Result<(), Box<dyn std::error::Error>> {
+        let request: FlowsToolParams = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/javascript/flow#entry",
+            "to": "rift://symbol/javascript/flow#finish",
+        }))?;
+        let served = rift_protocol::revision::Revision::parse(
+            "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
+        )?;
+        let answer = unwalked(
+            &request,
+            served.clone(),
+            SymbolUnavailableReason::NoResultsFound,
+        )?;
+        assert!(matches!(
+            answer,
+            FlowsToolResult::Unavailable {
+                reason: SymbolUnavailableReason::NoResultsFound,
+                ..
+            }
+        ));
+        let error = unwalked(
+            &request,
+            served,
+            SymbolUnavailableReason::CorruptPublication,
+        )
+        .expect_err("a corrupt publication fails");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::server::read_corrupt_publication::SLUG
+        );
+        Ok(())
     }
 }

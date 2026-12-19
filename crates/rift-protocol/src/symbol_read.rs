@@ -3,7 +3,7 @@
 mod candidates;
 pub use candidates::{
     CandidateSymbol, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
-    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
+    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude, check_page,
 };
 
 use schemars::JsonSchema;
@@ -416,13 +416,7 @@ impl<'a> SymbolReadErrorContext<'a> {
                 .revision
                 .as_ref()
                 .map(ToString::to_string)
-                .or_else(|| {
-                    request
-                        .source
-                        .as_ref()
-                        .and_then(|source| source.selector("revision"))
-                        .map(str::to_owned)
-                }),
+                .or_else(|| request.source.as_ref().and_then(source_release)),
             selection: request
                 .source
                 .as_ref()
@@ -438,10 +432,12 @@ impl<'a> SymbolReadErrorContext<'a> {
         match endpoint {
             FlowEndpoint::Symbol(symbol) => Self::new(symbol.as_str()),
             FlowEndpoint::Source(source) => Self {
+                release: source_release(source),
                 selection: Some((source, None)),
                 ..Self::new(source.as_str())
             },
             FlowEndpoint::Selection(selected) => Self {
+                release: selected.source.as_ref().and_then(source_release),
                 selection: selected
                     .source
                     .as_ref()
@@ -450,6 +446,20 @@ impl<'a> SymbolReadErrorContext<'a> {
             },
         }
     }
+}
+
+/// The release a source selects: its package or runtime with its `revision` selector, or the
+/// `revision` selector alone for a repository source.
+fn source_release(source: &SourceAddress) -> Option<String> {
+    let revision = source.selector("revision");
+    let Some(owner) = source
+        .selector("package")
+        .or_else(|| source.selector("runtime"))
+    else {
+        return revision.map(str::to_owned);
+    };
+    let owner = format!("{} {owner}", source.namespace().as_str());
+    Some(revision.map_or_else(|| owner.clone(), |revision| format!("{owner}@{revision}")))
 }
 
 impl SymbolUnavailableReason {

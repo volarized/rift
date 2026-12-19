@@ -512,3 +512,30 @@ fn a_page_or_page_size_of_zero_names_its_field() {
         assert!(error.to_string().contains(field) || error.action().contains(field));
     }
 }
+
+#[test]
+fn an_unindexed_release_names_the_package_its_source_selects() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use rift_error::errors::server;
+    for (source, release) in [
+        (
+            "rift://source?namespace=cargo&package=app&path=src/parser.rs",
+            "release cargo app ",
+        ),
+        (
+            "rift://source?namespace=cargo&package=app&revision=1.0.0&path=src/parser.rs",
+            "release cargo app@1.0.0 ",
+        ),
+        (
+            "rift://source?namespace=stdlib&runtime=cpython&path=os.py",
+            "release stdlib cpython ",
+        ),
+    ] {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(json!({ "fqdn": ID, "source": source })).expect("request");
+        let error =
+            Reason::ExactRelease.read_error("symbols", &SymbolReadErrorContext::symbol(&request));
+        assert_eq!(error.slug(), server::read_exact_release::SLUG, "{source}");
+        assert!(error.to_string().contains(release), "{error}");
+    }
+}

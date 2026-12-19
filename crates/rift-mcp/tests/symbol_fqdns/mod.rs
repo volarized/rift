@@ -110,6 +110,12 @@ async fn malformed_python_source_leaves_the_valid_declarations_readable() -> Tes
     let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
     let candidate = &symbol["symbols"][0]["candidates"][0];
     assert_eq!(candidate["symbol"]["name"], "python_beacon", "{symbol}");
+    let mut past_end = request.clone();
+    past_end["page"] = serde_json::json!(2);
+    let past_end = call_retrying_acceptance(&client, tool_request("symbols", &past_end)).await?;
+    let entry = &past_end["symbols"][0];
+    assert_eq!(entry["candidates"], serde_json::json!([]), "{past_end}");
+    assert_eq!(entry["pagination"]["total"], 1, "{past_end}");
     let elements = workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str()).await?;
     assert!(
         elements.iter().any(|element| element["source"]["value"]

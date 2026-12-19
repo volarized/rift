@@ -222,15 +222,17 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
         match self {
-            FlowsToolResult::Unavailable { .. } => {
-                out.raw_line(0, &format!("no flow from {from} to {to}"))?;
+            FlowsToolResult::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                ..
+            } => out.raw_line(0, &format!("no flow from {from} to {to}"))?,
+            FlowsToolResult::Unavailable { reason, .. } => {
+                out.raw_line(0, &format!("flows from {from} to {to}"))?;
+                out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
                 flows, next_cursor, ..
             } => {
-                if flows.is_empty() {
-                    out.raw_line(0, &format!("no flow from {from} to {to}"))?;
-                }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
                         out.blank_line()?;
@@ -242,46 +244,17 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 }
             }
         }
-        let empty = matches!(self, FlowsToolResult::Flows { flows, .. } if flows.is_empty())
-            || matches!(self, FlowsToolResult::Unavailable { .. });
+        for edge in self.unresolved() {
+            let line = format!(
+                "unresolved: {} [{}] {}",
+                edge.from,
+                edge.kind.0,
+                edge.to.as_str()
+            );
+            out.raw_line(0, &line)?;
+        }
         let (FlowsToolResult::Unavailable { revision, .. }
         | FlowsToolResult::Flows { revision, .. }) = self;
-        layout::selected_revision(out, Some(revision))?;
-        if empty {
-            let mut occurrences = std::collections::BTreeMap::new();
-            for edge in self.unresolved() {
-                let Some(symbol) = edge.from_symbol.as_ref() else {
-                    continue;
-                };
-                if !edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls) {
-                    continue;
-                }
-                for entry in &edge.entries {
-                    let range = entry.range.as_ref().map(|range| (range.start, range.end));
-                    let target = (&edge.to, &entry.target_source, &entry.target_binding);
-                    occurrences
-                        .entry((symbol, &edge.from, &entry.source, range))
-                        .and_modify(|(first, competing)| *competing |= *first != target)
-                        .or_insert((target, false));
-                }
-            }
-            let mut calls = std::collections::BTreeMap::new();
-            for ((symbol, ..), (_, competing)) in occurrences {
-                if competing {
-                    *calls.entry(symbol).or_insert(0_usize) += 1;
-                }
-            }
-            for (symbol, count) in calls {
-                out.raw_line(
-                    0,
-                    &format!(
-                        "{} in {symbol} {} several possible targets. Read its edges to see them.",
-                        layout::counted(count, "call"),
-                        if count == 1 { "has" } else { "have" }
-                    ),
-                )?;
-            }
-        }
-        Ok(())
+        layout::selected_revision(out, Some(revision))
     }
 }
