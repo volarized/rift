@@ -87,14 +87,18 @@ tokio::task_local! {
     static CALL_ROUTE: CallRoute;
 }
 
-/// The worktree one `tools/call` reads, and the root of the proxy that resolved it.
+/// The root one `tools/call` reads, and the root of the proxy that forwards it there:
+/// the primary project for a worktree, the profile's backend for a profile, and none for
+/// a profile the starting checkout does not serve, which the call's backend refuses.
 #[derive(Clone, Debug)]
 struct CallRoute {
-    resolved_from: Arc<Path>,
+    forwarded_by: Option<Arc<Path>>,
     route: WorktreeRoute,
 }
 
-/// The route to the worktree `context` names in the repository that holds `start`.
+/// The route to the root `context` names in the repository that holds `start`: the root of
+/// its profile inside the worktree it names, or that worktree's root, with the name of the
+/// profile.
 ///
 /// # Errors
 /// Returns the refusal of [`crate::context::resolve_context`], such as
@@ -103,11 +107,17 @@ struct CallRoute {
 async fn context_route(
     start: &Path,
     context: rift_protocol::context::ReadContext,
-) -> Result<WorktreeRoute, RiftError> {
+) -> Result<(WorktreeRoute, Option<String>), RiftError> {
     let start = start.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let resolved = crate::context::resolve_context(&start, &context)?;
-        WorktreeRoute::for_root(resolved.worktree().root())
+        match resolved.profile() {
+            Some(profile) => Ok((
+                WorktreeRoute::for_root(&profile.root)?,
+                Some(profile.name.clone()),
+            )),
+            None => Ok((WorktreeRoute::for_root(resolved.worktree().root())?, None)),
+        }
     })
     .await
     .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
@@ -497,6 +507,9 @@ impl RiftProxy {
     /// The worktree the `context` string of `request` names, resolved in the repository
     /// that holds this proxy's root; `None` for a call without one, which reads the
     /// worktree its connection names.
+    ///
+    /// A context that names a profile routes the profile's backend to that profile's root
+    /// inside the named worktree; one without a profile routes this proxy to the worktree.
     async fn call_route(
         &self,
         request: &CallToolRequestParams,
@@ -509,9 +522,17 @@ impl RiftProxy {
             return Ok(None);
         };
         let context = rift_protocol::context::ReadContext::parse(value)?;
+        let (route, profile) = context_route(&self.root, context).await?;
+        let forwarded_by = match profile {
+            Some(name) => self
+                .backends
+                .get(&identity::profile_key(&name))
+                .map(|backend| Arc::clone(&backend.root)),
+            None => Some(Arc::clone(&self.root)),
+        };
         Ok(Some(CallRoute {
-            resolved_from: Arc::clone(&self.root),
-            route: context_route(&self.root, context).await?,
+            forwarded_by,
+            route,
         }))
     }
 
@@ -526,11 +547,12 @@ impl RiftProxy {
         }
     }
 
-    /// `request`, carrying the worktree route of the call being served when this proxy
-    /// resolved it. A registered project or a profile reads its own root.
+    /// `request`, carrying the route of the call being served when this proxy is the one
+    /// the route names: the primary project for a worktree, the profile's backend for a
+    /// profile. A registered project reads its own root.
     fn routed(&self, mut request: ClientRequest) -> ClientRequest {
         let _outside_a_call = CALL_ROUTE.try_with(|call| {
-            if call.resolved_from == self.root {
+            if call.forwarded_by.as_ref() == Some(&self.root) {
                 request.extensions_mut().insert(call.route.clone());
             }
         });
@@ -1524,13 +1546,15 @@ pub(crate) async fn connect_recorded_for_root(
     connect_recorded_with_root(lock, timeout, Some(root)).await
 }
 
-/// A client of a proxy for `root` that forwards over `upstream`, served on one in-memory
+/// A client of a proxy for `root` that forwards over `upstream`, and through the backend of
+/// each profile `profiles` names over that profile's connection, served on one in-memory
 /// connection by the returned task.
 #[cfg(test)]
 pub(crate) async fn proxied_client(
     root: &Path,
-    identity: ProductIdentity,
+    product: ProductIdentity,
     upstream: RunningService<RoleClient, ()>,
+    profiles: Vec<(&str, RunningService<RoleClient, ()>)>,
 ) -> Result<
     (
         RunningService<RoleClient, ()>,
@@ -1540,14 +1564,30 @@ pub(crate) async fn proxied_client(
 > {
     use rmcp::ServiceExt as _;
 
-    let proxy = RiftProxy::new(root, identity, OutputPolicy::All);
-    {
+    async fn connected(proxy: &RiftProxy, running: RunningService<RoleClient, ()>) {
         let mut slot = proxy.upstream.lock().await;
         slot.connected = Some(Upstream {
-            running: upstream,
+            running,
             generation: 0,
         });
         slot.generation_next = 1;
+    }
+
+    let configuration = rift_server::load_configuration(root)?;
+    let proxy = RiftProxy::with_configuration(
+        root,
+        product,
+        OutputPolicy::All,
+        &configuration.server,
+        served_registrations(root, None)?,
+    );
+    connected(&proxy, upstream).await;
+    for (name, running) in profiles {
+        let backend = proxy
+            .backends
+            .get(&identity::profile_key(name))
+            .ok_or("the configuration names the profile")?;
+        connected(backend, running).await;
     }
     let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
     let connection = tokio::spawn(serve_connection(proxy, proxy_half));
