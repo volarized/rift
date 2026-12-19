@@ -281,11 +281,13 @@ candidate's sources. Several independent candidates can share one address, such 
 
 <ReadExample name="multi-declaration-next" />
 
-A completed selection with no candidates proves absence and answers an empty list. When the
-server cannot prove absence and finds no candidate, the entry is unavailable with
-`no_results_found`; candidates that are found always answer. An unavailable entry carries the
-requested `fqdn` and a typed `reason`, such as `no_results_found` or a refused selection.
-A conflicting source and binding cannot establish absence.
+A completed selection with no candidates proves absence and answers an empty list. When some
+declarations of the symbol's language could not be analyzed, candidates that are found still
+answer; with none found, the request fails with `content_unavailable`, since absence is not
+proven. A source or binding that disagrees with the symbol fails with `invalid_request` naming
+the source and symbol. One failed entry fails the whole request.
+`page` and `max_results` start at 1; a value of 0 fails with `invalid_request` naming the
+field, and a `max_results` above 10,000 fails with `limit_exceeded`.
 The result's `revision` names the publication shared by candidates and proven absence.
 
 <ReadExample name="missing-symbol" />
@@ -370,8 +372,10 @@ resume that enters it.
 
 When providers disagree on a target, or one symbol address has several targets, that branch
 stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
-that disagree answer `unavailable` with `selection`. An endpoint or walk that finds nothing
-answers `unavailable` with `no_results_found`. The server logs stopped branches for the operator.
+that disagree fail with `invalid_request` naming the selector. An endpoint that does not exist
+fails with `resource_not_found` and lists the closest names, when any exist. A walk that finds no
+flow answers `unavailable` with `no_results_found`. The server logs stopped branches for the
+operator.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer

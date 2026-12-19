@@ -20,6 +20,8 @@ impl RiftMcp {
         &self,
         mut params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
+            .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             let owner = release::selected_owner(&params.context, params.source.as_ref())
                 .map_err(read_failure)?;
@@ -185,6 +187,8 @@ impl RiftMcp {
         &self,
         mut params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
+            .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
@@ -609,7 +613,11 @@ fn flow_read(
 
 fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     let FlowsToolResult::Unavailable {
-        from, to, reason, ..
+        from,
+        to,
+        reason,
+        revision,
+        ..
     } = &answer
     else {
         return Ok(answer);
@@ -625,6 +633,11 @@ fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     Err(reason.read_error(
         "flows",
         &SymbolReadErrorContext {
+            release: revision
+                .release_version()
+                .map(|_| revision.to_string())
+                .or_else(|| SymbolReadErrorContext::endpoint(from).release)
+                .or_else(|| SymbolReadErrorContext::endpoint(to).release),
             selection: SymbolReadErrorContext::endpoint(from)
                 .selection
                 .or_else(|| SymbolReadErrorContext::endpoint(to).selection),

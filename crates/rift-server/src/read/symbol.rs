@@ -107,7 +107,7 @@ impl ReadService {
             .read(request)
             .map_err(|reason| symbol_read_error(reason, request))?;
         if !catalog.is_complete() {
-            if answer.candidates.is_empty() {
+            if answer.pagination.total == 0 {
                 return Err(incomplete_analysis("symbols", &request.fqdn));
             }
             rift_tracing::warn!(

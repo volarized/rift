@@ -464,3 +464,100 @@ async fn a_non_string_query_refuses_the_search_with_registered_identity() -> Tes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn package_and_runtime_pages_are_checked_before_release_selection() -> TestResult {
+    use crate::global_api::{FixtureOptions, GlobalFixture};
+    use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
+
+    let fixture = GlobalFixture::start_with(FixtureOptions::default()).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = '{}'\nattempts = 1\n",
+        fixture.endpoint,
+    );
+    let (_directory, client, task) =
+        workspace_client::served_workspace(&[], Some(configuration)).await?;
+    let selections = [
+        json!({
+            "fqdn": "rift://symbol/rust/demo#beacon",
+            "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
+            "revision": "rift://revision/cargo/demo@1.0.0",
+        }),
+        json!({
+            "fqdn": "rift://symbol/python/os#getcwd",
+            "context": {"kind": "runtime", "runtime": "cpython"},
+            "revision": "rift://revision/stdlib/cpython@3.12.9",
+        }),
+    ];
+    for tool in ["symbols", "edges"] {
+        for selection in &selections {
+            for (field, value, code, text) in [
+                ("page", 0, ErrorCode::InvalidRequest, "pages start at 1"),
+                (
+                    "max_results",
+                    0,
+                    ErrorCode::InvalidRequest,
+                    "a page lists 1 to",
+                ),
+                (
+                    "max_results",
+                    SYMBOL_MAX_RESULTS + 1,
+                    ErrorCode::LimitExceeded,
+                    "lower `max_results`",
+                ),
+            ] {
+                let mut request = selection.clone();
+                request[field] = json!(value);
+                let failure = failed_call(
+                    client
+                        .call_tool(workspace_client::tool_request(tool, &request))
+                        .await,
+                )?;
+                assert_eq!(failure.code, code, "{tool} {field} {value}: {failure:?}");
+                assert!(failure.text.contains(text), "{tool} {field}: {failure:?}");
+            }
+        }
+    }
+    assert!(
+        !fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.uri.contains("symbols") || request.uri.contains("edges")),
+        "a refused page reads no release"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_endpoint_with_nothing_close_lists_no_closest_names() -> TestResult {
+    let (_directory, client, task) = served_flow_workspace().await?;
+    workspace_client::captured_seed(&client, "entry", "flow.mjs").await?;
+    for (from, missing) in [
+        (
+            "rift://source?namespace=local&path=zzz.mjs",
+            "rift://source?namespace=local&path=zzz.mjs",
+        ),
+        (
+            "rift://symbol/javascript/absent#entry",
+            "rift://symbol/javascript/absent#entry",
+        ),
+    ] {
+        let failure = failed_call(
+            client
+                .call_tool(workspace_client::tool_request(
+                    "flows",
+                    &json!({"from": from, "to": FLOW_FINISH}),
+                ))
+                .await,
+        )?;
+        assert_eq!(failure.code, ErrorCode::ResourceNotFound, "{failure:?}");
+        assert!(failure.text.contains(missing), "{failure:?}");
+        assert!(!failure.text.contains("Closest"), "{failure:?}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
