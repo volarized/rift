@@ -169,9 +169,9 @@ pub(super) fn prepare(
     prepared
 }
 
-/// Module walks of one inventory: one with every target, one without the targets that
-/// walk refused, and one over the libraries alone.
-const WALK_PASSES_MAX: usize = 3;
+/// Module files the walks of one inventory may take from their queues, as a multiple of
+/// the files its first walk took: past it the libraries walk alone.
+const WALK_STEPS_FACTOR: usize = 8;
 
 #[cfg(test)]
 thread_local! {
@@ -180,10 +180,12 @@ thread_local! {
 }
 
 /// The module walk of the inventory without the targets whose module trees are refused.
-/// One pass finds every refused target, and the next walks every other crate without
-/// them, so nothing a refused walk placed remains. The count of passes is fixed: targets
-/// the second pass refuses leave the libraries to walk alone. Answers `None` when a
-/// library's module tree is refused.
+/// One pass finds every target it refuses, and the next walks every other crate without
+/// them, so nothing a refused walk placed remains. A pass without a refused target may
+/// follow modules that target kept from the others, and refuse more: each pass leaves
+/// out only the targets it refused. The steps of every pass count against a fixed
+/// multiple of the steps of the first; past it the libraries walk alone. Answers `None`
+/// when a library's module tree is refused.
 fn walked(
     input: &ModulePlacementInput<'_>,
     (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
@@ -198,14 +200,19 @@ fn walked(
         PackageWalks,
     ),
 ) -> Option<ModuleWalk> {
-    let mut steps = 0_usize;
-    for pass in 1..=WALK_PASSES_MAX {
-        let contested =
-            contested_modules(input, inventory, originals, configurations, &mut targets);
+    let budget = shared::placement_budget(inventory.len());
+    let (mut steps, mut steps_max) = (0_usize, None);
+    for pass in 1_usize.. {
+        let contested = contested_modules(
+            input,
+            (inventory, originals, configurations),
+            &mut targets,
+            (budget, &mut steps),
+        );
         let mut walk = ModuleWalk::new(
             assigned.clone(),
             (pending.clone(), targets.clone()),
-            contested,
+            (contested, budget),
             walks.clone(),
         );
         walk.run(input, inventory, originals, configurations, crate_preludes)?;
@@ -222,11 +229,13 @@ fn walked(
             WALK_WORK.set((pass, steps));
             return Some(walk);
         }
-        if pass + 1 == WALK_PASSES_MAX {
+        if steps > *steps_max.get_or_insert(steps.saturating_mul(WALK_STEPS_FACTOR)) {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
-                "Left out every Rust target other than a library: a second walk refused more module trees"
+                passes = pass,
+                steps = steps,
+                "Left out every Rust target other than a library: the walks refused module trees pass after pass"
             );
             targets.clear();
         } else {
@@ -275,7 +284,7 @@ impl ModuleWalk {
     fn new(
         assigned: BTreeMap<String, Vec<String>>,
         (pending, targets): (Pending, Pending),
-        contested: Contested,
+        (contested, budget): (Contested, usize),
         walks: PackageWalks,
     ) -> Self {
         Self {
@@ -290,7 +299,7 @@ impl ModuleWalk {
             refused: std::collections::BTreeSet::new(),
             steps: 0,
             walks,
-            routes: shared::Routes::default(),
+            routes: shared::Routes::new(budget),
             files: FileProducts::default(),
             declaring: BTreeMap::new(),
             binding_dependents: BTreeMap::new(),
@@ -394,7 +403,11 @@ impl ModuleWalk {
             input.namespace(),
             file.syntax.language(),
             &namespace,
-            (library, walk, self.in_targets.then_some(&self.contested)),
+            (
+                library,
+                (walk, self.in_targets),
+                self.in_targets.then_some(&self.contested),
+            ),
             children,
             (&mut self.assigned, &mut self.routes),
             (&mut self.pending, &mut self.retraced),
@@ -498,7 +511,7 @@ impl ModuleWalk {
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    (library, walk, Some(&self.contested)),
+                    (library, (walk, self.in_targets), Some(&self.contested)),
                     children,
                     (&mut self.assigned, &mut self.routes),
                     (&mut self.pending, &mut self.retraced),
@@ -575,7 +588,11 @@ impl ModuleWalk {
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    (library, walk, self.in_targets.then_some(&self.contested)),
+                    (
+                        library,
+                        (walk, self.in_targets),
+                        self.in_targets.then_some(&self.contested),
+                    ),
                     children,
                     (&mut self.assigned, &mut self.routes),
                     (&mut self.pending, &mut self.retraced),
@@ -878,7 +895,7 @@ fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
     parent: &[String],
-    (library, walk, contested): (bool, usize, Option<&Contested>),
+    (library, (walk, in_targets), contested): (bool, (usize, bool), Option<&Contested>),
     children: Vec<(String, Vec<String>, macros::Scope)>,
     assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
     (pending, retraced): (&mut Pending, &mut Pending),
@@ -913,14 +930,10 @@ fn queue_module_children(
             );
             return false;
         }
-        if !routes.reach(walk, &child, &child_namespace) {
-            rift_tracing::warn!(
-                component = "analysis",
-                operation = "analysis.rust_prepare_walk",
-                path = %child,
-                "Refused a Rust module tree that repeats more module paths than one walk holds"
-            );
-            return false;
+        match reach_child(routes, (walk, in_targets), &child, &child_namespace) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => return false,
         }
         if placed {
             // Another walk placed the file here; this walk still follows the module
@@ -981,6 +994,41 @@ fn queue_module_children(
         ));
     }
     true
+}
+
+/// Records that `walk` reaches `child` at module `namespace`, and answers whether the
+/// walk holds it there. rustc refuses no crate for the module paths it repeats, so the
+/// budget bounds the walk alone: past it a library keeps every module path its walk
+/// already holds and leaves `child` out there, and a target answers `None`, which
+/// refuses its module tree.
+fn reach_child(
+    routes: &mut shared::Routes,
+    (walk, in_targets): (usize, bool),
+    child: &str,
+    namespace: &[String],
+) -> Option<bool> {
+    match routes.reach(walk, child, namespace) {
+        shared::Reached::Held => Some(true),
+        _ if in_targets => {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Refused a Rust module tree that repeats more module paths than one walk holds"
+            );
+            None
+        }
+        shared::Reached::Past => {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Left out the module paths a Rust library repeats past what one walk holds"
+            );
+            Some(false)
+        }
+        shared::Reached::PastAgain => Some(false),
+    }
 }
 
 fn module_identity(input: &ModulePlacementInput<'_>, module: &[String]) -> Option<SymbolAddress> {
@@ -1423,13 +1471,15 @@ fn reached_modules(
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
     (root, module): (&str, &[String]),
+    (budget, steps): (usize, &mut usize),
 ) -> Option<Contested> {
-    let mut reach = shared::Reach::default();
+    let mut reach = shared::Reach::new(budget);
     let mut pending = VecDeque::from([(root.to_owned(), root_directory(root), module.to_vec())]);
     while let Some((path, directory, module)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
+        *steps = steps.saturating_add(1);
         if reach.holds(&path, &module) {
             continue;
         }
@@ -1442,7 +1492,7 @@ fn reached_modules(
             );
             return None;
         }
-        if !reach.reach(&path, &module) {
+        if reach.reach(&path, &module) != shared::Reached::Held {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
@@ -1476,10 +1526,13 @@ fn reached_modules(
 /// whose module tree is refused leaves `targets`: rustc refuses that crate alone.
 fn contested_modules(
     input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    originals: &Originals<'_>,
-    configurations: &configuration::Configurations<'_>,
+    (inventory, originals, configurations): (
+        &BTreeMap<&str, &super::SelectedFile<'_>>,
+        &Originals<'_>,
+        &configuration::Configurations<'_>,
+    ),
     targets: &mut Pending,
+    (budget, steps): (usize, &mut usize),
 ) -> Contested {
     let mut modules = Contested::new();
     targets.retain(|(root, namespace, ..)| {
@@ -1489,6 +1542,7 @@ fn contested_modules(
             originals,
             configurations,
             (root, namespace),
+            (budget, steps),
         );
         for (path, reached) in reached.iter().flatten() {
             modules
@@ -1523,11 +1577,12 @@ fn merge_placements(
 ) {
     for (path, placements) in projected {
         let held = shared.entry(path).or_default();
+        let mut modules = held
+            .iter()
+            .map(|existing| existing.module().clone())
+            .collect::<std::collections::BTreeSet<_>>();
         for placement in placements {
-            if !held
-                .iter()
-                .any(|existing| existing.module() == placement.module())
-            {
+            if modules.insert(placement.module().clone()) {
                 held.push(placement);
             }
         }
