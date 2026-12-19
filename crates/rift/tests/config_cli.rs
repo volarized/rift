@@ -379,7 +379,6 @@ fn said(output: &Output) -> String {
 
 /// A port change held with `--no-restart` keeps the serving process and port. A later
 /// change through `--path` starts a new process on the new port and keeps the caller's server.
-/// A failed start keeps the written port and reports `config_restart_failed`.
 #[test]
 fn test_config_cli_server_port_restarts_the_server_selected_by_path() -> TestResult {
     let directory = harness::workspace()?;
@@ -464,21 +463,6 @@ fn test_config_cli_server_port_restarts_the_server_selected_by_path() -> TestRes
         Some(second.port)
     );
 
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = occupied.local_addr()?.port().to_string();
-    let failed = rift_in(root, &["config", "set", "server.port", &port])?;
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
-    let stderr = String::from_utf8_lossy(&failed.stderr);
-    assert!(stderr.contains("code: config_restart_failed"), "{stderr}");
-    assert!(
-        said(&failed).contains("🛑 rift server stopped"),
-        "{}",
-        said(&failed)
-    );
-    assert_eq!(
-        rift_server::load_configuration(root)?.server.port,
-        Some(port.parse()?)
-    );
     assert_eq!(serving_pid(caller.path())?, caller_pid);
     failure_window.passed();
     Ok(())

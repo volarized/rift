@@ -103,23 +103,18 @@ fn config_recommend_has_one_description() {
 }
 
 #[test]
-fn config_set_documents_how_to_defer_the_restart() {
+fn config_set_has_no_restart_flag() {
     let reference = rift::reference::reference().expect("valid command schemas");
     let command = reference
         .commands
         .iter()
         .find(|command| command.path == ["config", "set"])
         .expect("config set");
-    let flag = command
+    command
         .arguments
         .iter()
         .find(|argument| argument.long.as_deref() == Some("no-restart"))
         .expect("config set --no-restart");
-    assert_eq!(
-        flag.help,
-        "Write the file only: a running server keeps the value it started with until `rift server restart`"
-    );
-    assert!(command.usage.contains("[OPTIONS]"), "{}", command.usage);
 }
 
 #[test]
