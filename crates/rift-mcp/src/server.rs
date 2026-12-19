@@ -872,18 +872,57 @@ impl RiftMcp {
     }
 }
 
+/// Fields of an answer that hold authored bytes: documentation and signatures. An address
+/// inside them is content, not a typed address of the answer.
+const AUTHORED_FIELDS: [&str; 2] = ["documentation", "signatures"];
+
 /// Names the worktree in every typed address of a live file in the structured content of
 /// `result`, and in the text where it writes those same addresses, so an address handed to
-/// another agent reads the same worktree. Documentation, signatures and file text keep their
-/// bytes: only a whole address value is renamed, and the text only where it prints one.
+/// another agent reads the same worktree. Documentation, signatures and literal query values
+/// keep their bytes in the structured content and in each text line that prints them: only a
+/// whole typed address value is renamed, and the text only where it prints one.
 fn name_live_worktree(
     result: &mut rmcp::model::CallToolResult,
     worktrees: &crate::context::AddressWorktrees,
 ) {
+    #[derive(Default)]
+    struct Named {
+        /// Each renamed address without its range, before and after.
+        renamed: Vec<(String, String)>,
+        /// Each line of authored bytes that holds an address.
+        authored: Vec<String>,
+    }
+
+    fn authored(value: &serde_json::Value, found: &mut Named) {
+        match value {
+            serde_json::Value::String(text) => found.authored.extend(
+                text.lines()
+                    .map(str::trim)
+                    // A line that is one bare address reads in the text as a typed one does.
+                    .filter(|line| {
+                        line.contains(rift_protocol::identity::SOURCE_ADDRESS_PREFIX)
+                            && line.contains(char::is_whitespace)
+                    })
+                    .map(str::to_owned),
+            ),
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    authored(value, found);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for value in fields.values() {
+                    authored(value, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn named(
         value: &mut serde_json::Value,
         worktrees: &crate::context::AddressWorktrees,
-        renamed: &mut Vec<(String, String)>,
+        found: &mut Named,
     ) {
         match value {
             serde_json::Value::String(text)
@@ -893,7 +932,7 @@ fn name_live_worktree(
                     return;
                 };
                 if let Some(address_named) = worktrees.named(&address) {
-                    renamed.push((
+                    found.renamed.push((
                         address.without_range().as_str().to_owned(),
                         address_named.without_range().as_str().to_owned(),
                     ));
@@ -902,29 +941,50 @@ fn name_live_worktree(
             }
             serde_json::Value::Array(values) => {
                 for value in values {
-                    named(value, worktrees, renamed);
+                    named(value, worktrees, found);
                 }
             }
             serde_json::Value::Object(fields) => {
-                for value in fields.values_mut() {
-                    named(value, worktrees, renamed);
+                // A literal term of a query row holds source text or another authored value.
+                let literal =
+                    fields.get("type").and_then(serde_json::Value::as_str) == Some("literal");
+                for (key, value) in fields.iter_mut() {
+                    if AUTHORED_FIELDS.contains(&key.as_str()) || (literal && key == "value") {
+                        authored(value, found);
+                    } else {
+                        named(value, worktrees, found);
+                    }
                 }
             }
             _ => {}
         }
     }
-    let mut renamed = Vec::new();
+    let mut found = Named::default();
     if let Some(structured) = result.structured_content.as_mut() {
-        named(structured, worktrees, &mut renamed);
+        named(structured, worktrees, &mut found);
     }
-    if renamed.is_empty() {
+    if found.renamed.is_empty() {
         return;
     }
-    renamed.sort();
-    renamed.dedup();
+    found.renamed.sort();
+    found.renamed.dedup();
     for block in &mut result.content {
         if let rmcp::model::ContentBlock::Text(text) = block {
-            text.text = renamed_text(&text.text, &renamed);
+            text.text = text
+                .text
+                .split_inclusive('\n')
+                .map(|line| {
+                    if found
+                        .authored
+                        .iter()
+                        .any(|authored| line.contains(authored.as_str()))
+                    {
+                        line.to_owned()
+                    } else {
+                        renamed_text(line, &found.renamed)
+                    }
+                })
+                .collect();
         }
     }
 }
@@ -5299,8 +5359,9 @@ mod tests {
     mod source_resources;
 
     /// Live addresses of an answer name their worktree in the structured content and in the
-    /// text that prints them; a commit address, documentation that quotes an address and a
-    /// longer path keep their bytes, and a worktree folder becomes its name.
+    /// text that prints them; a commit address, a longer path, and documentation, a signature
+    /// and a literal query value that quote a typed address keep their bytes, and a worktree
+    /// folder becomes its name.
     #[test]
     fn live_addresses_name_their_worktree_and_documentation_keeps_its_bytes() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -5324,18 +5385,23 @@ mod tests {
         )?
         .with_selector("worktree", main.to_str().ok_or("temporary path is UTF-8")?)?;
         let commit = "rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs";
+        // The documentation quotes an address the answer also holds as a typed one.
         let quoted = format!(
             "See {} and rift://source?namespace=local&path=a.rs.bak",
-            "rift://source?namespace=local&path=d.rs"
+            "rift://source?namespace=local&path=a.rs"
         );
+        let whole = "rift://source?namespace=local&path=a.rs#0-4";
+        let signature = "fn a() -> rift://source?namespace=local&path=a.rs#0-4";
         let mut result = rmcp::model::CallToolResult::success(vec![
             rmcp::model::ContentBlock::text(format!(
-                "{live}\n{local}:3\n{folder}\n{commit}\n\t{quoted}\nrift://source?namespace=local&path=a.rs:1"
+                "{live}\n{local}:3\n{folder}\n{commit}\n\t{quoted}\n\t\t{signature}\nrift://source?namespace=local&path=a.rs:1"
             )),
         ]);
         result.structured_content = Some(serde_json::json!({
             "sources": [live, local, folder.as_str(), commit],
-            "documentation": quoted,
+            "documentation": [{"format": "markdown", "text": quoted}],
+            "signatures": [{"display": signature}],
+            "bindings": [{"unit": {"type": "iri", "value": live}, "source": {"type": "literal", "value": whole}}],
         }));
         super::name_live_worktree(&mut result, &worktrees);
         let named = [
@@ -5347,7 +5413,9 @@ mod tests {
             result.structured_content,
             Some(serde_json::json!({
                 "sources": [named[0], named[1], named[2], commit],
-                "documentation": quoted,
+                "documentation": [{"format": "markdown", "text": quoted}],
+                "signatures": [{"display": signature}],
+                "bindings": [{"unit": {"type": "iri", "value": named[0]}, "source": {"type": "literal", "value": whole}}],
             }))
         );
         let text = result
@@ -5359,7 +5427,7 @@ mod tests {
             text,
             Some(
                 format!(
-                    "{}\n{}:3\n{}\n{commit}\n\t{quoted}\nrift://source?namespace=local&worktree=agent-a&path=a.rs:1",
+                    "{}\n{}:3\n{}\n{commit}\n\t{quoted}\n\t\t{signature}\nrift://source?namespace=local&worktree=agent-a&path=a.rs:1",
                     named[0], named[1], named[2]
                 )
                 .as_str()

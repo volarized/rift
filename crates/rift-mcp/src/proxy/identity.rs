@@ -227,4 +227,21 @@ mod tests {
         assert_eq!(source.documentation, old[0].sources[0].documentation);
         Ok(())
     }
+
+    /// A source that names its worktree as a context writes it keeps that name next to the
+    /// selectors of the answering connection.
+    #[test]
+    fn a_named_worktree_stays_in_a_qualified_source() -> Result<(), Box<dyn std::error::Error>> {
+        let mut result: SymbolCandidatesResult = serde_json::from_value(serde_json::json!({
+            "fqdn":"rift://symbol/rust/app#load", "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},
+            "sources":[{"uri":"rift://source?namespace=local&worktree=agent-a&path=lib.rs#0-9","language":"rust","origin":{"location":"project","source_kind":"authored"}}]}],
+            "pagination":{"page":1,"pages":1,"max_results":10,"total":1}
+        }))?;
+        qualify_symbol_result(&mut result, "example:docs")?;
+        let source = &result.candidates[0].sources[0].uri;
+        assert_eq!(source.selector("worktree"), Some("agent-a"));
+        assert_eq!(source.selector("project"), Some("example"));
+        assert_eq!(source.selector("profile"), Some("docs"));
+        Ok(())
+    }
 }
