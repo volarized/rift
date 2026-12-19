@@ -4,6 +4,92 @@ use crate::workspace_client;
 use crate::workspace_client::{
     TestResult, call_retrying_acceptance, captured_seed, served_workspace, tool_request,
 };
+use serde_json::json;
+
+#[tokio::test]
+async fn main_only_rust_symbols_answer_search_symbols_edges_and_flows() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='example-project'\nversion='0.1.0'\nedition='2024'\n",
+            ),
+            (
+                "src/main.rs",
+                "fn main() { print_root(); }\nfn print_root() {}\n",
+            ),
+        ],
+        None,
+    )
+    .await?;
+    let request = json!({
+        "query": "SELECT ?symbol ?name { ?symbol a :Symbol; :name ?name } ORDER BY ?name",
+    });
+    // served_workspace waits for search readiness; keep the full response to check text.
+    let search = client.call_tool(tool_request("search", &request)).await?;
+    assert_eq!(search.is_error, Some(false), "{search:?}");
+    let answer = search.structured_content.as_ref().ok_or("search answer")?;
+    let rows = workspace_client::query::rows(answer)?;
+    let symbols = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                workspace_client::query::iri(row, "symbol")?,
+                workspace_client::query::literal(row, "name")?,
+            ))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let main = "rift://symbol/rust/example_project#main";
+    let print_root = "rift://symbol/rust/example_project#print_root";
+    let text = search
+        .content
+        .first()
+        .and_then(rmcp::model::ContentBlock::as_text)
+        .ok_or("search text")?;
+    for (address, name) in [(main, "main"), (print_root, "print_root")] {
+        assert!(symbols.contains(&(address, name)), "{answer}");
+        assert!(
+            text.text.lines().any(|row| {
+                row.contains(&format!("<{address}>")) && row.contains(&format!("\"{name}\""))
+            }),
+            "{}",
+            text.text
+        );
+        let request = workspace_client::symbol_request(address)?;
+        let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+        assert_eq!(symbol["symbols"][0]["fqdn"], address, "{symbol}");
+        assert_eq!(
+            symbol["symbols"][0]["candidates"][0]["symbol"]["name"], name,
+            "{symbol}"
+        );
+    }
+    for (address, direction) in [(main, "out"), (print_root, "in")] {
+        let request = json!({"fqdn": address, "direction": direction});
+        let edges = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
+        assert_eq!(edges["symbols"][0]["fqdn"], address, "{edges}");
+        let entries = edges["symbols"][0]["candidates"][0]["edges"]
+            .as_array()
+            .ok_or("symbol edges")?;
+        assert!(
+            entries.iter().any(|edge| {
+                edge["to"] == print_root
+                    && edge["kind"] == "calls"
+                    && (direction == "out" || edge["from_symbol"] == main)
+            }),
+            "{edges}"
+        );
+    }
+    let request = json!({"from": main, "to": print_root});
+    let flows = call_retrying_acceptance(&client, tool_request("flows", &request)).await?;
+    assert_eq!(
+        flows["flows"],
+        json!([{"steps": [{"symbol": main}, {"symbol": print_root, "kind": "calls"}]}]),
+        "{flows}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {

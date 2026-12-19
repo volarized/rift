@@ -3521,3 +3521,1308 @@ fn test_rust_reference_receivers_probe_the_type_their_method_receives() {
         "#&Value/len"
     ));
 }
+
+#[test]
+fn test_rust_binary_calls_reach_its_own_items_and_the_package_library() {
+    // Cargo links the package library into each binary under the library crate name, so
+    // `use example_project::config::load_default_config` in `src/main.rs` and the written
+    // path in `src/bin/tool.rs` reach the library item, and a call to an item of the binary
+    // itself stays in the binary.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", "pub mod config;\n"),
+            (
+                "src/config.rs",
+                "pub fn load_default_config() -> u32 { load_config() }\nfn load_config() -> u32 { 1 }\n",
+            ),
+            (
+                "src/main.rs",
+                "use example_project::config::load_default_config;\n\nfn main() {\n    load_default_config();\n    print_root();\n}\n\nfn print_root() {}\n",
+            ),
+            (
+                "src/bin/tool.rs",
+                "fn main() { example_project::config::load_default_config(); }\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        (
+            "/example_project#main",
+            "/example_project/config#load_default_config",
+        ),
+        ("/example_project#main", "/example_project#print_root"),
+        ("/tool#main", "/example_project/config#load_default_config"),
+        (
+            "/example_project/config#load_default_config",
+            "/example_project/config#load_config",
+        ),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+/// The files that declare the targets of `from`'s calls to a symbol ending in `to`.
+fn call_target_files(index: &WorkspaceIndex, from: &str, to: &str) -> Vec<String> {
+    let mut files = owned_occurrences(index)
+        .into_iter()
+        .filter(|edge| {
+            edge.kinds[0] == EdgeKind::Calls
+                && occurrence_owner(edge).as_str().ends_with(from)
+                && edge.target.candidate.owner.as_str().ends_with(to)
+        })
+        .filter_map(|edge| {
+            edge.target
+                .source
+                .as_ref()
+                .map(|source| occurrence_support::path(source).to_owned())
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    files
+}
+
+#[test]
+fn test_rust_a_module_only_the_binary_declares_calls_into_the_binary() {
+    // Cargo compiles `src/util.rs` in the binary alone, so `crate::helper()` there names the
+    // binary's own `helper`, not the one of the library.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", "pub fn helper() {}\n"),
+            (
+                "src/main.rs",
+                "mod util;\nfn helper() {}\nfn main() { util::run(); }\n",
+            ),
+            ("src/util.rs", "pub fn run() { crate::helper(); }\n"),
+        ],
+    );
+    assert_eq!(
+        call_target_files(
+            &index,
+            "/example_project/util#run",
+            "/example_project#helper"
+        ),
+        ["src/main.rs"]
+    );
+}
+
+#[test]
+fn test_rust_a_module_the_library_and_binary_declare_calls_into_each_crate() {
+    // Cargo compiles `src/config.rs` once in the library and once in the binary, so
+    // `crate::helper()` there names both `helper` functions, and `value.run()` the method of
+    // each one's return type.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod config;\npub struct Library;\nimpl Library { pub fn run(&self) {} }\npub fn helper() -> Library { Library }\n",
+            ),
+            (
+                "src/main.rs",
+                "mod config;\nstruct Binary;\nimpl Binary { fn run(&self) {} }\nfn helper() -> Binary { Binary }\nfn main() { config::go(); }\n",
+            ),
+            (
+                "src/config.rs",
+                "pub fn go() { let value = crate::helper(); value.run(); }\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        call_target_files(
+            &index,
+            "/example_project/config#go",
+            "/example_project#helper"
+        ),
+        ["src/lib.rs", "src/main.rs"]
+    );
+    for to in [
+        "/example_project#Library/run",
+        "/example_project#Binary/run",
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/example_project/config#go", to),
+            "missing call to {to}"
+        );
+    }
+}
+
+/// Whether the index holds a declaration whose address ends in `suffix`.
+fn has_address(index: &WorkspaceIndex, suffix: &str) -> bool {
+    let view = index.symbol_view().expect("symbols");
+    view.normalized_graph().records().iter().any(|record| {
+        record
+            .identity()
+            .is_some_and(|identity| identity.as_str().ends_with(suffix))
+    })
+}
+
+#[test]
+fn test_rust_a_module_the_library_and_binary_declare_is_addressed_in_each_crate() {
+    // Cargo compiles `src/state.rs` once in the library `engine` and once in the binary
+    // `app`, so its declarations have an address in each crate.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() { state::load(); }\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\npub fn load() -> State { State }\n",
+            ),
+        ],
+    );
+    for address in [
+        "/engine/state#State",
+        "/engine/state#load",
+        "/app/state#State",
+        "/app/state#load",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/app#main",
+        "/app/state#load"
+    ));
+}
+
+#[test]
+fn test_rust_a_module_five_integration_tests_declare_is_addressed_in_each() {
+    let names = ["alpha", "beta", "delta", "gamma", "omega"];
+    let mut files = names
+        .iter()
+        .map(|name| (format!("tests/{name}.rs"), "mod common;\n".to_owned()))
+        .collect::<Vec<_>>();
+    files.push(("src/lib.rs".to_owned(), "pub fn run() {}\n".to_owned()));
+    files.push((
+        "tests/common/mod.rs".to_owned(),
+        "pub fn helper() {}\n".to_owned(),
+    ));
+    let files = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index(PLAIN_MANIFEST, &files);
+    for name in names {
+        let address = format!("/{name}/common#helper");
+        assert!(has_address(&index, &address), "missing {address}");
+    }
+}
+
+#[test]
+fn test_rust_a_module_one_target_declares_twice_and_another_once_keeps_every_address() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn run() {}\n"),
+            (
+                "tests/first.rs",
+                "#[path = \"support/shared.rs\"]\nmod left;\n#[path = \"support/shared.rs\"]\nmod right;\n",
+            ),
+            (
+                "tests/second.rs",
+                "#[path = \"support/shared.rs\"]\nmod only;\n",
+            ),
+            ("tests/support/shared.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    for address in [
+        "/first/left#helper",
+        "/first/right#helper",
+        "/second/only#helper",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+}
+
+#[test]
+fn test_rust_thread_local_statics_are_addressed_in_each_placement_of_their_module() {
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='engine'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod state;\nthread_local! { static ROOT: u8 = 0; }\n",
+            ),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "thread_local! { static VALUE: u8 = 0; }\npub struct State;\n",
+            ),
+        ],
+    );
+    for address in ["/engine#ROOT", "/engine/state#VALUE", "/app/state#VALUE"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+}
+
+/// Every call whose owner or target is declared below a `state` module, as the address
+/// tails after the project.
+fn state_calls(index: &WorkspaceIndex) -> std::collections::BTreeSet<(String, String)> {
+    calls_owned_by(index, "/state#")
+}
+
+/// Every call whose owner address holds `owner`, as the address tails after the project.
+fn calls_owned_by(
+    index: &WorkspaceIndex,
+    owner: &str,
+) -> std::collections::BTreeSet<(String, String)> {
+    let tail = |address: &rift_protocol::identity::SymbolAddress| {
+        let address = address.as_str();
+        let start = address
+            .find("/engine")
+            .or_else(|| address.find("/app"))
+            .expect("crate of the address");
+        address[start..].to_owned()
+    };
+    owned_occurrences(index)
+        .into_iter()
+        .filter(|edge| edge.kinds[0] == EdgeKind::Calls)
+        .map(|edge| {
+            (
+                tail(occurrence_owner(&edge)),
+                tail(&edge.target.candidate.owner),
+            )
+        })
+        .filter(|(from, _)| from.contains(owner))
+        .collect()
+}
+
+const SHARED_STATE_MANIFEST: &str =
+    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='engine'\n";
+
+#[test]
+fn test_rust_a_shared_module_calls_the_items_of_the_crate_that_owns_each_placement() {
+    // Each crate compiles `src/state.rs` on its own, so `run` of the library calls the
+    // library's `helper` alone, and `run` of the binary the binary's.
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\npub fn helper() {}\n"),
+            (
+                "src/main.rs",
+                "mod state;\nfn helper() {}\nfn main() { state::run(); }\n",
+            ),
+            ("src/state.rs", "pub fn run() { crate::helper(); }\n"),
+        ],
+    );
+    let expected = [
+        ("/engine/state#run", "/engine#helper"),
+        ("/app/state#run", "/app#helper"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+#[test]
+fn test_rust_a_shared_module_calls_the_methods_of_its_own_placement() {
+    // `value.run()` names `State::run` of the crate that compiles the placement.
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\nimpl State { pub fn run(&self) {} }\npub fn invoke(value: &State) { value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/engine/state#invoke", "/engine/state#State/run"),
+        ("/app/state#invoke", "/app/state#State/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+#[test]
+fn test_rust_a_shared_module_method_calls_the_items_of_its_own_crate() {
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\npub fn helper() {}\n"),
+            ("src/main.rs", "mod state;\nfn helper() {}\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\nimpl State { pub fn run(&self) { crate::helper(); } }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/engine/state#State/run", "/engine#helper"),
+        ("/app/state#State/run", "/app#helper"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+#[test]
+fn test_rust_a_shared_module_factory_result_calls_the_method_of_its_own_placement() {
+    // `make()` returns the `State` of the crate that compiles the placement, so
+    // `value.run()` names that crate's `State::run`.
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\nimpl State { pub fn run(&self) {} }\npub fn make() -> State { State }\npub fn invoke() { let value = make(); value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/engine/state#invoke", "/engine/state#make"),
+        ("/engine/state#invoke", "/engine/state#State/run"),
+        ("/app/state#invoke", "/app/state#make"),
+        ("/app/state#invoke", "/app/state#State/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+#[test]
+fn test_rust_a_factory_result_calls_the_method_of_each_crate_that_shares_the_package_name() {
+    // The library and the binary are both the crate `app`, and each compiles
+    // `src/state.rs`. `crate::State` names `Library` in one and `Binary` in the other, so
+    // `value.run()` names the `run` of both.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod state;\npub struct Library;\nimpl Library { pub fn run(&self) {} }\npub use Library as State;\n",
+            ),
+            (
+                "src/main.rs",
+                "mod state;\npub struct Binary;\nimpl Binary { pub fn run(&self) {} }\npub use Binary as State;\nfn main() {}\n",
+            ),
+            (
+                "src/state.rs",
+                "pub fn make() -> crate::State { crate::State }\npub fn invoke() { let value = make(); value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/app/state#invoke", "/app/state#make"),
+        ("/app/state#invoke", "/app#Library/run"),
+        ("/app/state#invoke", "/app#Binary/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+const SHARED_NAME_LIBRARY: &str =
+    "pub struct Library;\nimpl Library { pub fn run(&self) {} }\npub use Library as State;\n";
+const SHARED_NAME_BINARY: &str =
+    "pub struct Binary;\nimpl Binary { pub fn run(&self) {} }\npub use Binary as State;\n";
+
+#[test]
+fn test_rust_a_binary_root_reads_a_factory_result_in_the_binary() {
+    // The binary compiles `src/state.rs` in its own module tree, where `crate::State`
+    // names `Binary`, so `value.run()` in the binary root names `Binary::run`.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                &format!("pub mod state;\n{SHARED_NAME_LIBRARY}"),
+            ),
+            (
+                "src/main.rs",
+                &format!(
+                    "mod state;\n{SHARED_NAME_BINARY}fn main() {{ let value = state::make(); value.run(); }}\n"
+                ),
+            ),
+            (
+                "src/state.rs",
+                "pub fn make() -> crate::State { crate::State }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/app#main", "/app/state#make"),
+        ("/app#main", "/app#Binary/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(
+        calls_owned_by(&index, "#main"),
+        expected.into_iter().collect()
+    );
+}
+
+#[test]
+fn test_rust_a_factory_named_through_the_library_returns_the_library_type() {
+    // `app::state::make` names the factory of the library in the library, through
+    // `extern crate self as app`, and in the binary, through its dependency on the
+    // library. `crate::State` names `Library` there, so both name `Library::run`.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                &format!(
+                    "extern crate self as app;\npub mod state;\npub mod shared;\n{SHARED_NAME_LIBRARY}"
+                ),
+            ),
+            (
+                "src/main.rs",
+                &format!("mod state;\nmod shared;\n{SHARED_NAME_BINARY}fn main() {{}}\n"),
+            ),
+            (
+                "src/state.rs",
+                "pub fn make() -> crate::State { crate::State }\n",
+            ),
+            (
+                "src/shared.rs",
+                "pub fn invoke() { let value = app::state::make(); value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/app/shared#invoke", "/app/state#make"),
+        ("/app/shared#invoke", "/app#Library/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        expected.into_iter().collect()
+    );
+}
+
+/// A package whose binary module tree returns to a file it already holds: rustc refuses
+/// the binary alone as circular modules, and the library keeps the address `library`.
+fn assert_circular_binary_leaves_the_library(files: &[(&str, &str)], library: &str) {
+    let (_directory, index) = fixture_index("[package]\nname='app'\nversion='0.1.0'\n", files);
+    assert!(has_address(&index, library), "missing {library}");
+}
+
+#[test]
+fn test_rust_a_binary_root_that_declares_itself_leaves_the_library_its_addresses() {
+    // The library holds `src/main.rs` at `app::main`; the binary root declares
+    // `mod main;` as well, which names the root itself: circular modules.
+    assert_circular_binary_leaves_the_library(
+        &[
+            ("src/lib.rs", "mod main;\npub fn kept() {}\n"),
+            ("src/main.rs", "pub struct Root;\nmod main;\nfn main() {}\n"),
+            ("src/main/main.rs", "pub struct Leaf;\n"),
+        ],
+        "/app#kept",
+    );
+}
+
+#[test]
+fn test_rust_a_binary_root_a_shared_module_declares_leaves_the_library_its_addresses() {
+    // `src/c.rs` is a module of the library and of the binary, and declares the binary
+    // root again through `#[path]`: circular modules below a file both crates hold.
+    assert_circular_binary_leaves_the_library(
+        &[
+            ("src/lib.rs", "mod c;\npub fn kept() {}\n"),
+            ("src/main.rs", "pub struct Root;\nmod c;\nfn main() {}\n"),
+            ("src/c.rs", "#[path = \"main.rs\"]\nmod b;\n"),
+            ("src/main/c.rs", "pub struct Leaf;\n"),
+        ],
+        "/app#kept",
+    );
+}
+
+const ROOT_LIBRARY: &str =
+    "pub struct Library;\nimpl Library { pub fn run(&self) {} }\npub use Library as Root;\n";
+const ROOT_BINARY: &str =
+    "pub struct Binary;\nimpl Binary { pub fn run(&self) {} }\npub use Binary as Root;\n";
+
+/// The index of a package whose library and binary both declare `src/state.rs` and
+/// `src/shared.rs`, with `Root` naming `Library` in one and `Binary` in the other.
+fn shared_root_index(
+    library: &str,
+    binary: &str,
+    state: &str,
+    shared: &str,
+) -> (tempfile::TempDir, WorkspaceIndex) {
+    fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                &format!(
+                    "extern crate self as app;\npub mod state;\npub mod shared;\n{ROOT_LIBRARY}{library}"
+                ),
+            ),
+            (
+                "src/main.rs",
+                &format!("mod state;\nmod shared;\n{ROOT_BINARY}{binary}"),
+            ),
+            ("src/state.rs", state),
+            ("src/shared.rs", shared),
+        ],
+    )
+}
+
+fn owned_calls(pairs: &[(&str, &str)]) -> std::collections::BTreeSet<(String, String)> {
+    pairs
+        .iter()
+        .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+        .collect()
+}
+
+const FIELD_FACTORY_STATE: &str = "pub struct Holder { pub factory: fn() -> crate::Root }\nfn root() -> crate::Root { crate::Root }\npub fn make() -> Holder { Holder { factory: root } }\n";
+
+#[test]
+fn test_rust_a_function_field_of_a_library_value_returns_the_library_type() {
+    // `app::state::make` makes the `Holder` of the library in both crates, and its
+    // `factory` field is declared there, where `crate::Root` names `Library`.
+    let (_directory, index) = shared_root_index(
+        "",
+        "fn main() {}\n",
+        FIELD_FACTORY_STATE,
+        "pub fn invoke() { let value = app::state::make(); let result = (value.factory)(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_method_factory_of_a_library_value_returns_the_library_type() {
+    // `value` is the `Holder` of the library in both crates, so `value.root()` returns
+    // the `Root` of the library.
+    let (_directory, index) = shared_root_index(
+        "",
+        "fn main() {}\n",
+        "pub struct Holder;\nimpl Holder { pub fn root(&self) -> crate::Root { crate::Root } }\npub fn make() -> Holder { Holder }\n",
+        "pub fn invoke() { let value = app::state::make(); let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_factory_the_binary_imports_from_the_library_returns_the_library_type() {
+    // `crate::build` names the factory of the library in both crates: the binary
+    // root imports it through the library's crate name.
+    let (_directory, index) = shared_root_index(
+        "pub use state::make as build;\n",
+        "pub use app::state::make as build;\nfn main() {}\n",
+        "pub fn make() -> crate::Root { crate::Root }\n",
+        "pub fn invoke() { let value = crate::build(); value.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_binary_root_reads_a_function_field_in_the_crate_of_its_value() {
+    // The binary root makes one `Holder` in its own module tree and one in the
+    // library; the `factory` field of each returns the `Root` of its crate.
+    let (_directory, index) = shared_root_index(
+        "",
+        "fn main() { let own = state::make(); let made = (own.factory)(); made.run(); let other = app::state::make(); let result = (other.factory)(); result.run(); }\n",
+        FIELD_FACTORY_STATE,
+        "pub fn idle() {}\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "#main"),
+        owned_calls(&[
+            ("/app#main", "/app/state#make"),
+            ("/app#main", "/app#Binary/run"),
+            ("/app#main", "/app#Library/run"),
+        ])
+    );
+}
+
+const LIBRARY_HOLDER_STATE: &str =
+    "pub struct Holder;\nimpl Holder { pub fn root(&self) -> crate::Root { crate::Root } }\n";
+
+#[test]
+fn test_rust_a_factory_a_glob_imports_from_the_library_returns_the_library_type() {
+    // `use crate::*` brings `build` into the shared module in both crates, and `build`
+    // names the factory of the library in both: the binary root imports it from there.
+    let (_directory, index) = shared_root_index(
+        "pub use state::make as build;\n",
+        "pub use app::state::make as build;\nfn main() {}\n",
+        "pub fn make() -> crate::Root { crate::Root }\n",
+        "use crate::*;\npub fn invoke() { let value = build(); value.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_returned_library_value_keeps_the_crate_of_its_declared_type() {
+    // `crate::LibHolder` names the `Holder` of the library in both crates, so the
+    // value `wrap` returns has the `root` method that returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "pub fn wrap() -> crate::LibHolder { todo!() }\npub fn invoke() { let value = wrap(); let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/shared#wrap"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_typed_library_receiver_keeps_the_crate_of_its_type() {
+    // The parameter type names the `Holder` of the library in both crates, so
+    // `value.root()` returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "pub fn invoke(value: &crate::LibHolder) { let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_typed_receiver_a_glob_imports_keeps_the_crate_of_its_type() {
+    // `use crate::*` brings `LibHolder` into the shared module in both crates, and it
+    // names the `Holder` of the library in both.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "use crate::*;\npub fn invoke(value: &LibHolder) { let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_returned_value_a_glob_imports_keeps_the_crate_of_its_declared_type() {
+    // The return type `LibHolder` comes from `use crate::*` and names the `Holder` of
+    // the library in both crates.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "use crate::*;\npub fn wrap() -> LibHolder { todo!() }\npub fn invoke() { let value = wrap(); let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/shared#wrap"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+const NESTED_HOLDER_LIBRARY: &str = "pub use state::Holder as LibHolder;\n";
+const NESTED_HOLDER_BINARY: &str = "pub use app::state::Holder as LibHolder;\nfn main() {}\n";
+const NESTED_HOLDER_STATE: &str = "pub struct Holder { pub factory: fn() -> crate::Root }\nimpl Holder { pub fn root(&self) -> crate::Root { crate::Root } }\npub struct Outer { pub holder: crate::LibHolder }\npub fn make() -> Outer { todo!() }\n";
+
+#[test]
+fn test_rust_a_function_field_of_a_nested_library_value_returns_the_library_type() {
+    // `Outer` belongs to each crate, and its `holder` field names the `Holder` of the
+    // library in both, whose `factory` field returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        NESTED_HOLDER_LIBRARY,
+        NESTED_HOLDER_BINARY,
+        NESTED_HOLDER_STATE,
+        "pub fn invoke() { let value = crate::state::make(); let result = (value.holder.factory)(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_method_factory_of_a_nested_library_value_returns_the_library_type() {
+    // `value.holder` is the `Holder` of the library in both crates, so its `root`
+    // method returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        NESTED_HOLDER_LIBRARY,
+        NESTED_HOLDER_BINARY,
+        NESTED_HOLDER_STATE,
+        "pub fn invoke() { let value = crate::state::make(); let result = value.holder.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+/// A member manifest of edition 2021 with the given dependency tables.
+fn member_manifest(name: &str, tables: &str) -> String {
+    format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{tables}")
+}
+
+#[test]
+fn test_rust_a_test_named_after_another_library_keeps_the_calls_of_that_library() {
+    // The integration test `two` of package `one` and the library of package `two` are
+    // separate crates that share a name.
+    let one = member_manifest("one", "[dependencies]\ntwo={path='../two'}\n");
+    let two = member_manifest("two", "");
+    let (_directory, index) = fixture_index(
+        "[workspace]\nmembers=['one','two']\n",
+        &[
+            ("one/Cargo.toml", one.as_str()),
+            ("one/src/lib.rs", "pub fn run() { two::api(); }\n"),
+            (
+                "one/tests/two.rs",
+                "#[test]\nfn t() { two::api(); one::run(); }\n",
+            ),
+            ("two/Cargo.toml", two.as_str()),
+            (
+                "two/src/lib.rs",
+                "pub fn api() { inner(); }\nfn inner() {}\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        ("/two#api", "/two#inner"),
+        ("/one#run", "/two#api"),
+        ("/two#t", "/two#api"),
+        ("/two#t", "/one#run"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_tests_of_one_name_in_two_packages_keep_their_calls() {
+    let root =
+        "mod cases;\nfn setup() {}\n#[test]\nfn t() { setup(); cases::case(); NAME::api(); }\n";
+    let sources = ["one", "two"].map(|name| {
+        (
+            member_manifest(name, ""),
+            root.replace("NAME", name),
+            format!("pub fn case() {{ {name}::api(); }}\n"),
+        )
+    });
+    let mut files = Vec::new();
+    for (name, (manifest, root, cases)) in ["one", "two"].into_iter().zip(&sources) {
+        files.push((format!("{name}/Cargo.toml"), manifest.as_str()));
+        files.push((format!("{name}/src/lib.rs"), "pub fn api() {}\n"));
+        files.push((format!("{name}/tests/it/main.rs"), root.as_str()));
+        files.push((format!("{name}/tests/it/cases.rs"), cases.as_str()));
+    }
+    let files = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), *source))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index("[workspace]\nmembers=['one','two']\n", &files);
+    for name in ["one", "two"] {
+        let root = format!("{name}/tests/it/main.rs");
+        let cases = format!("{name}/tests/it/cases.rs");
+        let library = format!("{name}/src/lib.rs");
+        for (from, to, file) in [
+            ("/it#t", "/it#setup", &root),
+            ("/it#t", "/it/cases#case", &cases),
+            ("/it#t", "#api", &library),
+            ("/it/cases#case", "#api", &library),
+        ] {
+            assert!(
+                call_target_files(&index, from, to).contains(file),
+                "missing call {from} -> {to} in {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rust_a_module_five_files_of_a_test_include_keeps_every_address() {
+    let includer = "#[path = \"util/mod.rs\"]\nmod util;\n#[test]\nfn t() { util::top(); }\n";
+    let names = ["a", "b", "c", "d", "e"];
+    let paths = names.map(|name| format!("tests/suite/{name}.rs"));
+    let mut files = vec![
+        ("src/lib.rs", "pub fn root() { leaf(); }\nfn leaf() {}\n"),
+        (
+            "tests/suite/main.rs",
+            "mod a;\nmod b;\nmod c;\nmod d;\nmod e;\n",
+        ),
+        (
+            "tests/suite/util/mod.rs",
+            "pub mod inner;\npub fn top() { inner::leaf(); }\n",
+        ),
+        ("tests/suite/util/inner.rs", "pub fn leaf() {}\n"),
+    ];
+    files.extend(paths.iter().map(|path| (path.as_str(), includer)));
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &files,
+    );
+    assert!(has_address(&index, "/fixture#root"));
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+    for name in names {
+        for address in [
+            format!("/suite/{name}#t"),
+            format!("/suite/{name}/util#top"),
+            format!("/suite/{name}/util/inner#leaf"),
+        ] {
+            assert!(has_address(&index, &address), "missing {address}");
+        }
+    }
+}
+
+#[test]
+fn test_rust_a_circular_example_leaves_the_library_its_addresses_and_calls() {
+    // rustc refuses the example alone as circular modules; the library still builds.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", "pub fn root() { leaf(); }\nfn leaf() {}\n"),
+            (
+                "examples/demo.rs",
+                "#[path = \"demo.rs\"]\nmod again;\nfn main() {}\n",
+            ),
+            ("tests/sound.rs", "#[test]\nfn t() { fixture::root(); }\n"),
+        ],
+    );
+    for address in ["/fixture#root", "/fixture#leaf", "/sound#t"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    for (from, to) in [
+        ("/fixture#root", "/fixture#leaf"),
+        ("/sound#t", "/fixture#root"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_tests_call_into_the_dev_dependencies_of_their_package() {
+    let two = member_manifest("two", "[dev-dependencies]\nthree={path='../three'}\n");
+    let three = member_manifest("three", "");
+    let (_directory, index) = fixture_index(
+        "[workspace]\nmembers=['two','three']\n",
+        &[
+            ("two/Cargo.toml", two.as_str()),
+            ("two/src/lib.rs", "pub fn api() {}\n"),
+            (
+                "two/tests/solo.rs",
+                "#[test]\nfn t() { two::api(); three::dev(); }\n",
+            ),
+            ("three/Cargo.toml", three.as_str()),
+            ("three/src/lib.rs", "pub fn dev() {}\n"),
+        ],
+    );
+    for to in ["/two#api", "/three#dev"] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/solo#t", to),
+            "missing call to {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_an_edition_2015_binary_calls_the_library_its_root_declares() {
+    let (_directory, index) = fixture_index(
+        "[package]\nname='old'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "pub fn run() {}\n"),
+            (
+                "src/main.rs",
+                "extern crate old;\nfn main() { old::run(); helper(); }\nfn helper() {}\n",
+            ),
+        ],
+    );
+    for to in ["/old#run", "/old#helper"] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/old#main", to),
+            "missing call to {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_a_test_named_after_a_library_keeps_the_calls_below_its_inline_modules() {
+    // Both crates named `two` declare `suite::cases` in an inline module; each reads the
+    // file from its own folder.
+    let one = member_manifest("one", "[dependencies]\ntwo={path='../two'}\n");
+    let two = member_manifest("two", "");
+    let (_directory, index) = fixture_index(
+        "[workspace]\nmembers=['one','two']\n",
+        &[
+            ("one/Cargo.toml", one.as_str()),
+            ("one/src/lib.rs", "pub fn run() { two::api(); }\n"),
+            (
+                "one/tests/two.rs",
+                "mod suite { pub mod cases; }\n#[test]\nfn t() { suite::cases::case(); }\n",
+            ),
+            (
+                "one/tests/suite/cases.rs",
+                "pub fn case() { two::api(); }\n",
+            ),
+            ("two/Cargo.toml", two.as_str()),
+            (
+                "two/src/lib.rs",
+                "mod suite { pub mod cases; }\npub fn api() { suite::cases::case(); }\n",
+            ),
+            (
+                "two/src/suite/cases.rs",
+                "pub fn case() { inner(); }\nfn inner() {}\n",
+            ),
+        ],
+    );
+    for (from, to, file) in [
+        (
+            "/two#api",
+            "/two/suite/cases#case",
+            "two/src/suite/cases.rs",
+        ),
+        (
+            "/two/suite/cases#case",
+            "/two/suite/cases#inner",
+            "two/src/suite/cases.rs",
+        ),
+        ("/one#run", "/two#api", "two/src/lib.rs"),
+        (
+            "/two#t",
+            "/two/suite/cases#case",
+            "one/tests/suite/cases.rs",
+        ),
+        ("/two/suite/cases#case", "/two#api", "two/src/lib.rs"),
+    ] {
+        assert!(
+            call_target_files(&index, from, to).contains(&file.to_owned()),
+            "missing call {from} -> {to} in {file}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_tests_of_one_name_in_two_packages_keep_the_calls_below_their_inline_modules() {
+    let root = "mod suite { pub mod cases; }\nfn setup() {}\n#[test]\n\
+                fn t() { setup(); suite::cases::case(); NAME::api(); }\n";
+    let sources = ["one", "two"].map(|name| {
+        (
+            member_manifest(name, ""),
+            root.replace("NAME", name),
+            format!("pub fn case() {{ {name}::api(); }}\n"),
+        )
+    });
+    let mut files = Vec::new();
+    for (name, (manifest, root, cases)) in ["one", "two"].into_iter().zip(&sources) {
+        files.push((format!("{name}/Cargo.toml"), manifest.as_str()));
+        files.push((format!("{name}/src/lib.rs"), "pub fn api() {}\n"));
+        files.push((format!("{name}/tests/it.rs"), root.as_str()));
+        files.push((format!("{name}/tests/suite/cases.rs"), cases.as_str()));
+    }
+    let files = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), *source))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index("[workspace]\nmembers=['one','two']\n", &files);
+    for name in ["one", "two"] {
+        let root = format!("{name}/tests/it.rs");
+        let cases = format!("{name}/tests/suite/cases.rs");
+        let library = format!("{name}/src/lib.rs");
+        for (from, to, file) in [
+            ("/it#t", "/it#setup", &root),
+            ("/it#t", "/it/suite/cases#case", &cases),
+            ("/it#t", "#api", &library),
+            ("/it/suite/cases#case", "#api", &library),
+        ] {
+            assert!(
+                call_target_files(&index, from, to).contains(file),
+                "missing call {from} -> {to} in {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rust_four_levels_of_five_includes_keep_every_address_and_call() {
+    // Each level declares the next file five times, so the leaf has 625 module paths.
+    let include = |file: &str| {
+        (0..5)
+            .map(|index| format!("#[path = \"{file}\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let root = format!(
+        "{}pub fn root() {{ leaf(); }}\nfn leaf() {{}}\n",
+        include("a.rs")
+    );
+    let (first, second, third) = (include("b.rs"), include("c.rs"), include("d.rs"));
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/a.rs", first.as_str()),
+            ("src/b.rs", second.as_str()),
+            ("src/c.rs", third.as_str()),
+            ("src/d.rs", "pub fn end() { inner(); }\nfn inner() {}\n"),
+        ],
+    );
+    for address in [
+        "/fixture#root",
+        "/fixture/m0/m0/m0/m0#end",
+        "/fixture/m4/m4/m4/m4#end",
+        "/fixture/m2/m3/m1/m4#inner",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    for (from, to) in [
+        ("/fixture#root", "/fixture#leaf"),
+        ("/fixture/m0/m0/m0/m0#end", "/fixture/m0/m0/m0/m0#inner"),
+        ("/fixture/m4/m4/m4/m4#end", "/fixture/m4/m4/m4/m4#inner"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_a_file_one_root_includes_257_times_keeps_every_address() {
+    let mut root = (0..257)
+        .map(|index| format!("#[path = \"shared.rs\"]\npub mod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    root.push_str("pub fn root() { leaf(); }\nfn leaf() {}\n");
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/shared.rs", "pub fn end() {}\n"),
+        ],
+    );
+    for address in ["/fixture#root", "/fixture/m0#end", "/fixture/m256#end"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+}
+
+#[test]
+fn test_rust_three_levels_of_five_includes_keep_every_address_and_call() {
+    // Each level declares the next file five times, so the leaf has 125 module paths.
+    let include = |file: &str| {
+        (0..5)
+            .map(|index| format!("#[path = \"{file}\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let root = format!(
+        "{}pub fn root() {{ leaf(); }}\nfn leaf() {{}}\n",
+        include("a.rs")
+    );
+    let first = include("b.rs");
+    let second = include("c.rs");
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/a.rs", first.as_str()),
+            ("src/b.rs", second.as_str()),
+            ("src/c.rs", "pub fn end() { inner(); }\nfn inner() {}\n"),
+        ],
+    );
+    for address in [
+        "/fixture#root",
+        "/fixture/m0/m0/m0#end",
+        "/fixture/m4/m4/m4#end",
+        "/fixture/m2/m3/m1#inner",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    for (from, to) in [
+        ("/fixture#root", "/fixture#leaf"),
+        ("/fixture/m0/m0/m0#end", "/fixture/m0/m0/m0#inner"),
+        ("/fixture/m4/m4/m4#end", "/fixture/m4/m4/m4#inner"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_six_levels_of_five_includes_keep_the_library_addresses() {
+    // Each level declares the next file five times, so the library holds 19530 module
+    // paths beside its root. cargo builds it, and the walk keeps it within its budget.
+    let include = |file: &str| {
+        (0..5)
+            .map(|index| format!("#[path = \"{file}\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let root = format!(
+        "{}pub fn root() {{ leaf(); }}\nfn leaf() {{}}\n",
+        include("a.rs")
+    );
+    let levels = ["b.rs", "c.rs", "d.rs", "e.rs", "f.rs"].map(include);
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/a.rs", levels[0].as_str()),
+            ("src/b.rs", levels[1].as_str()),
+            ("src/c.rs", levels[2].as_str()),
+            ("src/d.rs", levels[3].as_str()),
+            ("src/e.rs", levels[4].as_str()),
+            ("src/f.rs", "pub fn end() {}\n"),
+        ],
+    );
+    for address in [
+        "/fixture#root",
+        "/fixture/m0/m0/m0/m0/m0/m0#end",
+        "/fixture/m4/m4/m4/m4/m4/m4#end",
+        "/fixture/m2/m3/m1/m4/m0/m2#end",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+}
+
+#[test]
+fn test_rust_an_example_that_repeats_includes_past_its_budget_leaves_the_other_crates() {
+    // The example includes one file 200 times, and that file includes 260 others once:
+    // no file has more than 200 module paths, and the example 52200. It alone leaves the
+    // index; the library and the other example keep their addresses.
+    let repeated = (0..200)
+        .map(|index| format!("#[path = \"wide/hub.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let hub = (0..260)
+        .map(|index| format!("#[path = \"n{index}.rs\"]\npub mod n{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "pub fn root() { leaf(); }\nfn leaf() {}\n".to_owned(),
+        ),
+        ("examples/sound.rs".to_owned(), "fn main() {}\n".to_owned()),
+        (
+            "examples/wide.rs".to_owned(),
+            format!("{repeated}fn main() {{}}\n"),
+        ),
+        ("examples/wide/hub.rs".to_owned(), hub),
+    ];
+    files.extend((0..260).map(|index| {
+        (
+            format!("examples/wide/n{index}.rs"),
+            "pub fn end() {}\n".to_owned(),
+        )
+    }));
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &selected,
+    );
+    for address in ["/fixture#root", "/fixture#leaf", "/sound#main"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(!has_address(&index, "/wide#main"));
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+}
+
+#[test]
+fn test_rust_examples_refused_on_successive_walks_leave_a_sound_example_its_addresses() {
+    // `first` and `third` declare themselves through the `mod` item a transparent macro
+    // passes on, and both include `ex/t.rs`: the first walk refuses both. Without them
+    // the walk of `second` follows `ex/t.rs` back to its own root, and the second walk
+    // refuses it. `cargo check --example sound` succeeds, and `sound` keeps its address.
+    let keep = "macro_rules! keep { ($($item:item)*) => { $( #[cfg(all())] $item )* } }\n";
+    let (first, second, third) = (
+        format!("{keep}keep! {{ mod a; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod mid; }}\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod c; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+    );
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\nautoexamples=false\n\
+         [[example]]\nname='first'\npath='ex/a.rs'\n\
+         [[example]]\nname='second'\npath='ex/b.rs'\n\
+         [[example]]\nname='third'\npath='ex/c.rs'\n\
+         [[example]]\nname='sound'\npath='ex/sound.rs'\n",
+        &[
+            ("src/lib.rs", "pub fn root() {}\n"),
+            ("ex/a.rs", first.as_str()),
+            ("ex/b.rs", second.as_str()),
+            ("ex/c.rs", third.as_str()),
+            ("ex/mid.rs", "#[path = \"t.rs\"]\npub mod u;\n"),
+            ("ex/t.rs", "#[path = \"b.rs\"]\npub mod back;\n"),
+            ("ex/sound.rs", "fn main() {}\n"),
+        ],
+    );
+    for address in ["/fixture#root", "/sound#main"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+}

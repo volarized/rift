@@ -186,13 +186,16 @@ fn prepare_rust(
         Err(outcome) => outcome,
     };
     let prepared = rust::prepare(input, selected);
-    // The captured workspace places Rust anchors, modules and aliases. Package
-    // projection uses the other products and still takes the ordinary namespace path.
+    // The captured workspace places Rust anchors, modules, the placements of files several
+    // crates reach, the declarations macros generate, and aliases. Package projection uses
+    // the other products and still takes the ordinary namespace path.
     let cached = PreparedModule {
         anchors: prepared.anchors.clone(),
         rust_modules: prepared.rust_modules.clone(),
         outside_modules: prepared.outside_modules.clone(),
         rust_crates: prepared.rust_crates.clone(),
+        shared_rust_modules: prepared.shared_rust_modules.clone(),
+        rust_macro_items: prepared.rust_macro_items.clone(),
         binding_dependents: Arc::clone(&prepared.binding_dependents),
         alias_visibilities: prepared.alias_visibilities.clone(),
         exports: prepared.exports.clone(),
@@ -266,6 +269,11 @@ fn reuse_preparation(
     } else {
         let mut prepared = previous.prepared.as_ref().clone();
         for (path, shift) in shifts {
+            // Generated declarations hold positions of their own; a body edit in their
+            // file prepares the namespace again.
+            if prepared.rust_macro_items.contains_key(path) {
+                return Err("source");
+            }
             if !prepared
                 .exports
                 .iter_mut()

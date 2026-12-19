@@ -282,7 +282,7 @@ impl<'a> Tokens<'a> {
     ) -> Option<BTreeSet<String>> {
         let (_, children) = child.syntax.scope()?.first()?;
         let children = children.as_ref()?;
-        let (imported, invoked) = self.standard_thread_locals(child, children, scope, library)?;
+        let (imported, invoked) = self.standard_thread_locals(child, children, scope)?;
         let mut bindings = BTreeSet::new();
         for &range in children {
             if super::macro_export_attribute(child, range) {
@@ -327,7 +327,7 @@ impl<'a> Tokens<'a> {
         self.outward_bindings(child, None, scope, library)?;
         let (_, children) = child.syntax.scope()?.first()?;
         Some(
-            self.standard_thread_locals(child, children.as_ref()?, scope, library)?
+            self.standard_thread_locals(child, children.as_ref()?, scope)?
                 .1,
         )
     }
@@ -340,7 +340,6 @@ impl<'a> Tokens<'a> {
         child: &SelectedFile<'_>,
         children: &[ByteRange],
         scope: &Scope,
-        library: bool,
     ) -> Option<(BTreeSet<ByteRange>, BTreeSet<ByteRange>)> {
         let mut imported = BTreeSet::new();
         for pair in children.windows(2) {
@@ -396,7 +395,7 @@ impl<'a> Tokens<'a> {
         if bare
             && imported.is_empty()
             && !(scope.standard == super::Standard::Prelude
-                && self.implicit_prelude(RustMacroName::THREAD_LOCAL, scope, library))
+                && self.standard_prelude(RustMacroName::THREAD_LOCAL, scope))
         {
             return None;
         }
@@ -1100,9 +1099,16 @@ impl<'a> Tokens<'a> {
             && self.implicit_prelude(RustMacroName::COMPILE_ERROR, scope, library)
     }
 
+    /// Whether `name` is the standard prelude macro in a checked library build, where
+    /// every `cfg` predicate has a known answer.
     fn implicit_prelude(&self, name: &str, scope: &Scope, library: bool) -> bool {
-        if !library
-            || !self.complete
+        library && self.standard_prelude(name, scope)
+    }
+
+    /// Whether `name` is the standard prelude macro here: no item of the file and no
+    /// textual scope binds the name, and the file keeps the standard prelude.
+    fn standard_prelude(&self, name: &str, scope: &Scope) -> bool {
+        if !self.complete
             || !scope.complete
             || self.bindings.contains(name)
             || scope.contains_key(name)
