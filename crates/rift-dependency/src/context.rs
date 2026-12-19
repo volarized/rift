@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rift_protocol::dependencies::{
-    ConfiguredPackage, PackageAvailability, PackageContextEntry, RequestedPackage,
+    ConfiguredPackage, PackageAvailability, PackageContextEntry, PackageSelector, RequestedPackage,
 };
 use rift_protocol::identity::{SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::ProjectPath;
@@ -132,9 +132,20 @@ pub struct ContextAnswer {
     /// The project environments the resolver listed for installed packages, one per
     /// lockfile, as they stood when it read them.
     pub environments: Vec<EnvironmentObservation>,
+    /// The manifest or lockfile that states each entry, by the fields entries merge on;
+    /// the first file to state an entry stands.
+    pub files: BTreeMap<EntryKey, ProjectPath>,
 }
 
 impl ContextAnswer {
+    /// Takes one entry `file` states.
+    pub(crate) fn push_entry(&mut self, entry: PackageContextEntry, file: &ProjectPath) {
+        self.files
+            .entry(entry_key(&entry))
+            .or_insert_with(|| file.clone());
+        self.entries.push(entry);
+    }
+
     pub(crate) fn declare_package_namespace(&mut self, manager: &str, name: &str) {
         let namespace = SymbolNamespace::Package {
             manager: manager.to_owned(),
@@ -199,6 +210,7 @@ pub struct DependencyContext {
     versions: BTreeMap<StandardLibrary, LanguageVersion>,
     typescript_version: Option<LanguageVersion>,
     environments: Vec<EnvironmentObservation>,
+    files: BTreeMap<EntryKey, ProjectPath>,
 }
 
 impl DependencyContext {
@@ -344,11 +356,13 @@ impl DependencyContext {
     }
 
     /// The language version read for one entry: a standard library's own, or the
-    /// TypeScript library version for the npm `typescript` package. `None` for every other
-    /// entry, and for a library whose version no file states and no probe reported.
+    /// TypeScript library version for the npm `typescript` package, when the entry states
+    /// that version's selector. `None` for every other entry, for an entry stating another
+    /// version, such as a second `typescript` release a lockfile pins, and for a library
+    /// whose version no file states and no probe reported.
     #[must_use]
     pub fn declared_version(&self, entry: &PackageContextEntry) -> Option<&LanguageVersion> {
-        if entry.manager == crate::stdlib::STANDARD_LIBRARY_MANAGER {
+        let version = if entry.manager == crate::stdlib::STANDARD_LIBRARY_MANAGER {
             self.versions
                 .iter()
                 .find(|(library, _)| library.name() == entry.name)
@@ -359,7 +373,21 @@ impl DependencyContext {
             self.typescript_version.as_ref()
         } else {
             None
-        }
+        }?;
+        let (stated_version, stated_requirement) = match version.selector() {
+            PackageSelector::Version(value) => (Some(value), None),
+            PackageSelector::Requirement(value) => (None, Some(value)),
+        };
+        (entry.version == stated_version && entry.requirement == stated_requirement)
+            .then_some(version)
+    }
+
+    /// The manifest or lockfile that states one entry, such as `Cargo.toml` for a
+    /// requirement or `Cargo.lock` for a pinned version. `None` for a standard library,
+    /// a configured or requested package, and an entry this context does not hold.
+    #[must_use]
+    pub fn file(&self, entry: &PackageContextEntry) -> Option<&ProjectPath> {
+        self.files.get(&entry_key(entry))
     }
 
     /// Everything the resolvers and probes could not read, in resolver order.
@@ -447,6 +475,7 @@ impl DependencyContext {
             versions: self.versions.clone(),
             typescript_version: self.typescript_version.clone(),
             environments: self.environments.clone(),
+            files: self.files.clone(),
         }
     }
 
@@ -609,13 +638,24 @@ pub(crate) fn is_whole_version(version: &str) -> bool {
 }
 
 /// The fields two context entries merge on: manager, name, registry and selector.
-type EntryKey = (
+pub type EntryKey = (
     String,
     String,
     Option<String>,
     Option<String>,
     Option<String>,
 );
+
+/// The fields `entry` merges on.
+fn entry_key(entry: &PackageContextEntry) -> EntryKey {
+    (
+        entry.manager.clone(),
+        entry.name.clone(),
+        entry.registry.clone(),
+        entry.version.clone(),
+        entry.requirement.clone(),
+    )
+}
 
 /// Every resolver's answer folded into one context, under [`PACKAGES_MAX`].
 #[derive(Default)]
@@ -627,6 +667,7 @@ struct ContextMerge {
     inputs: BTreeSet<ProjectPath>,
     degradations: Vec<Degradation>,
     environments: Vec<EnvironmentObservation>,
+    files: BTreeMap<EntryKey, ProjectPath>,
 }
 
 impl ContextMerge {
@@ -666,6 +707,11 @@ impl ContextMerge {
                 dropped_count += 1;
             }
         }
+        for (key, file) in answer.files {
+            if self.entries.contains_key(&key) {
+                self.files.entry(key).or_insert(file);
+            }
+        }
         self.package_namespaces.extend(answer.package_namespaces);
         self.install_folders.extend(answer.install_folders);
         self.inputs.extend(answer.inputs);
@@ -690,13 +736,7 @@ impl ContextMerge {
     /// Takes one entry, or answers `false` once the accepted package bound is reached. An entry
     /// whose key already stands merges into it, and the standing availability wins.
     fn insert(&mut self, entry: PackageContextEntry) -> bool {
-        let key = (
-            entry.manager.clone(),
-            entry.name.clone(),
-            entry.registry.clone(),
-            entry.version.clone(),
-            entry.requirement.clone(),
-        );
+        let key = entry_key(&entry);
         if self.entries.contains_key(&key) {
             return true;
         }
@@ -722,7 +762,7 @@ impl ContextMerge {
                 )
             })
             .collect();
-        let entries = self
+        let entries: Vec<PackageContextEntry> = self
             .entries
             .into_values()
             .filter(|entry| {
@@ -734,6 +774,9 @@ impl ContextMerge {
                     ))
             })
             .collect();
+        let mut files = self.files;
+        let kept: BTreeSet<EntryKey> = entries.iter().map(entry_key).collect();
+        files.retain(|key, _| kept.contains(key));
         let mut context = DependencyContext {
             observations: None,
             entries,
@@ -746,6 +789,7 @@ impl ContextMerge {
             versions: BTreeMap::new(),
             typescript_version: None,
             environments: self.environments,
+            files,
         };
         context.locate(self.install_folders);
         context
@@ -754,7 +798,6 @@ impl ContextMerge {
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::dependencies::PackageSelector;
 
     use super::*;
     use crate::fixture::RecordedInspector;
@@ -920,6 +963,11 @@ mod tests {
                 inputs: request.manifests.to_vec(),
                 degradations: self.degradations.clone(),
                 environments: Vec::new(),
+                files: self
+                    .entries
+                    .iter()
+                    .map(|entry| (entry_key(entry), project("probe.toml")))
+                    .collect(),
             }
         }
     }
@@ -1330,6 +1378,75 @@ mod tests {
             &mut inputs,
         ));
         assert_eq!(context.typescript_version(), Some(&typescript));
+    }
+
+    #[test]
+    fn test_the_typescript_version_names_only_the_release_it_states() {
+        let typescript = |version: &str| {
+            PackageContextEntry::new(
+                "npm",
+                "typescript",
+                PackageSelector::Version(version.to_owned()),
+                PackageAvailability::Canonical,
+            )
+        };
+        let resolver = ProbeResolver {
+            entries: vec![typescript("5.9.3"), typescript("5.8.3")],
+            degradations: Vec::new(),
+        };
+        let mut context = resolve(&resolver, &[]);
+        let mut inputs = RecordedInspector::default().with_file(
+            format!("{ROOT}/bun.lock"),
+            r#"{"packages":{"typescript":["typescript@5.9.3", ""]}}"#,
+        );
+        context.add_standard_libraries(crate::stdlib::standard_library_answer(
+            &crate::StandardLibraryRequest {
+                root: Path::new(ROOT),
+                libraries: &[StandardLibrary::Node],
+                execution: false,
+            },
+            &mut inputs,
+        ));
+
+        let stated = |version: &str| {
+            context
+                .declared_version(&typescript(version))
+                .map(|declared| (declared.value.clone(), declared.file.clone()))
+        };
+        assert_eq!(
+            stated("5.9.3"),
+            Some(("5.9.3".to_owned(), Some(project("bun.lock"))))
+        );
+        assert_eq!(stated("5.8.3"), None);
+        assert_eq!(
+            context.file(&typescript("5.8.3")),
+            Some(&project("probe.toml"))
+        );
+        assert_eq!(
+            context
+                .with_requested(&[], PACKAGES_MAX)
+                .file(&typescript("5.8.3")),
+            Some(&project("probe.toml"))
+        );
+    }
+
+    #[test]
+    fn test_each_entry_keeps_the_first_file_that_states_it() {
+        let resolver = ProbeResolver {
+            entries: vec![pinned("tokio", "1.53.1"), declared("tokio", "^1")],
+            degradations: Vec::new(),
+        };
+        let context = resolve(&resolver, &[configured_package("serde", Some("1.0.228"))]);
+        assert_eq!(
+            context.file(&pinned("tokio", "1.53.1")),
+            Some(&project("probe.toml"))
+        );
+        let serde = context
+            .entries()
+            .iter()
+            .find(|entry| entry.name == "serde")
+            .expect("configured entry");
+        assert_eq!(context.file(serde), None);
     }
 
     fn requested(name: &str, version: Option<&str>) -> RequestedPackage {

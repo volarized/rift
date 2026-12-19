@@ -111,7 +111,7 @@ pub(super) fn npm_context(
                     entry.availability = registry_availability(entry.registry.as_deref());
                 }
             }
-            answer.entries.push(entry);
+            answer.push_entry(entry, manifest);
         }
     }
     registry_degradations.report(&mut answer);
@@ -176,9 +176,8 @@ fn pin_lockfile(
     {
         return;
     }
-    answer
-        .inputs
-        .push(file_beside(manifest, PACKAGE_LOCK_FILE_NAME));
+    let lockfile_path = file_beside(manifest, PACKAGE_LOCK_FILE_NAME);
+    answer.inputs.push(lockfile_path.clone());
     let lockfile = match observed.and_then(|bytes| parse_lockfile(&bytes)) {
         Ok(lockfile) => lockfile,
         Err(failure) => return report(answer, manifest, &failure),
@@ -253,7 +252,7 @@ fn pin_lockfile(
             },
         );
         entry.registry = registry;
-        answer.entries.push(entry);
+        answer.push_entry(entry, &lockfile_path);
     }
 }
 

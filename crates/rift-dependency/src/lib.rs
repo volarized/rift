@@ -27,8 +27,8 @@ mod fixture;
 pub use bun::BunResolver;
 pub use cargo::CargoResolver;
 pub use context::{
-    ContextAnswer, Degradation, Degraded, DependencyContext, EnvironmentObservation, InstallFolder,
-    InstallLocation, resolve_context,
+    ContextAnswer, Degradation, Degraded, DependencyContext, EntryKey, EnvironmentObservation,
+    InstallFolder, InstallLocation, resolve_context,
 };
 pub use jvm::{JvmBuildFile, JvmBuildSystem};
 pub use node::node_workspace_globs;

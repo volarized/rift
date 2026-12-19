@@ -93,9 +93,10 @@ pub struct MapPackage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub version: Option<String>,
-    /// The project file that states the version of a standard library or of the npm
-    /// `typescript` package, such as `rust-toolchain.toml`. Absent when a toolchain command
-    /// reports the version, when no file states one, and for other packages.
+    /// The project file that states the version: a manifest such as `Cargo.toml` for a
+    /// range, a lockfile such as `Cargo.lock` for a pinned release, or a language version
+    /// file such as `rust-toolchain.toml`. Absent when a toolchain command reports the
+    /// version, when no file states one, and for a package the configuration names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<ProjectPath>,
     /// Whether a global package index can answer for this entry.
@@ -116,7 +117,8 @@ pub enum MapVersionKind {
     Minimum,
     /// A named toolchain channel, such as `stable`.
     Channel,
-    /// No file states a version, and no toolchain command ran.
+    /// No file states a version and no toolchain command ran, or the stated range admits
+    /// every release.
     NotDeclared,
 }
 

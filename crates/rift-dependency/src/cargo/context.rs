@@ -54,7 +54,11 @@ pub(super) fn cargo_context(
                 if let Some(ManifestPackage::Named { name }) = &document.package {
                     answer.declare_package_namespace(CARGO_MANAGER, name);
                 }
-                parsed.push((manifest_directory_path(request.root, manifest), document));
+                parsed.push((
+                    manifest,
+                    manifest_directory_path(request.root, manifest),
+                    document,
+                ));
             }
             Ok(None) => {}
             Err(failure) => report(&mut answer, manifest, &failure),
@@ -62,7 +66,7 @@ pub(super) fn cargo_context(
     }
     let workspace = WorkspacePaths::new(request.root, inputs);
     let mut declared: BTreeMap<String, Declaration> = BTreeMap::new();
-    for (directory, document) in &parsed {
+    for (_, directory, document) in &parsed {
         for (name, dependency) in document.named() {
             let found = declaration(&workspace, directory, dependency, inputs);
             declared
@@ -77,10 +81,13 @@ pub(super) fn cargo_context(
             .push(file_beside(manifest, CARGO_LOCK_FILE_NAME));
         pin_lockfile(request.root, manifest, inputs, &declared, &mut answer);
     }
-    for (directory, document) in &parsed {
-        answer.entries.extend(
-            document.declared(|dependency| declaration(&workspace, directory, dependency, inputs)),
-        );
+    for (manifest, directory, document) in &parsed {
+        let declared: Vec<PackageContextEntry> = document
+            .declared(|dependency| declaration(&workspace, directory, dependency, inputs))
+            .collect();
+        for entry in declared {
+            answer.push_entry(entry, manifest);
+        }
     }
     answer
 }
@@ -146,6 +153,7 @@ fn pin_lockfile(
         Ok(lockfile) => lockfile,
         Err(failure) => return report(answer, manifest, &failure),
     };
+    let lockfile_path = file_beside(manifest, CARGO_LOCK_FILE_NAME);
     for package in &lockfile.package {
         let Some(mut availability) = source_availability(
             package.source.as_deref(),
@@ -174,7 +182,7 @@ fn pin_lockfile(
             availability,
         );
         entry.registry = registry;
-        answer.entries.push(entry);
+        answer.push_entry(entry, &lockfile_path);
     }
 }
 
