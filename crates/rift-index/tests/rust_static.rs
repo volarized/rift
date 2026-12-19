@@ -4588,6 +4588,75 @@ fn test_rust_tests_of_one_name_in_two_packages_keep_the_calls_below_their_inline
 }
 
 #[test]
+fn test_rust_four_levels_of_five_includes_keep_every_address_and_call() {
+    // Each level declares the next file five times, so the leaf has 625 module paths.
+    let include = |file: &str| {
+        (0..5)
+            .map(|index| format!("#[path = \"{file}\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let root = format!(
+        "{}pub fn root() {{ leaf(); }}\nfn leaf() {{}}\n",
+        include("a.rs")
+    );
+    let (first, second, third) = (include("b.rs"), include("c.rs"), include("d.rs"));
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/a.rs", first.as_str()),
+            ("src/b.rs", second.as_str()),
+            ("src/c.rs", third.as_str()),
+            ("src/d.rs", "pub fn end() { inner(); }\nfn inner() {}\n"),
+        ],
+    );
+    for address in [
+        "/fixture#root",
+        "/fixture/m0/m0/m0/m0#end",
+        "/fixture/m4/m4/m4/m4#end",
+        "/fixture/m2/m3/m1/m4#inner",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    for (from, to) in [
+        ("/fixture#root", "/fixture#leaf"),
+        ("/fixture/m0/m0/m0/m0#end", "/fixture/m0/m0/m0/m0#inner"),
+        ("/fixture/m4/m4/m4/m4#end", "/fixture/m4/m4/m4/m4#inner"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_a_file_one_root_includes_257_times_keeps_every_address() {
+    let mut root = (0..257)
+        .map(|index| format!("#[path = \"shared.rs\"]\npub mod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    root.push_str("pub fn root() { leaf(); }\nfn leaf() {}\n");
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/shared.rs", "pub fn end() {}\n"),
+        ],
+    );
+    for address in ["/fixture#root", "/fixture/m0#end", "/fixture/m256#end"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+}
+
+#[test]
 fn test_rust_three_levels_of_five_includes_keep_every_address_and_call() {
     // Each level declares the next file five times, so the leaf has 125 module paths.
     let include = |file: &str| {
