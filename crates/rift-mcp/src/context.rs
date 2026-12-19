@@ -161,26 +161,74 @@ pub(crate) fn served_context(root: &Path) -> ReadContext {
     ReadContext::default().with_worktree(Worktree::Path(root.display().to_string()))
 }
 
-/// The worktree that holds `root`, as a context writes it, when its repository has several
-/// worktrees: the name every live address of an answer read at `root` holds. `None` with one
-/// checkout or outside Git, where live addresses name no worktree.
-pub(crate) fn address_worktree(root: &Path) -> Option<Worktree> {
-    let worktrees: Vec<ContextWorktree> = Repository::open(root)
-        .ok()?
-        .worktrees()
-        .ok()?
-        .iter()
-        .map(ContextWorktree::from_git)
-        .collect();
-    if worktrees.len() < 2 {
-        return None;
+/// The worktrees of a repository with several, as live addresses of its answers name them.
+pub(crate) struct AddressWorktrees {
+    /// The worktree that holds the served root, which an address with no worktree reads.
+    served: Worktree,
+    /// Every checkout of the repository, by its canonical root folder.
+    worktrees: Vec<ContextWorktree>,
+}
+
+impl AddressWorktrees {
+    /// The worktrees of the repository that holds `root`; `None` with one checkout or outside
+    /// Git, where live addresses name no worktree.
+    pub(crate) fn of(root: &Path) -> Option<Self> {
+        let worktrees: Vec<ContextWorktree> = Repository::open(root)
+            .ok()?
+            .worktrees()
+            .ok()?
+            .iter()
+            .map(ContextWorktree::from_git)
+            .collect();
+        if worktrees.len() < 2 {
+            return None;
+        }
+        let served = Self::holding(&worktrees, &std::fs::canonicalize(root).ok()?)?.clone();
+        Some(Self { served, worktrees })
     }
-    let root = std::fs::canonicalize(root).ok()?;
-    worktrees
-        .iter()
-        .filter(|worktree| root.starts_with(&worktree.root))
-        .max_by_key(|worktree| worktree.root.components().count())
-        .map(|worktree| worktree.worktree.clone())
+
+    fn holding<'a>(worktrees: &'a [ContextWorktree], folder: &Path) -> Option<&'a Worktree> {
+        worktrees
+            .iter()
+            .filter(|worktree| folder.starts_with(&worktree.root))
+            .max_by_key(|worktree| worktree.root.components().count())
+            .map(|worktree| &worktree.worktree)
+    }
+
+    /// `address` with the worktree it reads named as a context writes it, or `None` when it
+    /// already names it or reads no live file of this repository. An address with no worktree
+    /// or `local` reads the served worktree unless a commit selects it, which every worktree
+    /// shares; a folder names the worktree that holds it.
+    pub(crate) fn named(
+        &self,
+        address: &rift_protocol::identity::SourceAddress,
+    ) -> Option<rift_protocol::identity::SourceAddress> {
+        use rift_protocol::identity::SourceNamespace;
+        if address.namespace() != SourceNamespace::Local
+            || address
+                .selector("project")
+                .is_some_and(|project| project != "local")
+        {
+            return None;
+        }
+        let worktree = match address.selector("worktree") {
+            None | Some("local") if address.selector("revision").is_none() => &self.served,
+            None | Some("local") => return None,
+            Some(folder) if Path::new(folder).is_absolute() => {
+                Self::holding(&self.worktrees, &std::fs::canonicalize(folder).ok()?)?
+            }
+            Some(_) => return None,
+        };
+        address.with_selector("worktree", worktree.as_str()).ok()
+    }
+}
+
+/// The folder of the worktree named `name`, by `.` or its Git worktree name, in the
+/// repository that holds `start`; `None` when the repository has no such worktree.
+pub(crate) fn worktree_folder(start: &Path, name: &str) -> Option<PathBuf> {
+    let context = ReadContext::parse(&format!("worktree={name}")).ok()?;
+    let resolved = resolve_context(start, &context).ok()?;
+    Some(resolved.worktree().root().to_path_buf())
 }
 
 /// `value` with every live address that names a worktree by `.` or its Git worktree name,
@@ -201,30 +249,20 @@ pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
             else {
                 return;
             };
-            if address.namespace() != SourceNamespace::Local {
+            if address.namespace() != SourceNamespace::Local
+                || address
+                    .selector("project")
+                    .is_some_and(|project| project != "local")
+            {
                 return;
             }
-            let Ok(context) = ReadContext::parse(&format!("worktree={name}")) else {
+            let Some(folder) = worktree_folder(start, name) else {
                 return;
             };
-            let Ok(resolved) = resolve_context(start, &context) else {
+            let Some(folder) = folder.to_str() else {
                 return;
             };
-            let Some(folder) = resolved.worktree().root().to_str() else {
-                return;
-            };
-            let mut builder =
-                SourceAddress::builder(SourceNamespace::Local, address.target().clone())
-                    .selector("worktree", folder);
-            for key in ["project", "submodule", "revision", "cached", "profile"] {
-                if let Some(selected) = address.selector(key) {
-                    builder = builder.selector(key, selected);
-                }
-            }
-            if let Some(range) = address.range() {
-                builder = builder.range(range.clone());
-            }
-            if let Ok(address) = builder.build() {
+            if let Ok(address) = address.with_selector("worktree", folder) {
                 address.as_str().clone_into(text);
             }
         }

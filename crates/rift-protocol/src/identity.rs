@@ -15,7 +15,6 @@ pub use symbol_address::{SYMBOL_ADDRESS_PATTERN, SymbolAddress};
 
 pub use source_address::{
     SOURCE_ADDRESS_PREFIX, SourceAddress, SourceAddressBuilder, SourceNamespace, SourceTarget,
-    name_live_worktree,
 };
 
 pub use origin::ReleaseOrigin;
