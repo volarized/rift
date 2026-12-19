@@ -82,8 +82,8 @@ fn backend_source_owner(backend: &str) -> (String, Option<String>) {
 }
 
 /// Rewrites one local source a project answered to the proxy's selectors for that project.
-/// A source naming another project, worktree or profile than the answering connection's own
-/// is refused.
+/// The worktree the answer names, as a context writes it, stays. A source naming another
+/// project or profile than the answering connection's own, or a worktree folder, is refused.
 fn qualify_source(
     source: &mut rift_protocol::identity::SourceAddress,
     tool: &'static str,
@@ -93,9 +93,12 @@ fn qualify_source(
     if source.namespace() != SourceNamespace::Local {
         return Ok(());
     }
-    if ["project", "worktree"]
-        .iter()
-        .any(|key| source.selector(key).is_some_and(|value| value != "local"))
+    if source
+        .selector("project")
+        .is_some_and(|value| value != "local")
+        || source
+            .selector("worktree")
+            .is_some_and(|value| std::path::Path::new(value).is_absolute())
         || source.selector("profile").is_some()
     {
         return Err(errors::mcp::parameter_invalid()

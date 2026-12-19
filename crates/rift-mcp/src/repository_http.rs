@@ -1220,7 +1220,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"fqdn": selected})
+                    serde_json::json!({"symbol": selected})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,
@@ -1645,10 +1645,11 @@ mod tests {
             .collect())
     }
 
-    /// The text of a `symbols` read of `cedar` in the worktree `agent-a`.
-    async fn live_address_text(
+    /// The text and the first source address of a `symbols` read of `cedar` in the
+    /// worktree `agent-a`.
+    async fn live_address(
         client: &rmcp::Peer<rmcp::RoleClient>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
         let answer = client
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
@@ -1662,12 +1663,54 @@ mod tests {
                 ),
             )
             .await?;
-        Ok(answer
+        let text = answer
             .content
             .first()
             .and_then(|block| block.as_text())
             .map(|block| block.text.clone())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let address = answer
+            .structured_content
+            .as_ref()
+            .and_then(|structured| {
+                structured["symbols"][0]["candidates"][0]["sources"][0]["uri"].as_str()
+            })
+            .ok_or_else(|| format!("a source address: {text}"))?
+            .to_owned();
+        Ok((text, address))
+    }
+
+    /// The text `address` reads on a new proxy connection to `server` at `main`.
+    async fn read_on_another_connection(
+        server: &HttpServer,
+        main: &Path,
+        address: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let upstream = crate::proxy::connect_recorded_for_root(
+            &recorded_lock(server),
+            Duration::from_secs(60),
+            main,
+        )
+        .await?;
+        let (other, other_connection) =
+            crate::proxy::proxied_client(main, server.product_identity().clone(), upstream, vec![])
+                .await?;
+        let resource = other
+            .peer()
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(address))
+            .await?;
+        let [
+            rmcp::model::ResourceContents::TextResourceContents {
+                text: read_text, ..
+            },
+        ] = resource.contents.as_slice()
+        else {
+            return Err(format!("text bytes at {address}").into());
+        };
+        let read_text = read_text.clone();
+        other.cancel().await?;
+        other_connection.await??;
+        Ok(read_text)
     }
 
     /// Two calls on one proxy connection, one with the context `worktree=.` and one with
@@ -1746,10 +1789,18 @@ mod tests {
                 && !agent_sources.iter().any(|source| source.contains("amber")),
             "worktree=agent-a reads its own worktree: {agent_sources:?}"
         );
-        let text = live_address_text(peer).await?;
+        let (text, address) = live_address(peer).await?;
         assert!(
-            text.contains("rift://source?namespace=local&worktree=agent-a&path=lib.rs"),
+            rift_protocol::identity::SourceAddress::parse(&address)?.selector("worktree")
+                == Some("agent-a")
+                && text.contains(&address),
             "a live address names its worktree: {text}"
+        );
+        // The address handed to another connection reads the same file.
+        let read_text = read_on_another_connection(&server, &main, &address).await?;
+        assert!(
+            read_text.contains("pub fn cedar() {}"),
+            "{address} reads the file of agent-a: {read_text}"
         );
         let registry = server
             .repository_workspaces

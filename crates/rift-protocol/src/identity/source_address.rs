@@ -33,36 +33,6 @@ const VALUE_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b';')
     .remove(b'=');
 
-/// Selectors of a local address that keep it from naming a worktree: a registered
-/// project, a worktree already named, or a commit, which every worktree shares.
-const WORKTREE_FREE_SELECTORS: [&str; 3] = ["project", "worktree", "revision"];
-
-/// `text` with `worktree=<worktree>` written into every address of a live local file, so
-/// the address reads the same file when another agent passes it back; `None` when `text`
-/// holds no such address. An address with a project, a worktree or a revision keeps its
-/// spelling. The selector lands where the canonical order puts it, after `namespace`.
-#[must_use]
-pub fn name_live_worktree(text: &str, worktree: &str) -> Option<String> {
-    const LOCAL: &str = "rift://source?namespace=local&";
-    let mut named = String::new();
-    let mut rest = text;
-    let mut changed = false;
-    while let Some(found) = rest.find(LOCAL) {
-        let (before, address) = rest.split_at(found + LOCAL.len());
-        named.push_str(before);
-        let key = address.split('=').next().unwrap_or_default();
-        if !WORKTREE_FREE_SELECTORS.contains(&key) {
-            named.push_str("worktree=");
-            named.extend(utf8_percent_encode(worktree, VALUE_ESCAPE_SET));
-            named.push('&');
-            changed = true;
-        }
-        rest = address;
-    }
-    named.push_str(rest);
-    changed.then_some(named)
-}
-
 /// The authority that supplies a source's bytes or fileless origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum SourceNamespace {
@@ -426,6 +396,24 @@ impl SourceAddress {
         Ok(address.spelled())
     }
 
+    /// Selects the same source with selector `key` set to `value`, in canonical order.
+    ///
+    /// # Errors
+    /// Refuses a selector the namespace does not take, and an encoded address above the limit.
+    pub fn with_selector(&self, key: &str, value: &str) -> Result<Self, RiftError> {
+        let mut builder = SourceAddress::builder(self.namespace, self.target.clone());
+        for (held, selected) in &self.selectors {
+            if held != key {
+                builder = builder.selector(held.clone(), selected.clone());
+            }
+        }
+        builder = builder.selector(key, value);
+        if let Some(range) = &self.range {
+            builder = builder.range(range.clone());
+        }
+        builder.build()
+    }
+
     fn validate(&self) -> Result<(), RiftError> {
         let invalid = || Err(source_unit_address_error());
         if self.selectors.len() > self.namespace.selectors().len() {
@@ -661,29 +649,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_addresses_name_their_worktree_in_canonical_order() {
-        let text = "rift://source?namespace=local&path=src/config.rs#290-451 :\n\
-            <rift://source?namespace=local&profile=docs&path=a.md>\n\
-            rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs\n\
-            rift://source?namespace=local&project=sample&path=a.rs\n\
-            rift://source?namespace=cargo&package=serde&path=lib.rs";
-        let named = name_live_worktree(text, "agent-a").expect("live addresses");
-        let lines: Vec<&str> = named.lines().collect();
+    fn a_selector_set_on_an_address_lands_in_canonical_order() {
+        let address = SourceAddress::parse(
+            "rift://source?namespace=local&project=local&worktree=local&profile=docs&path=a.md#0-4",
+        )
+        .expect("address");
         assert_eq!(
-            lines[0],
-            "rift://source?namespace=local&worktree=agent-a&path=src/config.rs#290-451 :"
+            address
+                .with_selector("worktree", "agent-a")
+                .expect("named")
+                .as_str(),
+            "rift://source?namespace=local&project=local&worktree=agent-a&profile=docs&path=a.md#0-4"
         );
-        let profile = lines[1].trim_matches(['<', '>']);
+        let plain = SourceAddress::parse("rift://source?namespace=local&path=a.rs").expect("plain");
         assert_eq!(
-            SourceAddress::parse(profile).expect("canonical").as_str(),
-            profile
+            plain.with_selector("worktree", ".").expect("main").as_str(),
+            "rift://source?namespace=local&worktree=.&path=a.rs"
         );
-        assert_eq!(&lines[2..], &text.lines().collect::<Vec<_>>()[2..]);
-        assert_eq!(
-            name_live_worktree("rift://source?namespace=local&path=a.rs", ".").as_deref(),
-            Some("rift://source?namespace=local&worktree=.&path=a.rs")
-        );
-        assert_eq!(name_live_worktree(lines[0], "agent-a"), None);
     }
 
     #[test]
