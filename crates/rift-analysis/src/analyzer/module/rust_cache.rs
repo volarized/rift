@@ -186,13 +186,15 @@ fn prepare_rust(
         Err(outcome) => outcome,
     };
     let prepared = rust::prepare(input, selected);
-    // The captured workspace places Rust anchors, modules and aliases. Package
-    // projection uses the other products and still takes the ordinary namespace path.
+    // The captured workspace places Rust anchors, modules, the placements of files several
+    // crates reach, and aliases. Package projection uses the other products and still
+    // takes the ordinary namespace path.
     let cached = PreparedModule {
         anchors: prepared.anchors.clone(),
         rust_modules: prepared.rust_modules.clone(),
         outside_modules: prepared.outside_modules.clone(),
         rust_crates: prepared.rust_crates.clone(),
+        shared_rust_modules: prepared.shared_rust_modules.clone(),
         binding_dependents: Arc::clone(&prepared.binding_dependents),
         alias_visibilities: prepared.alias_visibilities.clone(),
         exports: prepared.exports.clone(),
