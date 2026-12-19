@@ -1138,6 +1138,20 @@ fn line_ending(raw: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_stopped_build_reports_forty_percent_and_the_next_start() {
+        let build = ServerIndexStatus {
+            indexing: true,
+            prepared: Some(2),
+            total: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_stopped_line(&build).render(OutputStyle::plain()),
+            "✋ Index build stopped at 40%; the new server starts it again"
+        );
+    }
+
     fn disable(user: bool) -> ConfigCommand {
         ConfigCommand::Set {
             property: "telemetry.disabled".to_owned(),
