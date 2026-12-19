@@ -1177,7 +1177,7 @@ impl<'source> Namespaces<'source> {
                 return Some(ReceiverOwner::Target(callable));
             }
             return self
-                .returned(callable)
+                .returned(file, callable)
                 .map(|returned| ReceiverOwner::Target(returned.owner));
         }
         self.receiver_owner_at_depth(file, initializer, work, depth - 1)
