@@ -1,6 +1,7 @@
 "use client";
 
 import { type ReactNode, useState } from "react";
+import { TypingAnimation } from "@/components/typing-code";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const tabStyle =
@@ -54,28 +55,33 @@ export function ExampleTabs({
   json: ReactNode;
   visualization?: ReactNode;
 }) {
-  const [section, setSection] = useState<"request" | "response">(
-    visualization ? "response" : "request",
-  );
+  const [section, setSection] = useState<"request" | "response">("response");
   const [requestFormat, setRequestFormat] = useState<"sparql" | "mcp">(sparql ? "sparql" : "mcp");
   const [responseFormat, setResponseFormat] = useState<ResponseFormat>(
     visualization ? "map" : "text",
   );
+  const [switched, setSwitched] = useState(false);
   const responses = { map: visualization, text, json };
+  const switchTo =
+    <T,>(set: (value: T) => void) =>
+    (value: T) => {
+      setSwitched(true);
+      set(value);
+    };
 
   return (
     <Tabs
       value={section}
-      onValueChange={setSection}
+      onValueChange={switchTo(setSection)}
       className="not-prose my-4 gap-0 overflow-hidden border border-fd-border"
     >
       <div className="flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1 border-b border-fd-border bg-fd-secondary px-2 sm:gap-x-3 sm:px-3">
         <TabsList aria-label="Example view" className="min-h-10 gap-3 bg-transparent p-0">
-          <TabsTrigger value="request" className={tabStyle}>
-            request
-          </TabsTrigger>
           <TabsTrigger value="response" className={tabStyle}>
             response
+          </TabsTrigger>
+          <TabsTrigger value="request" className={tabStyle}>
+            request
           </TabsTrigger>
         </TabsList>
 
@@ -84,7 +90,7 @@ export function ExampleTabs({
             label="Request format"
             options={["sparql", "mcp"]}
             value={requestFormat}
-            onChange={setRequestFormat}
+            onChange={switchTo(setRequestFormat)}
           />
         )}
         {section === "response" && (
@@ -92,7 +98,7 @@ export function ExampleTabs({
             label="Response format"
             options={visualization ? ["map", "text", "json"] : ["text", "json"]}
             value={responseFormat}
-            onChange={setResponseFormat}
+            onChange={switchTo(setResponseFormat)}
           />
         )}
       </div>
@@ -101,7 +107,7 @@ export function ExampleTabs({
         {requestFormat === "sparql" ? sparql : mcp}
       </TabsContent>
       <TabsContent value="response" className={panel}>
-        {responses[responseFormat]}
+        <TypingAnimation value={switched}>{responses[responseFormat]}</TypingAnimation>
       </TabsContent>
     </Tabs>
   );

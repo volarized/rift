@@ -301,6 +301,12 @@ The local server analyzes no package source itself.
 [Package analysis](/docs/developer/implementation#package-analysis) describes how one package's
 files become the declarations the global index answers from.
 
+The global API serves symbol and release reads over HTTP with a contract of its own. Its
+`POST /v1/sources` route accepts a source `uri` and optional `include: ["syntax"]`, and answers
+`contents` with the syntax elements entirely in range. Element offsets refer to the full file.
+The same route accepts `positions` with `position_encoding` for declaration lookup by language
+engines.
+
 When global access is disabled or the global API cannot answer, the server logs why package facts
 are missing. It logs `package_absent` or `package_requirement_absent` when the publication holds
 no matching release, `package_substituted` when the nearest release answers, and
@@ -345,6 +351,9 @@ directories as separate projects, each with its own configuration and language p
 from the configured engine before evaluating a SPARQL query. Source and configuration must match
 the captured index before and after the engine request.
 
+The acquisition keeps physical locations and continues through admitted dependency sources.
+These facts belong to the one request and do not enter global collection.
+
 Before a running engine's next request, the server sends it each publication's changed files
 that match a file watcher the engine registered, as one `workspace/didChangeWatchedFiles`
 notification. An engine that learns of file changes through its client, as rust-analyzer does,
@@ -369,6 +378,8 @@ A [change comparison](/docs/mcp#search-change) reads the same objects: the serve
 two sides hold differently, parses those paths alone on each side, and matches their declarations.
 <VersionBadge version="v0.0.46" inline /> Against the working tree, the head side is the current
 publication, and the base side reads each changed file in the form the working tree holds it.
+The [`change`](/docs/mcp#tool-change) tool and the `:change` service share this comparison and
+keep its revision, history, and change bounds.
 
 <VersionBadge version="v0.0.46" />
 
@@ -695,6 +706,9 @@ comparable inside one answer and nowhere else.
 A regex [`pattern`](/docs/mcp#search-pattern) answers from a trigram index
 over the same stored file text, so the text still lives in one place. A trigram index records
 which rows hold each run of three characters.
+
+The service's producer bounds apply to a pattern read as to any other, so a truncated
+acquisition cannot establish a complete SPARQL answer.
 
 The pattern's query plan derives the trigrams any match must contain - `load_config\(` requires
 `loa`, `oad`, and every other run of three characters in `load_config(` - and the index answers

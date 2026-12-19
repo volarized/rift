@@ -78,6 +78,11 @@
   --border: #dedee6;
   --input: var(--border);
   --ring: var(--primary-text);
+  --answer-address: #275a98;
+  --answer-header: #a51f15;
+  --answer-kind: #5f3fae;
+  --answer-place: #8a5a12;
+  --answer-error: #a51f15;
   --chart-1: oklch(0.165 0.0046 285.7);
   --chart-2: oklch(0.2987 0.0072 286.5);
   --chart-3: oklch(0.4421 0.0068 286.3);
@@ -107,12 +112,43 @@
   --positive: oklch(0.74 0.17 150);
   --border: #242529;
   --input: #343439;
+  --answer-address: #8fb4e8;
+  --answer-header: #f04f38;
+  --answer-kind: #a98be5;
+  --answer-place: #dfab66;
+  --answer-error: #ffb4ab;
   --chart-1: oklch(0.8345 0.0069 106.4);
   --chart-2: oklch(0.7205 0.0072 106.7);
   --chart-3: oklch(0.5984 0.0068 106.7);
   --chart-4: oklch(0.4762 0.0063 286.1);
   --chart-5: oklch(0.3342 0.0052 286.5);
   --sidebar: var(--card);
+}
+
+/* Fumadocs code blocks color every `code span` with --shiki-light and --shiki-dark. */
+.answer-text .answer-address {
+  --shiki-light: var(--answer-address);
+  --shiki-dark: var(--answer-address);
+}
+
+.answer-text .answer-header {
+  --shiki-light: var(--answer-header);
+  --shiki-dark: var(--answer-header);
+}
+
+.answer-text .answer-kind {
+  --shiki-light: var(--answer-kind);
+  --shiki-dark: var(--answer-kind);
+}
+
+.answer-text .answer-place {
+  --shiki-light: var(--answer-place);
+  --shiki-dark: var(--answer-place);
+}
+
+.answer-text .answer-error {
+  --shiki-light: var(--answer-error);
+  --shiki-dark: var(--answer-error);
 }
 
 /* Fumadocs uses its primary color for both text and fills. */
