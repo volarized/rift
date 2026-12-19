@@ -183,6 +183,18 @@ pub struct StoppedOccurrence {
     pub visit: OccurrenceTarget,
     /// The competing claims, in publication order.
     pub claims: Vec<StoredOccurrence>,
+    /// Why the branch stopped.
+    pub cause: StopCause,
+}
+
+/// Why a branch stopped at one physical occurrence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopCause {
+    /// No claim of the occurrence establishes a relation.
+    NoEstablishedTarget,
+    /// The claims name several possible targets: providers disagree, or one symbol address
+    /// has targets that differ in candidate, contribution or callable scope.
+    SeveralTargets,
 }
 
 /// Flows found by one walk, the branches it stopped, and what interrupted it.
@@ -271,11 +283,12 @@ impl Reach {
         index
     }
 
-    /// Keeps every claim of a stopped branch.
-    fn stop(&mut self, visit: &OccurrenceTarget, claims: Vec<StoredOccurrence>) {
+    /// Keeps every claim of a stopped branch and why it stopped.
+    fn stop(&mut self, visit: &OccurrenceTarget, claims: Vec<StoredOccurrence>, cause: StopCause) {
         self.stopped.push(StoppedOccurrence {
             visit: visit.clone(),
             claims,
+            cause,
         });
     }
 }
@@ -488,7 +501,7 @@ fn hops(
     let mut hops = Vec::new();
     for claims in occurrences(owned).into_values() {
         match established(&claims) {
-            Some(targets) => {
+            Ok(targets) => {
                 for (kind, target) in targets {
                     let key = target.key();
                     let establishing = claims
@@ -506,7 +519,7 @@ fn hops(
                     });
                 }
             }
-            None => reach.stop(visit, claims),
+            Err(cause) => reach.stop(visit, claims, cause),
         }
     }
     sorted(hops)
@@ -529,9 +542,12 @@ fn callers(
         if !claims.iter().any(|record| visit.entered_by(record)) {
             continue;
         }
-        let Some(targets) = established(&claims) else {
-            reach.stop(visit, claims);
-            continue;
+        let targets = match established(&claims) {
+            Ok(targets) => targets,
+            Err(cause) => {
+                reach.stop(visit, claims, cause);
+                continue;
+            }
         };
         let key = visit.key();
         if !targets.iter().any(|(_, target)| target.key() == key) {
@@ -599,13 +615,15 @@ fn admitted(claim: &StoredOccurrence) -> bool {
     }
 }
 
-/// The established targets of one physical occurrence, or `None` when its branch stops.
+/// The established targets of one physical occurrence, or the cause that stops its branch.
 ///
 /// Only admitted claims establish a target. Every original kind stays distinct. Each symbol address
 /// agreeing providers name is an established dispatch target. The branch stops when no claim
 /// is admitted, when providers name different targets, or when one symbol address has several
 /// targets that differ in candidate, contribution or callable scope.
-fn established(claims: &[StoredOccurrence]) -> Option<Vec<(ExactKind, OccurrenceTarget)>> {
+fn established(
+    claims: &[StoredOccurrence],
+) -> Result<Vec<(ExactKind, OccurrenceTarget)>, StopCause> {
     let mut providers = BTreeMap::<EdgeProvider, BTreeSet<VisitKey>>::new();
     let mut targets = BTreeMap::<TargetKey, (ExactKind, OccurrenceTarget)>::new();
     for claim in claims.iter().filter(|claim| admitted(claim)) {
@@ -618,11 +636,11 @@ fn established(claims: &[StoredOccurrence]) -> Option<Vec<(ExactKind, Occurrence
         targets.insert(key, (claim.kind.clone(), visit));
     }
     let mut agreed = providers.values();
-    let first = agreed.next()?;
+    let first = agreed.next().ok_or(StopCause::NoEstablishedTarget)?;
     if agreed.any(|other| other != first) || competing_targets(targets.values()) {
-        return None;
+        return Err(StopCause::SeveralTargets);
     }
-    Some(targets.into_values().collect())
+    Ok(targets.into_values().collect())
 }
 
 type TargetKey = (ExactKind, VisitKey);

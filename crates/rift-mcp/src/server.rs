@@ -2269,11 +2269,9 @@ impl RiftMcp {
         Box::pin(self.read_edges(params)).await
     }
 
-    /// Reads the flows from `from` to `to`: paths of established edges, shortest first, each
-    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
-    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
-    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
-    /// A branch ends at the project boundary. Use `edges` for the direct edges of one symbol.
+    /// Finds the paths from one symbol to another along their edges, shortest first.
+    ///
+    /// Each step names the kind of the edge that reaches it.
     #[tool]
     async fn flows(
         &self,

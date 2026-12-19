@@ -2387,7 +2387,7 @@ pub struct FlowsToolParams {
         regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
-    /// Flows to return, at most 32.
+    /// Flows per page, at most 32.
     #[validate(range(min = 1, max = 32))]
     #[default(Some(5u64))]
     pub max_results: Option<u64>,
@@ -2445,6 +2445,15 @@ pub enum FlowsToolResult {
     /// Both endpoints are selected and the walk ran.
     Object2(FlowsToolResultObject2),
 }
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: String,
+    /// Calls in the symbol that have several possible targets.
+    pub calls: u64,
+}
 /// One path of edges between two endpoints.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -2463,6 +2472,15 @@ pub struct CandidateFlowStep {
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
+    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
+    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
+    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
+    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
+    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
+    /// fails the read that touches them with `content_unavailable`.
+    pub path: Option<String>,
+    /// One-based line where the step's declaration begins, with `path`.
+    pub line: Option<u64>,
 }
 /// Reads the edges of each selected candidate of one symbol address, or of a list.
 #[serde_with::skip_serializing_none]
@@ -3993,6 +4011,9 @@ pub struct FlowsToolResultObject {
     pub revision: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
+    /// Symbols with calls the walk did not follow because each has several possible
+    /// targets. Read their edges to see the targets.
+    pub several_targets: Option<Vec<SeveralTargets>>,
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]

@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SymbolAddress};
-use crate::read::{ExactKind, ReadWarning};
+use crate::read::{ExactKind, ProjectPath, ReadWarning};
 use crate::revision::Revision;
 use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
@@ -86,14 +86,14 @@ pub struct FlowsToolParams {
     /// Selects the defining registry of a package pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::KnownRegistry>,
-    /// Where each flow starts: a symbol address, a source address, or an endpoint object.
+    /// Address of a symbol or a source.
     pub from: FlowEndpoint,
-    /// Where each flow ends. An exact source filters established paths.
+    /// Address of a symbol or a source.
     pub to: FlowEndpoint,
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
-    /// Flows to return, at most 32.
+    /// Flows per page, at most 32.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
     pub max_results: u64,
@@ -117,6 +117,24 @@ pub struct CandidateFlowStep {
     /// Candidate binding of the step, when several candidates share the address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,
+    /// Repository-relative path of the step's declaration, when the project holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ProjectPath>,
+    /// One-based line where the step's declaration begins, with `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+}
+
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Public address of the calling symbol.
+    pub symbol: SymbolAddress,
+    /// Calls in the symbol that have several possible targets.
+    #[schemars(range(min = 1_u64))]
+    pub calls: u64,
 }
 
 /// One path of edges between two endpoints.
@@ -162,6 +180,10 @@ pub enum FlowsToolResult {
         /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
         /// selection or read failure.
         reason: SymbolUnavailableReason,
+        /// Symbols with calls the walk did not follow because each has several possible
+        /// targets. Read their edges to see the targets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -200,6 +222,7 @@ impl FlowsToolResult {
             to: request.to.clone(),
             revision,
             reason,
+            several_targets: Vec::new(),
             warnings: Vec::new(),
         }
     }

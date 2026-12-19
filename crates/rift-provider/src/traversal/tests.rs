@@ -9,8 +9,8 @@ use rift_protocol::{
 };
 
 use super::{
-    FlowEnd, FlowEvidence, FlowFilter, FlowReachLimits, FlowWalk, FlowWalkLimits, VisitClaims,
-    WalkStep, reach, walk,
+    FlowEnd, FlowEvidence, FlowFilter, FlowReachLimits, FlowWalk, FlowWalkLimits, StopCause,
+    VisitClaims, WalkStep, reach, walk,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -274,6 +274,7 @@ fn an_incoming_walk_stops_where_providers_disagree_on_the_target() -> TestResult
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(found.stopped[0].visit, label);
     assert_eq!(found.stopped[0].claims.len(), 2);
+    assert_eq!(found.stopped[0].cause, StopCause::SeveralTargets);
     Ok(())
 }
 
@@ -662,6 +663,7 @@ fn one_symbol_reached_in_two_closure_scopes_stops_the_branch() -> TestResult {
     assert!(found.flows.is_empty(), "{:?}", found.flows);
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(found.stopped[0].claims.len(), 2);
+    assert_eq!(found.stopped[0].cause, StopCause::SeveralTargets);
     Ok(())
 }
 
@@ -689,6 +691,7 @@ fn syntax_establishes_structural_relations_but_no_invocation() -> TestResult {
     let invoked = run(&mut claims, &module, &end(&[&label]), LIMITS)?;
     assert!(invoked.flows.is_empty());
     assert_eq!(invoked.stopped.len(), 1);
+    assert_eq!(invoked.stopped[0].cause, StopCause::NoEstablishedTarget);
     Ok(())
 }
 

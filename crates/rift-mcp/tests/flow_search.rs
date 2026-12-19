@@ -250,6 +250,8 @@ fn finish() {}
                     (
                         step.symbol.as_str(),
                         step.kind.as_ref().map(|kind| kind.0.as_str()),
+                        step.path.as_ref().map(|path| path.0.as_str()),
+                        step.line,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -258,9 +260,9 @@ fn finish() {}
     assert_eq!(
         steps,
         vec![vec![
-            (entry.as_str(), None),
-            (middle.as_str(), Some("calls")),
-            (finish.as_str(), Some("calls")),
+            (entry.as_str(), None, Some(RUST_PATH), Some(2)),
+            (middle.as_str(), Some("calls"), Some(RUST_PATH), Some(3)),
+            (finish.as_str(), Some("calls"), Some(RUST_PATH), Some(7)),
         ]]
     );
     let (answer, _warnings) = populated_answer(
