@@ -461,7 +461,7 @@ fn windows_indigo_first_index_failure(
     let message = "workspace server did not finish building its first index within 30s; resend the same request after a short delay";
     windows
         && name == "indigo"
-        && error.code == rmcp::model::ErrorCode(-32000)
+        && error.code == rmcp::model::ErrorCode::INTERNAL_ERROR
         && error.message == message
         && error.data.as_ref()
             == Some(&json!({
@@ -476,7 +476,7 @@ fn windows_indigo_first_index_failure(
 fn windows_indigo_first_index_xfail_matches_only_the_recorded_refusal() {
     let message = "workspace server did not finish building its first index within 30s; resend the same request after a short delay";
     let refusal = rmcp::model::ErrorData::new(
-        rmcp::model::ErrorCode(-32000),
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
         message,
         Some(json!({
             "code": "temporarily_unavailable",
@@ -520,7 +520,7 @@ fn windows_indigo_first_index_xfail_matches_only_the_recorded_refusal() {
         }
     }
     let mut wrong_code = refusal.clone();
-    wrong_code.code = rmcp::model::ErrorCode(-32603);
+    wrong_code.code = rmcp::model::ErrorCode::INVALID_PARAMS;
     let mut wrong_message = refusal.clone();
     wrong_message.message = "a different readiness deadline expired".into();
     let mut missing_data = refusal;
@@ -685,6 +685,26 @@ async fn warm_start_adopts_the_running_server() -> TestResult {
         after.pid, before.pid,
         "the proxy must adopt the running server, not replace it"
     );
+    client.cancel().await?;
+    failure_window.passed();
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxied_tools_list_refuses_unknown_cursor() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = FailureWindow::begin(root);
+    let client = proxy_client(root).await?;
+    let page = rmcp::model::PaginatedRequestParams::default().with_cursor(Some("x".to_owned()));
+    let refused = within("the proxy's tool listing", client.list_tools(Some(page)))
+        .await?
+        .expect_err("the server issued no list cursor");
+    let rmcp::ServiceError::McpError(error) = refused else {
+        return Err(format!("expected MCP error: {refused:?}").into());
+    };
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     client.cancel().await?;
     failure_window.passed();
     Ok(())

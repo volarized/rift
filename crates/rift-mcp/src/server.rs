@@ -35,6 +35,7 @@ use rift_server::{
     CalleeRoots, EnginePool, EngineReferences, LspProcessKey, PatternBounds, ReadService,
     StoreAnswer, resolve_engine_references, uses_engine_references,
 };
+use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{IntoCallToolResult, ToolCallContext};
 use rmcp::model::{
@@ -2194,12 +2195,14 @@ impl RiftMcp {
     /// The caller MUST omit secrets, personal data, and private source material. Before including
     /// an exact excerpt from the conversation, the caller MUST show the user that excerpt and get
     /// approval to send it in this report.
-    #[tool(annotations(
-        read_only_hint = false,
-        destructive_hint = false,
-        idempotent_hint = false,
-        open_world_hint = true
-    ))]
+    #[tool(
+        title = "Send feedback",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn feedback(
         &self,
         Parameters(params): Parameters<rift_protocol::feedback::FeedbackParams>,
@@ -2213,7 +2216,7 @@ impl RiftMcp {
     /// Compares two independently selected local repository states. Each side carries Source
     /// selectors. Results retain before and after identities and stored contribution bindings.
     /// The server records missing source evidence in its operator logs.
-    #[tool]
+    #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,
         Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
@@ -2253,7 +2256,7 @@ impl RiftMcp {
     /// `include` requests source signatures or documentation, including fileless sources.
     /// Empty candidates establish absence; unavailable selections report a typed reason.
     /// Use source addresses with `resources/read` to read bytes.
-    #[tool]
+    #[tool(title = "Read symbols", annotations(read_only_hint = true))]
     async fn symbols(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_symbol::SymbolsParams>,
@@ -2273,7 +2276,7 @@ impl RiftMcp {
     /// candidates and edge entries; claims at one physical occurrence stay together.
     /// Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
     /// `max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
-    #[tool]
+    #[tool(title = "Read edges", annotations(read_only_hint = true))]
     async fn edges(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
@@ -2287,7 +2290,7 @@ impl RiftMcp {
     /// `binding` selectors. A source selects a contribution or a callable scope inside it.
     /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
     /// direct edges of one symbol.
-    #[tool]
+    #[tool(title = "Find flows", annotations(read_only_hint = true))]
     async fn flows(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
@@ -2306,7 +2309,7 @@ impl RiftMcp {
     /// `max_results` page every row of the answer. A read that finds no answer reports
     /// `no_results_found`. A query that outlasts its deadline fails and returns no rows. The
     /// server records missing source evidence in its operator logs.
-    #[tool(name = "search")]
+    #[tool(name = "search", title = "Search", annotations(read_only_hint = true))]
     async fn search_query(
         &self,
         Parameters(params): Parameters<rift_protocol::query::QueryParams>,
@@ -4544,19 +4547,25 @@ impl RiftMcp {
 impl ServerHandler for RiftMcp {
     fn list_skills(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<rmcp::model::ListSkillsResult, ErrorData>> {
-        let skills;
+        let answered;
         let elapsed = rift_tracing::measure_elapsed!("skills/list", {
-            skills = vec![crate::skills::entry()];
+            answered = reject_cursor(request.as_ref()).map(|()| {
+                rmcp::model::ListSkillsResult::with_all_items(vec![crate::skills::entry()])
+            });
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
         McpRequest::method(SKILLS_LIST)
             .served(context.protocol_version().as_ref())
-            .record(&MCP_SERVER_OPERATION_DURATION, elapsed, Ending::Answered);
-        std::future::ready(Ok(rmcp::model::ListSkillsResult::with_all_items(skills)))
+            .record(
+                &MCP_SERVER_OPERATION_DURATION,
+                elapsed,
+                Ending::of(&answered),
+            );
+        std::future::ready(answered)
     }
 
     fn get_skill(
@@ -4673,69 +4682,93 @@ impl ServerHandler for RiftMcp {
     /// examples that read a package release in place of the project examples.
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
-        let supports_cache_hints = context
-            .protocol_version()
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
-        let reads_global = {
-            let (published, _) = read_published(&self.published).await.snapshot();
-            published.configuration.search_configuration().default_scope == SearchScope::Global
-        };
-        let mut tools;
+        let answered;
         let elapsed = rift_tracing::measure_elapsed!("tools/list", {
-            tools = self.tool_router.list_all();
-            if reads_global {
-                crate::schema::serve_global_examples(&mut tools);
+            answered = async {
+                reject_cursor(request.as_ref())?;
+                let supports_cache_hints = context
+                    .protocol_version()
+                    .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+                let reads_global = {
+                    let (published, _) = read_published(&self.published).await.snapshot();
+                    published.configuration.search_configuration().default_scope
+                        == SearchScope::Global
+                };
+                let mut tools = self.tool_router.list_all();
+                if reads_global {
+                    crate::schema::serve_global_examples(&mut tools);
+                }
+                let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
+                result.ttl_ms = supports_cache_hints.then_some(crate::output::LISTING_TTL_MS);
+                result.cache_scope =
+                    supports_cache_hints.then_some(rmcp::model::CacheScope::Public);
+                Ok(result)
             }
+            .await;
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
         McpRequest::method(TOOLS_LIST)
             .served(context.protocol_version().as_ref())
-            .record(&MCP_SERVER_OPERATION_DURATION, elapsed, Ending::Answered);
-        let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
-        result.ttl_ms = supports_cache_hints.then_some(crate::output::LISTING_TTL_MS);
-        result.cache_scope = supports_cache_hints.then_some(rmcp::model::CacheScope::Public);
-        Ok(result)
+            .record(
+                &MCP_SERVER_OPERATION_DURATION,
+                elapsed,
+                Ending::of(&answered),
+            );
+        answered
     }
 
     fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, ErrorData>> {
-        let resources;
+        let answered;
         let elapsed = rift_tracing::measure_elapsed!("resources/list", {
-            resources = resource::declared_resources();
+            answered = reject_cursor(request.as_ref())
+                .map(|()| ListResourcesResult::with_all_items(resource::declared_resources()));
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
         McpRequest::method(RESOURCES_LIST)
             .served(context.protocol_version().as_ref())
-            .record(&MCP_SERVER_OPERATION_DURATION, elapsed, Ending::Answered);
-        std::future::ready(Ok(ListResourcesResult::with_all_items(resources)))
+            .record(
+                &MCP_SERVER_OPERATION_DURATION,
+                elapsed,
+                Ending::of(&answered),
+            );
+        std::future::ready(answered)
     }
 
     fn list_resource_templates(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, ErrorData>> {
-        let templates;
+        let answered;
         let elapsed = rift_tracing::measure_elapsed!("resources/templates/list", {
-            templates = vec![rmcp::model::ResourceTemplate::new(
-                "rift://source?namespace={namespace}&path={path}",
-                "source",
-            )];
+            answered = reject_cursor(request.as_ref()).map(|()| {
+                ListResourceTemplatesResult::with_all_items(vec![
+                    rmcp::model::ResourceTemplate::new(
+                        "rift://source?namespace={namespace}&path={path}",
+                        "source",
+                    ),
+                ])
+            });
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
         McpRequest::method(RESOURCE_TEMPLATES_LIST)
             .served(context.protocol_version().as_ref())
-            .record(&MCP_SERVER_OPERATION_DURATION, elapsed, Ending::Answered);
-        std::future::ready(Ok(ListResourceTemplatesResult::with_all_items(templates)))
+            .record(
+                &MCP_SERVER_OPERATION_DURATION,
+                elapsed,
+                Ending::of(&answered),
+            );
+        std::future::ready(answered)
     }
 
     async fn read_resource(
@@ -4772,7 +4805,7 @@ impl ServerHandler for RiftMcp {
                     } else if request.uri == resource::MAP_URI {
                         self.read_map(&request.uri).await.map(Into::into)
                     } else {
-                        Err(ErrorData::resource_not_found(
+                        Err(ErrorData::invalid_params(
                             format!("no resource is published at {:?}", request.uri),
                             None,
                         ))

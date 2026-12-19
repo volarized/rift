@@ -15,8 +15,6 @@ use rift_tracing::{Counter, Histogram};
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, ErrorCode, ProtocolVersion};
 
-use crate::failure::RIFT_ERROR_CODE;
-
 /// The instrumentation scope of every instrument this crate declares: its Cargo package
 /// name and version.
 pub(crate) const SCOPE: rift_tracing::InstrumentScope =
@@ -73,9 +71,8 @@ const OTHER: &str = "_OTHER";
 /// streamable HTTP on a TCP listener, and the conventions name HTTP `tcp`.
 const TRANSPORT_TCP: &str = "tcp";
 
-/// The JSON-RPC error codes a series names, as text: the JSON-RPC 2.0 codes, the MCP codes
-/// rmcp declares, and the code Rift carries an operating failure under.
-const STATUS_CODES: [(ErrorCode, &str); 10] = [
+/// The JSON-RPC 2.0 error codes and MCP protocol errors a series names, as text.
+const STATUS_CODES: [(ErrorCode, &str); 8] = [
     (ErrorCode::PARSE_ERROR, "-32700"),
     (ErrorCode::INVALID_REQUEST, "-32600"),
     (ErrorCode::METHOD_NOT_FOUND, "-32601"),
@@ -84,8 +81,6 @@ const STATUS_CODES: [(ErrorCode, &str); 10] = [
     (ErrorCode::UNSUPPORTED_PROTOCOL_VERSION, "-32022"),
     (ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY, "-32021"),
     (ErrorCode::HEADER_MISMATCH, "-32020"),
-    (ErrorCode::RESOURCE_NOT_FOUND, "-32002"),
-    (RIFT_ERROR_CODE, "-32000"),
 ];
 
 /// The bucket boundaries, in seconds, the MCP conventions advise for both duration metrics.
@@ -341,6 +336,16 @@ pub(crate) mod tests {
         );
         McpRequest::method(RESOURCES_READ).record(
             &MCP_SERVER_OPERATION_DURATION,
+            elapsed,
+            Ending::Refused(crate::failure::RIFT_ERROR_CODE),
+        );
+        McpRequest::method(RESOURCES_READ).record(
+            &MCP_SERVER_OPERATION_DURATION,
+            elapsed,
+            Ending::Refused(ErrorCode::INVALID_PARAMS),
+        );
+        McpRequest::method(RESOURCES_READ).record(
+            &MCP_SERVER_OPERATION_DURATION,
             None,
             Ending::Answered,
         );
@@ -370,6 +375,30 @@ pub(crate) mod tests {
             ),
             1,
             "an unserved tool name leaves gen_ai.tool.name out"
+        );
+        assert_eq!(
+            recorded(
+                &snapshot,
+                name,
+                &[
+                    ("mcp.method.name", "resources/read"),
+                    ("error.type", "-32603"),
+                    ("rpc.response.status_code", "-32603"),
+                ],
+            ),
+            1
+        );
+        assert_eq!(
+            recorded(
+                &snapshot,
+                name,
+                &[
+                    ("mcp.method.name", "resources/read"),
+                    ("error.type", "-32602"),
+                    ("rpc.response.status_code", "-32602"),
+                ],
+            ),
+            1
         );
         assert_eq!(
             recorded(

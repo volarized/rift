@@ -27,7 +27,7 @@ async fn profile_source_access_uses_its_root_file_settings() -> TestResult {
     let rmcp::ServiceError::McpError(error) = error else {
         return Err("MCP resource error".into());
     };
-    assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     client.cancel().await?;
     server.cancel().await?;
     Ok(())
@@ -86,7 +86,7 @@ async fn local_resources_read_original_slices_and_refuse_unavailable_bytes() -> 
         let rmcp::ServiceError::McpError(error) = error else {
             return Err("MCP resource error".into());
         };
-        assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     }
     std::fs::write(
         directory.path().join("rift.toml"),

@@ -12,7 +12,7 @@ impl RiftMcp {
         &self,
         uri: &str,
     ) -> Result<ReadResourceResult, ErrorData> {
-        let refused = |detail: String| ErrorData::resource_not_found(detail, None);
+        let refused = |detail: String| ErrorData::invalid_params(detail, None);
         let address = SourceAddress::parse(uri).map_err(|error| refused(error.to_string()))?;
         let selected = connection_source(&address)?;
         let request = ReadSourceParams::bytes(selected);
@@ -92,7 +92,7 @@ impl RiftMcp {
 }
 
 fn connection_source(address: &SourceAddress) -> Result<SourceAddress, ErrorData> {
-    let refused = |detail: String| ErrorData::resource_not_found(detail, None);
+    let refused = |detail: String| ErrorData::invalid_params(detail, None);
     let mut selected = address.clone();
     if address.namespace() == SourceNamespace::Local {
         let mut uri = SourceAddress::builder(SourceNamespace::Local, address.target().clone());
@@ -119,7 +119,7 @@ fn resource_content(
     mut content: SourceContent,
     address: &SourceAddress,
 ) -> Result<ResourceContents, ErrorData> {
-    let refused = |detail: String| ErrorData::resource_not_found(detail, None);
+    let refused = |detail: String| ErrorData::invalid_params(detail, None);
     if address.namespace() == SourceNamespace::Local {
         let uri = match &mut content {
             SourceContent::Text { uri, .. } | SourceContent::Blob { uri, .. } => uri,

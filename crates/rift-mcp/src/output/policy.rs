@@ -3,9 +3,8 @@
 use std::borrow::Cow;
 
 use rmcp::model::{
-    CacheScope, CallToolResult, ClientNotification, ClientRequest, CustomResult, JsonObject,
-    ListToolsResult, ProtocolVersion, ReadResourceResult, ResourceContents, ServerConfig,
-    ServerResult,
+    CallToolResult, ClientNotification, ClientRequest, CustomResult, JsonObject, ListToolsResult,
+    ProtocolVersion, ReadResourceResult, ResourceContents, ServerConfig, ServerResult,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::{ErrorData, Service};
@@ -48,11 +47,7 @@ impl<S: Service<RoleServer>> Service<RoleServer> for ServedResults<S> {
 /// Sets the server identity, retaining the result's other metadata and fields.
 fn server_info(mut result: ServerResult) -> Result<ServerResult, ErrorData> {
     let meta = match &mut result {
-        ServerResult::DiscoverResult(result) => {
-            result.ttl_ms = LISTING_TTL_MS;
-            result.cache_scope = CacheScope::Private;
-            &mut result.meta
-        }
+        ServerResult::DiscoverResult(result) => &mut result.meta,
         ServerResult::ListToolsResult(result) => &mut result.meta,
         ServerResult::InitializeResult(result) => &mut result.meta,
         ServerResult::CompleteResult(result) => &mut result.meta,
@@ -253,10 +248,6 @@ mod tests {
             let mut expected = serde_json::to_value(&result).expect("result serializes");
             expected["_meta"][SERVER_INFO] =
                 json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")});
-            if matches!(&result, ServerResult::DiscoverResult(_)) {
-                expected["ttlMs"] = json!(3_600_000);
-                expected["cacheScope"] = json!("private");
-            }
             let result = server_info(result).expect("result metadata");
             assert_eq!(
                 serde_json::to_value(result).expect("result serializes"),
