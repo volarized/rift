@@ -48,29 +48,84 @@ impl SharedRustModule {
 }
 
 /// The module paths the walk of one target root holds each file at. Cargo compiles each
-/// target as its own crate, so module cycles and the placement budget are judged inside
-/// one walk; a library and the binary named after its package walk apart.
+/// target as its own crate, so module cycles are judged inside one walk; a library and
+/// the binary named after its package walk apart.
+#[derive(Clone)]
 pub(super) struct Reach {
     held: BTreeMap<String, BTreeSet<Vec<String>>>,
-    /// Module paths the walk holds beside the first one of each file.
-    repeated: usize,
-    /// Repeated module paths the walk may hold.
-    budget: usize,
-    /// Whether the walk already left a module path out for its budget.
+    /// Whether the walk already left a module path out for the spent work of its inventory.
     spent: bool,
 }
 
-/// Repeated module paths every walk may hold, whatever the size of its inventory.
-const REPEATED_PLACEMENTS_BASE: usize = 32_768;
-/// Repeated module paths a walk may hold more for each file of its inventory.
-const REPEATED_PLACEMENTS_PER_FILE: usize = 64;
+/// Module files the walks of every inventory may take from their queues.
+const WALK_STEPS_BASE: usize = 32_768;
+/// Module files the walks of an inventory may take more for each of its files.
+const WALK_STEPS_PER_FILE: usize = 64;
 
-/// The module paths one walk over an inventory of `files` files may hold beside the first
-/// one of each file. The budget bounds the work of a walk, not what Cargo builds: it
-/// grows with the inventory, so module trees that repeat a few files at several levels
-/// stay within it.
-pub(super) fn placement_budget(files: usize) -> usize {
-    REPEATED_PLACEMENTS_BASE.saturating_add(files.saturating_mul(REPEATED_PLACEMENTS_PER_FILE))
+/// The module files the walks of one inventory take from their queues, counted together:
+/// the read of each target root, every target walk and every pass of the module walk
+/// add their steps here. A file takes one step for each module path a walk reaches it
+/// at, so includes repeated at several levels multiply the steps, and diamonds of
+/// includes double them at each level. The limit bounds that work, not what Cargo
+/// builds: it grows with the inventory alone, so module trees that repeat a few files at
+/// several levels stay within it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Work {
+    steps: usize,
+    /// Steps the walks may take before the work is spent.
+    max: usize,
+    /// Steps the closing pass may take more.
+    closing_steps: usize,
+    closing: bool,
+}
+
+impl Work {
+    /// The work of the walks over an inventory of `files` files, none of it spent.
+    pub(super) fn of(files: usize) -> Self {
+        let max = WALK_STEPS_BASE.saturating_add(files.saturating_mul(WALK_STEPS_PER_FILE));
+        Self {
+            steps: 0,
+            max,
+            closing_steps: max,
+            closing: false,
+        }
+    }
+
+    /// Counts one module file a walk took from its queue.
+    pub(super) fn step(&mut self) {
+        self.steps = self.steps.saturating_add(1);
+    }
+
+    /// The module files the walks took from their queues.
+    pub(super) fn steps(&self) -> usize {
+        self.steps
+    }
+
+    /// The steps the walks may take before the work is spent.
+    #[cfg(test)]
+    pub(super) fn steps_max(&self) -> usize {
+        self.max
+    }
+
+    /// Whether the walks took every step they may take.
+    pub(super) fn spent(&self) -> bool {
+        self.steps >= self.max
+    }
+
+    /// Whether the closing pass runs: the one pass that follows spent work.
+    pub(super) fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Opens the closing pass with the steps it may take. It is the last pass, so the
+    /// steps of every pass stay below twice the limit of the inventory, beside the steps
+    /// a library takes for the files it places once.
+    pub(super) fn close(&mut self) {
+        self.closing = true;
+        self.max = self
+            .max
+            .saturating_add(std::mem::take(&mut self.closing_steps));
+    }
 }
 
 /// Whether a walk took a module path it reached.
@@ -78,29 +133,27 @@ pub(super) fn placement_budget(files: usize) -> usize {
 pub(super) enum Reached {
     /// The walk holds the module path.
     Held,
-    /// The module path is the first one past the budget of the walk.
+    /// The module path is the first one the walk reached past the spent work.
     Past,
     /// The walk left out a module path before this one.
     PastAgain,
 }
 
 impl Reach {
-    /// A walk that holds nothing and may hold `budget` repeated module paths.
-    pub(super) fn new(budget: usize) -> Self {
+    /// A walk that holds nothing.
+    pub(super) fn new() -> Self {
         Self {
             held: BTreeMap::new(),
-            repeated: 0,
-            budget,
             spent: false,
         }
     }
 
     /// Records that the walk holds `path` at module `namespace`, as it holds its root.
     pub(super) fn hold(&mut self, path: &str, namespace: &[String]) {
-        let held = self.held.entry(path.to_owned()).or_default();
-        if held.insert(namespace.to_vec()) && held.len() > 1 {
-            self.repeated = self.repeated.saturating_add(1);
-        }
+        self.held
+            .entry(path.to_owned())
+            .or_default()
+            .insert(namespace.to_vec());
     }
 
     /// Whether the walk holds `path` at module `namespace`.
@@ -125,16 +178,13 @@ impl Reach {
         self.held
     }
 
-    /// Records that the walk reaches `path` at module `namespace`, unless that module
-    /// path is a repeated one past the budget of the walk, which the walk does not hold.
-    /// A file takes one module path for each one of each file that declares it, so
-    /// includes repeated at several levels multiply, and diamonds of includes double the
-    /// module paths at each level. The module paths of the declaring files do not bound
-    /// that growth, so the budget counts the repeated module paths of the whole walk; a
-    /// module tree that places each file once spends none of it.
-    pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> Reached {
+    /// Records that the walk reaches `path` at module `namespace`, unless the work of
+    /// the inventory is `spent` and the walk holds the file at another module path
+    /// already: the walk does not hold that repeated one. A module tree that places
+    /// each file once keeps every file whatever work is spent.
+    fn reach(&mut self, path: &str, namespace: &[String], spent: bool) -> Reached {
         let first = self.held.get(path).is_none_or(BTreeSet::is_empty);
-        if first || self.holds(path, namespace) || self.repeated < self.budget {
+        if first || !spent || self.holds(path, namespace) {
             self.hold(path, namespace);
             return Reached::Held;
         }
@@ -147,6 +197,7 @@ impl Reach {
 }
 
 /// Direct literal declarations are the only supported authority for projecting a unit twice.
+#[derive(Clone)]
 pub(super) struct Routes {
     literals: BTreeMap<RouteKey, Option<Route>>,
     alternatives: BTreeMap<String, BTreeSet<Vec<String>>>,
@@ -156,27 +207,23 @@ pub(super) struct Routes {
     reached: BTreeSet<RouteKey>,
     /// What each target-root walk holds, by the ordinal of its root.
     walks: BTreeMap<usize, Reach>,
-    /// Repeated module paths each walk may hold.
-    budget: usize,
 }
 
 impl Routes {
-    /// Routes of walks that each may hold `budget` repeated module paths.
-    pub(super) fn new(budget: usize) -> Self {
+    /// Routes of walks that hold nothing.
+    pub(super) fn new() -> Self {
         Self {
             literals: BTreeMap::new(),
             alternatives: BTreeMap::new(),
             projecting: BTreeSet::new(),
             reached: BTreeSet::new(),
             walks: BTreeMap::new(),
-            budget,
         }
     }
 
     /// What `walk` holds.
     fn walk(&mut self, walk: usize) -> &mut Reach {
-        let budget = self.budget;
-        self.walks.entry(walk).or_insert_with(|| Reach::new(budget))
+        self.walks.entry(walk).or_insert_with(Reach::new)
     }
 
     /// Records that `walk` holds its root `path` at module `namespace`.
@@ -199,10 +246,16 @@ impl Routes {
             .is_some_and(|reach| reach.holds(path, namespace))
     }
 
-    /// Records that `walk` reaches `path` at module `namespace`, unless that passes the
-    /// budget of the walk.
-    pub(super) fn reach(&mut self, walk: usize, path: &str, namespace: &[String]) -> Reached {
-        let reached = self.walk(walk).reach(path, namespace);
+    /// Records that `walk` reaches `path` at module `namespace`, unless the work of the
+    /// inventory is `spent` and the module path is a repeated one.
+    pub(super) fn reach(
+        &mut self,
+        walk: usize,
+        path: &str,
+        namespace: &[String],
+        spent: bool,
+    ) -> Reached {
+        let reached = self.walk(walk).reach(path, namespace, spent);
         if reached == Reached::Held {
             self.reached.insert((path.to_owned(), namespace.to_vec()));
         }

@@ -169,10 +169,6 @@ pub(super) fn prepare(
     prepared
 }
 
-/// Module files the walks of one inventory may take from their queues, as a multiple of
-/// the files its first walk took: past it the libraries walk alone.
-const WALK_STEPS_FACTOR: usize = 8;
-
 #[cfg(test)]
 thread_local! {
     /// The passes and the steps of the last module walk of this thread.
@@ -183,9 +179,11 @@ thread_local! {
 /// One pass finds every target it refuses, and the next walks every other crate without
 /// them, so nothing a refused walk placed remains. A pass without a refused target may
 /// follow modules that target kept from the others, and refuse more: each pass leaves
-/// out only the targets it refused. The steps of every pass count against a fixed
-/// multiple of the steps of the first; past it the libraries walk alone. Answers `None`
-/// when a library's module tree is refused.
+/// out only the targets it refused. The read of the target roots and every pass count
+/// their steps as one work of the inventory. Once it is spent, one closing pass follows
+/// and ends the walk: it takes back what each target it refuses placed, so the targets
+/// it walked whole keep their addresses, and it leaves out the targets it has no step
+/// left for. Answers `None` when a library's module tree is refused.
 fn walked(
     input: &ModulePlacementInput<'_>,
     (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
@@ -200,46 +198,42 @@ fn walked(
         PackageWalks,
     ),
 ) -> Option<ModuleWalk> {
-    let budget = shared::placement_budget(inventory.len());
-    let (mut steps, mut steps_max) = (0_usize, None);
+    let mut work = shared::Work::of(inventory.len());
     for pass in 1_usize.. {
+        let closing = work.closing();
         let contested = contested_modules(
             input,
             (inventory, originals, configurations),
             &mut targets,
-            (budget, &mut steps),
+            &mut work,
         );
+        if !closing && work.spent() {
+            work.close();
+            continue;
+        }
         let mut walk = ModuleWalk::new(
             assigned.clone(),
             (pending.clone(), targets.clone()),
-            (contested, budget),
+            (contested, work),
             walks.clone(),
         );
         walk.run(input, inventory, originals, configurations, crate_preludes)?;
-        steps = steps.saturating_add(walk.steps);
-        if walk.refused.is_empty() {
+        work = walk.work;
+        if closing || (walk.refused.is_empty() && !work.spent()) {
             rift_tracing::info!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 passes = pass,
-                steps = steps,
+                steps = work.steps(),
                 "Walked the Rust module trees of every crate"
             );
             #[cfg(test)]
-            WALK_WORK.set((pass, steps));
+            WALK_WORK.set((pass, work.steps()));
             return Some(walk);
         }
-        if steps > *steps_max.get_or_insert(steps.saturating_mul(WALK_STEPS_FACTOR)) {
-            rift_tracing::warn!(
-                component = "analysis",
-                operation = "analysis.rust_prepare_walk",
-                passes = pass,
-                steps = steps,
-                "Left out every Rust target other than a library: the walks refused module trees pass after pass"
-            );
-            targets.clear();
-        } else {
-            targets.retain(|(root, ..)| !walk.refused.contains(root));
+        targets.retain(|(root, ..)| !walk.refused.contains(root));
+        if work.spent() {
+            work.close();
         }
     }
     None
@@ -247,6 +241,7 @@ fn walked(
 
 /// The module walk over every selected library root, then over the roots of the other
 /// Cargo targets, and what it accumulates.
+#[derive(Clone)]
 struct ModuleWalk {
     /// The crate namespace of each file a walk reached.
     assigned: BTreeMap<String, Vec<String>>,
@@ -255,7 +250,7 @@ struct ModuleWalk {
     /// ends, so a module a library reaches keeps its library namespace.
     targets: Pending,
     /// Files a walk reached at a module path another walk placed them at: the walk
-    /// follows their module declarations for its own cycles and budget, and places nothing.
+    /// follows their module declarations for its own cycles, and places nothing.
     retraced: Pending,
     /// Files the module trees of several targets reach under different module paths, with
     /// those paths: no target walk assigns them a single namespace.
@@ -269,8 +264,11 @@ struct ModuleWalk {
     target: Option<String>,
     /// The target roots whose module trees the walk refused.
     refused: std::collections::BTreeSet<String>,
-    /// The module files the walk took from its queues.
-    steps: usize,
+    /// The work of the inventory, with the module files this walk took from its queues.
+    work: shared::Work,
+    /// The walk as it was before the target root it follows, kept by the closing pass:
+    /// a refused module tree takes the walk back to it.
+    before: Option<Box<ModuleWalk>>,
     walks: PackageWalks,
     routes: shared::Routes,
     files: FileProducts,
@@ -284,7 +282,7 @@ impl ModuleWalk {
     fn new(
         assigned: BTreeMap<String, Vec<String>>,
         (pending, targets): (Pending, Pending),
-        (contested, budget): (Contested, usize),
+        (contested, work): (Contested, shared::Work),
         walks: PackageWalks,
     ) -> Self {
         Self {
@@ -297,9 +295,10 @@ impl ModuleWalk {
             in_targets: false,
             target: None,
             refused: std::collections::BTreeSet::new(),
-            steps: 0,
+            work,
+            before: None,
             walks,
-            routes: shared::Routes::new(budget),
+            routes: shared::Routes::new(),
             files: FileProducts::default(),
             declaring: BTreeMap::new(),
             binding_dependents: BTreeMap::new(),
@@ -307,11 +306,29 @@ impl ModuleWalk {
     }
 
     /// The next target root no walk has reached yet, assigned to its crate namespace
-    /// unless several targets reach it.
+    /// unless several targets reach it. Answers `None` once the work of the inventory is
+    /// spent: the closing pass leaves the other targets out, an earlier pass leaves them
+    /// to the closing one.
     fn next_target(&mut self) -> Option<PendingRoot> {
+        if self.work.spent() {
+            if self.work.closing() && !self.targets.is_empty() {
+                rift_tracing::warn!(
+                    component = "analysis",
+                    operation = "analysis.rust_prepare_walk",
+                    targets = self.targets.len(),
+                    "Left out the Rust targets the spent work of the module walks did not reach"
+                );
+                self.targets.clear();
+            }
+            return None;
+        }
         while let Some(target) = self.targets.pop_front() {
             if self.assigned.get(&target.0) == Some(&target.1) {
                 continue;
+            }
+            if self.work.closing() {
+                self.before = None;
+                self.before = Some(Box::new(self.clone()));
             }
             // A root a library reaches keeps its library namespace; the target walk
             // projects it under the target's own name.
@@ -366,7 +383,7 @@ impl ModuleWalk {
 
     /// Follows the module declarations of a file its walk reached at a module path another
     /// walk placed it at. Cargo compiles each target as its own crate, so the walk judges
-    /// its cycles and budget below the file as well; the placement stays the other walk's.
+    /// its cycles below the file as well; the placement stays the other walk's.
     /// Answers `false` when the module tree of the walk is refused.
     fn retrace(
         &mut self,
@@ -405,7 +422,7 @@ impl ModuleWalk {
             &namespace,
             (
                 library,
-                (walk, self.in_targets),
+                (walk, self.in_targets, self.work.spent()),
                 self.in_targets.then_some(&self.contested),
             ),
             children,
@@ -415,10 +432,20 @@ impl ModuleWalk {
     }
 
     /// Ends the walk of the target root whose module tree is refused: the root joins
-    /// `refused`, and what its walk queued is left unread. Answers `None` for the module
-    /// tree of a library, which refuses the whole inventory.
+    /// `refused`, and what its walk queued is left unread. The closing pass takes the
+    /// walk back to what it was before that root, so nothing the refused walk placed
+    /// remains. Answers `None` for the module tree of a library, which refuses the whole
+    /// inventory.
     fn refuse(&mut self) -> Option<()> {
         let target = self.target.take()?;
+        if let Some(before) = self.before.take() {
+            let targets = std::mem::take(&mut self.targets);
+            let refused = std::mem::take(&mut self.refused);
+            let work = self.work;
+            *self = *before;
+            (self.targets, self.refused, self.work) = (targets, refused, work);
+            self.target = None;
+        }
         self.pending.clear();
         self.retraced.clear();
         self.refused.insert(target);
@@ -450,7 +477,17 @@ impl ModuleWalk {
             let Some((path, namespace, directory, scope, library, walk)) = next else {
                 break;
             };
-            self.steps = self.steps.saturating_add(1);
+            self.work.step();
+            if self.target.is_some() && self.work.spent() {
+                rift_tracing::warn!(
+                    component = "analysis",
+                    operation = "analysis.rust_prepare_walk",
+                    path = %path,
+                    "Refused a Rust module tree whose walk spent the work of the module walks"
+                );
+                self.refuse()?;
+                continue;
+            }
             self.routes.enter(walk, &path, &namespace);
             if retraced {
                 if !self.retrace(
@@ -511,7 +548,11 @@ impl ModuleWalk {
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    (library, (walk, self.in_targets), Some(&self.contested)),
+                    (
+                        library,
+                        (walk, self.in_targets, self.work.spent()),
+                        Some(&self.contested),
+                    ),
                     children,
                     (&mut self.assigned, &mut self.routes),
                     (&mut self.pending, &mut self.retraced),
@@ -590,7 +631,7 @@ impl ModuleWalk {
                     &namespace,
                     (
                         library,
-                        (walk, self.in_targets),
+                        (walk, self.in_targets, self.work.spent()),
                         self.in_targets.then_some(&self.contested),
                     ),
                     children,
@@ -602,6 +643,7 @@ impl ModuleWalk {
                 self.refuse()?;
             }
         }
+        self.before = None;
         steps.report();
         Some(())
     }
@@ -695,7 +737,7 @@ fn original_file<'a, 'source>(
 }
 
 /// What the module walk collects from each file it reaches.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FileProducts {
     anchors: super::Anchors,
     macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
@@ -895,7 +937,11 @@ fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
     parent: &[String],
-    (library, (walk, in_targets), contested): (bool, (usize, bool), Option<&Contested>),
+    (library, (walk, in_targets, spent), contested): (
+        bool,
+        (usize, bool, bool),
+        Option<&Contested>,
+    ),
     children: Vec<(String, Vec<String>, macros::Scope)>,
     assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
     (pending, retraced): (&mut Pending, &mut Pending),
@@ -913,7 +959,7 @@ fn queue_module_children(
         {
             continue;
         }
-        // The walk judges its own cycles and budget before any walk's placement of the
+        // The walk judges its own cycles and the spent work before any walk's placement of the
         // file at this module path ends the step: another target may already hold it there.
         let placed = assigned.get(&child) == Some(&child_namespace)
             || routes.reached(&child, &child_namespace);
@@ -930,14 +976,14 @@ fn queue_module_children(
             );
             return false;
         }
-        match reach_child(routes, (walk, in_targets), &child, &child_namespace) {
+        match reach_child(routes, (walk, in_targets, spent), &child, &child_namespace) {
             Some(true) => {}
             Some(false) => continue,
             None => return false,
         }
         if placed {
             // Another walk placed the file here; this walk still follows the module
-            // declarations below it once, for its own cycles and budget.
+            // declarations below it once, for its own cycles.
             if !held {
                 let child_directory = macros::child_directory(&child).to_owned();
                 retraced.push_back((
@@ -998,23 +1044,23 @@ fn queue_module_children(
 
 /// Records that `walk` reaches `child` at module `namespace`, and answers whether the
 /// walk holds it there. rustc refuses no crate for the module paths it repeats, so the
-/// budget bounds the walk alone: past it a library keeps every module path its walk
-/// already holds and leaves `child` out there, and a target answers `None`, which
-/// refuses its module tree.
+/// work of the inventory bounds the walks alone: once it is `spent` a library keeps
+/// every module path its walk already holds and leaves `child` out at a repeated one,
+/// and a target answers `None`, which refuses its module tree.
 fn reach_child(
     routes: &mut shared::Routes,
-    (walk, in_targets): (usize, bool),
+    (walk, in_targets, spent): (usize, bool, bool),
     child: &str,
     namespace: &[String],
 ) -> Option<bool> {
-    match routes.reach(walk, child, namespace) {
+    match routes.reach(walk, child, namespace, spent) {
         shared::Reached::Held => Some(true),
         _ if in_targets => {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %child,
-                "Refused a Rust module tree that repeats more module paths than one walk holds"
+                "Refused a Rust module tree whose walk spent the work of the module walks"
             );
             None
         }
@@ -1023,7 +1069,7 @@ fn reach_child(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %child,
-                "Left out the module paths a Rust library repeats past what one walk holds"
+                "Left out the module paths a Rust library repeats past the work of the module walks"
             );
             Some(false)
         }
@@ -1120,6 +1166,7 @@ fn module_admission(
 
 /// What declares a module file in its parent: an ordinary `mod` item, whose attributes the
 /// configuration evaluates, or a conditional item chain branch with its evaluated condition.
+#[derive(Clone)]
 enum Declaring {
     Item(rift_syntax::ByteRange),
     Known(Option<bool>),
@@ -1461,25 +1508,34 @@ fn reached_files(
 
 /// The files the module tree of the target root `root` reaches through `mod` items, read
 /// in its own folder at its own module path, and every module path that reaches each
-/// file. Answers `None` when the tree is refused: it reaches a file at more module paths
-/// than the walk budget allows, or below a module path
-/// it already holds the file at, which rustc refuses as circular modules. A file whose
-/// source is not valid ends its branch.
+/// file. Answers `None` when the tree is refused: its read spends the work of the
+/// inventory, or it reaches a file below a module path it already holds the file at,
+/// which rustc refuses as circular modules. A file whose source is not valid ends its
+/// branch.
 fn reached_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
     (root, module): (&str, &[String]),
-    (budget, steps): (usize, &mut usize),
+    work: &mut shared::Work,
 ) -> Option<Contested> {
-    let mut reach = shared::Reach::new(budget);
+    let mut reach = shared::Reach::new();
     let mut pending = VecDeque::from([(root.to_owned(), root_directory(root), module.to_vec())]);
     while let Some((path, directory, module)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        *steps = steps.saturating_add(1);
+        work.step();
+        if work.spent() {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %path,
+                "Refused a Rust module tree whose walk spent the work of the module walks"
+            );
+            return None;
+        }
         if reach.holds(&path, &module) {
             continue;
         }
@@ -1492,15 +1548,7 @@ fn reached_modules(
             );
             return None;
         }
-        if reach.reach(&path, &module) != shared::Reached::Held {
-            rift_tracing::warn!(
-                component = "analysis",
-                operation = "analysis.rust_prepare_walk",
-                path = %path,
-                "Refused a Rust module tree that repeats more module paths than one walk holds"
-            );
-            return None;
-        }
+        reach.hold(&path, &module);
         if !original_source_is_valid(file, originals) {
             continue;
         }
@@ -1523,7 +1571,9 @@ fn reached_modules(
 /// such as a module two integration tests declare. Cargo compiles such a file once per
 /// target, so no single crate namespace holds it. Targets that reach a file under one
 /// module path, such as two targets of one crate name, share its namespace. A target
-/// whose module tree is refused leaves `targets`: rustc refuses that crate alone.
+/// whose module tree is refused leaves `targets`: rustc refuses that crate alone. Once
+/// the work of the inventory is spent no further root is read: the closing pass leaves
+/// those targets out, an earlier pass leaves them to the closing one.
 fn contested_modules(
     input: &ModulePlacementInput<'_>,
     (inventory, originals, configurations): (
@@ -1532,17 +1582,20 @@ fn contested_modules(
         &configuration::Configurations<'_>,
     ),
     targets: &mut Pending,
-    (budget, steps): (usize, &mut usize),
+    work: &mut shared::Work,
 ) -> Contested {
     let mut modules = Contested::new();
     targets.retain(|(root, namespace, ..)| {
+        if work.spent() {
+            return !work.closing();
+        }
         let reached = reached_modules(
             input,
             inventory,
             originals,
             configurations,
             (root, namespace),
-            (budget, steps),
+            work,
         );
         for (path, reached) in reached.iter().flatten() {
             modules
