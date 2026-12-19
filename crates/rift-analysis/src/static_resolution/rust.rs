@@ -86,6 +86,9 @@ pub(super) struct Namespaces<'source> {
     /// The return owners of each shared placement, read in the crate of that placement.
     shared_return_owners:
         BTreeMap<(&'source str, &'source SymbolAddress, ByteRange), CallableReturn<'source>>,
+    /// The return owners of each file in each other crate that declares it, by the
+    /// position of that crate among the file's crate contexts.
+    context_return_owners: BTreeMap<(&'source str, usize, ByteRange), CallableReturn<'source>>,
     local_deref: BTreeMap<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
     referents: BTreeMap<(&'source str, ByteRange), (Target<'source>, Target<'source>)>,
     conditional_modules: BTreeSet<Vec<String>>,
@@ -417,6 +420,7 @@ impl<'source> Namespaces<'source> {
             shared.is_empty() && input.namespace().is_local(),
         )?;
         namespaces.index_shared_members(shared, input, admitted_binding, work);
+        namespaces.index_context_returns(files, input, admitted_binding, work);
         Some(namespaces)
     }
 
@@ -493,10 +497,84 @@ impl<'source> Namespaces<'source> {
         }
     }
 
-    /// The return owner of a callable: the one of its own placement for a shared source.
-    fn returned(&self, callable: Target<'source>) -> Option<&CallableReturn<'source>> {
+    /// Reads the declared return type of each callable of a file another crate declares as
+    /// well in that crate: a library and the binary named after its package share one
+    /// crate name, and each resolves the type in its own module tree.
+    fn index_context_returns(
+        &mut self,
+        files: &BTreeMap<&'source str, File<'source>>,
+        input: &crate::ModulePlacementInput<'_>,
+        admitted_binding: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+    ) {
+        if self.crate_contexts.is_empty() {
+            return;
+        }
+        let configurations = crate::analyzer::module::RustConfigurations::new(input);
+        let contexts = self
+            .crate_contexts
+            .iter()
+            .map(|(&path, contexts)| (path, contexts.len()))
+            .collect::<Vec<_>>();
+        for (path, count) in contexts {
+            work.charge();
+            let Some(primary) = files.get(path) else {
+                continue;
+            };
+            if primary.facts.declared_types().is_empty() {
+                continue;
+            }
+            let configuration = configurations.file(path);
+            for context in 0..count {
+                let Some(mut file) = File::new(
+                    primary.document,
+                    primary.facts,
+                    Some(&configuration),
+                    admitted_binding,
+                    work,
+                ) else {
+                    return;
+                };
+                file.rust_crate_context = Some(context);
+                for &(name, result) in file.facts.declared_types() {
+                    work.charge();
+                    if let Some(returned) = self.declared_return(&file, name, result, work) {
+                        self.context_return_owners
+                            .insert((path, context, name), returned);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The position, among the crate contexts of the file that declares `callable`, of the
+    /// crate `reader` is read in; `None` when that is the file's own crate.
+    fn callable_context(&self, reader: &File<'source>, callable: Target<'source>) -> Option<usize> {
+        let context = reader.rust_crate_context?;
+        let key = self
+            .crate_keys
+            .get(reader.document.path.as_str())?
+            .get(context + 1)?;
+        self.crate_keys
+            .get(callable.file.path.as_str())?
+            .iter()
+            .position(|other| other == key)?
+            .checked_sub(1)
+    }
+
+    /// The return owner of a callable in the crate `reader` is read in: the one of its
+    /// own placement for a shared source, the one of the reader's crate context for a
+    /// file that crate declares as well.
+    fn returned(
+        &self,
+        reader: &File<'source>,
+        callable: Target<'source>,
+    ) -> Option<&CallableReturn<'source>> {
         let path = callable.file.path.as_str();
         let name = callable.symbol.name_range?;
+        if let Some(context) = self.callable_context(reader, callable) {
+            return self.context_return_owners.get(&(path, context, name));
+        }
         if let Some(module) = callable.file.placement.module()
             && self.shared_files.contains_key(&(path, module))
         {

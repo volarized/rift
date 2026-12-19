@@ -3880,3 +3880,34 @@ fn test_rust_a_shared_module_factory_result_calls_the_method_of_its_own_placemen
     .map(|(from, to)| (from.to_owned(), to.to_owned()));
     assert_eq!(state_calls(&index), expected.into_iter().collect());
 }
+
+#[test]
+fn test_rust_a_factory_result_calls_the_method_of_each_crate_that_shares_the_package_name() {
+    // The library and the binary are both the crate `app`, and each compiles
+    // `src/state.rs`. `crate::State` names `Library` in one and `Binary` in the other, so
+    // `value.run()` names the `run` of both.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod state;\npub struct Library;\nimpl Library { pub fn run(&self) {} }\npub use Library as State;\n",
+            ),
+            (
+                "src/main.rs",
+                "mod state;\npub struct Binary;\nimpl Binary { pub fn run(&self) {} }\npub use Binary as State;\nfn main() {}\n",
+            ),
+            (
+                "src/state.rs",
+                "pub fn make() -> crate::State { crate::State }\npub fn invoke() { let value = make(); value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/app/state#invoke", "/app/state#make"),
+        ("/app/state#invoke", "/app#Library/run"),
+        ("/app/state#invoke", "/app#Binary/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
