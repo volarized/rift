@@ -163,7 +163,7 @@ impl Report for ConfigOutcome {
                 server: &ServerAction::Unchanged,
             },
             Self::Recommendations(recommendations) => ConfigDocument::Recommendations {
-                root: recommendations.root.clone(),
+                root: rift_core::without_verbatim_prefix(&recommendations.root).to_path_buf(),
                 recommendations: recommendations
                     .items
                     .iter()
@@ -200,7 +200,7 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
             StatusLine::bare(),
             StatusLine::bare().plain("    ").command(format!(
                 "rift config set {property} {value} --path {}",
-                main.display()
+                command_folder(main)
             )),
         ]),
         ServerAction::NotRunning => lines.push(
@@ -379,7 +379,9 @@ fn recommendation_lines(
     recommendations: &recommendations::Recommendations,
     style: OutputStyle,
 ) -> Vec<StatusLine> {
-    let root = recommendations.root.display().to_string();
+    let root = rift_core::without_verbatim_prefix(&recommendations.root)
+        .display()
+        .to_string();
     if recommendations.items.is_empty() {
         return vec![
             StatusLine::new(Glyph::Idle)
@@ -738,7 +740,7 @@ async fn server_action(
     {
         return Ok(ServerAction::Skipped {
             running: None,
-            main: Some(main),
+            main: Some(rift_core::without_verbatim_prefix(&main).to_path_buf()),
         });
     }
     let lock = match rift_mcp::probe(&written.folder) {
@@ -770,9 +772,12 @@ async fn server_action(
 /// # Errors
 ///
 /// `config_hold_failed` when the server cannot be named or the hold cannot be written.
-fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> {
+fn hold_server_settings(
+    folder: &Path,
+    document: &str,
+) -> Result<Option<rift_mcp::repository::ConfigurationHoldWrite>, RiftError> {
     if rift_mcp::repository::other_than_main_worktree(folder).is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let state_directory = rift_mcp::repository::serving_state_directory(folder);
     let server = match rift_mcp::probe(folder) {
@@ -780,7 +785,7 @@ fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> 
         ServerPresence::Starting => {
             rift_mcp::election_record(&state_directory).map(|record| record.pid)
         }
-        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(()),
+        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(None),
     };
     server
         .map_or_else(
@@ -791,12 +796,17 @@ fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> 
             },
             |server| rift_mcp::repository::hold_configuration(folder, server, document),
         )
-        .map_err(|source| {
-            errors::cli::config_hold_failed()
-                .path(state_directory.join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME))
-                .source(source)
-                .error()
-        })
+        .map_err(|source| hold_failure(folder, source))
+}
+
+fn hold_failure(folder: &Path, source: std::io::Error) -> RiftError {
+    errors::cli::config_hold_failed()
+        .path(
+            rift_mcp::repository::serving_state_directory(folder)
+                .join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME),
+        )
+        .source(source)
+        .error()
 }
 
 /// The value the server that published `lock` started with at `keys`, as TOML: the lock
@@ -924,14 +934,26 @@ fn set_property(
     let given = toml_text(value.clone());
     let application = property::application(&keys, *user);
     let hold = *no_restart && application == Application::ServerStart && !*user;
+    let mut hold_write = None;
     let written = set(&path, &keys, value, target, writing, &mut |document| {
         if hold {
-            hold_server_settings(root, document)?;
+            hold_write = hold_server_settings(root, document)?;
         }
         Ok(())
-    })?;
-    // The outcome names the file from the file system root, as a pipe or another folder reads it.
-    let path = std::path::absolute(&path).unwrap_or(path);
+    });
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => {
+            if let Some(write) = hold_write {
+                write
+                    .rollback()
+                    .map_err(|source| hold_failure(root, source))?;
+            }
+            return Err(error);
+        }
+    };
+    drop(hold_write);
+    let path = printed_file(&path);
     if written == Write::Unchanged {
         return Ok(Change::Done(ConfigOutcome::Unchanged {
             path,
@@ -947,6 +969,38 @@ fn set_property(
         keys,
         application,
     }))
+}
+
+/// `path` as every output names it: from the file system root, as a pipe or another folder
+/// reads it, with its folder resolved, so one folder has one spelling whatever path named it.
+/// The file keeps its own name.
+fn printed_file(path: &Path) -> PathBuf {
+    let resolved = path
+        .parent()
+        .zip(path.file_name())
+        .and_then(|(folder, name)| {
+            // A bare file name has the empty folder, which names the current one.
+            let folder = Some(folder)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Some(fs::canonicalize(folder).ok()?.join(name))
+        });
+    let printed = resolved
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| path.to_path_buf());
+    rift_core::without_verbatim_prefix(&printed).to_path_buf()
+}
+
+/// `folder` as a printed command names it: with `/` between the folders on Windows too, where
+/// every shell that runs the command reads `C:/work` as `C:\work` and a POSIX shell drops each
+/// `\`.
+fn command_folder(folder: &Path) -> String {
+    let folder = rift_core::without_verbatim_prefix(folder).to_string_lossy();
+    if cfg!(windows) {
+        folder.replace('\\', "/")
+    } else {
+        folder.into_owned()
+    }
 }
 
 /// `value` as TOML text, without the spacing around it.
@@ -1371,7 +1425,11 @@ mod tests {
         else {
             panic!("set must return the written path");
         };
-        assert_eq!(path, home.path().join(".rift/config.toml"));
+        let folder = fs::canonicalize(home.path().join(".rift"))?;
+        assert_eq!(
+            path,
+            rift_core::without_verbatim_prefix(&folder.join("config.toml"))
+        );
         assert_eq!(fs::read_dir(home.path().join(".rift"))?.count(), 1);
         assert!(!root.path().join("rift.toml").exists());
         set_disabled(&path, false)?;

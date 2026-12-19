@@ -56,13 +56,9 @@ impl TreeRoot {
     ///
     /// Returns [`RiftError`] for a relative or non-Unicode root.
     pub fn new(root: &Path) -> Result<Self, RiftError> {
-        let text = root
+        let text = rift_core::without_verbatim_prefix(root)
             .to_str()
             .ok_or_else(|| errors::lsp::uri_root_not_unicode().error())?;
-        let text = text
-            .strip_prefix(r"\\?\")
-            .filter(|path| matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()))
-            .unwrap_or(text);
         Self::from_slash_form(text.replace('\\', "/"))
     }
 

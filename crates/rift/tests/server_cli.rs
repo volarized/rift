@@ -1209,29 +1209,36 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     assert_eq!(lines.len(), 5, "{text}");
     assert_eq!(
         lines[0],
-        format!(
+        harness::status_text(&format!(
             "✨ configuration written: {}",
-            fs::canonicalize(root)?.join("rift.toml").display()
-        ),
+            harness::printed_path(&root.join("rift.toml"))?
+        )),
         "{text}"
     );
     assert_eq!(
-        lines[1], "⏳ Restarting the rift server, so that it uses server.workspaces = 19",
+        lines[1],
+        harness::status_text(
+            "⏳ Restarting the rift server, so that it uses server.workspaces = 19"
+        ),
         "{text}"
     );
     let percentage = lines[2]
-        .strip_prefix("✋ Index build stopped at ")
+        .strip_prefix(harness::status_text("✋ Index build stopped at ").as_str())
         .and_then(|line| line.strip_suffix("%; the new server starts it again"))
         .ok_or_else(|| format!("the stopped build reports its percentage: {text}"))?
         .parse::<u64>()?;
     assert!(percentage <= 100, "{text}");
-    assert_eq!(lines[3], "🛑 rift server stopped", "{text}");
+    assert_eq!(
+        lines[3],
+        harness::status_text("🛑 rift server stopped"),
+        "{text}"
+    );
     assert_eq!(
         lines[4],
-        format!(
+        harness::status_text(&format!(
             "🚀 rift server listening on 127.0.0.1:{} (pid {})",
             second.port, second.pid
-        ),
+        )),
         "{text}"
     );
     require_first_build_running(&second)?;

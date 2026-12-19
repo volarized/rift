@@ -265,7 +265,9 @@ fn state_bytes(directory: &Path) -> Result<u64, RiftError> {
                 ));
             }
             let path = entry.path();
-            let data = entry.metadata().map_err(|error| disk(&path, error))?;
+            let Some(data) = listed_metadata(&entry)? else {
+                continue;
+            };
             if data.is_dir() {
                 if !(current == directory && entry.file_name() == WORKTREES_FOLDER) {
                     pending.push(path);
@@ -276,6 +278,19 @@ fn state_bytes(directory: &Path) -> Result<u64, RiftError> {
         }
     }
     Ok(total)
+}
+
+/// The metadata of one listed entry, or `None` when it left its folder after the listing:
+/// SQLite deletes a database's journal when the transaction ends, and a running index writes
+/// the folder an info read walks.
+pub(super) fn listed_metadata(
+    entry: &std::fs::DirEntry,
+) -> Result<Option<std::fs::Metadata>, RiftError> {
+    match entry.metadata() {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(disk(&entry.path(), error)),
+    }
 }
 
 pub(super) fn state_directory(root: &Path) -> Result<PathBuf, RiftError> {
