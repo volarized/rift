@@ -298,7 +298,7 @@ async fn only_map_is_listed_and_previous_workspace_uris_are_refused() -> TestRes
         let rmcp::ServiceError::McpError(error) = refused else {
             return Err(format!("{uri}: expected MCP error: {refused:?}").into());
         };
-        assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND, "{uri}");
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{uri}");
     }
 
     client.cancel().await?;

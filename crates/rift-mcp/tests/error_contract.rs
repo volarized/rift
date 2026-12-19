@@ -13,7 +13,7 @@ use rift_index::WorkspaceIndexLimits;
 use rift_mcp::RiftMcp;
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use rmcp::ServiceExt as _;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequestParams, PaginatedRequestParams};
 use serde_json::json;
 use workspace_client::{ToolFailure, failed_call, query};
 
@@ -21,6 +21,95 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const FLOW_ENTRY: &str = "rift://symbol/javascript/flow#entry";
 const FLOW_FINISH: &str = "rift://symbol/javascript/flow#finish";
+
+#[tokio::test]
+async fn list_methods_refuse_unknown_cursors() -> TestResult {
+    let (_directory, client, task) = workspace_client::served_workspace(&[], None).await?;
+    for cursor in ["x", ""] {
+        let page = Some(PaginatedRequestParams::default().with_cursor(Some(cursor.to_owned())));
+        let results = [
+            (
+                "tools/list",
+                client.list_tools(page.clone()).await.map(|_| ()),
+            ),
+            (
+                "resources/list",
+                client.list_resources(page.clone()).await.map(|_| ()),
+            ),
+            (
+                "resources/templates/list",
+                client
+                    .list_resource_templates(page.clone())
+                    .await
+                    .map(|_| ()),
+            ),
+            ("skills/list", client.list_skills(page).await.map(|_| ())),
+        ];
+        for (method, result) in results {
+            let refused = result.expect_err("the server issued no list cursor");
+            let rmcp::ServiceError::McpError(error) = refused else {
+                return Err(format!("{method}: expected MCP error: {refused:?}").into());
+            };
+            assert_eq!(
+                error.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "{method}"
+            );
+        }
+    }
+    client.list_tools(None).await?;
+    client
+        .list_resources(Some(PaginatedRequestParams::default()))
+        .await?;
+    client.list_resource_templates(None).await?;
+    client.list_skills(None).await?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn operating_failure_outside_tool_calls_keeps_typed_data() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    fs::write(
+        workspace.join("rift.toml"),
+        hermetic_search::HERMETIC_TABLES,
+    )?;
+    let (client, task) = workspace_client::served_root(&workspace).await?;
+    fs::rename(&workspace, directory.path().join("removed"))?;
+
+    let refused = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map"))
+        .await
+        .expect_err("a removed workspace root must refuse resource reads");
+    let rmcp::ServiceError::McpError(error) = refused else {
+        return Err(format!("expected MCP error: {refused:?}").into());
+    };
+    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    let data = error
+        .data
+        .ok_or("operating failure must carry typed data")?;
+    let expected = json!({
+        "code": "resource_not_found",
+        "message": format!(
+            "requested source path does not exist: {}; search or list first, then retry with a path that answer returned",
+            workspace.display(),
+        ),
+        "retry": "never",
+        "phase": "read",
+    });
+    assert_eq!(data, expected);
+    let typed: rift_protocol::error::ErrorData = serde_json::from_value(data)?;
+    assert_eq!(typed.code, ErrorCode::ResourceNotFound);
+    assert_eq!(typed.retry, RetryDirective::Never);
+    assert_eq!(typed.phase, rift_protocol::error::ErrorPhase::Read);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
 
 async fn served_flow_workspace() -> TestResult<workspace_client::ServedWorkspace> {
     workspace_client::served_workspace(
