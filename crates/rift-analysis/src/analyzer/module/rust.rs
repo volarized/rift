@@ -94,20 +94,12 @@ pub(super) fn prepare(
     else {
         return super::PreparedModule::default();
     };
-    let contested = contested_modules(input, &inventory, &originals, &configurations, &targets);
-    let mut walk = ModuleWalk {
-        assigned,
-        pending,
-        targets,
-        contested,
-        projected: BTreeMap::new(),
-        in_targets: false,
-        walks,
-        routes: shared::Routes::default(),
-        files: FileProducts::default(),
-        declaring: BTreeMap::new(),
-        binding_dependents: BTreeMap::new(),
+    let Some(contested) =
+        contested_modules(input, &inventory, &originals, &configurations, &targets)
+    else {
+        return super::PreparedModule::default();
     };
+    let mut walk = ModuleWalk::new(assigned, (pending, targets), contested, walks);
     if !walk.run(
         input,
         &inventory,
@@ -209,6 +201,29 @@ struct ModuleWalk {
 }
 
 impl ModuleWalk {
+    /// The walk before its first step: the library roots assigned and queued, the roots
+    /// of the other targets queued behind them.
+    fn new(
+        assigned: BTreeMap<String, Vec<String>>,
+        (pending, targets): (Pending, Pending),
+        contested: Contested,
+        walks: PackageWalks,
+    ) -> Self {
+        Self {
+            assigned,
+            pending,
+            targets,
+            contested,
+            projected: BTreeMap::new(),
+            in_targets: false,
+            walks,
+            routes: shared::Routes::default(),
+            files: FileProducts::default(),
+            declaring: BTreeMap::new(),
+            binding_dependents: BTreeMap::new(),
+        }
+    }
+
     /// The next target root no walk has reached yet, assigned to its crate namespace
     /// unless several targets reach it.
     fn next_target(&mut self) -> Option<PendingRoot> {
@@ -240,7 +255,9 @@ impl ModuleWalk {
     }
 
     /// Records the projection of `path` at `namespace`, and answers whether the walk
-    /// reaches it there for the first time.
+    /// reaches it there for the first time. A target walk projects a contested file only
+    /// at the module paths the targets reach it under; a library walk below a second
+    /// literal route projects it at its own.
     fn project(
         &mut self,
         path: &str,
@@ -248,10 +265,11 @@ impl ModuleWalk {
         scope: &macros::Scope,
         library: bool,
     ) -> bool {
-        if self
-            .contested
-            .get(path)
-            .is_some_and(|modules| !modules.contains(namespace))
+        if self.in_targets
+            && self
+                .contested
+                .get(path)
+                .is_some_and(|modules| !modules.contains(namespace))
         {
             return false;
         }
@@ -281,9 +299,10 @@ impl ModuleWalk {
                 Some(next) => Some(next),
                 None => self.next_target(),
             };
-            let Some((path, namespace, directory, scope, library)) = next else {
+            let Some((path, namespace, directory, scope, library, walk)) = next else {
                 break;
             };
+            self.routes.enter(walk, &path, &namespace);
             let original = WalkSteps::time(&mut steps.original_file, || {
                 original_file(inventory, originals, &path)
             });
@@ -323,7 +342,7 @@ impl ModuleWalk {
                     input.syntax(),
                     (library, &ordinary, configurations),
                 );
-                self.routes.declare(&path, &children);
+                self.routes.declare(walk, &path, &children);
                 for (child, ..) in &children {
                     self.binding_dependents
                         .entry(path.clone())
@@ -334,7 +353,7 @@ impl ModuleWalk {
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    (library, Some(&self.contested)),
+                    (library, walk, Some(&self.contested)),
                     children,
                     (&mut self.assigned, &mut self.routes),
                     &mut self.pending,
@@ -372,7 +391,7 @@ impl ModuleWalk {
             });
             WalkSteps::time(&mut steps.routes, || {
                 self.routes.record(file, &namespace, &ordinary, &children);
-                self.routes.declare(&path, &children);
+                self.routes.declare(walk, &path, &children);
             });
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
             if !self.in_targets {
@@ -412,7 +431,7 @@ impl ModuleWalk {
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    (library, self.in_targets.then_some(&self.contested)),
+                    (library, walk, self.in_targets.then_some(&self.contested)),
                     children,
                     (&mut self.assigned, &mut self.routes),
                     &mut self.pending,
@@ -714,7 +733,7 @@ fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
     parent: &[String],
-    (library, contested): (bool, Option<&Contested>),
+    (library, walk, contested): (bool, usize, Option<&Contested>),
     children: Vec<(String, Vec<String>, macros::Scope)>,
     assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
     pending: &mut Pending,
@@ -736,12 +755,10 @@ fn queue_module_children(
         if previous == Some(&child_namespace) || routes.reached(&child, &child_namespace) {
             continue;
         }
-        // A module path below one the file already holds is a module cycle; rustc refuses
-        // it as circular modules.
-        if previous.is_some_and(|module| {
-            module.len() < child_namespace.len() && child_namespace.starts_with(module)
-        }) || routes.cycles(&child, &child_namespace)
-        {
+        // A module path below one the walk of this target root already holds the file at
+        // is a module cycle; rustc refuses it as circular modules. Another target may hold
+        // the file above this path: its module tree is a separate crate.
+        if routes.cycles(walk, &child, &child_namespace) {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
@@ -750,7 +767,7 @@ fn queue_module_children(
             );
             return false;
         }
-        if !routes.reach(&child, &child_namespace) {
+        if !routes.reach(walk, &child, &child_namespace) {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
@@ -769,6 +786,7 @@ fn queue_module_children(
                 child_directory,
                 child_scope,
                 library,
+                walk,
             ));
             continue;
         }
@@ -785,6 +803,7 @@ fn queue_module_children(
                 child_directory,
                 child_scope,
                 library,
+                walk,
             ));
             continue;
         }
@@ -796,6 +815,7 @@ fn queue_module_children(
             child_directory,
             child_scope,
             library,
+            walk,
         ));
     }
     true
@@ -1169,61 +1189,97 @@ fn target_paths(
         return unreached;
     }
     let configurations = configuration::Configurations::new(input);
-    let mut reached = reached_modules(
+    let mut reached = reached_files(
         input,
         inventory,
         originals,
         &configurations,
-        cargo_targets(input, inventory)
-            .into_keys()
-            .map(|root| (root, Vec::new())),
-    )
-    .into_keys()
-    .collect::<std::collections::BTreeSet<_>>();
+        cargo_targets(input, inventory).into_keys(),
+    );
     reached.retain(|path| !assigned.contains_key(path));
     reached.extend(unreached);
     reached
 }
 
-/// Module paths `reached_modules` follows one file at; the module walk refuses a tree
-/// that reaches a file at more.
-const REACHED_MODULE_PATHS_MAX: usize = 64;
+/// The folder the `mod` items of the crate root `root` are read in.
+fn root_directory(root: &str) -> String {
+    root.rsplit_once('/')
+        .map_or("", |(parent, _)| parent)
+        .to_owned()
+}
 
-/// The files the module trees of `roots` reach through `mod` items, each root read in
-/// its own folder with its own module path, and every module path that reaches each
-/// file. A file whose source is not valid ends its branch, and so does a module path
-/// below one the file already holds.
+/// The files the module trees of `roots` reach through `mod` items. Each file is read
+/// once per folder its `mod` items are read in, and a file whose source is not valid ends
+/// its branch.
+fn reached_files(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    originals: &Originals<'_>,
+    configurations: &configuration::Configurations<'_>,
+    roots: impl IntoIterator<Item = String>,
+) -> std::collections::BTreeSet<String> {
+    let mut read = std::collections::BTreeSet::new();
+    let mut pending = roots
+        .into_iter()
+        .map(|root| {
+            let directory = root_directory(&root);
+            (root, directory)
+        })
+        .collect::<VecDeque<_>>();
+    while let Some((path, directory)) = pending.pop_front() {
+        let Some(file) = inventory.get(path.as_str()) else {
+            continue;
+        };
+        if !read.insert((path.clone(), directory.clone()))
+            || !original_source_is_valid(file, originals)
+        {
+            continue;
+        }
+        for (child, ..) in module_children(
+            file,
+            &directory,
+            inventory,
+            input.syntax(),
+            &configurations.file(path.as_str()),
+        ) {
+            let child_directory = macros::child_directory(&child).to_owned();
+            pending.push_back((child, child_directory));
+        }
+    }
+    read.into_iter().map(|(path, _)| path).collect()
+}
+
+/// The files the module tree of the target root `root` reaches through `mod` items, read
+/// in its own folder at its own module path, and every module path that reaches each
+/// file. Answers `None` when the tree reaches a file at more module paths than the walk
+/// budget allows for the declarations that reach it. A file whose source is not valid ends
+/// its branch, and so does a module path below one the tree already holds the file at:
+/// the module walk refuses that cycle.
 fn reached_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
-    roots: impl IntoIterator<Item = (String, Vec<String>)>,
-) -> Contested {
-    let mut reached = Contested::new();
-    let mut pending = roots
-        .into_iter()
-        .map(|(root, module)| {
-            let directory = root
-                .rsplit_once('/')
-                .map_or("", |(parent, _)| parent)
-                .to_owned();
-            (root, directory, module)
-        })
-        .collect::<VecDeque<_>>();
+    (root, module): (&str, &[String]),
+) -> Option<Contested> {
+    let mut reach = shared::Reach::default();
+    let mut pending = VecDeque::from([(root.to_owned(), root_directory(root), module.to_vec())]);
     while let Some((path, directory, module)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        let held = reached.entry(path.clone()).or_default();
-        if held.len() >= REACHED_MODULE_PATHS_MAX
-            || held
-                .iter()
-                .any(|known| known.len() <= module.len() && module.starts_with(known))
-        {
+        if reach.holds(&path, &module) || reach.cycles(&path, &module) {
             continue;
         }
-        held.insert(module.clone());
+        if !reach.reach(&path, &module) {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %path,
+                "Refused a Rust module tree that reaches one file under more module paths than its declarations allow"
+            );
+            return None;
+        }
         if !original_source_is_valid(file, originals) {
             continue;
         }
@@ -1234,16 +1290,13 @@ fn reached_modules(
             input.syntax(),
             &configurations.file(path.as_str()),
         ) {
-            let child_directory = child
-                .strip_suffix("/mod.rs")
-                .or_else(|| child.strip_suffix(".rs"))
-                .unwrap_or(&child)
-                .to_owned();
+            reach.declare(&path, &child, &local);
+            let child_directory = macros::child_directory(&child).to_owned();
             let child_module = module.iter().chain(&local).cloned().collect();
             pending.push_back((child, child_directory, child_module));
         }
     }
-    reached
+    Some(reach.into_held())
 }
 
 /// Files the module trees of two or more target roots reach under different module paths,
@@ -1256,7 +1309,7 @@ fn contested_modules(
     originals: &Originals<'_>,
     configurations: &configuration::Configurations<'_>,
     targets: &Pending,
-) -> Contested {
+) -> Option<Contested> {
     let mut modules = Contested::new();
     for (root, namespace, ..) in targets {
         let reached = reached_modules(
@@ -1264,14 +1317,14 @@ fn contested_modules(
             inventory,
             originals,
             configurations,
-            [(root.clone(), namespace.clone())],
-        );
+            (root, namespace),
+        )?;
         for (path, reached) in reached {
             modules.entry(path).or_default().extend(reached);
         }
     }
     modules.retain(|_, modules| modules.len() > 1);
-    modules
+    Some(modules)
 }
 
 /// The files a namespace covers: those assigned one, and those projected at several.
@@ -1559,7 +1612,9 @@ fn target_crate_name(name: &str) -> Option<String> {
     crate_name_is_valid(&name).then_some(name)
 }
 
-type PendingRoot = (String, Vec<String>, String, macros::Scope, bool);
+/// A file queued for the module walk: its path, module path, folder, textual scope,
+/// whether a library reaches it, and the ordinal of the target root whose walk reaches it.
+type PendingRoot = (String, Vec<String>, String, macros::Scope, bool, usize);
 type Pending = VecDeque<PendingRoot>;
 type LibraryRoots = (
     BTreeMap<String, Vec<String>>,
@@ -1606,7 +1661,7 @@ fn library_roots_pending(
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
     let mut preludes = BTreeMap::<String, rift_syntax::RustPreludeMacros>::new();
-    let queued = |root: String, name: String, preludes: &mut BTreeMap<_, _>| {
+    let queued = |root: String, name: String, walk: usize, preludes: &mut BTreeMap<_, _>| {
         let (namespace, directory, library) = crate_root(input, &root, name)?;
         let file = inventory.get(root.as_str());
         let scope = file.map_or_else(macros::Scope::default, |file| {
@@ -1619,10 +1674,13 @@ fn library_roots_pending(
                 preludes.entry(name.clone()).or_default();
             *prelude = prelude.union(facts.rust_crate_prelude());
         }
-        Some((root, namespace, directory, scope, library))
+        Some((root, namespace, directory, scope, library, walk))
     };
+    // Each root starts its own walk; the ordinal tells the walks apart.
+    let mut walk = 0;
     for (root, name) in selected_libraries(input, inventory) {
-        let Some(root) = queued(root, name, &mut preludes) else {
+        walk += 1;
+        let Some(root) = queued(root, name, walk, &mut preludes) else {
             continue;
         };
         if assigned.insert(root.0.clone(), root.1.clone()).is_some() {
@@ -1632,7 +1690,10 @@ fn library_roots_pending(
     }
     let targets = selected_targets(input, inventory)
         .into_iter()
-        .filter_map(|(root, name)| queued(root, name, &mut preludes))
+        .filter_map(|(root, name)| {
+            walk += 1;
+            queued(root, name, walk, &mut preludes)
+        })
         .collect();
     let package_root = pending
         .front()

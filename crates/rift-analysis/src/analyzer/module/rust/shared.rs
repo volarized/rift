@@ -47,6 +47,72 @@ impl SharedRustModule {
     }
 }
 
+/// What the walk of one target root holds of each file: the module paths it reaches the
+/// file at, and the declarations that reach it. Cargo compiles each target as its own
+/// crate, so module cycles and the placement budget are judged inside one walk; a library
+/// and the binary named after its package walk apart.
+#[derive(Default)]
+pub(super) struct Reach {
+    held: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// The declaring file and the module name it gives, for plain `mod` items, `#[path]`
+    /// items and modules a macro declares.
+    declared: BTreeMap<String, BTreeSet<(String, Vec<String>)>>,
+}
+
+/// Module paths one walk may reach one file at per declaration that reaches the file.
+const PLACEMENTS_PER_ROUTE: usize = 4;
+
+impl Reach {
+    /// Records that the walk holds `path` at module `namespace`, as it holds its root.
+    pub(super) fn hold(&mut self, path: &str, namespace: &[String]) {
+        self.held
+            .entry(path.to_owned())
+            .or_default()
+            .insert(namespace.to_vec());
+    }
+
+    /// Whether the walk holds `path` at module `namespace`.
+    pub(super) fn holds(&self, path: &str, namespace: &[String]) -> bool {
+        self.held
+            .get(path)
+            .is_some_and(|held| held.contains(namespace))
+    }
+
+    /// Whether `namespace` lies below a module path the walk holds `path` at: a module
+    /// cycle through `#[path]` or `mod` declarations, which rustc refuses as circular
+    /// modules.
+    pub(super) fn cycles(&self, path: &str, namespace: &[String]) -> bool {
+        self.held.get(path).is_some_and(|held| {
+            held.iter()
+                .any(|module| module.len() < namespace.len() && namespace.starts_with(module))
+        })
+    }
+
+    /// Every module path the walk holds each file at.
+    pub(super) fn into_held(self) -> BTreeMap<String, BTreeSet<Vec<String>>> {
+        self.held
+    }
+
+    /// Records the declaration in `parent` that gives `child` the module name `local`.
+    pub(super) fn declare(&mut self, parent: &str, child: &str, local: &[String]) {
+        self.declared
+            .entry(child.to_owned())
+            .or_default()
+            .insert((parent.to_owned(), local.to_vec()));
+    }
+
+    /// Records that the walk reaches `path` at module `namespace`. Answers `false` once
+    /// the walk reaches the file at more module paths than its budget allows: four for
+    /// each of its declarations that reach the file, so diamonds of includes cannot grow
+    /// the placements without end.
+    pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
+        self.hold(path, namespace);
+        let held = self.held.get(path).map_or(0, BTreeSet::len);
+        let routes = self.declared.get(path).map_or(0, BTreeSet::len);
+        held <= routes.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
+    }
+}
+
 /// Direct literal declarations are the only supported authority for projecting a unit twice.
 #[derive(Default)]
 pub(super) struct Routes {
@@ -55,61 +121,49 @@ pub(super) struct Routes {
     /// Files with the module paths a walk projects them at beside their assigned one.
     projecting: BTreeSet<RouteKey>,
     /// Every module path each file is reached at by any walk.
-    reached: BTreeMap<String, BTreeSet<Vec<String>>>,
-    /// The declarations that reach each file: the declaring file and the module name it
-    /// gives, for plain `mod` items, `#[path]` items and modules a macro declares.
-    declared: BTreeMap<String, BTreeSet<(String, Vec<String>)>>,
+    reached: BTreeSet<RouteKey>,
+    /// What each target-root walk holds, by the ordinal of its root.
+    walks: BTreeMap<usize, Reach>,
 }
 
-/// Module paths one crate may reach one file at per declaration that reaches the file.
-const PLACEMENTS_PER_ROUTE: usize = 4;
-
 impl Routes {
-    /// Whether `namespace` lies below a module path `path` is already reached at: a module
-    /// cycle through `#[path]` or `mod` declarations, which rustc refuses as circular
-    /// modules.
-    pub(super) fn cycles(&self, path: &str, namespace: &[String]) -> bool {
-        self.reached.get(path).is_some_and(|held| {
-            held.iter()
-                .any(|module| module.len() < namespace.len() && namespace.starts_with(module))
-        })
+    /// Records that `walk` holds its root `path` at module `namespace`.
+    pub(super) fn enter(&mut self, walk: usize, path: &str, namespace: &[String]) {
+        self.walks.entry(walk).or_default().hold(path, namespace);
     }
 
-    /// Records the declarations of `parent` that reach each of `children`.
+    /// Whether `walk` reaches `path` at `namespace` below a module path it already holds
+    /// the file at.
+    pub(super) fn cycles(&self, walk: usize, path: &str, namespace: &[String]) -> bool {
+        self.walks
+            .get(&walk)
+            .is_some_and(|reach| reach.cycles(path, namespace))
+    }
+
+    /// Records the declarations of `parent` that reach each of `children` in `walk`.
     pub(super) fn declare(
         &mut self,
+        walk: usize,
         parent: &str,
         children: &[(String, Vec<String>, macros::Scope)],
     ) {
+        let reach = self.walks.entry(walk).or_default();
         for (child, local, _) in children {
-            self.declared
-                .entry(child.clone())
-                .or_default()
-                .insert((parent.to_owned(), local.clone()));
+            reach.declare(parent, child, local);
         }
     }
 
-    /// Records that a walk reaches `path` at module `namespace`. Answers `false` once the
-    /// crate of that walk reaches the file at more module paths than its budget allows:
-    /// four for each declaration that reaches the file, so diamonds of includes cannot
-    /// grow the placements without end. Each crate has its own budget, so a module many
-    /// targets declare is reached once under each.
-    pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
-        let reached = self.reached.entry(path.to_owned()).or_default();
-        reached.insert(namespace.to_vec());
-        let held = reached
-            .iter()
-            .filter(|module| module.first() == namespace.first())
-            .count();
-        let routes = self.declared.get(path).map_or(0, BTreeSet::len);
-        held <= routes.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
+    /// Records that `walk` reaches `path` at module `namespace`, and answers whether that
+    /// stays within the budget of the walk.
+    pub(super) fn reach(&mut self, walk: usize, path: &str, namespace: &[String]) -> bool {
+        self.reached.insert((path.to_owned(), namespace.to_vec()));
+        self.walks.entry(walk).or_default().reach(path, namespace)
     }
 
-    /// Whether a walk already reached `path` at module `namespace`.
+    /// Whether any walk already reached `path` at module `namespace`.
     pub(super) fn reached(&self, path: &str, namespace: &[String]) -> bool {
         self.reached
-            .get(path)
-            .is_some_and(|held| held.contains(namespace))
+            .contains(&(path.to_owned(), namespace.to_vec()))
     }
 
     /// Records that a walk projects `path` at module `namespace`.
