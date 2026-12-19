@@ -255,10 +255,8 @@ impl RiftMcp {
             return Err(read_failure(
                 SymbolUnavailableReason::ResultBound.read_error(
                     "flows",
-                    &rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                        "max_results",
-                        "max_results",
-                    ),
+                    &rift_protocol::symbol_read::SymbolReadErrorContext::new("flows")
+                        .bounded_by("max_results"),
                 ),
             ));
         }
@@ -381,10 +379,7 @@ fn select_package_release(
                 "select release",
                 &SymbolReadErrorContext {
                     release: Some(release),
-                    ..SymbolReadErrorContext::new(
-                        "dependency context release selection",
-                        "max_results",
-                    )
+                    ..SymbolReadErrorContext::new("dependency context release selection")
                 },
             )
         })?;
@@ -614,11 +609,7 @@ fn flow_read(
 
 fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     let FlowsToolResult::Unavailable {
-        from,
-        to,
-        reason,
-        revision,
-        ..
+        from, to, reason, ..
     } = &answer
     else {
         return Ok(answer);
@@ -634,11 +625,10 @@ fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     Err(reason.read_error(
         "flows",
         &SymbolReadErrorContext {
-            release: Some(revision.to_string()),
             selection: SymbolReadErrorContext::endpoint(from)
                 .selection
                 .or_else(|| SymbolReadErrorContext::endpoint(to).selection),
-            ..SymbolReadErrorContext::new(&detail, "max_results")
+            ..SymbolReadErrorContext::new(&detail)
         },
     ))
 }
@@ -649,7 +639,7 @@ fn unavailable_release(release: &str) -> super::ToolFailure {
         "select release",
         &SymbolReadErrorContext {
             release: Some(release.to_owned()),
-            ..SymbolReadErrorContext::new("release selection", "max_results")
+            ..SymbolReadErrorContext::new("release selection")
         },
     ))
 }

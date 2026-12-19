@@ -113,7 +113,7 @@ impl StoredHistory {
         Err(
             rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed.read_error(
                 "history read",
-                &rift_protocol::symbol_read::SymbolReadErrorContext::new(&detail, "max_results"),
+                &rift_protocol::symbol_read::SymbolReadErrorContext::new(&detail),
             ),
         )
     }

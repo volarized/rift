@@ -98,13 +98,7 @@ impl ReadService {
             Err(reason) => {
                 return Err(reason.read_error(
                     "flows",
-                    &SymbolReadErrorContext {
-                        release: Some(served.to_string()),
-                        ..SymbolReadErrorContext::new(
-                            "static occurrence publication",
-                            "max_results",
-                        )
-                    },
+                    &SymbolReadErrorContext::new("static occurrence publication"),
                 ));
             }
         };
@@ -217,10 +211,7 @@ fn walk_endpoints(
         }
         reason.read_error(
             "flows",
-            &SymbolReadErrorContext {
-                release: Some(revision.to_string()),
-                ..SymbolReadErrorContext::new("flow occurrence claims", "max_results")
-            },
+            &SymbolReadErrorContext::new("flow occurrence claims"),
         )
     })
 }
@@ -239,14 +230,7 @@ fn endpoint_error(
     endpoint: &FlowEndpoint,
     reason: SymbolUnavailableReason,
 ) -> RiftError {
-    let revision = match reads.served_revision() {
-        Ok(revision) => revision,
-        Err(error) => return error,
-    };
-    let context = SymbolReadErrorContext {
-        release: Some(revision.to_string()),
-        ..SymbolReadErrorContext::endpoint(endpoint)
-    };
+    let context = SymbolReadErrorContext::endpoint(endpoint);
     if reason != SymbolUnavailableReason::NoResultsFound {
         return reason.read_error("flows", &context);
     }
@@ -307,10 +291,7 @@ fn endpoint_error(
             }
         }
     }
-    reason.read_error(
-        "flows",
-        &SymbolReadErrorContext::new(&detail, "max_results"),
-    )
+    reason.read_error("flows", &SymbolReadErrorContext::new(&detail))
 }
 
 fn closest_symbols<'a>(

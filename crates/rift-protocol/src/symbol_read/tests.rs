@@ -432,7 +432,7 @@ fn read_error_keeps_each_failure_fact_separate() {
     use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
     let context = SymbolReadErrorContext {
         release: Some("rust 1.98.0".to_owned()),
-        ..SymbolReadErrorContext::new("invalid source range", "depth")
+        ..SymbolReadErrorContext::new("invalid source range").bounded_by("max_results")
     };
     assert!(
         Reason::CorruptPublication
@@ -448,7 +448,7 @@ fn read_error_keeps_each_failure_fact_separate() {
     );
     assert_eq!(
         Reason::ResultBound.read_error("edges", &context).action(),
-        "lower `depth` and resend the request"
+        "lower `max_results` and resend the request"
     );
 }
 
@@ -466,4 +466,49 @@ fn flow_selection_names_a_source_without_a_symbol() {
         endpoint.source().expect("source endpoint")
     )));
     assert_eq!(error.action(), "use a source returned for that symbol");
+}
+
+#[test]
+fn a_failure_without_its_fact_names_what_the_caller_can_do() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use rift_error::errors::server;
+    let context = SymbolReadErrorContext::new("publication evidence label");
+    for (reason, slug) in [
+        (Reason::ResultBound, server::read_internal_bound::SLUG),
+        (
+            Reason::ExactRelease,
+            server::search_coverage_unavailable::SLUG,
+        ),
+        (Reason::ViewContext, server::read_selection::SLUG),
+        (Reason::ViewExpired, server::read_selection::SLUG),
+    ] {
+        let error = reason.read_error("edges", &context);
+        assert_eq!(error.slug(), slug, "{reason:?}");
+        assert!(!error.action().contains("lower"), "{reason:?}");
+    }
+}
+
+#[test]
+fn a_page_or_page_size_of_zero_names_its_field() {
+    use rift_error::errors::server;
+    for (field, value, slug) in [
+        ("page", 0, server::read_invalid::SLUG),
+        ("max_results", 0, server::read_invalid::SLUG),
+        (
+            "max_results",
+            super::SYMBOL_MAX_RESULTS + 1,
+            server::read_result_bound::SLUG,
+        ),
+    ] {
+        let mut request: SymbolCandidatesParams =
+            serde_json::from_value(json!({ "fqdn": ID })).expect("symbol request");
+        request.check_page("symbols").expect("default page");
+        match field {
+            "page" => request.page = value,
+            _ => request.max_results = value,
+        }
+        let error = request.check_page("symbols").expect_err("refused page");
+        assert_eq!(error.slug(), slug, "{field} {value}");
+        assert!(error.to_string().contains(field) || error.action().contains(field));
+    }
 }

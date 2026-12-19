@@ -29,9 +29,11 @@ impl SelectionUnavailable {
     #[must_use]
     pub const fn reason(self) -> SymbolUnavailableReason {
         match self {
-            Self::Conflicting | Self::Stale => SymbolUnavailableReason::ViewContext,
+            Self::Conflicting => SymbolUnavailableReason::Selection,
+            Self::Stale => SymbolUnavailableReason::ReadFailed,
             Self::Unavailable => SymbolUnavailableReason::ExactRelease,
-            Self::NoResultsFound | Self::Bound => SymbolUnavailableReason::NoResultsFound,
+            Self::Bound => SymbolUnavailableReason::ResultBound,
+            Self::NoResultsFound => SymbolUnavailableReason::NoResultsFound,
         }
     }
 }

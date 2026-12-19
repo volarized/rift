@@ -219,7 +219,6 @@ fn reach_failure(reason: SymbolUnavailableReason) -> RiftError {
         "search traversal",
         &rift_protocol::symbol_read::SymbolReadErrorContext::new(
             "occurrence claims of the search traversal",
-            "depth",
         ),
     )
 }

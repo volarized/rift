@@ -57,8 +57,7 @@ impl<'request> FlowAcquisition<'request> {
                 .server
                 .blocking
                 .run("ranked candidate claims", move || {
-                    let revision = reads.served_revision()?;
-                    let failure = |reason| flow_failure(reason, &revision);
+                    let failure = flow_failure;
                     let context = reads.local_context()?;
                     let mut evidence =
                         OccurrenceFlowEvidence::new(reads.workspace_index(), &context)
@@ -110,12 +109,11 @@ impl<'request> FlowAcquisition<'request> {
                 *claims.coverage.entry(provider).or_insert(true) &= covered;
             }
         };
-        let revision = self.resolved.published.reads.served_revision()?;
         let flows = self
             .server
             .blocking
             .run("ranked flow page", move || {
-                flow_page(&traversal, limit, page, &revision)
+                flow_page(&traversal, limit, page)
             })
             .await?;
         Ok(AcquiredFlows { flows })
@@ -126,9 +124,8 @@ fn flow_page(
     traversal: &RankedTraversal,
     limit: usize,
     page: u64,
-    revision: &rift_protocol::revision::Revision,
 ) -> Result<QueryFlows, RiftError> {
-    let failure = |reason| flow_failure(reason, revision);
+    let failure = flow_failure;
     let mut cursor = None;
     for current in 1..=page {
         let mut flows = traversal
@@ -163,18 +160,9 @@ impl AcquiredFlows {
     }
 }
 
-fn flow_failure(
-    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
-    revision: &rift_protocol::revision::Revision,
-) -> RiftError {
+fn flow_failure(reason: rift_protocol::symbol_read::SymbolUnavailableReason) -> RiftError {
     reason.read_error(
         "ranked flows",
-        &rift_protocol::symbol_read::SymbolReadErrorContext {
-            release: Some(revision.to_string()),
-            ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                "ranked flow occurrence claims",
-                "query (:max_results in SERVICE :flows)",
-            )
-        },
+        &rift_protocol::symbol_read::SymbolReadErrorContext::new("ranked flow occurrence claims"),
     )
 }

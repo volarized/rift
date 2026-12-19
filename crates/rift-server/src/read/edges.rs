@@ -107,6 +107,7 @@ impl ReadService {
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
+        request.check_page("edges")?;
         let unavailable = |reason: SymbolUnavailableReason| {
             Err(reason.read_error(
                 "edges",

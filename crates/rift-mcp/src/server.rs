@@ -8012,8 +8012,8 @@ done
             .await?;
         client.cancel().await?;
         server_task.await?.map_err(std::io::Error::other)?;
-        let text = assert_error_result(&result, "limit_exceeded")?;
-        assert!(text.contains("max_results"), "{text}");
+        let text = assert_error_result(&result, "invalid_request")?;
+        assert!(text.contains("field max_results"), "{text}");
         Ok(())
     }
 

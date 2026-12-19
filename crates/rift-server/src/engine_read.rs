@@ -233,7 +233,6 @@ impl EngineReferences {
                     "engine references",
                     &rift_protocol::symbol_read::SymbolReadErrorContext::new(
                         "source revision changed before search",
-                        "max_results",
                     ),
                 ),
             );

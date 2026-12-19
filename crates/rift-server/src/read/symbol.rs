@@ -58,7 +58,6 @@ impl ReadService {
                 "symbols",
                 &rift_protocol::symbol_read::SymbolReadErrorContext::new(
                     "the served tree has no local source context",
-                    "max_results",
                 ),
             )
         })
@@ -89,6 +88,7 @@ impl ReadService {
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
+        request.check_page("symbols")?;
         self.accept_revision(request.revision.as_ref())?;
         let catalog = self.index.symbol_candidates(request)?;
         if request.source.as_ref().is_some_and(|source| {
@@ -103,21 +103,21 @@ impl ReadService {
         let catalog = catalog
             .in_local_context(context)
             .map_err(|reason| symbol_read_error(reason.reason(), request))?;
+        let answer = catalog
+            .read(request)
+            .map_err(|reason| symbol_read_error(reason, request))?;
         if !catalog.is_complete() {
+            if answer.candidates.is_empty() {
+                return Err(incomplete_analysis("symbols", &request.fqdn));
+            }
             rift_tracing::warn!(
                 component = "server",
                 operation = "symbols",
                 fqdn = request.fqdn.as_str(),
                 "declarations of this language lack identity, so other candidates may exist"
             );
-            return Err(symbol_read_error(
-                SymbolUnavailableReason::NoResultsFound,
-                request,
-            ));
         }
-        catalog
-            .read(request)
-            .map_err(|reason| symbol_read_error(reason, request))
+        Ok(answer)
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.
@@ -269,3 +269,12 @@ fn symbol_read_error(
 
 #[cfg(test)]
 mod tests;
+
+/// The refusal of a read that found no candidate while its language's analysis is incomplete,
+/// so the symbol's absence is not established.
+pub(crate) fn incomplete_analysis(operation: &str, fqdn: &SymbolAddress) -> RiftError {
+    rift_error::errors::server::read_incomplete_analysis()
+        .operation(operation)
+        .fqdn(fqdn.as_str())
+        .error()
+}
