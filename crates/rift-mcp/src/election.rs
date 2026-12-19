@@ -312,59 +312,14 @@ impl ElectionGuard {
     }
 
     /// Writes `bytes` to a fresh temp file in `.rift` and renames it over
-    /// the document path.
-    ///
-    /// The rename is `std::fs::rename`, not `NamedTempFile::persist`: on
-    /// Windows `persist` calls `MoveFileExW` alone, which refuses with
-    /// `Access is denied` to replace a document a concurrent [`probe`] holds
-    /// open, while `std::fs::rename` retries that refusal as a POSIX-semantics
-    /// rename, which replaces it. A staged file the rename leaves behind is
-    /// removed best effort.
+    /// the document path, through [`stage_and_rename_in`].
     fn stage_and_rename(&self, bytes: &[u8]) -> Result<(), RiftError> {
-        let staged = tempfile::NamedTempFile::new_in(&self.state_directory).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        restrict_to_owner(staged.as_file()).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        staged.as_file().write_all(bytes).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        staged.as_file().sync_all().map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        let staged = staged.into_temp_path().keep().map_err(|error| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(error.error)
-                .error()
-        })?;
-        std::fs::rename(&staged, &self.document_path).map_err(|error| {
-            let _ = std::fs::remove_file(&staged);
-            errors::mcp::election_storage_failed()
-                .operation("publish lock document")
-                .path(&self.document_path)
-                .source(error)
-                .error()
-        })?;
-        Ok(())
+        stage_and_rename_in(
+            &self.state_directory,
+            &self.document_path,
+            bytes,
+            ("stage lock document", "publish lock document"),
+        )
     }
 
     /// Removes the published document, or empties it when it cannot be removed.
@@ -409,13 +364,12 @@ impl ElectionGuard {
     /// Returns `election_storage_failed` when the record cannot be written.
     fn record_holder(&self) -> Result<(), RiftError> {
         let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
-        std::fs::write(&path, std::process::id().to_string()).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("write election record")
-                .path(&path)
-                .source(source)
-                .error()
-        })
+        stage_and_rename_in(
+            &self.state_directory,
+            &path,
+            std::process::id().to_string().as_bytes(),
+            ("stage election record", "write election record"),
+        )
     }
 
     /// Removes the election record, best effort: a leftover record beside a free election
@@ -433,6 +387,48 @@ impl ElectionGuard {
             ),
         }
     }
+}
+
+/// Writes `bytes` to a fresh owner-only temp file in `state_directory` and renames it over
+/// `target`, so a reader never observes a partial file and a link planted at `target` is
+/// replaced, never followed. `operations` names the staging and the rename for errors.
+///
+/// The rename is `std::fs::rename`, not `NamedTempFile::persist`: on
+/// Windows `persist` calls `MoveFileExW` alone, which refuses with
+/// `Access is denied` to replace a document a concurrent [`probe`] holds
+/// open, while `std::fs::rename` retries that refusal as a POSIX-semantics
+/// rename, which replaces it. A staged file the rename leaves behind is
+/// removed best effort.
+fn stage_and_rename_in(
+    state_directory: &Path,
+    target: &Path,
+    bytes: &[u8],
+    operations: (&'static str, &'static str),
+) -> Result<(), RiftError> {
+    let (stage, rename) = operations;
+    let staging_failed = |source: io::Error| {
+        errors::mcp::election_storage_failed()
+            .operation(stage)
+            .path(state_directory)
+            .source(source)
+            .error()
+    };
+    let staged = tempfile::NamedTempFile::new_in(state_directory).map_err(staging_failed)?;
+    restrict_to_owner(staged.as_file()).map_err(staging_failed)?;
+    staged.as_file().write_all(bytes).map_err(staging_failed)?;
+    staged.as_file().sync_all().map_err(staging_failed)?;
+    let staged = staged
+        .into_temp_path()
+        .keep()
+        .map_err(|error| staging_failed(error.error))?;
+    std::fs::rename(&staged, target).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        errors::mcp::election_storage_failed()
+            .operation(rename)
+            .path(target)
+            .source(error)
+            .error()
+    })
 }
 
 /// The process that holds an election, as its election record names it.
@@ -455,7 +451,7 @@ pub fn election_record(state_directory: &Path) -> Option<ElectionRecord> {
         return None;
     }
     let path = state_directory.join(ELECTION_RECORD_FILE_NAME);
-    let file = std::fs::File::open(&path).ok()?;
+    let file = open_regular_file(&path).ok()?;
     let written = file
         .metadata()
         .and_then(|metadata| metadata.modified())
@@ -2098,6 +2094,57 @@ mod tests {
         Ok(())
     }
 
+    /// A link planted in the record's place is replaced by the record, and the file it
+    /// named keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_replaces_a_linked_record_without_writing_its_target() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        fs::create_dir_all(&state_directory)?;
+        let target = outside.path().join("victim");
+        fs::write(&target, b"victim")?;
+        let record_path = state_directory.join(ELECTION_RECORD_FILE_NAME);
+        std::os::unix::fs::symlink(&target, &record_path)?;
+
+        let guard = claim(directory.path())?;
+        assert_eq!(fs::read(&target)?, b"victim");
+        assert!(fs::symlink_metadata(&record_path)?.file_type().is_file());
+        assert_eq!(
+            fs::read_to_string(&record_path)?,
+            std::process::id().to_string()
+        );
+        let record = election_record(&state_directory).ok_or("the record names the holder")?;
+        assert_eq!(record.pid, std::process::id());
+        drop(guard);
+        assert_eq!(fs::read(&target)?, b"victim");
+        Ok(())
+    }
+
+    /// A pipe in the record's place names no holder, and the reader does not wait on it.
+    #[cfg(unix)]
+    #[test]
+    fn election_record_returns_at_once_for_a_pipe() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        let _guard = claim(directory.path())?;
+        let record_path = state_directory.join(ELECTION_RECORD_FILE_NAME);
+        fs::remove_file(&record_path)?;
+        nix::unistd::mkfifo(&record_path, nix::sys::stat::Mode::S_IRUSR)?;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_directory = state_directory.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(election_record(&reader_directory));
+        });
+        let record = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the record reader blocked on a pipe")?;
+        assert!(record.is_none());
+        Ok(())
+    }
+
     #[test]
     fn a_claim_whose_record_cannot_be_written_fails_and_releases_the_election() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -2127,9 +2174,9 @@ mod tests {
         Ok(())
     }
 
-    /// A claim whose scrub cannot unlink the previous holder's document empties it
-    /// instead, so the probe reads a starting server, never the previous holder's port
-    /// under this holder's lock.
+    /// A claim in a read-only state folder cannot unlink the previous holder's document,
+    /// so its scrub empties it; the record cannot be staged there either, so the claim
+    /// fails and releases the election, and no probe reads the previous holder's port.
     #[cfg(unix)]
     #[test]
     fn claim_empties_a_previous_document_it_cannot_remove() -> TestResult {
@@ -2146,9 +2193,6 @@ mod tests {
         };
         let previous_bytes = serde_json::to_vec(&previous)?;
         fs::write(document_path(directory.path()), previous_bytes)?;
-        // The election record already exists, so the claim rewrites it in the read-only
-        // folder; only the document's removal is refused.
-        fs::write(state_directory.join(ELECTION_RECORD_FILE_NAME), b"")?;
         let saved = fs::metadata(&state_directory)?.permissions();
         fs::set_permissions(&state_directory, fs::Permissions::from_mode(0o500))?;
 
@@ -2157,11 +2201,15 @@ mod tests {
         let leftover = fs::read(document_path(directory.path()));
         fs::set_permissions(&state_directory, saved)?;
 
-        let _guard = claimed?;
+        let refused = claimed
+            .err()
+            .ok_or("a claim that cannot stage its record fails")?;
+        assert_eq!(refused.slug(), errors::mcp::election_storage_failed::SLUG);
         assert!(
-            matches!(presence, ServerPresence::Starting),
-            "the previous holder's document must not pair with this lock: {presence:?}"
+            !matches!(presence, ServerPresence::Serving(_)),
+            "the previous holder's document must not read as serving: {presence:?}"
         );
+        assert!(!presence.election_held(), "{presence:?}");
         assert!(
             leftover?.is_empty(),
             "the document the scrub could not remove is emptied"
