@@ -7,6 +7,8 @@
 
 use crate::harness;
 
+use std::collections::HashMap;
+
 use harness::{FailureWindow, RawProxy, StopOnDrop, TestResult, raw_proxy, workspace};
 use serde_json::{Value, json};
 
@@ -185,12 +187,12 @@ async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
 }
 
 /// Checks the full response against the method's definition, including its result.
-fn validate_answer(schema: &Value, definition: &str, answer: &Value) -> TestResult {
-    let mut schema = schema.clone();
-    schema["$ref"] = json!(format!("#/$defs/{definition}"));
-    let validator = jsonschema::options()
-        .should_validate_formats(true)
-        .build(&schema)?;
+fn validate_answer(
+    validators: &HashMap<&str, jsonschema::Validator>,
+    definition: &str,
+    answer: &Value,
+) -> TestResult {
+    let validator = &validators[definition];
     let errors: Vec<String> = validator
         .iter_errors(answer)
         .map(|error| format!("{}: {error}", error.instance_path()))
@@ -217,9 +219,29 @@ fn validate_answer(schema: &Value, definition: &str, answer: &Value) -> TestResu
 }
 
 /// Every core answer on stdout conforms to the revision's own JSON schema.
+// Skills are an extension outside the revision schema, checked in the first test.
 #[tokio::test]
 async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestResult {
-    let schema: Value = serde_json::from_str(include_str!("fixtures/mcp-2026-07-28.schema.json"))?;
+    let mut schema: Value =
+        serde_json::from_str(include_str!("fixtures/mcp-2026-07-28.schema.json"))?;
+    let mut validators = HashMap::new();
+    for definition in [
+        "DiscoverResultResponse",
+        "ListToolsResultResponse",
+        "CallToolResultResponse",
+        "ListResourcesResultResponse",
+        "ReadResourceResultResponse",
+        "ListResourceTemplatesResultResponse",
+        "JSONRPCErrorResponse",
+    ] {
+        schema["$ref"] = json!(format!("#/$defs/{definition}"));
+        validators.insert(
+            definition,
+            jsonschema::options()
+                .should_validate_formats(true)
+                .build(&schema)?,
+        );
+    }
     let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
@@ -231,7 +253,7 @@ async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestR
         (2, "tools/list", "ListToolsResultResponse"),
     ] {
         let answer = proxy.request(id, method, with_meta(json!({}))).await?;
-        validate_answer(&schema, definition, &answer)?;
+        validate_answer(&validators, definition, &answer)?;
     }
 
     search(
@@ -239,7 +261,7 @@ async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestR
         3,
         || with_meta(search_arguments()),
         |answer| {
-            validate_answer(&schema, "CallToolResultResponse", answer)?;
+            validate_answer(&validators, "CallToolResultResponse", answer)?;
             Ok(&answer["result"])
         },
     )
@@ -248,7 +270,7 @@ async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestR
     let resources = proxy
         .request(20, "resources/list", with_meta(json!({})))
         .await?;
-    validate_answer(&schema, "ListResourcesResultResponse", &resources)?;
+    validate_answer(&validators, "ListResourcesResultResponse", &resources)?;
     let uri = resources["result"]["resources"]
         .as_array()
         .and_then(|resources| resources.first())
@@ -257,12 +279,16 @@ async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestR
     let read = proxy
         .request(21, "resources/read", with_meta(json!({"uri": uri})))
         .await?;
-    validate_answer(&schema, "ReadResourceResultResponse", &read)?;
+    validate_answer(&validators, "ReadResourceResultResponse", &read)?;
 
     let templates = proxy
         .request(22, "resources/templates/list", with_meta(json!({})))
         .await?;
-    validate_answer(&schema, "ListResourceTemplatesResultResponse", &templates)?;
+    validate_answer(
+        &validators,
+        "ListResourceTemplatesResultResponse",
+        &templates,
+    )?;
 
     let error = proxy
         .request(
@@ -271,7 +297,7 @@ async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestR
             with_meta(json!({"name": "no_such_tool", "arguments": {}})),
         )
         .await?;
-    validate_answer(&schema, "JSONRPCErrorResponse", &error)?;
+    validate_answer(&validators, "JSONRPCErrorResponse", &error)?;
     assert_eq!(error["error"]["code"], -32602, "{error}");
 
     proxy.close().await?;
