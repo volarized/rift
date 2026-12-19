@@ -1397,6 +1397,7 @@ mod tests {
         assert_eq!(
             answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"],
             serde_json::json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+            "{answer}"
         );
         assert_eq!(
             answer["result"]["ttlMs"],
