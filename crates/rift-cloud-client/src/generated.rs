@@ -2452,11 +2452,11 @@ pub struct FlowsContext {
     /// The context value: `worktree=` with the worktree name, `.` for the main worktree, then
     /// `revision=` or `package=` when the read names one.
     pub value: String,
-    /// Folder of the worktree.
+    /// Root folder read by the server; step paths are relative to it.
     pub worktree: String,
-    /// Branch the worktree has checked out. Absent when it is detached.
+    /// Branch checked out at this root. Absent for a subfolder or detached HEAD.
     pub branch: Option<String>,
-    /// Commit at HEAD of the worktree.
+    /// Commit at HEAD of the checkout at this root. Absent for a subfolder.
     pub head: Option<String>,
 }
 /// A symbol whose calls have several possible targets, so the walk does not follow them.

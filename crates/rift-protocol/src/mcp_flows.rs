@@ -117,7 +117,7 @@ pub struct CandidateFlowStep {
     /// Candidate binding of the step, when several candidates share the address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,
-    /// Repository-relative path of the step's declaration, when the project holds it.
+    /// Path of the step's declaration relative to `context.worktree`, when the project holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<ProjectPath>,
     /// One-based line where the step's declaration begins, with `path`.
@@ -144,12 +144,12 @@ pub struct FlowsContext {
     /// The context value: `worktree=` with the worktree name, `.` for the main worktree, then
     /// `revision=` or `package=` when the read names one.
     pub value: String,
-    /// Folder of the worktree.
+    /// Root folder read by the server; step paths are relative to it.
     pub worktree: String,
-    /// Branch the worktree has checked out. Absent when it is detached.
+    /// Branch checked out at this root. Absent for a subfolder or detached HEAD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Commit at HEAD of the worktree.
+    /// Commit at HEAD of the checkout at this root. Absent for a subfolder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
 }

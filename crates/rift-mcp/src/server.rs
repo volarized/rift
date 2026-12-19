@@ -2289,23 +2289,21 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
-    /// The worktree this server reads, named as Git names it, with its branch and HEAD, and
-    /// the context value of a read in it at `revision`.
+    /// The root this server reads and the context value of a read in it at `revision`.
+    /// Git names the worktree, branch and HEAD when that root is the checkout root.
     fn selected_context(
         &self,
         revision: &rift_protocol::revision::Revision,
     ) -> rift_protocol::mcp_flows::FlowsContext {
-        let repository = rift_history::Repository::open(&self.root).ok();
+        let repository = rift_history::Repository::open(&self.root)
+            .ok()
+            .filter(|repository| repository.worktree_root() == repository.root());
         let name = repository
             .as_ref()
             .and_then(rift_history::Repository::worktree_name);
         rift_protocol::mcp_flows::FlowsContext {
             value: crate::output::context_value(name.as_deref(), Some(revision)),
-            worktree: repository
-                .as_ref()
-                .map_or(self.root.as_path(), rift_history::Repository::worktree_root)
-                .display()
-                .to_string(),
+            worktree: self.root.display().to_string(),
             branch: repository
                 .as_ref()
                 .and_then(rift_history::Repository::head_branch),
