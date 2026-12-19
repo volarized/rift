@@ -4221,3 +4221,85 @@ fn test_rust_a_typed_library_receiver_keeps_the_crate_of_its_type() {
         ])
     );
 }
+
+#[test]
+fn test_rust_a_typed_receiver_a_glob_imports_keeps_the_crate_of_its_type() {
+    // `use crate::*` brings `LibHolder` into the shared module in both crates, and it
+    // names the `Holder` of the library in both.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "use crate::*;\npub fn invoke(value: &LibHolder) { let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_returned_value_a_glob_imports_keeps_the_crate_of_its_declared_type() {
+    // The return type `LibHolder` comes from `use crate::*` and names the `Holder` of
+    // the library in both crates.
+    let (_directory, index) = shared_root_index(
+        "pub use state::Holder as LibHolder;\n",
+        "pub use app::state::Holder as LibHolder;\nfn main() {}\n",
+        LIBRARY_HOLDER_STATE,
+        "use crate::*;\npub fn wrap() -> LibHolder { todo!() }\npub fn invoke() { let value = wrap(); let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/shared#wrap"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+const NESTED_HOLDER_LIBRARY: &str = "pub use state::Holder as LibHolder;\n";
+const NESTED_HOLDER_BINARY: &str = "pub use app::state::Holder as LibHolder;\nfn main() {}\n";
+const NESTED_HOLDER_STATE: &str = "pub struct Holder { pub factory: fn() -> crate::Root }\nimpl Holder { pub fn root(&self) -> crate::Root { crate::Root } }\npub struct Outer { pub holder: crate::LibHolder }\npub fn make() -> Outer { todo!() }\n";
+
+#[test]
+fn test_rust_a_function_field_of_a_nested_library_value_returns_the_library_type() {
+    // `Outer` belongs to each crate, and its `holder` field names the `Holder` of the
+    // library in both, whose `factory` field returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        NESTED_HOLDER_LIBRARY,
+        NESTED_HOLDER_BINARY,
+        NESTED_HOLDER_STATE,
+        "pub fn invoke() { let value = crate::state::make(); let result = (value.holder.factory)(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_method_factory_of_a_nested_library_value_returns_the_library_type() {
+    // `value.holder` is the `Holder` of the library in both crates, so its `root`
+    // method returns the library's `Root`.
+    let (_directory, index) = shared_root_index(
+        NESTED_HOLDER_LIBRARY,
+        NESTED_HOLDER_BINARY,
+        NESTED_HOLDER_STATE,
+        "pub fn invoke() { let value = crate::state::make(); let result = value.holder.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
