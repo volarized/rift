@@ -272,7 +272,7 @@ async fn live_addresses_name_their_worktree_in_every_read_answer() -> TestResult
             ("edges", json!({"symbol": SELECTED, "direction": "out"})),
             (
                 "search",
-                json!({"query": "SELECT ?unit { ?element a :SyntaxElement; :range [ :unit ?unit ] }"}),
+                json!({"query": format!("SELECT ?unit {{ ?element a :SyntaxElement; :of <{SELECTED}>; :range [ :unit ?unit ] }}")}),
             ),
         ] {
             arguments["context"] = json!(context);
