@@ -10,20 +10,20 @@ error_namespace! {
         },
     }
 
-    config_home_unresolved {
-        message = "the operator's home directory could not be resolved",
-        action = "set HOME (or USERPROFILE on Windows), then retry the config command",
-        fields = {
-            checked: required(string),
-        },
-    }
-
     config_hold_failed {
         message = "the running rift server could not be asked to keep its settings, so the configuration was not written: {path}",
         action = "make the file writable by its owner, or run the command without `--no-restart` to restart the server with the new value",
         fields = {
             path: required(path),
             source: required(source),
+        },
+    }
+
+    config_home_unresolved {
+        message = "the operator's home directory could not be resolved",
+        action = "set HOME (or USERPROFILE on Windows), then retry the config command",
+        fields = {
+            checked: required(string),
         },
     }
 
