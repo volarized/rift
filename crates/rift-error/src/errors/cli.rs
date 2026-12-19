@@ -18,6 +18,15 @@ error_namespace! {
         },
     }
 
+    config_hold_failed {
+        message = "the running rift server could not be asked to keep its settings, so the configuration was not written: {path}",
+        action = "make the file writable by its owner, or run the command without `--no-restart` to restart the server with the new value",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
     config_restart_failed {
         message = "the configuration was written, but the rift server did not restart",
         action = "fix the value, for example `rift config set server.port 39123`, then start the server with `rift server start`",

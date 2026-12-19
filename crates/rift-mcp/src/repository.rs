@@ -103,11 +103,12 @@ pub(crate) struct ConfigurationHold {
 /// nothing.
 const CONFIGURATION_HOLD_BYTES_MAX: u64 = 64 * 1024;
 
-/// Asks the server process `server` of the repository holding `folder` to keep its settings
-/// while the main worktree's `rift.toml` holds its current values of the
-/// [`SERVER_START_PROPERTIES`]: `rift config set --no-restart` calls it once the file is
-/// written. Outside a Git repository it writes nothing, since no server there watches the
-/// file.
+/// Asks the server process `server` of the repository whose main worktree's root is
+/// `main_root` to keep its settings while that root's `rift.toml` holds the values of the
+/// [`SERVER_START_PROPERTIES`] that `document` sets: `rift config set --no-restart` calls it
+/// with the rendered file before it writes the file, so the server's watch never sees the
+/// new file without its hold. Outside a Git repository it writes nothing, since no server
+/// there watches the file.
 ///
 /// The hold file is staged owner-only in the state directory and renamed into place, so a
 /// link planted at its path is replaced, never written through, and a reader never sees a
@@ -115,9 +116,10 @@ const CONFIGURATION_HOLD_BYTES_MAX: u64 = 64 * 1024;
 ///
 /// # Errors
 ///
-/// Returns the failure to read or accept the file, or to write the hold file.
-pub fn hold_configuration(folder: &Path, server: u32) -> std::io::Result<()> {
-    let Ok(repository) = Repository::open(folder) else {
+/// Returns `InvalidInput` when `main_root` is not the main worktree's root, `InvalidData`
+/// when `document` is no valid configuration, or the failure to write the hold file.
+pub fn hold_configuration(main_root: &Path, server: u32, document: &str) -> std::io::Result<()> {
+    let Ok(repository) = Repository::open(main_root) else {
         return Ok(());
     };
     let Some(common_directory) = readable_common_directory(&repository) else {
@@ -125,10 +127,17 @@ pub fn hold_configuration(folder: &Path, server: u32) -> std::io::Result<()> {
     };
     let authority_root = repository
         .main_worktree_root()
-        .unwrap_or_else(|| folder.to_path_buf());
-    let settings = ConfigurationState::accept(&authority_root)
-        .server_start_settings()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    if std::fs::canonicalize(main_root)? != authority_root {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let settings = ConfigurationState {
+        accepted: rift_server::load_configuration_document(&authority_root, document)
+            .map_err(std::sync::Arc::new),
+        fingerprint: crate::validation::configuration_fingerprint(&authority_root),
+    }
+    .server_start_settings()
+    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
     let hold = ConfigurationHold {
         server,
         written: std::time::SystemTime::now(),
@@ -304,26 +313,38 @@ mod tests {
         );
     }
 
-    /// A hold written from a project folder below the main worktree holds the main
-    /// worktree's values, not the folder's own `rift.toml`.
+    /// A hold records the values of the document it is given, the main worktree's next
+    /// `rift.toml`, before the file holds them; a folder other than the main worktree's root
+    /// holds nothing.
     #[test]
-    fn a_hold_records_the_main_worktree_settings() {
+    fn a_hold_records_the_document_before_the_file_holds_it() {
         let (_main, main_root) = repository_fixture();
         fs::write(main_root.join("rift.toml"), "[server]\nworkspaces = 3\n").expect("main file");
         fs::create_dir(main_root.join("web")).expect("project folder");
-        fs::write(
-            main_root.join("web").join("rift.toml"),
-            "[server]\nworkspaces = 5\n",
-        )
-        .expect("project file");
+        let document = "[server]\nworkspaces = 5\n";
 
-        hold_configuration(&main_root.join("web"), std::process::id()).expect("hold written");
+        hold_configuration(&main_root, std::process::id(), document).expect("hold written");
 
         let hold = held_configuration(&main_root.join(".git")).expect("the hold reads back");
-        let main = crate::validation::ConfigurationState::accept(&main_root)
+        fs::write(main_root.join("rift.toml"), document).expect("main file written");
+        let written = crate::validation::ConfigurationState::accept(&main_root)
             .server_start_settings()
             .expect("main settings");
-        assert_eq!(hold.settings, main);
+        assert_eq!(hold.settings, written);
+        let error = hold_configuration(&main_root.join("web"), std::process::id(), document)
+            .expect_err("a project folder holds nothing");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// A folder at the hold file's path fails the hold, so the command can say so.
+    #[test]
+    fn a_hold_that_cannot_be_written_fails() {
+        let (_main, main_root) = repository_fixture();
+        let state_directory = serving_state_directory(&main_root);
+        fs::create_dir_all(state_directory.join(CONFIGURATION_HOLD_FILE_NAME))
+            .expect("folder in the hold file's place");
+
+        assert!(hold_configuration(&main_root, std::process::id(), "").is_err());
     }
 
     /// A link planted at the hold file's path is replaced by the hold, and the file it named
@@ -340,7 +361,7 @@ mod tests {
         let hold_path = state_directory.join(CONFIGURATION_HOLD_FILE_NAME);
         std::os::unix::fs::symlink(&target, &hold_path).expect("planted link");
 
-        hold_configuration(&main_root, std::process::id()).expect("hold written");
+        hold_configuration(&main_root, std::process::id(), "").expect("hold written");
 
         assert_eq!(fs::read(&target).expect("victim reads"), b"victim");
         assert!(
@@ -357,7 +378,7 @@ mod tests {
     #[test]
     fn a_linked_hold_file_holds_nothing() {
         let (_main, main_root) = repository_fixture();
-        hold_configuration(&main_root, std::process::id()).expect("hold written");
+        hold_configuration(&main_root, std::process::id(), "").expect("hold written");
         let state_directory = serving_state_directory(&main_root);
         let hold_path = state_directory.join(CONFIGURATION_HOLD_FILE_NAME);
         let moved = state_directory.join("moved-hold.json");

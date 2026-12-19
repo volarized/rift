@@ -377,6 +377,28 @@ fn said(output: &Output) -> String {
         .to_owned()
 }
 
+/// Checks `answer`, a `rift config set --json` document, against the outcome schema the CLI
+/// reference exports.
+fn matches_the_schema(answer: &serde_json::Value) -> TestResult {
+    let reference = rift::reference::reference()?;
+    let schema = reference
+        .commands
+        .iter()
+        .find(|command| {
+            command
+                .path
+                .iter()
+                .map(String::as_str)
+                .eq(["config", "set"])
+        })
+        .and_then(|command| command.outcome_schema.as_ref())
+        .ok_or("rift config set must have an outcome schema")?;
+    jsonschema::validator_for(&serde_json::to_value(schema)?)?
+        .validate(answer)
+        .map_err(|error| format!("{answer} breaks the config set schema: {error}"))?;
+    Ok(())
+}
+
 /// A port change held with `--no-restart` keeps the serving process and port. A later
 /// change through `--path` starts a new process on the new port and keeps the caller's server.
 #[test]
@@ -571,6 +593,7 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
             "--no-restart",
         ],
     )?)?;
+    matches_the_schema(&skipped)?;
     assert_eq!(skipped["server"]["action"], "skipped", "{skipped}");
 
     let live = rift_in(
@@ -964,6 +987,7 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
         ][..],
     ] {
         let answer = document(&run(&linked, home.path(), arguments)?)?;
+        matches_the_schema(&answer)?;
         assert_eq!(answer["server"]["action"], "skipped", "{answer}");
         assert_eq!(
             answer["server"]["main"],
@@ -982,6 +1006,7 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
             r#"["target/**"]"#,
         ],
     )?)?;
+    matches_the_schema(&live)?;
     assert_eq!(live["server"]["action"], "not_running", "{live}");
 
     // A project folder below the main worktree's root, from inside it or through --path.
@@ -1021,5 +1046,41 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
         "{answer}"
     );
     assert!(!main.join("rift.toml").exists());
+    Ok(())
+}
+
+/// A hold the running server cannot be given writes nothing: `--no-restart` exits 1 with
+/// `config_hold_failed`, the file keeps its bytes, and the server keeps running past its
+/// watch's restart delay.
+#[test]
+fn test_config_cli_failed_hold_writes_nothing_and_keeps_the_server() -> TestResult {
+    let directory = harness::workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    rift_history::fixture::init(&root);
+    rift_history::fixture::commit_all(&root, "add the workspace");
+    let _cleanup = harness::StopOnDrop::new(&root);
+    let failure_window = harness::FailureWindow::begin(&root);
+    let started = rift_in(&root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let first = serving_pid(&root)?;
+    fs::create_dir_all(
+        rift_mcp::repository::serving_state_directory(&root)
+            .join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME),
+    )?;
+    let file = root.join("rift.toml");
+    let before = fs::read(&file).ok();
+
+    let refused = rift_in(
+        &root,
+        &["config", "set", "server.workspaces", "19", "--no-restart"],
+    )?;
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("code: config_hold_failed"), "{stderr}");
+    assert_eq!(fs::read(&file).ok(), before, "nothing written");
+    // Past the watch's tick and its restart delay.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(serving_pid(&root)?, first, "the server keeps running");
+    failure_window.passed();
     Ok(())
 }
