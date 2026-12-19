@@ -187,7 +187,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         let (callee, declared) = self.call_in_crate(file, call, work, depth)?;
-        let returned = self.returned(file, callee, declared)?;
+        let returned = self.returned(declared, callee)?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
         let callee_path = self.key_path(callee)?;
@@ -201,7 +201,7 @@ impl<'source> Namespaces<'source> {
         }
         let parameter = matched_return_parameter(callee, returned, selected, work)?;
         let argument = typed_argument(file, callee, call, parameter)?;
-        let ReceiverOwner::Target(target) =
+        let ReceiverOwner::Target(target, _) =
             self.receiver_owner_at_depth(file, argument, work, depth)?
         else {
             return None;

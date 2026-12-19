@@ -198,7 +198,7 @@ impl PreparedMembers {
                 if self.methods.changes_between(first, end) {
                     for (row, method) in (first..end).zip(methods) {
                         if let Some(path) = self.methods.apply(row, || path.clone()) {
-                            namespaces.methods.entry(path).or_default().push(method);
+                            super::push_method(namespaces.methods.entry(path).or_default(), method);
                         }
                     }
                 } else {
