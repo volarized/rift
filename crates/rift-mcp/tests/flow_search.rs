@@ -231,6 +231,112 @@ async fn flows_tool_lists_every_path_through_a_branching_pair() -> TestResult {
 }
 
 #[tokio::test]
+async fn flows_tool_reads_paths_from_a_subfolder_of_a_checkout() -> TestResult {
+    let repository = tempfile::tempdir()?;
+    let root = repository.path().join("packages/app");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join(JAVASCRIPT_PATH), JAVASCRIPT_SOURCE)?;
+    std::fs::write(
+        root.join("rift.toml"),
+        format!(
+            "{}\n[global]\nenabled = false\n",
+            crate::hermetic_search::HERMETIC_TABLES
+        ),
+    )?;
+    rift_history::fixture::init(repository.path());
+    rift_history::fixture::commit_all(repository.path(), "fixture");
+    let (client, task) = workspace_client::served_root(&root).await?;
+    let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
+    let middle = captured_seed(&client, "middle", JAVASCRIPT_PATH).await?;
+    let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
+    let (answer, _warnings) = populated_answer(
+        &client,
+        "flows",
+        &serde_json::json!({ "from": entry, "to": finish }),
+    )
+    .await?;
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "from": entry,
+            "to": finish,
+            "revision": answer["revision"],
+            "context": {"value": "worktree=.", "worktree": root.display().to_string()},
+            "flows": [{"steps": [
+                {"symbol": entry, "path": JAVASCRIPT_PATH, "line": 2},
+                {"symbol": middle, "kind": "calls", "path": JAVASCRIPT_PATH, "line": 3},
+                {"symbol": finish, "kind": "calls", "path": JAVASCRIPT_PATH, "line": 4}
+            ]}]
+        })
+    );
+    for step in answer["flows"][0]["steps"]
+        .as_array()
+        .ok_or("a flow lists steps")?
+    {
+        let worktree = answer["context"]["worktree"]
+            .as_str()
+            .ok_or("the context names its root")?;
+        let path = step["path"].as_str().ok_or("a step names its path")?;
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(worktree).join(path))?,
+            JAVASCRIPT_SOURCE
+        );
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn flows_tool_names_the_caller_of_a_call_with_several_targets() -> TestResult {
+    let manifest = format!("{RUST_MANIFEST}[lib]\npath = \"lib.rs\"\n");
+    let files = [
+        ("Cargo.toml", manifest.as_str()),
+        ("Cargo.lock", RUST_LOCK),
+        (
+            "lib.rs",
+            "pub fn beacon() {}\npub fn second() {}\npub fn caller() {\n    beacon();\n}\npub fn unreached() {}\n",
+        ),
+    ];
+    // The engine names `second` at the call site where static analysis names `beacon`.
+    let script = crate::fake_engine::SCRIPTED_CALLS_ENGINE
+        .replace("PROGRESS", crate::fake_engine::UNANNOUNCED_WORK)
+        .replace("CALLEE_LINE", "1")
+        .replace("CALLER_LINE", "3")
+        .replace("beacon", "second")
+        .replace(
+            r#"\"fromRanges\":[]"#,
+            r#"\"fromRanges\":[{\"start\":{\"line\":3,\"character\":4},\"end\":{\"line\":3,\"character\":10}}]"#,
+        );
+    let (_engine, configuration) = crate::fake_engine::rust_engine(&script)?;
+    let (fixture, client, task) = served_workspace(&files, Some(configuration)).await?;
+    let caller = captured_seed(&client, "caller", "lib.rs").await?;
+    let unreached = captured_seed(&client, "unreached", "lib.rs").await?;
+    let (answer, _warnings) = populated_answer(
+        &client,
+        "flows",
+        &serde_json::json!({ "from": caller, "to": unreached }),
+    )
+    .await?;
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "outcome": "unavailable",
+            "from": caller,
+            "to": unreached,
+            "revision": answer["revision"],
+            "context": {"value": "worktree=.", "worktree": fixture.path().display().to_string()},
+            "reason": "no_results_found",
+            "several_targets": [{"symbol": caller, "calls": 1}]
+        })
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn flows_tool_reads_project_paths_beside_standard_library_calls() -> TestResult {
     let files = rust_files(
         r#"
@@ -240,12 +346,14 @@ fn middle() {
     finish();
 }
 fn finish() {}
+fn unreached() {}
 "#,
     );
     let (fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
     let finish = captured_seed(&client, "finish", RUST_PATH).await?;
+    let unreached = captured_seed(&client, "unreached", RUST_PATH).await?;
     let (answer, _warnings) = populated_answer(
         &client,
         "flows",
@@ -279,19 +387,19 @@ fn finish() {}
     let (answer, _warnings) = populated_answer(
         &client,
         "flows",
-        &serde_json::json!({ "from": finish, "to": entry }),
+        &serde_json::json!({ "from": entry, "to": unreached }),
     )
     .await?;
-    let answer: rift_protocol::mcp_flows::FlowsToolResult = serde_json::from_value(answer)?;
-    assert!(
-        matches!(
-            answer,
-            rift_protocol::mcp_flows::FlowsToolResult::Unavailable {
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-                ..
-            }
-        ),
-        "{answer:?}"
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "outcome": "unavailable",
+            "from": entry,
+            "to": unreached,
+            "revision": answer["revision"],
+            "context": {"value": "worktree=.", "worktree": fixture.path().display().to_string()},
+            "reason": "no_results_found"
+        })
     );
     client.cancel().await?;
     task.await?;
