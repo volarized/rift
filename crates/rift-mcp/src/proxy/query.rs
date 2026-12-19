@@ -300,16 +300,16 @@ impl RiftProxy {
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
+        let key = revision
+            .as_ref()
+            .map(|revision| answer_key(&query, params.language, revision, &context, &selected))
+            .transpose()?;
         if let Some(response) = self
-            .retained_page(&query, &params, &context, revision.as_ref())
+            .retained_page(key.as_deref(), &params, &context, revision.as_ref())
             .await?
         {
             return Ok(response);
         }
-        let key = revision
-            .as_ref()
-            .map(|revision| answer_key(&query, params.language, revision, &context))
-            .transpose()?;
         let cancellation = QueryCancellation::new();
         let _guard = CancelQuery(cancellation.clone());
         let root = Arc::clone(&self.root);
@@ -466,20 +466,19 @@ impl RiftProxy {
         Ok(Ok(selected))
     }
 
-    /// Pages the retained combined answer at the revision its producers currently serve
-    /// in `context`; `None` when that answer is not retained.
+    /// Pages the retained combined answer `key` names, at the revision its producers
+    /// currently serve in `context`; `None` when that answer is not retained.
     async fn retained_page(
         &self,
-        query: &GraphQuery,
+        key: Option<&[u8]>,
         params: &QueryParams,
         context: &rift_protocol::context::AnswerContext,
         revision: Option<&Revision>,
     ) -> Result<Option<Response>, RiftError> {
-        let Some(revision) = revision else {
+        let (Some(key), Some(revision)) = (key, revision) else {
             return Ok(None);
         };
-        let key = answer_key(query, params.language, revision, context)?;
-        let Some((view, bytes)) = self.query_routes.retained(&key, SystemTime::now()) else {
+        let Some((view, bytes)) = self.query_routes.retained(key, SystemTime::now()) else {
             return Ok(None);
         };
         let (include, page, max_results) =
@@ -711,18 +710,33 @@ impl QueryRoutes {
     }
 }
 
-/// Names one combined answer by its normalized statement, language, retrieval selections,
-/// producer revision, and the context it read.
+/// Names one combined answer by its normalized statement, language, producer revision, the
+/// context it read, and in service order each retrieval selection with the context it
+/// names and the revision its producer answered at.
+///
+/// The combined revision names a set of producer revisions, so two services that exchange
+/// their contexts keep it; the ordered pairs tell those answers apart.
 fn answer_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
     revision: &Revision,
     context: &rift_protocol::context::AnswerContext,
+    produced: &[Box<SearchResult>],
 ) -> Result<Vec<u8>, RiftError> {
-    let selected = query
-        .retrieval_requests()
+    let selections = query.retrieval_requests();
+    if selections.len() != produced.len() {
+        return Err(query_failure("a retrieval service has no producer answer"));
+    }
+    let selected = selections
         .iter()
-        .map(|selection| &selection.request)
+        .zip(produced)
+        .map(|(selection, result)| {
+            (
+                &selection.request,
+                selection.context.as_ref(),
+                result.revision.as_ref(),
+            )
+        })
         .collect::<Vec<_>>();
     serde_json::to_vec(&(
         query.normalized_text(),
