@@ -3610,3 +3610,44 @@ fn test_rust_a_module_only_the_binary_declares_calls_into_the_binary() {
         ["src/main.rs"]
     );
 }
+
+#[test]
+fn test_rust_a_module_the_library_and_binary_declare_calls_into_each_crate() {
+    // Cargo compiles `src/config.rs` once in the library and once in the binary, so
+    // `crate::helper()` there names both `helper` functions, and `value.run()` the method of
+    // each one's return type.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod config;\npub struct Library;\nimpl Library { pub fn run(&self) {} }\npub fn helper() -> Library { Library }\n",
+            ),
+            (
+                "src/main.rs",
+                "mod config;\nstruct Binary;\nimpl Binary { fn run(&self) {} }\nfn helper() -> Binary { Binary }\nfn main() { config::go(); }\n",
+            ),
+            (
+                "src/config.rs",
+                "pub fn go() { let value = crate::helper(); value.run(); }\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        call_target_files(
+            &index,
+            "/example_project/config#go",
+            "/example_project#helper"
+        ),
+        ["src/lib.rs", "src/main.rs"]
+    );
+    for to in [
+        "/example_project#Library/run",
+        "/example_project#Binary/run",
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/example_project/config#go", to),
+            "missing call to {to}"
+        );
+    }
+}
