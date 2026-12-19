@@ -173,14 +173,19 @@ enum Namespace {
 
 #[derive(Clone, Copy)]
 enum GlobTarget<'source> {
-    Resolved(Target<'source>),
+    /// The one declaration the glob imports, with the crate its path ends in.
+    Resolved(Target<'source>, ReadCrate<'source>),
     Ambiguous,
 }
 
 impl<'source> GlobTarget<'source> {
     fn target(self) -> Option<Target<'source>> {
+        self.in_crate().map(|(target, _)| target)
+    }
+
+    fn in_crate(self) -> Option<(Target<'source>, ReadCrate<'source>)> {
         match self {
-            Self::Resolved(target) => Some(target),
+            Self::Resolved(target, ended) => Some((target, ended)),
             Self::Ambiguous => None,
         }
     }
@@ -190,6 +195,16 @@ impl<'source> GlobTarget<'source> {
 struct CallableReturn<'source> {
     owner: Target<'source>,
     written: ByteRange,
+    /// The crate the declared type resolves in, when it leaves the crate that reads it.
+    ended: Option<ReadCrate<'source>>,
+}
+
+impl<'source> CallableReturn<'source> {
+    /// The crate of the returned value when `declared` declares the callable: the crate
+    /// its declared type resolves in.
+    pub(super) fn owner_crate(&self, declared: ReadCrate<'source>) -> ReadCrate<'source> {
+        self.ended.unwrap_or(declared)
+    }
 }
 
 impl<'source> Namespaces<'source> {
@@ -199,11 +214,22 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.edge_type_target_in_crate(file, range, work)
+            .map(|(target, _)| target)
+    }
+
+    /// The type a written type path names, with the crate the path ends in.
+    pub(super) fn edge_type_target_in_crate(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         if file.conditional(range) || replaced_item_use(file, range) {
             return None;
         }
         self.module(file, range.start, work)?;
-        self.type_target(file, range, work)
+        self.type_target_in_crate(file, range, work)
     }
 
     fn type_target(
@@ -212,15 +238,27 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.type_target_in_crate(file, range, work)
+            .map(|(target, _)| target)
+    }
+
+    fn type_target_in_crate(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let reader = ReadCrate::reader(file);
+        let read = |target| (target, reader);
         if let Some(target) = file.target_at(range)
             && structural_owner(target)
         {
-            return self.available(target).then_some(target);
+            return self.available(target).then_some(read(target));
         }
         if RustKeyword::SelfType.matches(file.text(range)?)
             && let Some(owner) = self.structural_self(file, range.start)
         {
-            return Some(owner);
+            return Some(read(owner));
         }
         if file.text(range)?.starts_with('(') {
             let crate_name = self.module(file, range.start, work)?.first()?.clone();
@@ -230,28 +268,34 @@ impl<'source> Namespaces<'source> {
                 .get(&(crate_name, name))
                 .copied()
                 .flatten()
-                .filter(|target| self.available(*target));
+                .filter(|target| self.available(*target))
+                .map(read);
         }
         let parts = path_segments(file.text(range)?, work)?;
         if let [head, name] = parts.as_slice()
             && RustKeyword::SelfType.matches(head)
             && let Some(target) = Self::associated_type(file, range.start, name)
         {
-            return self.available(target).then_some(target);
+            return self.available(target).then_some(read(target));
         }
         if let [name] = parts.as_slice()
             && let Some(target) = self.local_type(file, range.start, name, work).ok()?
         {
-            return self.available(target).then_some(target);
+            return self.available(target).then_some(read(target));
         }
         let path = self.resolved_path(file, range.start, &parts, work)?;
-        self.lookup(file, range.start, &path, Namespace::Type, work)
+        self.lookup_in_crate(file, range.start, &path, Namespace::Type, work)
             .or_else(|| {
-                self.members.get(&path).copied().flatten().filter(|target| {
-                    !self.types.contains_key(&path)
-                        && target.symbol.kinds.contains(&SymbolKind::Type)
-                        && self.available(*target)
-                })
+                self.members
+                    .get(&path)
+                    .copied()
+                    .flatten()
+                    .filter(|target| {
+                        !self.types.contains_key(&path)
+                            && target.symbol.kinds.contains(&SymbolKind::Type)
+                            && self.available(*target)
+                    })
+                    .map(read)
             })
     }
 
@@ -645,18 +689,23 @@ impl<'source> Namespaces<'source> {
             target.symbol.kinds.contains(&SymbolKind::Callable)
                 || RustSymbolKind::Field.matches(target.symbol.kind)
         })?;
-        let owner = self.edge_type_target(file, result, work).or_else(|| {
-            if !RustKeyword::SelfType.matches(file.text(result)?) {
-                return None;
-            }
-            file.qualified_target(callable.symbol.container.as_deref()?)
-                .filter(|target| {
-                    RustSymbolKind::Trait.matches(target.symbol.kind) && self.available(*target)
-                })
-        })?;
+        let reader = ReadCrate::reader(file);
+        let (owner, ended) = self
+            .edge_type_target_in_crate(file, result, work)
+            .or_else(|| {
+                if !RustKeyword::SelfType.matches(file.text(result)?) {
+                    return None;
+                }
+                file.qualified_target(callable.symbol.container.as_deref()?)
+                    .filter(|target| {
+                        RustSymbolKind::Trait.matches(target.symbol.kind) && self.available(*target)
+                    })
+                    .map(|target| (target, reader))
+            })?;
         Some(CallableReturn {
             owner,
             written: result,
+            ended: (ended != reader).then_some(ended),
         })
     }
 
@@ -1335,7 +1384,9 @@ impl<'source> Namespaces<'source> {
                 Some(Self::binding_scope(file, binding.scope)),
                 work,
             ) {
-                return imported.target().filter(callable_value).map(read);
+                return imported
+                    .in_crate()
+                    .filter(|(target, _)| callable_value(target));
             }
 
             return match binding.kind {
@@ -1360,7 +1411,9 @@ impl<'source> Namespaces<'source> {
         }
         if let Some(imported) = self.glob_target(file, position, name, Namespace::Value, None, work)
         {
-            return imported.target().filter(callable_value).map(read);
+            return imported
+                .in_crate()
+                .filter(|(target, _)| callable_value(target));
         }
         // A tuple constructor can also be named by an admitted type path.
         if let Some(target) = self.local_type(file, position, name, work).ok()? {
@@ -2043,7 +2096,9 @@ impl<'source> Namespaces<'source> {
                 continue;
             };
             path.push(name.to_owned());
-            let Some(target) = self.lookup(file, position, &path, namespace, work) else {
+            let Some((target, ended)) =
+                self.lookup_in_crate(file, position, &path, namespace, work)
+            else {
                 continue;
             };
             let target = match selected {
@@ -2055,7 +2110,7 @@ impl<'source> Namespaces<'source> {
                 {
                     GlobTarget::Ambiguous
                 }
-                _ => GlobTarget::Resolved(target),
+                _ => GlobTarget::Resolved(target, ended),
             };
             selected = Some((scope, target));
         }
