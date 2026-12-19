@@ -29,7 +29,7 @@ use crate::http::{
     HttpServer, INDEX_COMPACT_PATH, INDEX_COMPACT_STATUS_PATH, INDEX_SYNC_PATH,
     INDEX_SYNC_STATUS_PATH, IdleTracker, MCP_PATH, RequestGate, STATUS_PATH, STOP_PATH, TokenCheck,
     WORKSPACE_ROOT_HEADER, authorize_request, bind_loopback_listener, guard_loopback_boundary,
-    mint_token, watch_idle,
+    mint_token, server_result_metadata, watch_idle,
 };
 use crate::identity::BuildCheckout;
 use crate::repository::{RepositoryServing, discover_common_directory};
@@ -963,6 +963,7 @@ fn authenticated_repository_router(
     };
     Router::new()
         .route(MCP_PATH, any(repository_mcp_request))
+        .layer(middleware::map_response(server_result_metadata))
         .route(STOP_PATH, post(repository_stop_server))
         .route(STATUS_PATH, get(repository_status))
         .route(INDEX_SYNC_PATH, post(repository_start_sync))
@@ -1355,6 +1356,61 @@ mod tests {
         Ok(roots)
     }
 
+    async fn assert_repository_tools_list(
+        http: &reqwest::Client,
+        server: &HttpServer,
+        root: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let response = http
+            .post(format!("http://127.0.0.1:{}/api/mcp", server.port()))
+            .bearer_auth(server.token())
+            .header(
+                WORKSPACE_ROOT_HEADER,
+                std::fs::canonicalize(root)?.to_string_lossy().as_ref(),
+            )
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/list")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": {"name": "agent-a", "version": "1.0.0"},
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let answer: serde_json::Value = response.json().await?;
+        assert_eq!(answer["id"], serde_json::json!(7), "{answer}");
+        assert_eq!(
+            answer["result"]["resultType"],
+            serde_json::json!("complete"),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"],
+            serde_json::json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+        );
+        assert_eq!(
+            answer["result"]["ttlMs"],
+            serde_json::json!(3_600_000),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["result"]["cacheScope"],
+            serde_json::json!("public"),
+            "{answer}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repository_http_routes_each_workspace_root() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1393,6 +1449,11 @@ mod tests {
             BuildCheckout::Unversioned,
         )
         .await?;
+
+        let http = reqwest::Client::new();
+        for root in &roots {
+            assert_repository_tools_list(&http, &server, root).await?;
+        }
 
         let amber = repository_symbol(&server, &roots[0], "amber").await?;
         assert!(

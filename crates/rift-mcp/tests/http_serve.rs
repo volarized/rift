@@ -575,6 +575,13 @@ async fn modern_request_headers_are_checked_on_the_wire() -> TestResult {
         json!("complete"),
         "{answer}"
     );
+    assert_eq!(
+        answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+        "{answer}"
+    );
+    assert_eq!(answer["result"]["ttlMs"], json!(3_600_000), "{answer}");
+    assert_eq!(answer["result"]["cacheScope"], json!("public"), "{answer}");
     shutdown.cancel();
     stopped_within_deadline(server).await
 }
