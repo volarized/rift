@@ -382,7 +382,7 @@ fn select_package_release(
             reason.reason().read_error(
                 "select release",
                 &SymbolReadErrorContext {
-                    release: Some(release),
+                    release,
                     ..SymbolReadErrorContext::new("dependency context release selection")
                 },
             )
@@ -633,11 +633,12 @@ fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     Err(reason.read_error(
         "flows",
         &SymbolReadErrorContext {
-            release: revision
-                .release_version()
-                .map(|_| revision.to_string())
-                .or_else(|| SymbolReadErrorContext::endpoint(from).release)
-                .or_else(|| SymbolReadErrorContext::endpoint(to).release),
+            release: if revision.release_version().is_some() {
+                revision.to_string()
+            } else {
+                SymbolReadErrorContext::endpoint(if from.source().is_some() { from } else { to })
+                    .release
+            },
             selection: SymbolReadErrorContext::endpoint(from)
                 .selection
                 .or_else(|| SymbolReadErrorContext::endpoint(to).selection),
@@ -651,7 +652,7 @@ fn unavailable_release(release: &str) -> super::ToolFailure {
     read_failure(SymbolUnavailableReason::ExactRelease.read_error(
         "select release",
         &SymbolReadErrorContext {
-            release: Some(release.to_owned()),
+            release: release.to_owned(),
             ..SymbolReadErrorContext::new("release selection")
         },
     ))

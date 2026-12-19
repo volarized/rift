@@ -415,7 +415,7 @@ fn unavailable_reasons_name_the_failure_and_next_step() {
         }))
         .expect("symbol request");
         let context = super::SymbolReadErrorContext {
-            release: Some(detail.to_owned()),
+            release: detail.to_owned(),
             view: Some(detail),
             ..super::SymbolReadErrorContext::symbol(&request)
         };
@@ -431,7 +431,7 @@ fn unavailable_reasons_name_the_failure_and_next_step() {
 fn read_error_keeps_each_failure_fact_separate() {
     use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
     let context = SymbolReadErrorContext {
-        release: Some("rust 1.98.0".to_owned()),
+        release: "rust 1.98.0".to_owned(),
         ..SymbolReadErrorContext::new("invalid source range").bounded_by("max_results")
     };
     assert!(
@@ -475,10 +475,6 @@ fn a_failure_without_its_fact_names_what_the_caller_can_do() {
     let context = SymbolReadErrorContext::new("publication evidence label");
     for (reason, slug) in [
         (Reason::ResultBound, server::read_internal_bound::SLUG),
-        (
-            Reason::ExactRelease,
-            server::search_coverage_unavailable::SLUG,
-        ),
         (Reason::ViewContext, server::read_selection::SLUG),
         (Reason::ViewExpired, server::read_selection::SLUG),
     ] {
@@ -514,6 +510,25 @@ fn a_page_or_page_size_of_zero_names_its_field() {
 }
 
 #[test]
+fn an_unindexed_release_without_a_selector_names_the_served_workspace() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use rift_error::errors::server;
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(json!({ "fqdn": ID })).expect("request");
+    for context in [
+        SymbolReadErrorContext::symbol(&request),
+        SymbolReadErrorContext::new("publication evidence label"),
+    ] {
+        let error = Reason::ExactRelease.read_error("symbols", &context);
+        assert_eq!(error.slug(), server::read_exact_release::SLUG, "{error}");
+        assert!(
+            error.to_string().contains("release local is not indexed"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn an_unindexed_release_names_the_package_its_source_selects() {
     use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
     use rift_error::errors::server;
@@ -529,6 +544,10 @@ fn an_unindexed_release_names_the_package_its_source_selects() {
         (
             "rift://source?namespace=stdlib&runtime=cpython&path=os.py",
             "release stdlib cpython ",
+        ),
+        (
+            "rift://source?namespace=local&revision=1f2080e49da12fee4431e6872630509355cd62d1&path=src/lib.rs",
+            "release local@1f2080e49da12fee4431e6872630509355cd62d1 ",
         ),
     ] {
         let request: SymbolCandidatesParams =

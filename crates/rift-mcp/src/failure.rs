@@ -1206,7 +1206,7 @@ mod symbol_read_tests {
             let error = reason.read_error(
                 "flows",
                 &rift_protocol::symbol_read::SymbolReadErrorContext {
-                    release: Some("rust 1.98.0".to_owned()),
+                    release: "rust 1.98.0".to_owned(),
                     ..rift_protocol::symbol_read::SymbolReadErrorContext::new("max_results")
                         .bounded_by("max_results")
                 },
@@ -1231,7 +1231,7 @@ mod symbol_read_tests {
             (Selection::Conflicting, Code::InvalidRequest, Retry::Never),
             (
                 Selection::Unavailable,
-                Code::ContentUnavailable,
+                Code::ResourceNotFound,
                 Retry::OperatorAction,
             ),
             (

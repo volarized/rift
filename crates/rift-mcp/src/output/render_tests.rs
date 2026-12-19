@@ -3494,6 +3494,18 @@ fn no_flow_names_the_requested_pair() {
 }
 
 #[test]
+fn an_exhausted_flows_continuation_names_the_requested_pair() {
+    golden(
+        &walked_flows(Vec::new()),
+        &[
+            "no flow from rift://symbol/rust/example_project/config#load_default_config \
+             to rift://symbol/rust/example_project/config#parse_config",
+            "commit 1f2080e4",
+        ],
+    );
+}
+
+#[test]
 fn an_unavailable_flow_walk_names_its_reason() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
 

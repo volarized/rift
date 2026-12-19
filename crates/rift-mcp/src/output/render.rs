@@ -214,8 +214,8 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
     }
 
     /// Writes one numbered block per flow, a blank line between two flows: the first step, then
-    /// each further step led by the exact kind of the edge that reaches it. Then each stopped
-    /// branch and the revision the walk read.
+    /// each further step led by the exact kind of the edge that reaches it, or one no-flow line
+    /// for an empty page. Then each stopped branch and the revision the walk read.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_flows::FlowsToolResult;
 
@@ -233,6 +233,9 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
             FlowsToolResult::Flows {
                 flows, next_cursor, ..
             } => {
+                if flows.is_empty() {
+                    out.raw_line(0, &format!("no flow from {from} to {to}"))?;
+                }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
                         out.blank_line()?;
