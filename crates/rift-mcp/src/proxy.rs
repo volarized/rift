@@ -26,12 +26,12 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::{ProductIdentity, ServerLock};
 use rmcp::model::CallToolRequest;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, Implementation,
-    ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod, ListResourceTemplatesResult,
-    ListResourcesRequest, ListResourcesRequestMethod, ListResourcesResult, ListToolsRequest,
-    ListToolsRequestMethod, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
-    ServerPeerInfo, ServerResult,
+    CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, GetExtensions as _,
+    Implementation, ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod,
+    ListResourceTemplatesResult, ListResourcesRequest, ListResourcesRequestMethod,
+    ListResourcesResult, ListToolsRequest, ListToolsRequestMethod, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RequestContext, RoleClient, RoleServer, RunningService,
@@ -72,13 +72,45 @@ mod http_client;
 mod projects;
 mod source;
 pub(crate) use candidates::captured_expiry;
-pub(crate) use http_client::encode_bounded;
+pub(crate) use http_client::{WorktreeRoute, encode_bounded};
 
 /// Bound on one upstream connect-and-initialize attempt.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Allowance past the server's own request bounds for its answer to be
 /// rendered and to travel back to the proxy.
 const FORWARD_ANSWER_GRACE: Duration = Duration::from_secs(10);
+
+tokio::task_local! {
+    /// The worktree the context of the `tools/call` being served names: every request the
+    /// call forwards through the proxy that resolved it reads that worktree.
+    static CALL_ROUTE: CallRoute;
+}
+
+/// The worktree one `tools/call` reads, and the root of the proxy that resolved it.
+#[derive(Clone, Debug)]
+struct CallRoute {
+    resolved_from: Arc<Path>,
+    route: WorktreeRoute,
+}
+
+/// The route to the worktree `context` names in the repository that holds `start`.
+///
+/// # Errors
+/// Returns the refusal of [`crate::context::resolve_context`], such as
+/// `context_worktree_unknown` with one row per worktree, or `forward_failed` for a root a
+/// header cannot carry.
+pub(crate) async fn context_route(
+    start: &Path,
+    context: rift_protocol::context::ReadContext,
+) -> Result<WorktreeRoute, RiftError> {
+    let start = start.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let resolved = crate::context::resolve_context(&start, &context)?;
+        WorktreeRoute::for_root(resolved.worktree().root())
+    })
+    .await
+    .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
+}
 
 /// Serves agents over stdio MCP, forwarding every request to the
 /// workspace's elected server, as the build `checkout` describes.
@@ -461,6 +493,49 @@ impl RiftProxy {
         }
     }
 
+    /// The worktree the `context` string of `request` names, resolved in the repository
+    /// that holds this proxy's root; `None` for a call without one, which reads the
+    /// worktree its connection names.
+    async fn call_route(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<Option<CallRoute>, RiftError> {
+        let Some(serde_json::Value::String(value)) = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("context"))
+        else {
+            return Ok(None);
+        };
+        let context = rift_protocol::context::ReadContext::parse(value)?;
+        Ok(Some(CallRoute {
+            resolved_from: Arc::clone(&self.root),
+            route: context_route(&self.root, context).await?,
+        }))
+    }
+
+    /// Reads one `tools/call` through the route its tool and selectors name.
+    async fn read_call(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<Result<CallToolResponse, ErrorData>, RiftError> {
+        match self.routed_read(&request).await? {
+            Some(answer) => Ok(answer),
+            None => self.call_backend(&request)?.forward_read(request).await,
+        }
+    }
+
+    /// `request`, carrying the worktree route of the call being served when this proxy
+    /// resolved it. A registered project or a profile reads its own root.
+    fn routed(&self, mut request: ClientRequest) -> ClientRequest {
+        let _outside_a_call = CALL_ROUTE.try_with(|call| {
+            if call.resolved_from == self.root {
+                request.extensions_mut().insert(call.route.clone());
+            }
+        });
+        request
+    }
+
     fn call_backend(&self, request: &CallToolRequestParams) -> Result<&Self, RiftError> {
         if request.name == "symbols" {
             return match serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
@@ -476,8 +551,11 @@ impl RiftProxy {
             return Ok(self);
         };
         let traversal = arguments.get("traversal");
+        // A context string names a worktree, which the call's route reads; only a
+        // namespace object names a backend.
         let identity_owner = arguments
             .get("context")
+            .filter(|value| !value.is_string())
             .map(|value| serde_json::from_value::<SymbolNamespace>(value.clone()))
             .transpose()
             .map_err(|_| Self::scope_refusal(request, "context"))?;
@@ -673,6 +751,7 @@ impl RiftProxy {
         request: ClientRequest,
         answer: fn(ServerResult) -> Option<Value>,
     ) -> Result<Result<Value, ErrorData>, RiftError> {
+        let request = self.routed(request);
         let (peer, generation) = self.leased_peer(None).await?;
         let failure = match self.answered(&peer, request.clone()).await? {
             Ok(result) => return answered_as(self.named(result), answer).map(Ok),
@@ -1437,7 +1516,7 @@ async fn connect_recorded(
     connect_recorded_with_root(lock, timeout, None).await
 }
 
-async fn connect_recorded_for_root(
+pub(crate) async fn connect_recorded_for_root(
     lock: &ServerLock,
     timeout: Duration,
     root: &Path,
@@ -1692,13 +1771,10 @@ impl ServerHandler for RiftProxy {
                         format!("unknown tool {}", request.name),
                         None,
                     ))),
-                    _ => match self.routed_read(&request).await {
-                        Err(error) => Err(error),
-                        Ok(Some(answer)) => Ok(answer),
-                        Ok(None) => match self.call_backend(&request) {
-                            Err(refusal) => Err(refusal),
-                            Ok(backend) => backend.forward_read(request).await,
-                        },
+                    _ => match self.call_route(&request).await {
+                        Err(refusal) => Err(refusal),
+                        Ok(None) => self.read_call(request).await,
+                        Ok(Some(route)) => CALL_ROUTE.scope(route, self.read_call(request)).await,
                     },
                 };
                 if let Err(error) = &registered {
@@ -2442,6 +2518,91 @@ mod tests {
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
         assert_eq!(info.instructions.as_deref(), Some("local instructions"));
+    }
+
+    /// The context string of a call routes every request the call forwards through the
+    /// proxy that resolved it to the worktree it names; a request outside a call, or one a
+    /// registered project's proxy forwards, carries no route.
+    #[tokio::test]
+    async fn a_call_context_routes_its_forwarded_requests_to_the_worktree_it_names() -> TestResult {
+        use super::{CALL_ROUTE, CallToolRequest, ClientRequest, WorktreeRoute};
+        use rmcp::model::GetExtensions as _;
+
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = agent.canonicalize()?;
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let call = |context: &str| {
+            CallToolRequestParams::new("symbols").with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load", "context": context})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let forwarded = || {
+            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+                "symbols",
+            )))
+        };
+
+        let route = proxy
+            .call_route(&call("worktree=agent-a"))
+            .await?
+            .ok_or("a context string names a route")?;
+        assert_eq!(route.route, WorktreeRoute::for_root(&agent)?);
+        let routed = CALL_ROUTE
+            .scope(route.clone(), async { proxy.routed(forwarded()) })
+            .await;
+        assert_eq!(
+            routed.extensions().get::<WorktreeRoute>(),
+            Some(&WorktreeRoute::for_root(&agent)?)
+        );
+        let mut project = proxy.clone();
+        project.root = Arc::from(linked_parent.path());
+        let unrouted = CALL_ROUTE
+            .scope(route, async { project.routed(forwarded()) })
+            .await;
+        assert_eq!(unrouted.extensions().get::<WorktreeRoute>(), None);
+        assert_eq!(
+            proxy
+                .routed(forwarded())
+                .extensions()
+                .get::<WorktreeRoute>(),
+            None
+        );
+
+        let main_route = proxy
+            .call_route(&call("worktree=."))
+            .await?
+            .ok_or("a context string names a route")?;
+        assert_eq!(main_route.route, WorktreeRoute::for_root(&main)?);
+        let unknown = proxy
+            .call_route(&call("worktree=agent-b"))
+            .await
+            .err()
+            .ok_or("an unknown worktree is refused")?;
+        assert_eq!(
+            unknown.slug().as_str(),
+            "rift.server.context_worktree_unknown"
+        );
+        Ok(())
     }
 
     /// A proxy that never reached its server advertises the instructions it built from its

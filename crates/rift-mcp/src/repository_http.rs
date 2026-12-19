@@ -315,6 +315,9 @@ impl RepositoryWorkspaceRegistry {
 
     /// The workspace `request` names in its workspace root header, admitted and built on
     /// its first request. A request without the header names the authority root.
+    ///
+    /// Each request names its own workspace: the proxy sends the worktree the context of
+    /// each call names, so two calls on one connection read two worktrees at once.
     async fn requested_workspace(
         &self,
         request: &mut Request,
@@ -1604,6 +1607,135 @@ mod tests {
             root: None,
             namespace: None,
         }
+    }
+
+    /// The source of every syntax element the worktree `route` names holds, asked on
+    /// `peer` through a forwarded `tools/call`.
+    async fn routed_sources(
+        peer: &rmcp::Peer<rmcp::RoleClient>,
+        route: crate::proxy::WorktreeRoute,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        use rmcp::model::{CallToolRequest, ClientRequest, GetExtensions as _, ServerResult};
+
+        let arguments = serde_json::json!({
+            "query": "SELECT ?source { ?symbol a :Symbol . ?element a :SyntaxElement; :of ?symbol; :source ?source }"
+        });
+        let mut request = ClientRequest::CallToolRequest(CallToolRequest::new(
+            CallToolRequestParams::new("search").with_arguments(
+                arguments
+                    .as_object()
+                    .cloned()
+                    .ok_or("tool arguments must be an object")?,
+            ),
+        ));
+        request.extensions_mut().insert(route);
+        let ServerResult::CallToolResult(answer) = peer.send_request(request).await? else {
+            return Err("a tools/call answers a tool result".into());
+        };
+        Ok(answer
+            .structured_content
+            .as_ref()
+            .and_then(|content| content["answer"]["bindings"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["source"]["value"].as_str())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Two calls on one proxy connection, one with the context `worktree=.` and one with
+    /// `worktree=agent-a`, are served at once, and each answer holds the files of the
+    /// worktree its context names.
+    #[tokio::test]
+    async fn two_calls_on_one_connection_read_the_worktrees_their_contexts_name()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_protocol::context::ReadContext;
+
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path()).map_err(|error| error.to_string())?;
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        rift_history::fixture::commit_all(&main, "add package manifest");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        std::fs::write(agent.join("lib.rs"), "pub fn cedar() {}\n")?;
+        let server = repository_server(&main)
+            .await
+            .map_err(|error| error.to_string())?;
+        let connection = crate::proxy::connect_recorded_for_root(
+            &recorded_lock(&server),
+            Duration::from_secs(60),
+            &main,
+        )
+        .await?;
+        let peer = connection.peer();
+        let main_route =
+            crate::proxy::context_route(&main, ReadContext::parse("worktree=.")?).await?;
+        let agent_route =
+            crate::proxy::context_route(&main, ReadContext::parse("worktree=agent-a")?).await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (main_sources, agent_sources) = loop {
+            let (main_sources, agent_sources) = tokio::try_join!(
+                routed_sources(peer, main_route.clone()),
+                routed_sources(peer, agent_route.clone()),
+            )?;
+            let holds =
+                |sources: &[String], text: &str| sources.iter().any(|source| source == text);
+            if (holds(&main_sources, "pub fn amber() {}")
+                && holds(&agent_sources, "pub fn cedar() {}"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                break (main_sources, agent_sources);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            main_sources
+                .iter()
+                .any(|source| source == "pub fn amber() {}")
+                && !main_sources.iter().any(|source| source.contains("cedar")),
+            "worktree=. reads the main worktree: {main_sources:?}"
+        );
+        assert!(
+            agent_sources
+                .iter()
+                .any(|source| source == "pub fn cedar() {}")
+                && !agent_sources.iter().any(|source| source.contains("amber")),
+            "worktree=agent-a reads its own worktree: {agent_sources:?}"
+        );
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        assert_eq!(
+            retained_workspaces(registry).await.0,
+            {
+                let mut roots = vec![main.clone(), std::fs::canonicalize(&agent)?];
+                roots.sort();
+                roots
+            },
+            "one connection reads both worktrees"
+        );
+        connection.cancel().await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
     }
 
     /// One process serves the main worktree and a linked worktree, each with its own

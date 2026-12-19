@@ -4,7 +4,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "calls resolve their context here once the proxy routes each call by it"
+        reason = "the proxy routes each call by its worktree; reads take the commit, package and profile once the tools take the context"
     )
 )]
 mod context;
