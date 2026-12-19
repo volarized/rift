@@ -3947,6 +3947,25 @@ fn a_binary_root_that_declares_itself_refuses_the_inventory_the_library_placed()
 }
 
 #[test]
+fn a_binary_root_a_module_the_library_placed_declares_refuses_the_inventory() {
+    // The library holds `src/c.rs` at `app::c`, and the binary root `src/main.rs` declares
+    // it there as well. `src/c.rs` declares the binary root again through `#[path]`, so
+    // the module tree of the binary returns to its root below a module the library walk
+    // placed first: rustc refuses the crate as circular modules.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "mod c;\n"),
+            ("src/main.rs", "pub struct Root;\nmod c;\nfn main() {}\n"),
+            ("src/c.rs", "#[path = \"main.rs\"]\nmod b;\n"),
+            ("src/main/c.rs", "pub struct Leaf;\n"),
+        ],
+    );
+    assert!(prepared.anchors.is_empty());
+    assert!(prepared.shared_rust_modules.is_empty());
+}
+
+#[test]
 fn a_module_five_integration_tests_declare_has_an_address_in_each() {
     let names = ["alpha", "beta", "delta", "gamma", "omega"];
     let mut files = names
