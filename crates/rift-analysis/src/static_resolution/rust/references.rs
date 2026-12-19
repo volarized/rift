@@ -185,9 +185,10 @@ impl<'source> Index<'source> {
         range: ByteRange,
         occurrence: &mut StaticOccurrence,
     ) -> bool {
-        let Some(owner) = file.enclosing_callable(range).filter(|owner| {
-            RustSymbolKind::Function.matches(owner.symbol.kind) && owner.symbol.container.is_none()
-        }) else {
+        let Some(owner) = file
+            .enclosing_callable(range)
+            .filter(|owner| RustSymbolKind::Function.matches(owner.symbol.kind))
+        else {
             return false;
         };
         let Some(source) = self.occurrence(file, range, range, occurrence.role, owner) else {

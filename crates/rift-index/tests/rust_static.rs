@@ -3762,3 +3762,96 @@ fn test_rust_thread_local_statics_are_addressed_in_each_placement_of_their_modul
         assert!(has_address(&index, address), "missing {address}");
     }
 }
+
+/// Every call whose owner or target is declared below a `state` module, as the address
+/// tails after the project.
+fn state_calls(index: &WorkspaceIndex) -> std::collections::BTreeSet<(String, String)> {
+    let tail = |address: &rift_protocol::identity::SymbolAddress| {
+        let address = address.as_str();
+        let start = address
+            .find("/engine")
+            .or_else(|| address.find("/app"))
+            .expect("crate of the address");
+        address[start..].to_owned()
+    };
+    owned_occurrences(index)
+        .into_iter()
+        .filter(|edge| edge.kinds[0] == EdgeKind::Calls)
+        .map(|edge| {
+            (
+                tail(occurrence_owner(&edge)),
+                tail(&edge.target.candidate.owner),
+            )
+        })
+        .filter(|(from, _)| from.contains("/state#"))
+        .collect()
+}
+
+const SHARED_STATE_MANIFEST: &str =
+    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='engine'\n";
+
+#[test]
+fn test_rust_a_shared_module_calls_the_items_of_the_crate_that_owns_each_placement() {
+    // Each crate compiles `src/state.rs` on its own, so `run` of the library calls the
+    // library's `helper` alone, and `run` of the binary the binary's.
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\npub fn helper() {}\n"),
+            (
+                "src/main.rs",
+                "mod state;\nfn helper() {}\nfn main() { state::run(); }\n",
+            ),
+            ("src/state.rs", "pub fn run() { crate::helper(); }\n"),
+        ],
+    );
+    let expected = [
+        ("/engine/state#run", "/engine#helper"),
+        ("/app/state#run", "/app#helper"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+#[test]
+fn test_rust_a_shared_module_calls_the_methods_of_its_own_placement() {
+    // `value.run()` names `State::run` of the crate that compiles the placement.
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\nimpl State { pub fn run(&self) {} }\npub fn invoke(value: &State) { value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/engine/state#invoke", "/engine/state#State/run"),
+        ("/app/state#invoke", "/app/state#State/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+#[test]
+fn test_rust_a_shared_module_method_calls_the_items_of_its_own_crate() {
+    let (_directory, index) = fixture_index(
+        SHARED_STATE_MANIFEST,
+        &[
+            ("src/lib.rs", "pub mod state;\npub fn helper() {}\n"),
+            ("src/main.rs", "mod state;\nfn helper() {}\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "pub struct State;\nimpl State { pub fn run(&self) { crate::helper(); } }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/engine/state#State/run", "/engine#helper"),
+        ("/app/state#State/run", "/app#helper"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(state_calls(&index), expected.into_iter().collect());
+}

@@ -457,6 +457,29 @@ impl OccurrenceMembers {
         }
     }
 
+    /// The `owners` declared in `module` or an inline module of it, every one of them for a
+    /// use that states no module. A source several crates or module paths reach has one
+    /// member per placement at each declaration, and the nearest module below `module`
+    /// holds the one of the placement the use was resolved in.
+    fn placed(&self, owners: &[usize], module: Option<&SymbolAddress>) -> Vec<usize> {
+        let Some(module) = module else {
+            return owners.to_vec();
+        };
+        let base = module.path();
+        let depth = |position: &usize| {
+            let owner = self.contributions[*position].identity().owner();
+            let path = owner.path();
+            (owner.language() == module.language() && path.module().starts_with(base.module()))
+                .then(|| path.module().len())
+        };
+        let nearest = owners.iter().filter_map(depth).min();
+        owners
+            .iter()
+            .filter(|position| nearest.is_some() && depth(position) == nearest)
+            .copied()
+            .collect()
+    }
+
     /// The use of one captured static row.
     fn static_use(
         &self,
@@ -466,7 +489,7 @@ impl OccurrenceMembers {
         let unit = coordinate(row.source);
         let owners = match row.owner {
             Some(owner) => self.named(owner, &unit),
-            None => self.owning(&unit).to_vec(),
+            None => self.placed(self.owning(&unit), row.owner_module),
         };
         let range = row.callee.unwrap_or_else(|| rift_syntax::ByteRange {
             start: row.source.range().start(),
