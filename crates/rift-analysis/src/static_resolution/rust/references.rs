@@ -1164,20 +1164,21 @@ impl<'source> Namespaces<'source> {
             if let Some(owner) = self.cloned_owner(file, call, work, depth - 1) {
                 return Some(ReceiverOwner::Target(owner));
             }
-            let callable = self
-                .call_at_depth(file, call, work, depth - 1)
-                .or_else(|| {
-                    if call.callee != rift_syntax::StaticCallee::Unsupported {
-                        return None;
-                    }
-                    self.function_field(file, call.callee_range, work, depth - 1)
-                })?;
+            let (callable, declared) =
+                self.call_in_crate(file, call, work, depth - 1)
+                    .or_else(|| {
+                        if call.callee != rift_syntax::StaticCallee::Unsupported {
+                            return None;
+                        }
+                        self.function_field(file, call.callee_range, work, depth - 1)
+                            .map(|field| (field, super::CalleeCrate::Reader))
+                    })?;
             // A struct expression or tuple struct constructor makes a value of that struct.
             if RustSymbolKind::Struct.matches(callable.symbol.kind) {
                 return Some(ReceiverOwner::Target(callable));
             }
             return self
-                .returned(file, callable)
+                .returned(file, callable, declared)
                 .map(|returned| ReceiverOwner::Target(returned.owner));
         }
         self.receiver_owner_at_depth(file, initializer, work, depth - 1)
