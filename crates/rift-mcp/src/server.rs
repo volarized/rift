@@ -4518,19 +4518,6 @@ impl RiftMcp {
     }
 }
 
-impl RiftMcp {
-    /// The instructions `initialize` and `server/discover` answer: the global index's for a
-    /// workspace whose `[search] default_scope` is `global`, else the workspace's.
-    async fn served_instructions(&self) -> &'static str {
-        let (published, _) = read_published(&self.published).await.snapshot();
-        if published.configuration.search_configuration().default_scope == SearchScope::Global {
-            GLOBAL_INSTRUCTIONS
-        } else {
-            WORKSPACE_INSTRUCTIONS
-        }
-    }
-}
-
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RiftMcp {
     fn list_skills(
@@ -4814,21 +4801,17 @@ impl ServerHandler for RiftMcp {
     }
 
     /// Answers as rmcp's default does: keeps the client's parameters as the peer's and
-    /// negotiates the protocol version; records the request's duration. A workspace whose
-    /// `[search] default_scope` is `global` answers instructions that read the global index.
-    async fn initialize(
+    /// negotiates the protocol version, with the [`instructions`] of the served root; records
+    /// the request's duration.
+    fn initialize(
         &self,
         request: rmcp::model::InitializeRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
-        let instructions = self.served_instructions().await;
-        let mut answered;
+    ) -> impl std::future::Future<Output = Result<rmcp::model::InitializeResult, ErrorData>> {
+        let answered;
         let elapsed = rift_tracing::measure_elapsed!("initialize", {
             context.peer.set_peer_info(request.clone());
             answered = self.negotiate_initialize(&request);
-            if let Ok(info) = &mut answered {
-                info.instructions = Some(instructions.to_owned());
-            }
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
@@ -4839,7 +4822,7 @@ impl ServerHandler for RiftMcp {
                 elapsed,
                 Ending::of(&answered),
             );
-        answered
+        std::future::ready(answered)
     }
 
     /// Answers as rmcp's default does; records the request's duration.
@@ -4856,23 +4839,20 @@ impl ServerHandler for RiftMcp {
         std::future::ready(Ok(()))
     }
 
-    /// Answers as rmcp's default does, with the instructions `initialize` answers: a
-    /// workspace whose `[search] default_scope` is `global` describes the global index.
-    async fn discover(
+    /// Answers as rmcp's default does, with the instructions `initialize` answers.
+    fn discover(
         &self,
         _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::DiscoverResult, ErrorData> {
-        let mut info = self.get_info();
-        info.instructions = Some(self.served_instructions().await.to_owned());
-        Ok(rmcp::model::DiscoverResult::from_server_info(
+    ) -> impl std::future::Future<Output = Result<rmcp::model::DiscoverResult, ErrorData>> {
+        std::future::ready(Ok(rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
-            info,
+            self.get_info(),
         )
-        .with_ttl_ms(crate::output::LISTING_TTL_MS))
+        .with_ttl_ms(crate::output::LISTING_TTL_MS)))
     }
 
-    /// Carries no instructions: `initialize` and `discover` add the ones the published
-    /// configuration selects.
+    /// Carries the [`instructions`] of the served root, which `initialize` and `discover`
+    /// answer.
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(
             ServerCapabilities::builder()
@@ -4881,25 +4861,31 @@ impl ServerHandler for RiftMcp {
                 .enable_skills()
                 .build(),
         )
-        .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")));
+        .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")))
+        .with_instructions(instructions(&self.root));
         info.meta = Some(crate::identity::identity_meta(&self.identity));
         info
     }
 }
 
-/// The `initialize` instructions of a server reading its workspace.
-const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: `symbols` and `search` find \
-     declarations and their source addresses; `resources/read` reads source bytes, `edges` reads the direct edges of one symbol, and `flows` reads the call paths \
-     from one symbol to another. \
-     The rift://map resource reports effective language settings \
-     and project layout. `rift server logs` reads the server's recorded diagnostics, \
-     including while a tool refuses.";
-
-/// The `initialize` instructions of a server whose `[search] default_scope` is `global`: it
-/// selects global search examples while symbols continues to read the served workspace.
-const GLOBAL_INSTRUCTIONS: &str = "Read the global index of package and runtime releases: \
-     search finds their declarations, naming releases with `:packages` in `SERVICE :search`; \
-     symbols selects candidates in the served workspace; resources/read reads a selected source address.";
+/// The instructions `initialize` and `server/discover` answer for the project at `root`:
+/// they point to `rift://map` first, name each read tool with its use, and say that every
+/// call names its worktree when the project has several. `rift mcp` builds the same text
+/// from its own root, so a client reads it before the workspace server is up.
+pub(crate) fn instructions(root: &Path) -> String {
+    format!(
+        "Rift provides codebase information for {root}. Use it to read the codebase: its index \
+         stays in sync with your changes. Read the `rift://map` resource first for the project \
+         layout and files; if it recommends extra configuration, apply it with the `rift` CLI. \
+         Use `search` to find symbols, `symbols` to read a symbol's outline (useful while \
+         planning), and `sources` to read the code of a symbol. Use `change` to compare two \
+         worktrees or two branches, and `edges` and `flows` to follow the code paths between \
+         symbols. Rift works with worktrees: when the project has several, every call must pass \
+         `context`, for example `worktree=.` for the main worktree or `worktree=agent-a` for a \
+         linked one. Each answer repeats the context it read.",
+        root = root.display()
+    )
+}
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.
 ///
@@ -5044,53 +5030,63 @@ mod global_api;
 #[cfg(test)]
 mod tests {
     mod source_resources;
-    /// `initialize` describes the global index on a server whose `[search] default_scope`
-    /// is `global`, and the workspace on one reading it by default.
+    /// `initialize` answers the instructions of the served root, whatever the default scope.
     #[tokio::test]
-    async fn initialize_instructions_follow_the_default_scope() -> TestResult {
-        assert_instructions_follow_the_default_scope(rmcp::ClientLifecycleMode::Initialize).await
+    async fn initialize_answers_the_instructions_of_the_root() -> TestResult {
+        assert_instructions_name_the_root(rmcp::ClientLifecycleMode::Initialize).await
     }
 
-    /// `server/discover` answers the instructions `initialize` does, for both scopes.
+    /// `server/discover` answers the instructions `initialize` does.
     #[tokio::test]
-    async fn discover_instructions_follow_the_default_scope() -> TestResult {
-        assert_instructions_follow_the_default_scope(rmcp::ClientLifecycleMode::Discover {
+    async fn discover_answers_the_instructions_of_the_root() -> TestResult {
+        assert_instructions_name_the_root(rmcp::ClientLifecycleMode::Discover {
             preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
         })
         .await
     }
 
-    /// The workspace instructions name every read tool, so a client learns `edges` and
-    /// `flows` exist before it lists the tools.
+    /// The instructions name the project folder, point to `rift://map`, and name each read
+    /// tool and the `context` argument in backticks.
     #[test]
-    fn workspace_instructions_name_every_read_tool() {
+    fn instructions_name_the_folder_the_map_and_every_read_tool() {
+        let text = super::instructions(std::path::Path::new("/work/example-project"));
+        assert!(
+            text.starts_with("Rift provides codebase information for /work/example-project. "),
+            "{text}"
+        );
         let tools = RiftMcp::tool_router().list_all();
-        for name in ["symbols", "search", "edges", "flows"] {
+        for name in ["search", "symbols", "change", "edges", "flows"] {
             assert!(
                 tools.iter().any(|tool| tool.name == name),
                 "the served surface must carry {name}"
             );
-            assert!(
-                super::WORKSPACE_INSTRUCTIONS.contains(&format!("`{name}`")),
-                "{name}: {}",
-                super::WORKSPACE_INSTRUCTIONS
-            );
+        }
+        for named in [
+            "rift://map",
+            "search",
+            "symbols",
+            "sources",
+            "change",
+            "edges",
+            "flows",
+            "context",
+            "worktree=.",
+            "worktree=agent-a",
+        ] {
+            assert!(text.contains(&format!("`{named}`")), "{named}: {text}");
         }
     }
 
     /// Opens a client with `lifecycle` against a workspace reading its index by default and
     /// one whose `[search] default_scope` is `global`, and asserts the instructions it reads
-    /// and the `search` examples `tools/list` answers. The listing also opens the session a
-    /// `server/discover` probe leaves unselected.
-    async fn assert_instructions_follow_the_default_scope(
-        lifecycle: rmcp::ClientLifecycleMode,
-    ) -> TestResult {
+    /// name the served root and the `search` examples `tools/list` answers follow the scope.
+    /// The listing also opens the session a `server/discover` probe leaves unselected.
+    async fn assert_instructions_name_the_root(lifecycle: rmcp::ClientLifecycleMode) -> TestResult {
         use rmcp::ClientServiceExt as _;
-        for (configuration, expected, reads_global) in [
-            ("", super::WORKSPACE_INSTRUCTIONS, false),
+        for (configuration, reads_global) in [
+            ("", false),
             (
                 "[global]\nenabled = false\n\n[search]\ndefault_scope = \"global\"\n",
-                super::GLOBAL_INSTRUCTIONS,
                 true,
             ),
         ] {
@@ -5112,8 +5108,8 @@ mod tests {
                 .peer_info()
                 .and_then(|info| info.instructions.clone());
             assert_eq!(
-                instructions.as_deref(),
-                Some(expected),
+                instructions,
+                Some(super::instructions(&root)),
                 "{lifecycle:?} {configuration:?}"
             );
             let mut expected_tools = RiftMcp::tool_router().list_all();

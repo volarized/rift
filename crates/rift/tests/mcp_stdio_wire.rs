@@ -66,6 +66,27 @@ async fn search(
     Err("search kept refusing while the workspace prepared".into())
 }
 
+/// Asserts that `result` carries the instructions `rift mcp` builds for the project at
+/// `root`: they name the folder and point to `rift://map` first.
+fn assert_instructions(method: &str, result: &Value, root: &std::path::Path) -> TestResult {
+    let root = root.canonicalize()?;
+    let Some(instructions) = result["instructions"].as_str() else {
+        return Err(format!("{method} answered no instructions: {result}").into());
+    };
+    assert!(
+        instructions.starts_with(&format!(
+            "Rift provides codebase information for {}. ",
+            root.display()
+        )),
+        "{method} instructions name the project folder: {instructions}"
+    );
+    assert!(
+        instructions.contains("Read the `rift://map` resource first"),
+        "{method} instructions point to rift://map: {instructions}"
+    );
+    Ok(())
+}
+
 fn search_arguments() -> Value {
     json!({"name": "search", "arguments": {"query": "ASK { ?subject a :Symbol }"}})
 }
@@ -83,6 +104,8 @@ async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
         .request(1, "server/discover", with_meta(json!({})))
         .await?;
     let discovered = complete_result("server/discover", &discovered)?;
+    // The first answer, before any tool call, already carries the full instructions.
+    assert_instructions("server/discover", discovered, root)?;
     assert_eq!(discovered["ttlMs"], 3_600_000, "{discovered}");
     assert_eq!(discovered["cacheScope"], "private", "{discovered}");
     assert!(
@@ -186,6 +209,7 @@ async fn a_client_that_opens_with_initialize_still_connects() -> TestResult {
         return Err(format!("initialize answered no result: {initialized}").into());
     };
     assert_server_info("initialize", initialized);
+    assert_instructions("initialize", initialized, root)?;
     assert_eq!(
         initialized["protocolVersion"], "2025-11-25",
         "{initialized}"
