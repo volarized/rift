@@ -761,7 +761,7 @@ fn test_config_cli_uncommitted_main_edit_restarts_but_linked_edit_keeps_the_serv
 
     let changed = original.replace("workspaces = 16", "workspaces = 19");
     fs::write(linked.join("rift.toml"), &changed)?;
-    // Four seconds exceeds the one-second watch tick and two-second restart settle.
+    // Keep checking past the configuration watch's restart settle window.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < deadline {
         let serving = server_cli::serving_document(&root).ok_or("the main server still serves")?;
