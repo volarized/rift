@@ -185,6 +185,9 @@ struct ModuleWalk {
     /// Roots of the Cargo targets other than a library, walked once every library walk
     /// ends, so a module a library reaches keeps its library namespace.
     targets: Pending,
+    /// Files a walk reached at a module path another walk placed them at: the walk
+    /// follows their module declarations for its own cycles and budget, and places nothing.
+    retraced: Pending,
     /// Files the module trees of several targets reach under different module paths, with
     /// those paths: no target walk assigns them a single namespace.
     contested: Contested,
@@ -213,6 +216,7 @@ impl ModuleWalk {
             assigned,
             pending,
             targets,
+            retraced: Pending::new(),
             contested,
             projected: BTreeMap::new(),
             in_targets: false,
@@ -281,6 +285,53 @@ impl ModuleWalk {
         true
     }
 
+    /// Follows the module declarations of a file its walk reached at a module path another
+    /// walk placed it at. Cargo compiles each target as its own crate, so the walk judges
+    /// its cycles and budget below the file as well; the placement stays the other walk's.
+    /// Answers `false` when the module tree of the walk is refused.
+    fn retrace(
+        &mut self,
+        input: &ModulePlacementInput<'_>,
+        (inventory, originals, configurations): (
+            &BTreeMap<&str, &super::SelectedFile<'_>>,
+            &Originals<'_>,
+            &configuration::Configurations<'_>,
+        ),
+        (path, namespace, directory, scope, library, walk): PendingRoot,
+    ) -> bool {
+        let Some(file) = original_file(inventory, originals, &path) else {
+            return true;
+        };
+        let configuration = configurations.file(path.as_str());
+        let mut ordinary =
+            module_children(file, &directory, inventory, input.syntax(), &configuration);
+        retain_selected_module_routes(file, &configuration, &mut ordinary);
+        let (children, _) = macros::children(
+            file,
+            &directory,
+            inventory,
+            originals,
+            (
+                scope,
+                &mut std::collections::BTreeSet::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ),
+            input.syntax(),
+            (library, &ordinary, configurations),
+        );
+        self.routes.declare(walk, &path, &children);
+        queue_module_children(
+            input.namespace(),
+            file.syntax.language(),
+            &namespace,
+            (library, walk, self.in_targets.then_some(&self.contested)),
+            children,
+            (&mut self.assigned, &mut self.routes),
+            (&mut self.pending, &mut self.retraced),
+        )
+    }
+
     /// Walks the module tree of each queued root in queue order, then of each target
     /// root. Answers `false` when a child module has no valid name, which refuses the
     /// whole inventory.
@@ -295,14 +346,27 @@ impl ModuleWalk {
     ) -> bool {
         let mut steps = WalkSteps::default();
         loop {
-            let next = match self.pending.pop_front() {
-                Some(next) => Some(next),
-                None => self.next_target(),
+            let (next, retraced) = match self.pending.pop_front() {
+                Some(next) => (Some(next), false),
+                None => match self.retraced.pop_front() {
+                    Some(next) => (Some(next), true),
+                    None => (self.next_target(), false),
+                },
             };
             let Some((path, namespace, directory, scope, library, walk)) = next else {
                 break;
             };
             self.routes.enter(walk, &path, &namespace);
+            if retraced {
+                if !self.retrace(
+                    input,
+                    (inventory, originals, configurations),
+                    (path, namespace, directory, scope, library, walk),
+                ) {
+                    return false;
+                }
+                continue;
+            }
             let original = WalkSteps::time(&mut steps.original_file, || {
                 original_file(inventory, originals, &path)
             });
@@ -356,7 +420,7 @@ impl ModuleWalk {
                     (library, walk, Some(&self.contested)),
                     children,
                     (&mut self.assigned, &mut self.routes),
-                    &mut self.pending,
+                    (&mut self.pending, &mut self.retraced),
                 ) {
                     return false;
                 }
@@ -434,7 +498,7 @@ impl ModuleWalk {
                     (library, walk, self.in_targets.then_some(&self.contested)),
                     children,
                     (&mut self.assigned, &mut self.routes),
-                    &mut self.pending,
+                    (&mut self.pending, &mut self.retraced),
                 )
             });
             if !queued {
@@ -728,7 +792,8 @@ fn place_implementations(
 /// Queues children with valid namespaces and records checked literal assignments for later validation.
 ///
 /// A target walk queues a contested file at every module path without assigning it, and
-/// leaves a file another walk assigned to its first namespace.
+/// leaves a file another walk assigned to its first namespace. A file another walk placed
+/// at the same module path joins `retraced`, so each walk follows its own module tree.
 fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
@@ -736,7 +801,7 @@ fn queue_module_children(
     (library, walk, contested): (bool, usize, Option<&Contested>),
     children: Vec<(String, Vec<String>, macros::Scope)>,
     assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
-    pending: &mut Pending,
+    (pending, retraced): (&mut Pending, &mut Pending),
 ) -> bool {
     let (assigned, routes) = assignments;
     for (child, local, child_scope) in children {
@@ -755,6 +820,7 @@ fn queue_module_children(
         // file at this module path ends the step: another target may already hold it there.
         let placed = assigned.get(&child) == Some(&child_namespace)
             || routes.reached(&child, &child_namespace);
+        let held = routes.holds(walk, &child, &child_namespace);
         // A module path below one the walk of this target root already holds the file at
         // is a module cycle; rustc refuses it as circular modules. Another target may hold
         // the file above this path: its module tree is a separate crate.
@@ -777,6 +843,19 @@ fn queue_module_children(
             return false;
         }
         if placed {
+            // Another walk placed the file here; this walk still follows the module
+            // declarations below it once, for its own cycles and budget.
+            if !held {
+                let child_directory = macros::child_directory(&child).to_owned();
+                retraced.push_back((
+                    child,
+                    child_namespace,
+                    child_directory,
+                    child_scope,
+                    library,
+                    walk,
+                ));
+            }
             continue;
         }
         if contested.is_some_and(|contested| contested.contains_key(&child))

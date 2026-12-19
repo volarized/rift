@@ -140,6 +140,13 @@ impl Routes {
             .is_some_and(|reach| reach.cycles(path, namespace))
     }
 
+    /// Whether `walk` holds `path` at module `namespace`.
+    pub(super) fn holds(&self, walk: usize, path: &str, namespace: &[String]) -> bool {
+        self.walks
+            .get(&walk)
+            .is_some_and(|reach| reach.holds(path, namespace))
+    }
+
     /// Records the declarations of `parent` that reach each of `children` in `walk`.
     pub(super) fn declare(
         &mut self,
