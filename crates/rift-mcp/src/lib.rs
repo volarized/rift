@@ -1,5 +1,13 @@
 //! Model Context Protocol transport boundary.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "calls resolve their context here once the proxy routes each call by it"
+    )
+)]
+mod context;
 mod election;
 mod failure;
 mod feedback;

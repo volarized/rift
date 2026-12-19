@@ -14,9 +14,11 @@ mod git_index;
 mod repository;
 mod source;
 mod working;
+mod worktrees;
 pub use source::{GitSourceFile, GitSourceSelection, GitSourceState, validate_saved_submodule};
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use git_index::{GitIndexSnapshot, GitIndexSource};
 pub use repository::{Repository, ResolvedRevision, TreeFile};
 pub use working::{WorkingForm, WorkingForms};
+pub use worktrees::{GitWorktree, NamedRevision};
