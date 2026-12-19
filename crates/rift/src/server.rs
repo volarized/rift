@@ -6,9 +6,8 @@
 //! recorded server to shut down over its own stop route, and ends a server
 //! still starting through the process its election record names; `restart`
 //! chains the two; `status` prints one probe's
-//! classification and changes nothing. Every wait is a bounded poll over
+//! classification and changes nothing. CLI waits are bounded polls over
 //! [`rift_mcp::probe`] and, when stopping, the original process handle.
-//! The election module itself never polls.
 
 mod list;
 
@@ -1156,9 +1155,9 @@ async fn serve_foreground(
     stopped.and(search).and(logs)
 }
 
-/// Starts the server that replaces this one, once this one released its election: the main
-/// worktree's `rift.toml` changed a setting the server reads when it starts. The new server
-/// is detached, so it outlives this process.
+/// Starts the server that replaces this one: the main worktree's `rift.toml` changed a
+/// setting the server reads when it starts. The new server is detached, so it outlives this
+/// process, and retries its claim while this process still holds the retired election.
 fn start_replacement(root: &Path) {
     if let Err(error) = spawn_detached_server(root) {
         rift_tracing::error!(
