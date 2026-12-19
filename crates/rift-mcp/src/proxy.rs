@@ -258,6 +258,9 @@ struct RiftProxy {
     accepted_root: Option<Arc<Path>>,
     owner: SymbolNamespace,
     identity: Arc<ProductIdentity>,
+    /// The instructions every advertisement carries, built from the canonical primary root
+    /// when the proxy starts, so the first answer has them before any upstream connect.
+    instructions: Arc<str>,
     upstream: Arc<tokio::sync::Mutex<UpstreamSlot>>,
     advertised: Arc<std::sync::Mutex<Option<ServerConfig>>>,
     /// How long one forwarded request may go unanswered: see [`forward_budget`].
@@ -411,6 +414,9 @@ impl RiftProxy {
             forward_budget(server),
         );
         proxy.accepted_root = registrations.primary_root().map(Arc::from);
+        if let Some(primary) = registrations.primary_root() {
+            proxy.instructions = Arc::from(crate::server::instructions(primary));
+        }
         proxy.registrations = Arc::new(registrations);
         proxy.backends = Arc::new(backends);
         proxy
@@ -428,6 +434,7 @@ impl RiftProxy {
             accepted_root: None,
             owner,
             identity: Arc::new(identity),
+            instructions: Arc::from(crate::server::instructions(root)),
             upstream: Arc::new(tokio::sync::Mutex::new(UpstreamSlot::empty())),
             advertised: Arc::new(std::sync::Mutex::new(None)),
             forward_budget,
@@ -768,11 +775,11 @@ impl RiftProxy {
 
     /// The info advertised downstream: the upstream's mirrored
     /// advertisement once a connect succeeded, and a tools-enabled fallback
-    /// naming this binary before then.
+    /// naming this binary before then. Both carry this proxy's instructions.
     fn advertised_info(&self) -> ServerConfig {
         self.lock_advertised()
             .clone()
-            .unwrap_or_else(|| fallback_info(&self.identity))
+            .unwrap_or_else(|| fallback_info(&self.identity, &self.instructions))
     }
 
     /// Records the connected upstream's advertisement for `get_info`.
@@ -780,7 +787,7 @@ impl RiftProxy {
         let Some(peer_info) = running.peer_info() else {
             return;
         };
-        *self.lock_advertised() = Some(mirrored_info(&peer_info));
+        *self.lock_advertised() = Some(mirrored_info(&peer_info, &self.instructions));
     }
 
     /// The advertised slot, recovered from a poisoned lock: the stored
@@ -1519,8 +1526,9 @@ fn forwarded_error(error: ServiceError) -> Result<ErrorData, RiftError> {
     }
 }
 
-/// The advertisement served before the first successful upstream connect.
-fn fallback_info(identity: &ProductIdentity) -> ServerConfig {
+/// The advertisement served before the first successful upstream connect, with the
+/// `instructions` the proxy built from its root.
+fn fallback_info(identity: &ProductIdentity, instructions: &str) -> ServerConfig {
     let mut info = ServerConfig::new(
         ServerCapabilities::builder()
             .enable_tools()
@@ -1528,17 +1536,20 @@ fn fallback_info(identity: &ProductIdentity) -> ServerConfig {
             .enable_skills()
             .build(),
     )
-    .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")));
+    .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")))
+    .with_instructions(instructions);
     info.meta = Some(crate::identity::identity_meta(identity));
     info
 }
 
-/// The upstream's negotiated facts as this proxy's own advertisement.
+/// The upstream's negotiated facts as this proxy's own advertisement, with the
+/// `instructions` the proxy built from its root: they stay the text the first answer
+/// carried.
 ///
 /// The protocol version is a starting point only: initialize re-negotiates
 /// it against the downstream client. An upstream that named no
 /// implementation identity falls back to this binary's own.
-fn mirrored_info(peer_info: &ServerPeerInfo) -> ServerConfig {
+fn mirrored_info(peer_info: &ServerPeerInfo, instructions: &str) -> ServerConfig {
     let mut info = ServerConfig::new(peer_info.capabilities.clone())
         .with_protocol_version(peer_info.protocol_version.clone())
         .with_server_info(
@@ -1547,21 +1558,23 @@ fn mirrored_info(peer_info: &ServerPeerInfo) -> ServerConfig {
                 .clone()
                 .unwrap_or_else(|| Implementation::new("rift", env!("CARGO_PKG_VERSION"))),
         );
-    info.instructions.clone_from(&peer_info.instructions);
+    info.instructions = Some(instructions.to_owned());
     info.meta.clone_from(&peer_info.meta);
     info
 }
 
 impl ServerHandler for RiftProxy {
-    async fn discover(
+    /// Answers with this proxy's advertisement, whose instructions it built at start, so
+    /// the first answer carries them before any upstream connect.
+    fn discover(
         &self,
         _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::DiscoverResult, ErrorData> {
-        Ok(rmcp::model::DiscoverResult::from_server_info(
+    ) -> impl std::future::Future<Output = Result<rmcp::model::DiscoverResult, ErrorData>> {
+        std::future::ready(Ok(rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             self.get_info(),
         )
-        .with_ttl_ms(crate::output::LISTING_TTL_MS))
+        .with_ttl_ms(crate::output::LISTING_TTL_MS)))
     }
 
     async fn list_skills(
@@ -2424,10 +2437,25 @@ mod tests {
 
     #[test]
     fn fallback_advertisement_names_rift_and_enables_tools() {
-        let info = fallback_info(&test_identity());
+        let info = fallback_info(&test_identity(), "local instructions");
         assert_eq!(info.server_info.name, "rift");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
+        assert_eq!(info.instructions.as_deref(), Some("local instructions"));
+    }
+
+    /// A proxy that never reached its server advertises the instructions it built from its
+    /// own root, so a client that reads them once gets the full text.
+    #[test]
+    fn fallback_info_carries_the_instructions_before_any_upstream_connect() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        assert!(proxy.lock_advertised().is_none(), "no upstream connected");
+        let root = directory.path().canonicalize().expect("canonical root");
+        assert_eq!(
+            proxy.advertised_info().instructions,
+            Some(crate::server::instructions(&root))
+        );
     }
 
     #[test]
@@ -2437,8 +2465,12 @@ mod tests {
             ServerCapabilities::builder().enable_tools().build(),
         )
         .with_instructions("upstream instructions");
-        let info = mirrored_info(&peer_info);
-        assert_eq!(info.instructions.as_deref(), Some("upstream instructions"));
+        let info = mirrored_info(&peer_info, "local instructions");
+        assert_eq!(
+            info.instructions.as_deref(),
+            Some("local instructions"),
+            "the proxy keeps the instructions it built"
+        );
         assert!(info.capabilities.tools.is_some());
         assert_eq!(
             info.server_info.name, "rift",
@@ -2451,7 +2483,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
         assert_eq!(proxy.advertised_info().server_info.name, "rift");
-        let mirrored = fallback_info(&test_identity()).with_instructions("recorded");
+        let mirrored = fallback_info(&test_identity(), "").with_instructions("recorded");
         *proxy.lock_advertised() = Some(mirrored);
         assert_eq!(
             proxy.advertised_info().instructions.as_deref(),
@@ -2634,7 +2666,7 @@ mod tests {
         );
         assert_eq!(proxy.advertised_info().server_info.name, "rift");
         *proxy.lock_advertised() =
-            Some(fallback_info(&test_identity()).with_instructions("recovered"));
+            Some(fallback_info(&test_identity(), "").with_instructions("recovered"));
         assert_eq!(
             proxy.advertised_info().instructions.as_deref(),
             Some("recovered")
