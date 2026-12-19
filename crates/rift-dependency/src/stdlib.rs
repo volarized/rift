@@ -22,8 +22,11 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::ProjectPath;
 
 use crate::context::{InstallFolder, InstallLocation, is_whole_version};
-use crate::manifest::read_static_file;
-use crate::node::{NPM_MANAGER, PACKAGE_MANIFEST_FILE_NAME, parse_package_manifest};
+use crate::manifest::{WorkspacePaths, read_static_file};
+use crate::node::{
+    NPM_MANAGER, PACKAGE_MANIFEST_FILE_NAME, npm_selector, parse_package_manifest,
+    version_availability,
+};
 use crate::resolver::{
     CommandOutput, ContextInputs, FileObservation, ResolverName, StaticInputs, ToolchainCommand,
 };
@@ -413,44 +416,27 @@ fn rust_version(
         read.push(ProjectPath((*file).to_owned()));
         let text = pin_text(inputs, &request.root.join(file))?;
         let pin = rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])?;
-        let (kind, value) = match &pin {
-            Pin::Exact(value) => (LanguageVersionKind::Version, value),
-            Pin::Requirement(value) => (LanguageVersionKind::Requirement, value),
-            Pin::Named(value) => (LanguageVersionKind::Channel, value),
-        };
-        let version = LanguageVersion {
-            kind,
-            value: value.clone(),
-            file: Some(ProjectPath((*file).to_owned())),
-        };
-        Some((pin.selector(), version))
+        Some(VersionOutcome::declared(pin, file))
     });
     let toolchain_file = pinned
         .as_ref()
-        .and_then(|(_, version)| version.file.clone());
+        .and_then(|outcome| outcome.version.as_ref())
+        .and_then(|version| version.file.clone());
     let pinned = pinned.or_else(|| {
         let file = crate::cargo::CARGO_MANIFEST_FILE_NAME;
         read.push(ProjectPath(file.to_owned()));
         let maximum = inputs.collection().project_size.bytes();
         let text = file_text(inputs, &request.root.join(file), maximum)?;
         let value = crate::cargo::rust_version_minimum(&text)?;
-        Some((
-            PackageSelector::Requirement(format!(">={value}")),
-            LanguageVersion {
-                kind: LanguageVersionKind::Minimum,
-                value,
-                file: Some(ProjectPath(file.to_owned())),
-            },
-        ))
+        let mut outcome = VersionOutcome::read(PackageSelector::Requirement(format!(">={value}")));
+        outcome.version = Some(LanguageVersion {
+            kind: LanguageVersionKind::Minimum,
+            value,
+            file: Some(ProjectPath(file.to_owned())),
+        });
+        Some(outcome)
     });
-    let mut fallback = match pinned {
-        Some((selector, version)) => {
-            let mut outcome = VersionOutcome::read(selector);
-            outcome.version = Some(version);
-            outcome
-        }
-        None => VersionOutcome::read(any()),
-    };
+    let mut fallback = pinned.unwrap_or_else(|| VersionOutcome::read(any()));
     if !request.execution {
         return fallback;
     }
@@ -646,7 +632,20 @@ fn typescript_version(
         });
     match declared {
         Some(value) => {
-            VersionOutcome::declared(Pin::Requirement(value), PACKAGE_MANIFEST_FILE_NAME)
+            let workspace = WorkspacePaths::new(root, inputs);
+            if version_availability(&value, root, &workspace, inputs)
+                != Some(PackageAvailability::Canonical)
+            {
+                return VersionOutcome::read(any());
+            }
+            let pin = match npm_selector(&value) {
+                PackageSelector::Version(version) => Pin::Exact(version),
+                PackageSelector::Requirement(requirement) if requirement == value => {
+                    Pin::Requirement(requirement)
+                }
+                PackageSelector::Requirement(_) => return VersionOutcome::read(any()),
+            };
+            VersionOutcome::declared(pin, PACKAGE_MANIFEST_FILE_NAME)
         }
         None => VersionOutcome::read(any()),
     }
@@ -1811,6 +1810,10 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
                 r#"{"packages":{"node_modules/typescript":{"version":"5.9.3"}}}"#,
             ),
             (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/ts":{"name":"typescript","version":"5.9.3"}}}"#,
+            ),
+            (
                 "bun.lock",
                 r#"{
                     // Bun writes JSONC.
@@ -1875,6 +1878,46 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
     }
 
     #[test]
+    fn test_typescript_manifest_version_uses_npm_classification() {
+        for (value, selector, kind) in [
+            (
+                "5.9.3",
+                version("5.9.3"),
+                Some(LanguageVersionKind::Version),
+            ),
+            (
+                "latest",
+                range("latest"),
+                Some(LanguageVersionKind::Requirement),
+            ),
+            ("catalog:", range(">=0"), None),
+            ("catalog:tools", range(">=0"), None),
+            ("workspace:*", range(">=0"), None),
+            ("file:./typescript", range(">=0"), None),
+            ("link:./typescript", range(">=0"), None),
+            ("https://example.test/typescript.tgz", range(">=0"), None),
+            ("git+https://example.test/typescript", range(">=0"), None),
+        ] {
+            let manifest = serde_json::json!({"devDependencies": {"typescript": value}});
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/package.json"), manifest.to_string());
+
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+            assert_eq!(selector_of(&answer, "typescript"), selector, "{value}");
+            assert_eq!(
+                answer.typescript_version,
+                kind.map(|kind| LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath("package.json".to_owned())),
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn test_typescript_unreadable_or_unpinned_lockfile_uses_the_manifest_range() {
         for (file, lockfile) in [
             ("package-lock.json", "{"),
@@ -1922,6 +1965,10 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             (
                 "package-lock.json",
                 r#"{"packages":{"node_modules/@types/node":{"version":"22.10.2"}}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/node-types":{"name":"@types/node","version":"22.10.2"}}}"#,
             ),
             (
                 "bun.lock",
