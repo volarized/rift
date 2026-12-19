@@ -4016,12 +4016,26 @@ fn a_thread_local_static_has_an_address_in_each_placement_of_its_module() {
 /// A library whose module tree is a diamond of `#[path]` includes `depth` levels deep: two
 /// files at each level both include the two files of the next, which declare `Leaf`.
 fn path_diamond(depth: usize) -> super::super::PreparedModule {
+    path_diamond_with("[package]\nname='app'\nversion='0.1.0'\n", depth, &[])
+}
+
+/// The diamond of `path_diamond` in a package of `manifest` that also holds `others`.
+fn path_diamond_with(
+    manifest: &str,
+    depth: usize,
+    others: &[(&str, &str)],
+) -> super::super::PreparedModule {
     let include = |level: usize| {
         format!(
             "#[path = \"l{level}.rs\"]\npub mod left;\n#[path = \"r{level}.rs\"]\npub mod right;\n"
         )
     };
     let mut files = vec![("src/lib.rs".to_owned(), include(0))];
+    files.extend(
+        others
+            .iter()
+            .map(|(path, source)| ((*path).to_owned(), (*source).to_owned())),
+    );
     for level in 0..depth {
         files.push((format!("src/l{level}.rs"), include(level + 1)));
         files.push((format!("src/r{level}.rs"), include(level + 1)));
@@ -4036,7 +4050,108 @@ fn path_diamond(depth: usize) -> super::super::PreparedModule {
         .iter()
         .map(|(path, source)| (path.as_str(), source.as_str()))
         .collect::<Vec<_>>();
-    prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected)
+    prepared_project(manifest, &selected)
+}
+
+#[test]
+fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
+    // Three levels give the leaf eight module paths per crate, the whole budget of the two
+    // declarations that reach it. The binary named after the package walks the diamond
+    // again below its own module names.
+    let prepared = path_diamond_with(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        3,
+        &[(
+            "src/main.rs",
+            "#[path = \"l0.rs\"]\nmod first;\n#[path = \"r0.rs\"]\nmod second;\nfn main() {}\n",
+        )],
+    );
+    let leaves = projected_addresses(&prepared, "src/l3.rs", "Leaf");
+    for expected in [
+        "rift://symbol/rust/app/left/left/left/left#Leaf",
+        "rift://symbol/rust/app/right/right/right/left#Leaf",
+        "rift://symbol/rust/app/first/left/left/left#Leaf",
+        "rift://symbol/rust/app/second/right/right/left#Leaf",
+    ] {
+        assert!(leaves.iter().any(|leaf| leaf == expected), "{expected}");
+    }
+    assert_eq!(leaves.len(), 16, "{leaves:?}");
+}
+
+#[test]
+fn declarations_of_another_target_leave_the_budget_of_a_walk_alone() {
+    // Four levels give the leaf sixteen module paths in the library, past the eight its
+    // two declarations there allow. The two declarations of the tool belong to its own
+    // walk.
+    let prepared = path_diamond_with(
+        "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='tool'\npath='src/tool.rs'\n",
+        4,
+        &[(
+            "src/tool.rs",
+            "#[path = \"l4.rs\"]\nmod first;\n#[path = \"l4.rs\"]\nmod second;\nfn main() {}\n",
+        )],
+    );
+    assert!(prepared.anchors.is_empty());
+}
+
+#[test]
+fn a_module_a_library_and_its_binary_reach_at_nested_paths_has_both_addresses() {
+    // The library holds the file at `app::shared`; the binary named after the package
+    // reaches it one module below that path through another parent file. Each target is
+    // its own crate, so this is no module cycle.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "#[path = \"common.rs\"]\npub mod shared;\n"),
+            (
+                "src/main.rs",
+                "#[path = \"other.rs\"]\nmod shared;\nfn main() {}\n",
+            ),
+            ("src/other.rs", "#[path = \"common.rs\"]\npub mod nested;\n"),
+            ("src/common.rs", "pub struct Common;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[("src/common.rs", "Common", "app/shared#Common")],
+    );
+    assert_projected(
+        &prepared,
+        "src/common.rs",
+        "Common",
+        &["app/shared/nested#Common"],
+    );
+}
+
+#[test]
+fn a_module_one_target_declares_sixty_five_times_has_every_address() {
+    let declarations = (0..65)
+        .map(|index| format!("#[path = \"support/shared.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("tests/first.rs", declarations.as_str()),
+            (
+                "tests/second.rs",
+                "#[path = \"support/shared.rs\"]\nmod only;\n",
+            ),
+            ("tests/support/shared.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    let helpers = projected_addresses(&prepared, "tests/support/shared.rs", "helper");
+    assert_eq!(helpers.len(), 66, "{helpers:?}");
+    for expected in [
+        "rift://symbol/rust/first/m0#helper",
+        "rift://symbol/rust/first/m64#helper",
+        "rift://symbol/rust/second/only#helper",
+    ] {
+        assert!(
+            helpers.iter().any(|helper| helper == expected),
+            "{expected}"
+        );
+    }
 }
 
 #[test]
