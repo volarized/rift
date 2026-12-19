@@ -15,6 +15,7 @@ use crate::analyzer::module::SelectedFile;
 
 type Request = (Vec<String>, macros::Export);
 
+#[derive(Clone)]
 pub(super) struct Glob {
     namespace: Vec<String>,
     file: ProjectPath,
@@ -25,7 +26,7 @@ pub(super) struct Glob {
 
 /// Public glob imports, and the names private imports bind in the modules those globs
 /// write: an explicit import shadows a glob member of the same name.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Globs {
     members: Vec<Glob>,
     shadows: BTreeSet<(Vec<String>, String)>,

@@ -4212,7 +4212,8 @@ fn a_diamond_of_path_includes_doubles_the_module_paths_of_each_level() {
 fn a_target_that_repeats_includes_past_its_budget_leaves_the_other_crates_their_addresses() {
     // The example includes one file 200 times, and that file includes 260 others once:
     // no file has more than 200 module paths, and the walk of the example 52200. The
-    // example alone leaves the inventory, after a count of steps its budget bounds.
+    // example alone leaves the inventory, after a count of steps the work of the
+    // inventory bounds.
     let repeated = (0..200)
         .map(|index| format!("#[path = \"wide/hub.rs\"]\nmod m{index};\n"))
         .collect::<Vec<_>>()
@@ -4255,9 +4256,122 @@ fn a_target_that_repeats_includes_past_its_budget_leaves_the_other_crates_their_
     );
     assert!(!prepared.anchors.contains_key("examples/wide.rs"));
     assert!(!prepared.anchors.contains_key("examples/wide/n0.rs"));
-    let budget = super::shared::placement_budget(files.len());
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
     let (_, steps) = super::WALK_WORK.get();
-    assert!(steps <= budget + 2 * files.len(), "{steps}");
+    assert!(steps <= steps_max + 2 * files.len(), "{steps}");
+}
+
+/// A package of one library file, with `ex/hub.rs` and the `leaves` files it includes
+/// once each. An example that includes the hub `n` times costs a walk `n * (leaves + 1)`
+/// steps beside its root, and `cargo check` builds it.
+fn hub_files(leaves: usize) -> Vec<(String, String)> {
+    let hub = (0..leaves)
+        .map(|index| format!("#[path = \"hub/n{index}.rs\"]\npub mod n{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut files = vec![
+        ("src/lib.rs".to_owned(), "pub struct Root;\n".to_owned()),
+        ("ex/hub.rs".to_owned(), hub),
+    ];
+    files.extend((0..leaves).map(|index| {
+        (
+            format!("ex/hub/n{index}.rs"),
+            "pub struct Leaf;\n".to_owned(),
+        )
+    }));
+    files
+}
+
+/// The source of an example that includes `ex/hub.rs` at `count` module paths.
+fn hub_example(count: usize) -> String {
+    let includes = (0..count)
+        .map(|index| format!("#[path = \"hub.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    format!("{includes}fn main() {{}}\n")
+}
+
+#[test]
+fn a_refusal_past_the_spent_work_leaves_a_sound_example_its_addresses() {
+    // The examples of the successive refusals stand beside `wide`, which includes a hub
+    // of 150 files 80 times: 12081 steps for each read of its root and each walk of it.
+    // The first pass refuses `first` and `third`, and the second spends the work of the
+    // inventory inside `wide`. The closing pass refuses `second` and takes back what it
+    // placed: `sound` and the library keep their addresses, within twice the work.
+    let keep = "macro_rules! keep { ($($item:item)*) => { $( #[cfg(all())] $item )* } }\n";
+    let mut files = hub_files(150);
+    files.extend(
+        [
+            (
+                "ex/a.rs",
+                format!("{keep}keep! {{ mod a; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+            ),
+            (
+                "ex/b.rs",
+                format!("{keep}keep! {{ mod mid; }}\nfn main() {{}}\n"),
+            ),
+            (
+                "ex/c.rs",
+                format!("{keep}keep! {{ mod c; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+            ),
+            ("ex/mid.rs", "#[path = \"t.rs\"]\npub mod u;\n".to_owned()),
+            ("ex/t.rs", "#[path = \"b.rs\"]\npub mod back;\n".to_owned()),
+            ("ex/sound.rs", "fn main() {}\n".to_owned()),
+            ("ex/wide.rs", hub_example(80)),
+        ]
+        .map(|(path, source)| (path.to_owned(), source)),
+    );
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nautoexamples=false\n\
+         [[example]]\nname='first'\npath='ex/a.rs'\n\
+         [[example]]\nname='second'\npath='ex/b.rs'\n\
+         [[example]]\nname='third'\npath='ex/c.rs'\n\
+         [[example]]\nname='sound'\npath='ex/sound.rs'\n\
+         [[example]]\nname='wide'\npath='ex/wide.rs'\n",
+        &selected,
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "Root", "app#Root"),
+            ("ex/sound.rs", "main", "sound#main"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("ex/b.rs"));
+    assert!(!prepared.anchors.contains_key("ex/a.rs"));
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (passes, steps) = super::WALK_WORK.get();
+    assert_eq!(passes, 3);
+    assert!(steps > steps_max, "{steps}");
+    assert!(steps <= 2 * steps_max + files.len(), "{steps}");
+}
+
+#[test]
+fn examples_that_spend_the_work_together_leave_the_library_its_addresses() {
+    // Each of ten examples includes a hub of 150 files 40 times: 6041 steps for the read
+    // of its root, far below the work of the inventory, and 60410 for the ten. The walks
+    // end within twice that work beside the steps of the library, which keeps its address.
+    let mut files = hub_files(150);
+    files.extend((0..10).map(|index| (format!("examples/e{index}.rs"), hub_example(40))));
+    for (path, _) in &mut files {
+        if let Some(rest) = path.strip_prefix("ex/") {
+            *path = format!("examples/{rest}");
+        }
+    }
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert_addresses(&prepared, &[("src/lib.rs", "Root", "app#Root")]);
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (_, steps) = super::WALK_WORK.get();
+    assert!(steps > steps_max, "{steps}");
+    assert!(steps <= 2 * steps_max + files.len(), "{steps}");
 }
 
 #[test]
