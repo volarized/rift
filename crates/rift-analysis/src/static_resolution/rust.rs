@@ -413,7 +413,70 @@ impl<'source> Namespaces<'source> {
             previous,
             shared.is_empty() && input.namespace().is_local(),
         )?;
+        namespaces.index_shared_methods(shared, input, admitted_binding, work);
         Some(namespaces)
+    }
+
+    /// Adds the inherent methods and associated functions of each shared source under the
+    /// type their implementation names in the crate of that placement, so a receiver or a
+    /// type path there selects the member of its own crate.
+    fn index_shared_methods(
+        &mut self,
+        shared: &'source [StaticSource<'source>],
+        input: &crate::ModulePlacementInput<'_>,
+        admitted_binding: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+    ) {
+        if shared.is_empty() {
+            return;
+        }
+        let configurations = crate::analyzer::module::RustConfigurations::new(input);
+        for document in shared {
+            work.charge();
+            let Some(facts) = super::admitted_facts(document) else {
+                continue;
+            };
+            let configuration = configurations.file(document.path.as_str());
+            let Some(file) = File::new(
+                document,
+                facts,
+                Some(&configuration),
+                admitted_binding,
+                work,
+            ) else {
+                return;
+            };
+            for symbol in document.facts.symbols() {
+                work.charge();
+                if !symbol.kinds.contains(&SymbolKind::Callable)
+                    || file.conditional(symbol.item_range)
+                {
+                    continue;
+                }
+                let Some(implementation) = inherent_member(&file, symbol) else {
+                    continue;
+                };
+                let target = Target {
+                    file: document,
+                    symbol,
+                };
+                if !admitted_binding(target) {
+                    continue;
+                }
+                let Some(mut path) = self
+                    .type_target(&file, implementation.type_path, work)
+                    .and_then(|owner| self.key_path(owner))
+                else {
+                    continue;
+                };
+                path.push(symbol.name.clone());
+                insert(&mut self.members, path.clone(), target);
+                self.methods.entry(path).or_default().push(Method {
+                    target,
+                    implementation,
+                });
+            }
+        }
     }
 
     fn prepare_members(

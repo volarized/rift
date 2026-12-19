@@ -114,6 +114,10 @@ pub struct StaticUse<'a> {
     pub derivation: rift_protocol::read::EdgeDerivation,
     /// Owner the syntax names explicitly, before the enclosing declaration.
     pub owner: Option<&'a rift_protocol::identity::SymbolAddress>,
+    /// Module of the one placement this use was resolved in, when its source has several
+    /// placements and the use names no owner. The enclosing declaration of that placement
+    /// alone owns the use.
+    pub owner_module: Option<&'a rift_protocol::identity::SymbolAddress>,
     /// Established target, before selection by logical address.
     pub target: rift_provider::NormalizedTarget,
     /// Publication owner established for an external target.
@@ -730,11 +734,12 @@ impl WorkspaceSemantics {
         let mut current = std::collections::BTreeSet::new();
         let mut batch_seen = std::collections::BTreeSet::new();
         let mut position = 0;
+        let resolved_modules = &self.captured_sources.resolved_modules;
         self.static_resolution
             .batches()
             .into_iter()
             .enumerate()
-            .flat_map(|(batch, rows)| {
+            .flat_map(move |(batch, rows)| {
                 let internal = rows
                     .internal
                     .iter()
@@ -752,6 +757,10 @@ impl WorkspaceSemantics {
                             EdgeDerivation::Resolution
                         },
                         owner: row.edge_from.as_ref(),
+                        owner_module: match row.edge_from {
+                            Some(_) => None,
+                            None => resolved_modules.get(row.binding.unit()),
+                        },
                         target: row.target.clone(),
                         target_owner: None,
                         target_source: row.target_binding.as_ref(),
@@ -771,6 +780,7 @@ impl WorkspaceSemantics {
                         EdgeDerivation::Syntax
                     },
                     owner: row.edge_from.as_ref(),
+                    owner_module: None,
                     target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
                     target_owner: Some(&row.target_owner),
                     target_source: row.target_binding.as_ref(),
