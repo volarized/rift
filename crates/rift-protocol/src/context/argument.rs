@@ -42,13 +42,15 @@ const LINE_LABEL: &str = "context:";
 /// Scheme of a Package URL.
 const PACKAGE_URL_SCHEME: &str = "pkg:";
 
-/// Bytes a written value percent-encodes, as in a URL.
-const VALUE_ESCAPE_SET: &AsciiSet = &CONTROLS.add(b'&').add(b'=').add(b'#').add(b'%');
+/// Bytes a written value percent-encodes, as in a URL. A space is encoded so a value never
+/// ends in the whitespace or the note that parsing strips from a copied line.
+const VALUE_ESCAPE_SET: &AsciiSet = &CONTROLS.add(b' ').add(b'&').add(b'=').add(b'#').add(b'%');
 
 /// The worktree a context names.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Worktree {
-    /// The main worktree, written `.`.
+    /// The main worktree, written `.`: the default.
+    #[default]
     Main,
     /// A Git worktree by its name, such as `agent-a`.
     Name(String),
@@ -144,12 +146,13 @@ impl fmt::Display for PackageUrl {
 
 /// What one tool call reads: the parsed context argument.
 ///
-/// A key left out takes its default: the only checkout, its live files, the locked version
-/// of each dependency and no profile. Written, the context spells an absent worktree as
+/// A key left out takes its default: the main worktree, its live files, the locked version
+/// of each dependency and no profile. Written, the context spells the default worktree as
 /// `worktree=.`, and a context naming the main worktree ends with [`MAIN_WORKTREE_NOTE`].
+/// Every accepted context writes a line that parses back to the same context.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct ReadContext {
-    worktree: Option<Worktree>,
+    worktree: Worktree,
     revision: Option<String>,
     staged: bool,
     package: Option<PackageUrl>,
@@ -166,7 +169,8 @@ impl ReadContext {
     /// Returns `context_key_unknown` with the list of keys for a key that does not exist,
     /// `context_staged_with_revision` for `staged=true` with `revision`,
     /// `context_revision_range` for a revision that is not one commit, and
-    /// `context_invalid` naming the key for any other malformed pair or value.
+    /// `context_invalid` naming the key for any other malformed pair or value, or naming
+    /// `context` when the context or its written line is longer than [`CONTEXT_BYTES_MAX`].
     pub fn parse(value: &str) -> Result<Self, RiftError> {
         if value.len() > CONTEXT_BYTES_MAX {
             return Err(invalid("context", "length"));
@@ -202,6 +206,9 @@ impl ReadContext {
         if context.staged && context.revision.is_some() {
             return Err(errors::server::context_staged_with_revision().error());
         }
+        if context.to_string().len() > CONTEXT_BYTES_MAX {
+            return Err(invalid("context", "length"));
+        }
         Ok(context)
     }
 
@@ -213,7 +220,7 @@ impl ReadContext {
             return Err(invalid(key, "control"));
         }
         match key {
-            WORKTREE_KEY => self.worktree = Some(Worktree::parse(value)?),
+            WORKTREE_KEY => self.worktree = Worktree::parse(value)?,
             REVISION_KEY => {
                 accept_revision(value)?;
                 self.revision = Some(value.to_owned());
@@ -235,10 +242,10 @@ impl ReadContext {
         Ok(())
     }
 
-    /// The worktree the context names. Absent, the only checkout.
+    /// The worktree the context names. Absent, the main worktree.
     #[must_use]
-    pub const fn worktree(&self) -> Option<&Worktree> {
-        self.worktree.as_ref()
+    pub const fn worktree(&self) -> &Worktree {
+        &self.worktree
     }
 
     /// The branch, tag or commit the context names, as Git takes it. Absent, the live files.
@@ -268,26 +275,20 @@ impl ReadContext {
     /// The same context with the worktree a resolver established.
     #[must_use]
     pub fn with_worktree(mut self, worktree: Worktree) -> Self {
-        self.worktree = Some(worktree);
+        self.worktree = worktree;
         self
     }
 
-    /// Whether the written context names the main worktree, absent or `.`.
+    /// Whether the context names the main worktree, absent or `.`.
     #[must_use]
     pub fn reads_main_worktree(&self) -> bool {
-        self.worktree
-            .as_ref()
-            .is_none_or(|worktree| worktree == &Worktree::Main)
+        self.worktree == Worktree::Main
     }
 
     /// The written value, without the note: `worktree=.&revision=main`.
     #[must_use]
     pub fn value(&self) -> String {
-        let worktree = self
-            .worktree
-            .as_ref()
-            .map_or(MAIN_WORKTREE, Worktree::as_str);
-        let mut written = format!("{WORKTREE_KEY}={}", encode(worktree));
+        let mut written = format!("{WORKTREE_KEY}={}", encode(self.worktree.as_str()));
         let mut push = |key: &str, value: &str| {
             written.push('&');
             written.push_str(key);
@@ -356,12 +357,17 @@ impl schemars::JsonSchema for ReadContext {
     }
 }
 
+/// Refuses the revision forms Git expands into more than one commit: `a..b`, `a...b`,
+/// `^a`, `a^@`, `a^!` and `a^-` or `a^-<n>`.
 fn accept_revision(value: &str) -> Result<(), RiftError> {
+    let parent_exclusion = value
+        .rsplit_once("^-")
+        .is_some_and(|(_, parent)| parent.bytes().all(|byte| byte.is_ascii_digit()));
     let range = value.contains("..")
         || value.starts_with('^')
-        || ["^@", "^!", "^-"]
-            .iter()
-            .any(|suffix| value.ends_with(suffix));
+        || value.ends_with("^@")
+        || value.ends_with("^!")
+        || parent_exclusion;
     if range {
         return Err(errors::server::context_revision_range()
             .revision(value)
