@@ -550,7 +550,7 @@ pub struct SearchParams {
     /// the two select different result sets; beside `traversal`, which no comparison
     /// serves; and beside a `scope` past `local`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<crate::change::ChangeParams>,
+    pub change: Option<crate::change::ChangeSelection>,
 }
 
 fn default_search_params_target() -> SearchParamsTarget {
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn search_change_selects_cached_saved_and_committed_states_independently() {
-        let selection: crate::change::ChangeParams = serde_json::from_value(
+        let selection: crate::change::ChangeSelection = serde_json::from_value(
             json!({"from":{"cached":true},"to":{"revision":"working_tree"}}),
         )
         .expect("independent states");
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn search_change_rejects_an_unknown_selector() {
-        let result: Result<crate::change::ChangeParams, _> =
+        let result: Result<crate::change::ChangeSelection, _> =
             serde_json::from_value(json!({"from":{"unknown":true}}));
         assert!(result.is_err());
     }

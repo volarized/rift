@@ -58,12 +58,33 @@ impl LocalState {
     }
 }
 
-/// Independent local states compared by both change surfaces.
+/// Two states of the repository the change tool compares, each written as a context.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.126"))]
-#[schemars(extend("examples" = [{"from":{"revision":"HEAD"},"to":{}}]))]
+#[schemars(extend("examples" = [{"from":"revision=HEAD"}]))]
 pub struct ChangeParams {
+    /// First state, as a context: `revision=main`. Omitted, the live files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<crate::context::ReadContext>,
+    /// Second state, as a context. Omitted, the live files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<crate::context::ReadContext>,
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Entries per page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64, max = crate::read::PAGE_LIMIT_MAX))]
+    pub max_results: Option<u64>,
+}
+
+/// Two resolved local states, each as Source selectors, that one comparison reads.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [{"from":{"revision":"HEAD"},"to":{}}]))]
+pub struct ChangeSelection {
     /// State before the change; omitted selectors use Source defaults.
     #[serde(default)]
     pub from: LocalState,
@@ -85,6 +106,17 @@ const fn default_page() -> u64 {
 }
 
 impl Default for ChangeParams {
+    fn default() -> Self {
+        Self {
+            from: None,
+            to: None,
+            page: default_page(),
+            max_results: None,
+        }
+    }
+}
+
+impl Default for ChangeSelection {
     fn default() -> Self {
         Self {
             from: LocalState::default(),

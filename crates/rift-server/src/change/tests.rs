@@ -1365,7 +1365,7 @@ fn shared_comparison_distinguishes_head_cached_and_saved_contributions() -> Test
     ] {
         let answer = local_change(
             root.path(),
-            &ChangeParams {
+            &ChangeSelection {
                 from,
                 to,
                 ..Default::default()
@@ -1408,7 +1408,7 @@ fn shared_comparison_detects_a_manifest_binding_change_without_source_edits() ->
     );
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()
@@ -1462,7 +1462,7 @@ fn binding_dependents_follow_authored_module_routes_across_directories() -> Test
     assert_eq!(dependents, ["src/elsewhere/shared.rs"]);
     let result = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()
@@ -1494,7 +1494,7 @@ fn uncovered_removal_emits_an_operator_warning() -> TestResult {
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()
@@ -1521,7 +1521,7 @@ fn distinct_repositories_never_pair_provider_local_references() -> TestResult {
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             max_results: Some(100),
             from: LocalState {
                 revision: Some("HEAD".into()),
@@ -1581,7 +1581,7 @@ fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
     let selection = params.change.as_ref().expect("selection");
     let tool = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: selection.from.clone(),
             to: selection.to.clone(),
             ..Default::default()
@@ -1675,7 +1675,7 @@ fn shared_comparison_pairs_a_cached_rename_by_blob_identity() -> TestResult {
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()
@@ -1720,7 +1720,7 @@ fn each_project_resolves_its_own_saved_repository() -> TestResult {
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             max_results: Some(100),
             from: LocalState::default(),
             to: LocalState {
@@ -1779,7 +1779,7 @@ fn submodule_sides_keep_distinct_repository_and_source_identities() -> TestResul
     for (revision, cached) in [(Some("HEAD".into()), false), (None, false), (None, true)] {
         let answer = local_change(
             root.path(),
-            &ChangeParams {
+            &ChangeSelection {
                 max_results: Some(100),
                 from: LocalState {
                     revision: Some("HEAD".into()),
@@ -1873,7 +1873,7 @@ fn each_worktree_profile_keeps_a_reusable_source_selection() -> TestResult {
     };
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from,
             to: to.clone(),
             ..Default::default()
@@ -1975,7 +1975,7 @@ fn a_conflicted_cached_path_leaves_other_path_additions_complete() -> TestResult
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()
@@ -2022,7 +2022,7 @@ fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
     let current = published(fixture.directory.path())?;
     let answer = local_change(
         fixture.directory.path(),
-        &ChangeParams {
+        &ChangeSelection {
             max_results: Some(1),
             from: LocalState {
                 revision: Some("baseline".into()),
@@ -2144,7 +2144,7 @@ fn change_identities_round_trip_project_worktree_profile_and_git_states() -> Tes
     ] {
         let answer = local_change(
             root.path(),
-            &ChangeParams {
+            &ChangeSelection {
                 from,
                 to,
                 ..Default::default()
@@ -2211,7 +2211,7 @@ fn deleted_module_declarations_rebind_unchanged_sources_on_both_committed_sides(
     let current = published(fixture.directory.path())?;
     let answer = local_change(
         fixture.directory.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("baseline".into()),
                 ..Default::default()
@@ -2253,7 +2253,7 @@ fn changed_package_metadata_rebinds_unchanged_committed_typescript() -> TestResu
     let current = published(fixture.directory.path())?;
     let answer = local_change(
         fixture.directory.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("baseline".into()),
                 ..Default::default()
@@ -2365,7 +2365,7 @@ fn change_retains_every_matching_declaration() -> TestResult {
     let current = published(fixture.directory.path())?;
     let answer = local_change(
         fixture.directory.path(),
-        &ChangeParams {
+        &ChangeSelection {
             from: LocalState {
                 revision: Some("baseline".into()),
                 ..Default::default()

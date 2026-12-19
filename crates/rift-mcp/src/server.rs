@@ -2201,14 +2201,23 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Compares two independently selected local repository states. Each side carries Source
-    /// selectors. Results retain before and after identities and stored contribution bindings.
-    /// The server records missing source evidence in its operator logs.
+    /// Lists the symbols that differ between two states of the repository.
+    ///
+    /// `from` and `to` are contexts, written as in the other tools. Each names its worktree as
+    /// in the other tools; with one checkout, each defaults to its live files.
     #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,
         Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
     ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
+        let root = self.root.clone();
+        let params = self
+            .blocking
+            .run("change context resolution", move || {
+                crate::context::change_selection(&root, params)
+            })
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let deadline = self.request_deadline().await;
         let resolved = self
             .published_for_revisions(wire::ErrorPhase::Read, deadline, HistoryRead::Skipped)
@@ -2448,7 +2457,7 @@ impl RiftMcp {
     async fn change_search(
         &self,
         params: SearchParams,
-        change: rift_protocol::change::ChangeParams,
+        change: rift_protocol::change::ChangeSelection,
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self

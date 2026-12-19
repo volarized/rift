@@ -177,6 +177,61 @@ pub(crate) fn resolve_context(
     })
 }
 
+/// Resolves the two contexts of a change call, each on its own, to the Source selectors
+/// one comparison reads.
+///
+/// # Errors
+/// Returns the refusal of [`resolve_context`] for either side, and `read_invalid` naming
+/// the side for a context with `package`, which names no state of the repository.
+pub(crate) fn change_selection(
+    start: &Path,
+    params: rift_protocol::change::ChangeParams,
+) -> Result<rift_protocol::change::ChangeSelection, RiftError> {
+    let side = |field: &str, context: Option<ReadContext>| {
+        let context = context.unwrap_or_default();
+        if context.package().is_some() {
+            return errors::server::read_invalid()
+                .field(field)
+                .violation("a change compares states of the repository, not a package release")
+                .fail();
+        }
+        let resolved = resolve_context(start, &context)?;
+        let mut state = rift_protocol::change::LocalState {
+            profile: resolved.profile().map(|profile| profile.name.clone()),
+            ..rift_protocol::change::LocalState::default()
+        };
+        if !context.reads_main_worktree() {
+            state.worktree = Some(
+                resolved
+                    .worktree()
+                    .root()
+                    .to_str()
+                    .ok_or_else(|| {
+                        errors::server::read_invalid()
+                            .field(field)
+                            .violation("the worktree folder is not UTF-8")
+                            .error()
+                    })?
+                    .to_owned(),
+            );
+        }
+        match resolved.reads() {
+            ContextReads::Live => {}
+            ContextReads::Staged { .. } => state.cached = true,
+            ContextReads::Commit(named) => {
+                state.revision = Some(named.revision().commit_id());
+            }
+        }
+        Ok(state)
+    };
+    Ok(rift_protocol::change::ChangeSelection {
+        from: side("from", params.from)?,
+        to: side("to", params.to)?,
+        max_results: params.max_results,
+        page: params.page,
+    })
+}
+
 /// One row per worktree, as an error that lists them writes it:
 /// `context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | main`.
 pub(crate) fn worktree_rows(worktrees: &[ContextWorktree]) -> String {

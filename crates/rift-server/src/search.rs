@@ -955,7 +955,7 @@ fn validate_traversal_seed(
 
 /// Validates each side's Source selectors and rejects competing search selections.
 fn validate_change(
-    change: &rift_protocol::change::ChangeParams,
+    change: &rift_protocol::change::ChangeSelection,
     params: &SearchParams,
 ) -> Result<(), RiftError> {
     if params.revision.is_some() {

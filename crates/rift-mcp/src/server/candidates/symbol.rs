@@ -270,6 +270,8 @@ impl RiftMcp {
                     .error(),
             ));
         }
+        rift_protocol::mcp_flows::accept_flows_page(params.page, params.max_results)
+            .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             if !params.context.is_local()
                 || [&params.from, &params.to].iter().any(|endpoint| {
@@ -1270,6 +1272,37 @@ mod tests {
         };
         assert_eq!(error.wire_code(), "resource_not_found");
         assert!(error.registered().message().contains("rift://symbol/typescript/index#mainn does not exist. Closest:\n  rift://symbol/typescript/index#main"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn package_flow_page_past_the_bound_names_the_largest_page() -> TestResult {
+        let (_directory, server) = edge_server("export function main() {}\n").await?;
+        for page in [0_u64, 1 << 40] {
+            let params = serde_json::from_value::<rift_protocol::mcp_flows::FlowsParams>(json!({
+                "context": "package=pkg:cargo/demo@1.0.0",
+                "from": "rift://symbol/typescript/index#main",
+                "to": "rift://symbol/typescript/index#main",
+                "page": page,
+                "max_results": 5
+            }))?
+            .request(None)?;
+            assert!(!params.context.is_local());
+            let ToolFailure::Registered(error, _) = server
+                .read_flows(params)
+                .await
+                .err()
+                .ok_or("package flow page fails")?
+            else {
+                return Err("registered page failure".into());
+            };
+            assert!(
+                error.registered().message().contains(&format!(
+                    "expected a page from 1 to 205 for max_results 5, received {page}"
+                )),
+                "{error}"
+            );
+        }
         Ok(())
     }
 
