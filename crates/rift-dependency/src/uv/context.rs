@@ -85,19 +85,19 @@ pub(super) fn uv_context(
                 if let Some(name) = document.name() {
                     answer.declare_package_namespace(PYPI_MANAGER, &normalized_name(name));
                 }
-                parsed.push((directory, document));
+                parsed.push((manifest, directory, document));
             }
             Err(failure) => report(&mut answer, manifest, &failure),
         }
     }
     let claimed_names: BTreeSet<String> = parsed
         .iter()
-        .filter_map(|(_, document)| document.name())
+        .filter_map(|(_, _, document)| document.name())
         .map(normalized_name)
         .collect();
-    for (directory, document) in &parsed {
+    for (manifest, directory, document) in &parsed {
         declare_manifest(
-            directory,
+            (manifest, directory),
             document,
             &workspace,
             &located,
@@ -126,7 +126,8 @@ fn pin_lockfile(
     {
         return;
     }
-    answer.inputs.push(file_beside(manifest, UV_LOCK_FILE_NAME));
+    let lockfile_path = file_beside(manifest, UV_LOCK_FILE_NAME);
+    answer.inputs.push(lockfile_path.clone());
     let lockfile = match observed.and_then(|bytes| parse_lockfile(&bytes)) {
         Ok(lockfile) => lockfile,
         Err(failure) => return report(answer, manifest, &failure),
@@ -191,17 +192,18 @@ fn pin_lockfile(
             },
         );
         entry.registry = registry;
-        answer.entries.push(entry);
+        answer.push_entry(entry, &lockfile_path);
     }
     answer.environments.push(environment);
 }
 
-/// Reports every requirement one `pyproject.toml`, standing in `directory`, declares. A
+/// Reports every requirement one `pyproject.toml`, `manifest` standing in `directory`,
+/// declares, each as an entry that manifest states. A
 /// distribution a lockfile locks from a directory inside the root is project source and
 /// is left out; one outside it is a `path` entry. Otherwise the manifest's
 /// `[tool.uv.sources]` entry, then the specifier, decides.
 fn declare_manifest(
-    directory: &Path,
+    (manifest, directory): (&ProjectPath, &Path),
     document: &Manifest,
     workspace: &WorkspacePaths,
     located: &BTreeMap<String, bool>,
@@ -232,7 +234,10 @@ fn declare_manifest(
                 availability,
             ))
         });
-    answer.entries.extend(declared);
+    let declared: Vec<PackageContextEntry> = declared.collect();
+    for entry in declared {
+        answer.push_entry(entry, manifest);
+    }
 }
 
 impl LockedSource {

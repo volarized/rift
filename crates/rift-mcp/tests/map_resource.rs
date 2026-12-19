@@ -425,6 +425,7 @@ async fn the_map_lists_context_packages_and_follows_the_lockfile() -> TestResult
                 "registry": "crates.io",
                 "kind": "version",
                 "version": "1.0.228",
+                "file": "Cargo.lock",
                 "availability": "canonical"
             },
             {
@@ -521,6 +522,7 @@ async fn the_map_names_each_language_version_kind_and_its_file() -> TestResult {
                 "registry": "crates.io",
                 "kind": "requirement",
                 "version": "^1.0.228",
+                "file": "Cargo.toml",
                 "availability": "canonical"
             },
             {
@@ -550,7 +552,7 @@ async fn the_map_names_each_language_version_kind_and_its_file() -> TestResult {
     );
     assert_eq!(
         text,
-        "\tserde (cargo) | Version requirement: ^1.0.228\n\
+        "\tserde (cargo) | Version requirement: ^1.0.228 | Cargo.toml\n\
          \ttypescript (npm | registry_unresolved) | Version requirement: ~5.9 | package.json\n\
          \tnode (stdlib) | Version: not declared\n\
          \trust (stdlib) | Minimum version: 1.90 | Cargo.toml\n"
@@ -587,6 +589,67 @@ async fn the_map_names_each_language_version_kind_and_its_file() -> TestResult {
     assert_eq!(
         text,
         "\trust (stdlib) | Version: 1.98.1 | rust-toolchain.toml\n"
+    );
+    Ok(())
+}
+
+/// A Python version names the pin file or manifest that states it, and a range every
+/// release admits lists as not declared.
+#[tokio::test]
+async fn the_map_names_python_pins_and_never_the_range_every_release_admits() -> TestResult {
+    let (_, text) = map_packages(&[
+        (".python-version", "3.12.3\n"),
+        ("probe.py", "def beacon():\n    pass\n"),
+    ])
+    .await?;
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Version: 3.12.3 | .python-version\n"
+    );
+
+    let (_, text) = map_packages(&[
+        (".python-version", "pypy@3.10\n"),
+        ("probe.py", "def beacon():\n    pass\n"),
+    ])
+    .await?;
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Channel: pypy@3.10 | .python-version\n"
+    );
+
+    let (_, text) = map_packages(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"probe\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n",
+        ),
+        ("probe.py", "def beacon():\n    pass\n"),
+    ])
+    .await?;
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Version requirement: >=3.11 | pyproject.toml\n"
+    );
+
+    let (packages, text) = map_packages(&[
+        (
+            "package.json",
+            "{\"name\": \"probe\", \"engines\": {\"node\": \">=0\"}}\n",
+        ),
+        ("web/main.js", "export function beacon() {}\n"),
+    ])
+    .await?;
+    assert!(!text.contains(">=0"), "{text}");
+    assert!(
+        text.contains("\tnode (stdlib) | Version: not declared\n"),
+        "{text}"
+    );
+    assert!(
+        packages
+            .as_array()
+            .ok_or("map packages are an array")?
+            .iter()
+            .all(|package| package.get("version") != Some(&json!(">=0"))),
+        "{packages}"
     );
     Ok(())
 }
