@@ -5,8 +5,8 @@
 //! worktree. A folder outside Git is served by its own process.
 //!
 //! Only the main worktree's `rift.toml` restarts the process, whatever branch it has checked
-//! out and whether or not the change is committed: a `rift.toml` in a linked worktree is
-//! ignored for restarts.
+//! out and whether or not the change is committed: a `rift.toml` in a linked worktree or in a
+//! folder below a worktree's root is ignored for restarts.
 
 use std::path::{Path, PathBuf};
 
@@ -66,17 +66,18 @@ pub fn repository_serving(workspace_root: &Path) -> Option<RepositoryServing> {
     })
 }
 
-/// The canonical main worktree of the repository when `folder` lies in one of its linked
-/// worktrees, and `None` in the main worktree, outside Git, or when the main worktree is
-/// gone.
+/// The canonical main worktree of the repository holding `folder` when `folder` is another
+/// folder: a linked worktree or a folder below a worktree's root. `None` at the main
+/// worktree's root, outside Git, or when the repository has no main worktree.
 ///
-/// The server reads `rift.toml` of the main worktree only, so a `rift.toml` in a linked
-/// worktree restarts nothing.
+/// The server reads `rift.toml` of the main worktree's root only, so a `rift.toml` in any
+/// other folder of the repository restarts nothing.
 #[must_use]
-pub fn linked_worktree_main(folder: &Path) -> Option<PathBuf> {
+pub fn other_than_main_worktree(folder: &Path) -> Option<PathBuf> {
     let repository = Repository::open(folder).ok()?;
     let main = repository.main_worktree_root()?;
-    (repository.worktree_root() != main).then_some(main)
+    let folder = std::fs::canonicalize(folder).ok()?;
+    (folder != main).then_some(main)
 }
 
 /// The file in the repository's serving state directory that names the server-start values
@@ -98,19 +99,34 @@ pub(crate) struct ConfigurationHold {
     pub(crate) settings: Vec<serde_json::Value>,
 }
 
+/// The most bytes [`held_configuration`] reads from the hold file: a longer file holds
+/// nothing.
+const CONFIGURATION_HOLD_BYTES_MAX: u64 = 64 * 1024;
+
 /// Asks the server process `server` of the repository holding `folder` to keep its settings
-/// while `folder`'s `rift.toml` holds its current values of the [`SERVER_START_PROPERTIES`]:
-/// `rift config set --no-restart` calls it once the file is written. Outside a Git repository
-/// it writes nothing, since no server there watches the file.
+/// while the main worktree's `rift.toml` holds its current values of the
+/// [`SERVER_START_PROPERTIES`]: `rift config set --no-restart` calls it once the file is
+/// written. Outside a Git repository it writes nothing, since no server there watches the
+/// file.
+///
+/// The hold file is staged owner-only in the state directory and renamed into place, so a
+/// link planted at its path is replaced, never written through, and a reader never sees a
+/// partial file.
 ///
 /// # Errors
 ///
 /// Returns the failure to read or accept the file, or to write the hold file.
 pub fn hold_configuration(folder: &Path, server: u32) -> std::io::Result<()> {
-    let Some(common_directory) = discover_common_directory(folder) else {
+    let Ok(repository) = Repository::open(folder) else {
         return Ok(());
     };
-    let settings = ConfigurationState::accept(folder)
+    let Some(common_directory) = readable_common_directory(&repository) else {
+        return Ok(());
+    };
+    let authority_root = repository
+        .main_worktree_root()
+        .unwrap_or_else(|| folder.to_path_buf());
+    let settings = ConfigurationState::accept(&authority_root)
         .server_start_settings()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
     let hold = ConfigurationHold {
@@ -120,22 +136,35 @@ pub fn hold_configuration(folder: &Path, server: u32) -> std::io::Result<()> {
     };
     let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
     std::fs::create_dir_all(&state_directory)?;
-    std::fs::write(
-        state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
-        serde_json::to_vec(&hold).map_err(std::io::Error::other)?,
+    crate::election::stage_and_rename_in(
+        &state_directory,
+        &state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
+        &serde_json::to_vec(&hold).map_err(std::io::Error::other)?,
+        ("stage configuration hold", "publish configuration hold"),
     )
+    .map_err(std::io::Error::other)
 }
 
 /// The hold a `rift config set --no-restart` asked this process, the server of the
 /// repository at `common_directory`, to keep its settings for; a hold written for another
-/// process is none.
+/// process is none. Only a regular file of at most [`CONFIGURATION_HOLD_BYTES_MAX`] bytes
+/// holds: a link or a pipe in its place holds nothing, and the read never waits on one.
 pub(crate) fn held_configuration(common_directory: &Path) -> Option<ConfigurationHold> {
-    let bytes = std::fs::read(
-        common_directory
+    use std::io::Read as _;
+
+    let file = crate::election::open_regular_file(
+        &common_directory
             .join(RIFT_STATE_DIRECTORY)
             .join(CONFIGURATION_HOLD_FILE_NAME),
     )
     .ok()?;
+    let mut bytes = Vec::new();
+    file.take(CONFIGURATION_HOLD_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > CONFIGURATION_HOLD_BYTES_MAX {
+        return None;
+    }
     serde_json::from_slice::<ConfigurationHold>(&bytes)
         .ok()
         .filter(|hold| hold.server == std::process::id())
@@ -171,7 +200,10 @@ mod tests {
     use rift_history::fixture::{commit_all, git, init};
     use rift_protocol::configuration::ServerConfiguration;
 
-    use super::{linked_worktree_main, repository_serving, serving_state_directory};
+    use super::{
+        CONFIGURATION_HOLD_FILE_NAME, held_configuration, hold_configuration,
+        other_than_main_worktree, repository_serving, serving_state_directory,
+    };
 
     fn repository_fixture() -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().expect("repository fixture");
@@ -249,18 +281,114 @@ mod tests {
     }
 
     #[test]
-    fn only_a_linked_worktree_names_the_main_worktree() {
+    fn every_folder_but_the_main_worktree_root_names_the_main_worktree() {
         let (_main, main_root) = repository_fixture();
         let linked_parent = tempfile::tempdir().expect("linked parent");
         let linked = add_linked_worktree(&main_root, linked_parent.path());
         fs::create_dir(linked.join("nested")).expect("nested folder");
+        fs::create_dir(main_root.join("web")).expect("project folder");
 
-        assert_eq!(linked_worktree_main(&linked), Some(main_root.clone()));
+        assert_eq!(other_than_main_worktree(&linked), Some(main_root.clone()));
         assert_eq!(
-            linked_worktree_main(&linked.join("nested")),
+            other_than_main_worktree(&linked.join("nested")),
             Some(main_root.clone())
         );
-        assert_eq!(linked_worktree_main(&main_root), None);
+        assert_eq!(
+            other_than_main_worktree(&main_root.join("web")),
+            Some(main_root.clone())
+        );
+        assert_eq!(other_than_main_worktree(&main_root), None);
+        assert_eq!(
+            other_than_main_worktree(&main_root.join("web").join("..")),
+            None
+        );
+    }
+
+    /// A hold written from a project folder below the main worktree holds the main
+    /// worktree's values, not the folder's own `rift.toml`.
+    #[test]
+    fn a_hold_records_the_main_worktree_settings() {
+        let (_main, main_root) = repository_fixture();
+        fs::write(main_root.join("rift.toml"), "[server]\nworkspaces = 3\n").expect("main file");
+        fs::create_dir(main_root.join("web")).expect("project folder");
+        fs::write(
+            main_root.join("web").join("rift.toml"),
+            "[server]\nworkspaces = 5\n",
+        )
+        .expect("project file");
+
+        hold_configuration(&main_root.join("web"), std::process::id()).expect("hold written");
+
+        let hold = held_configuration(&main_root.join(".git")).expect("the hold reads back");
+        let main = crate::validation::ConfigurationState::accept(&main_root)
+            .server_start_settings()
+            .expect("main settings");
+        assert_eq!(hold.settings, main);
+    }
+
+    /// A link planted at the hold file's path is replaced by the hold, and the file it named
+    /// keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_replaces_a_linked_hold_file_without_writing_its_target() {
+        let (_main, main_root) = repository_fixture();
+        let outside = tempfile::tempdir().expect("outside folder");
+        let target = outside.path().join("victim");
+        fs::write(&target, b"victim").expect("victim");
+        let state_directory = serving_state_directory(&main_root);
+        fs::create_dir_all(&state_directory).expect("state directory");
+        let hold_path = state_directory.join(CONFIGURATION_HOLD_FILE_NAME);
+        std::os::unix::fs::symlink(&target, &hold_path).expect("planted link");
+
+        hold_configuration(&main_root, std::process::id()).expect("hold written");
+
+        assert_eq!(fs::read(&target).expect("victim reads"), b"victim");
+        assert!(
+            fs::symlink_metadata(&hold_path)
+                .expect("hold file")
+                .file_type()
+                .is_file()
+        );
+        assert!(held_configuration(&main_root.join(".git")).is_some());
+    }
+
+    /// A link at the hold file's path holds nothing, even when it names a valid hold.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_hold_file_holds_nothing() {
+        let (_main, main_root) = repository_fixture();
+        hold_configuration(&main_root, std::process::id()).expect("hold written");
+        let state_directory = serving_state_directory(&main_root);
+        let hold_path = state_directory.join(CONFIGURATION_HOLD_FILE_NAME);
+        let moved = state_directory.join("moved-hold.json");
+        fs::rename(&hold_path, &moved).expect("hold moved");
+        std::os::unix::fs::symlink(&moved, &hold_path).expect("planted link");
+
+        assert!(held_configuration(&main_root.join(".git")).is_none());
+    }
+
+    /// A pipe in the hold file's place holds nothing, and the reader does not wait on it.
+    #[cfg(unix)]
+    #[test]
+    fn held_configuration_returns_at_once_for_a_pipe() {
+        let (_main, main_root) = repository_fixture();
+        let state_directory = serving_state_directory(&main_root);
+        fs::create_dir_all(&state_directory).expect("state directory");
+        nix::unistd::mkfifo(
+            &state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
+            nix::sys::stat::Mode::S_IRUSR,
+        )
+        .expect("pipe");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let common_directory = main_root.join(".git");
+        std::thread::spawn(move || {
+            let _ = sender.send(held_configuration(&common_directory));
+        });
+        let hold = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the hold reader blocked on a pipe");
+        assert!(hold.is_none());
     }
 
     #[test]

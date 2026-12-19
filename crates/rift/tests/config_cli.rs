@@ -521,6 +521,9 @@ fn test_config_cli_live_and_user_writes_keep_the_running_server() -> TestResult 
 fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResult {
     let directory = harness::workspace()?;
     let root = directory.path();
+    // A Git repository: its server watches the main worktree's rift.toml.
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
     let _cleanup = harness::StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
     let started = rift_in(root, &["server", "start"])?;
@@ -816,7 +819,7 @@ fn test_config_cli_failed_restart_exits_one_and_keeps_the_value() -> TestResult 
     assert!(stderr.contains("code: config_restart_failed"), "{stderr}");
     assert!(
         stderr.contains(
-            "hint: fix the value, for example `rift config set server.port 39123`, which starts the server again"
+            "hint: fix the value, for example `rift config set server.port 39123`, then start the server with `rift server start`"
         ),
         "{stderr}"
     );
@@ -831,6 +834,18 @@ fn test_config_cli_failed_restart_exits_one_and_keeps_the_value() -> TestResult 
         Some(port)
     );
     drop(held);
+
+    // The hint's two commands bring a server back on the fixed value.
+    let fixed = harness::assigned_port()?.to_string();
+    let written = document(&rift_in(
+        root,
+        &["--json", "config", "set", "server.port", &fixed],
+    )?)?;
+    assert_eq!(written["server"]["action"], "not_running", "{written}");
+    let started = rift_in(root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let serving = server_cli::serving_document(root).ok_or("the started server serves")?;
+    assert_eq!(serving.port.to_string(), fixed);
     failure_window.passed();
     Ok(())
 }
@@ -907,10 +922,11 @@ fn test_config_cli_without_a_server_starts_nothing() -> TestResult {
     Ok(())
 }
 
-/// A server-start property written in a linked worktree restarts nothing, `--no-restart` or
-/// not, and names the main worktree's file; a live property there applies as before.
+/// A server-start property written in a linked worktree, or in a folder below the main
+/// worktree's root, restarts nothing, `--no-restart` or not, and names the main worktree's
+/// file; a live property there applies as before.
 #[test]
-fn test_config_cli_linked_worktree_restarts_nothing_and_names_the_main_file() -> TestResult {
+fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> TestResult {
     let directory = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;
     let main = directory.path().join("main");
@@ -948,7 +964,7 @@ fn test_config_cli_linked_worktree_restarts_nothing_and_names_the_main_file() ->
         ][..],
     ] {
         let answer = document(&run(&linked, home.path(), arguments)?)?;
-        assert_eq!(answer["server"]["action"], "linked_worktree", "{answer}");
+        assert_eq!(answer["server"]["action"], "skipped", "{answer}");
         assert_eq!(
             answer["server"]["main"],
             main.display().to_string(),
@@ -967,6 +983,43 @@ fn test_config_cli_linked_worktree_restarts_nothing_and_names_the_main_file() ->
         ],
     )?)?;
     assert_eq!(live["server"]["action"], "not_running", "{live}");
+
+    // A project folder below the main worktree's root, from inside it or through --path.
+    let web = main.join("web");
+    fs::create_dir(&web)?;
+    let output = run(
+        &web,
+        home.path(),
+        &["config", "set", "server.workspaces", "19"],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        said(&output),
+        format!(
+            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml of the main worktree only:\n\n    rift config set server.workspaces 19 --path {}",
+            web.join("rift.toml").display(),
+            main.display()
+        )
+    );
+    let answer = document(&run(
+        &main,
+        home.path(),
+        &[
+            "--json",
+            "config",
+            "set",
+            "server.workspaces",
+            "18",
+            "--path",
+            "web",
+        ],
+    )?)?;
+    assert_eq!(answer["server"]["action"], "skipped", "{answer}");
+    assert_eq!(
+        answer["server"]["main"],
+        main.display().to_string(),
+        "{answer}"
+    );
     assert!(!main.join("rift.toml").exists());
     Ok(())
 }
