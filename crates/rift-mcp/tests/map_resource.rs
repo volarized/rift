@@ -10,7 +10,10 @@ use crate::workspace_client;
 
 use rmcp::model::{ErrorCode, ReadResourceRequestParams};
 use serde_json::{Value, json};
-use workspace_client::{TestResult, resource_json, resource_text, served_workspace};
+use workspace_client::{
+    TestResult, resource_json, resource_text, served_prepared_workspace, served_relative_workspace,
+    served_workspace,
+};
 
 /// Reads one resource URI through the client and returns its JSON body.
 async fn resource_body(
@@ -21,6 +24,206 @@ async fn resource_body(
         .read_resource(ReadResourceRequestParams::new(uri.to_owned()))
         .await?;
     resource_json(&answer, uri)
+}
+
+#[tokio::test]
+async fn the_map_counts_the_served_index_with_a_noncanonical_root() -> TestResult {
+    let (_directory, client, server) =
+        served_prepared_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None, |workspace| {
+            rift_history::fixture::init(workspace);
+            rift_history::fixture::commit_all(workspace, "add source");
+        })
+        .await?;
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    let text = resource_text(&answer, "rift://map")?;
+    assert!(text.contains("worktrees (1/1 indexed):\n"), "{text}");
+    assert_eq!(
+        resource_json(&answer, "rift://map")?["worktrees"][0]["indexed"],
+        true
+    );
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_map_counts_the_served_index_with_a_relative_root() -> TestResult {
+    let (directory, client, server) =
+        served_relative_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None).await?;
+    rift_history::fixture::init(directory.path());
+    rift_history::fixture::commit_all(directory.path(), "add source");
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    let text = resource_text(&answer, "rift://map")?;
+    assert!(text.contains("worktrees (1/1 indexed):\n"), "{text}");
+    assert_eq!(
+        resource_json(&answer, "rift://map")?["worktrees"][0]["indexed"],
+        true
+    );
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
+/// Git rows follow the worktrees' current state and the indexes held by one repository
+/// server, including a worktree no request has indexed yet.
+#[tokio::test]
+async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestResult {
+    use std::time::Duration;
+
+    use rift_history::fixture::{commit_all, git, init};
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rmcp::ServiceExt as _;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use tokio_util::sync::CancellationToken;
+
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().join("example-project");
+    std::fs::create_dir(&main)?;
+    init(&main);
+    std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+    configure_repository(&main)?;
+    commit_all(&main, "add source");
+    let agent = directory.path().join("agent-a");
+    let codex = directory.path().join("codex-1");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/toml-errors",
+            agent.to_str().ok_or("temporary path is UTF-8")?,
+            "HEAD",
+        ],
+    );
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            codex.to_str().ok_or("temporary path is UTF-8")?,
+            "HEAD",
+        ],
+    );
+    let main = std::fs::canonicalize(main)?;
+    let agent = std::fs::canonicalize(agent)?;
+    let codex = std::fs::canonicalize(codex)?;
+    let head = rift_history::Repository::open(&main)?
+        .resolve("HEAD")?
+        .commit_id();
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+    let shutdown = CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!(
+        "http://127.0.0.1:{}/api/mcp",
+        server.port(),
+    ));
+    let client = ().serve(StreamableHttpClientTransport::from_config(config.clone())).await?;
+    workspace_client::await_workspace_ready(&client).await?;
+    let first = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    assert!(resource_text(&first, "rift://map")?.contains("worktrees (1/3 indexed):\n"));
+
+    let mut agent_config = config;
+    agent_config.custom_headers.insert(
+        reqwest::header::HeaderName::from_static("x-rift-workspace-root"),
+        reqwest::header::HeaderValue::from_str(agent.to_str().ok_or("temporary path is UTF-8")?)?,
+    );
+    let agent_client = ().serve(StreamableHttpClientTransport::from_config(agent_config)).await?;
+    workspace_client::await_workspace_ready(&agent_client).await?;
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    let text = resource_text(&answer, "rift://map")?;
+    let body = resource_json(&answer, "rift://map")?;
+    assert!(text.contains("worktrees (2/3 indexed):\n"), "{text}");
+    assert_worktree_rows(&body, text, &main, &agent, &codex, &head)?;
+
+    // A linked worktree reads the same repository state as the main worktree.
+    let linked = agent_client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    assert_eq!(
+        resource_json(&linked, "rift://map")?["worktrees"],
+        body["worktrees"]
+    );
+    agent_client.cancel().await?;
+    client.cancel().await?;
+    shutdown.cancel();
+    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+    stopped?;
+    drop(guard);
+    Ok(())
+}
+
+fn configure_repository(main: &std::path::Path) -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    std::fs::write(
+        main.join("rift.toml"),
+        format!(
+            "{}[server]\nport = {port}\n",
+            hermetic_search::HERMETIC_TABLES
+        ),
+    )?;
+    crate::global_api::configure_empty(main)?;
+    Ok(())
+}
+
+fn assert_worktree_rows(
+    body: &Value,
+    text: &str,
+    main: &std::path::Path,
+    agent: &std::path::Path,
+    codex: &std::path::Path,
+    head: &str,
+) -> TestResult {
+    let expected = [
+        (".", main, Some("main"), true),
+        ("agent-a", agent, Some("feat/toml-errors"), true),
+        ("codex-1", codex, None, false),
+    ];
+    let rows = body["worktrees"].as_array().ok_or("map worktrees")?;
+    assert_eq!(rows.len(), 3, "{body}");
+    let mut previous = 0;
+    for (row, (name, folder, branch, indexed)) in rows.iter().zip(expected) {
+        assert_eq!(row["context"], format!("worktree={name}"), "{row}");
+        assert_eq!(row["folder"], folder.display().to_string(), "{row}");
+        assert_eq!(row["branch"].as_str(), branch, "{row}");
+        assert_eq!(row["head"], head, "{row}");
+        assert_eq!(row["indexed"], indexed, "{row}");
+        let branch = branch.unwrap_or("detached");
+        let state = if indexed { "indexed" } else { "not indexed" };
+        let line = format!(
+            "\tcontext: worktree={name} | {} | {branch} | HEAD {} | {state}\n",
+            folder.display(),
+            &head[..8],
+        );
+        let position = text
+            .find(&line)
+            .ok_or_else(|| format!("missing {line:?}: {text}"))?;
+        assert!(position > previous, "worktrees follow main first: {text}");
+        previous = position;
+    }
+
+    Ok(())
 }
 
 /// A map read answers compact text and JSON for the requested URI.
