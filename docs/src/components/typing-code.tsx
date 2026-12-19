@@ -1,16 +1,21 @@
 "use client";
 
 import { animate, useReducedMotion } from "motion/react";
-import { useLayoutEffect, useState } from "react";
+import { createContext, useContext, useLayoutEffect, useState } from "react";
 import { colorText } from "./answer-colors";
+
+/** True once the reader has switched a tab or format: answers shown at page load do not type. */
+export const TypingAnimation = createContext(false);
 
 export function TypingCode({ source }: { source: string }) {
   const [visible, setVisible] = useState(source);
+  const typeOnMount = useContext(TypingAnimation);
+  const [typing] = useState(typeOnMount);
   const prefersReducedMotion = useReducedMotion();
 
   useLayoutEffect(() => {
     setVisible(source);
-    if (!source || prefersReducedMotion) return;
+    if (!typing || !source || prefersReducedMotion) return;
 
     const characters = Array.from(source);
     setVisible("");
@@ -27,7 +32,7 @@ export function TypingCode({ source }: { source: string }) {
     return () => {
       animation.stop();
     };
-  }, [source, prefersReducedMotion]);
+  }, [typing, source, prefersReducedMotion]);
 
   return (
     <>
