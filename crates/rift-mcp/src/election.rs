@@ -43,6 +43,12 @@ use crate::storage::WorkspaceStorage;
 /// The protocol crate owns only `server.json`'s name; the election file is
 /// this module's implementation detail.
 const SERVER_ELECTION_FILE_NAME: &str = "server.lock";
+/// The election record's name under the `.rift` state directory: the holder's process id,
+/// written when the election is claimed, so a stop reaches a server that has published no
+/// document yet.
+const ELECTION_RECORD_FILE_NAME: &str = "server.pid";
+/// Most bytes read from one election record: a decimal process id.
+const ELECTION_RECORD_BYTES_MAX: u64 = 32;
 /// Most bytes read from one lock or registration document. Both carry only server fields
 /// and paths. Leave room for the longest absolute paths on supported platforms.
 const SERVER_DOCUMENT_BYTES_MAX: u64 = 1_048_576;
@@ -161,6 +167,7 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
             // now, before serving starts, so a concurrent probe cannot pair
             // the previous holder's document with this holder's lock.
             guard.retire();
+            guard.record_holder();
             rift_tracing::info!(
                 component = "mcp",
                 operation = "server.start",
@@ -389,9 +396,80 @@ impl ElectionGuard {
     }
 }
 
+impl ElectionGuard {
+    /// Writes this process's id as the election record, best effort.
+    ///
+    /// A server that published no document yet has no stop route; the record lets a stop
+    /// find its process. A record that cannot be written leaves that stop to wait for the
+    /// publication instead.
+    fn record_holder(&self) {
+        let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
+        if let Err(error) = std::fs::write(&path, std::process::id().to_string()) {
+            rift_tracing::warn!(
+                component = "mcp",
+                path = %path.display(),
+                %error,
+                "election record could not be written"
+            );
+        }
+    }
+
+    /// Removes the election record, best effort: a leftover record beside a free election
+    /// is never read.
+    fn retire_record(&self) {
+        let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => rift_tracing::warn!(
+                component = "mcp",
+                path = %path.display(),
+                %error,
+                "election record could not be removed"
+            ),
+        }
+    }
+}
+
+/// The process that holds an election, as its election record names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElectionRecord {
+    /// The holder's process id.
+    pub pid: u32,
+    /// When the holder wrote the record, right after it claimed the election.
+    pub written: std::time::SystemTime,
+}
+
+/// The election record in `state_directory`, when the election there is held and its
+/// record reads as a positive process id.
+///
+/// A server still starting has published no document; its record names the process a
+/// stop ends.
+#[must_use]
+pub fn election_record(state_directory: &Path) -> Option<ElectionRecord> {
+    if !probe_state_directory(state_directory).election_held() {
+        return None;
+    }
+    let path = state_directory.join(ELECTION_RECORD_FILE_NAME);
+    let file = std::fs::File::open(&path).ok()?;
+    let written = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, ELECTION_RECORD_BYTES_MAX),
+        &mut text,
+    )
+    .ok()?;
+    let pid = text.trim().parse::<u32>().ok().filter(|pid| *pid != 0)?;
+    Some(ElectionRecord { pid, written })
+}
+
 impl Drop for ElectionGuard {
     fn drop(&mut self) {
         self.retire();
+        self.retire_record();
         release_election_lock(&self.election_file);
         rift_tracing::info!(
             component = "mcp",
@@ -423,7 +501,8 @@ pub enum ServerPresence {
     /// token reach a serving `rift server`.
     Serving(Box<ServerLock>),
     /// A live process holds the election but has published no document
-    /// yet: the elected server is still building its first index.
+    /// yet: the elected server is still starting, and its election record
+    /// ([`election_record`]) names its process.
     Starting,
     /// Lock state exists but names no live server.
     Stale(StaleReason),
@@ -1366,8 +1445,9 @@ mod tests {
     use crate::metrics::tests::recorded;
 
     use super::{
-        SERVER_ELECTION_FILE_NAME, SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim,
-        claim_state_directory, election_claim_blocked, probe, probe_state_directory, read_serving,
+        ELECTION_RECORD_FILE_NAME, RIFT_STATE_DIRECTORY, SERVER_ELECTION_FILE_NAME,
+        SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim, claim_state_directory,
+        election_claim_blocked, election_record, probe, probe_state_directory, read_serving,
         serve_elected, serve_elected_at, serve_http, served_document, shut_down_unpublished,
     };
 
@@ -1998,6 +2078,19 @@ mod tests {
             "the holder is still alive: {presence:?}"
         );
         assert!(read_serving(directory.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_election_names_its_holder_until_the_guard_drops() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        let guard = claim(directory.path())?;
+        let record = election_record(&state_directory).ok_or("a held election names its holder")?;
+        assert_eq!(record.pid, std::process::id());
+        drop(guard);
+        assert!(election_record(&state_directory).is_none());
+        assert!(!state_directory.join(ELECTION_RECORD_FILE_NAME).exists());
         Ok(())
     }
 

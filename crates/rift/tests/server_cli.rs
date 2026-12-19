@@ -1018,6 +1018,118 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     Ok(())
 }
 
+/// Longest a `rift server stop` waits for a server to leave, as the CLI bounds it.
+const STOP_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// The `[server]` table of a fixture whose server binds `port`.
+fn server_table(port: u16) -> String {
+    format!("{PROBES_DISABLED}[server]\nidle_timeout = \"60s\"\nport = {port}\n")
+}
+
+#[test]
+fn stop_and_restart_during_a_slow_first_build_finish_within_the_stop_timeout() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    write_large_fixture(root)?;
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "start")?;
+    let first = serving_document(root).ok_or("probe must report the started server")?;
+
+    // The first index build of the large fixture still runs: a new `[server]` value and a
+    // restart must not wait for it.
+    let port = assigned_port()?;
+    fs::write(root.join("rift.toml"), server_table(port))?;
+    let restart_began = std::time::Instant::now();
+    let restarted = rift(root, &["server", "restart"])?;
+    let restart_took = restart_began.elapsed();
+    require_success(&restarted, "restart during the first build")?;
+    assert!(
+        restart_took < STOP_WAIT_MAX + START_WAIT_MAX,
+        "the restart took {restart_took:?}"
+    );
+    let second = serving_document(root).ok_or("probe must report the restarted server")?;
+    assert_ne!(
+        second.pid, first.pid,
+        "a new process serves after the restart"
+    );
+    assert_eq!(
+        second.port, port,
+        "the restart applies the new [server] port"
+    );
+    assert_eq!(second.server.port, Some(port), "{:?}", second.server);
+    search_request(second.port, &second.token, "beacon")?;
+
+    let stop_began = std::time::Instant::now();
+    let stopped = rift(root, &["server", "stop"])?;
+    let stop_took = stop_began.elapsed();
+    require_success(&stopped, "stop during the first build")?;
+    assert!(reports_stopped(&stopped), "{:?}", stdout_of(&stopped));
+    assert!(stop_took < STOP_WAIT_MAX, "the stop took {stop_took:?}");
+    assert!(
+        !probe(root).election_held(),
+        "a reported stop released the election"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_a_server_that_holds_the_election_and_published_nothing() -> TestResult {
+    // A server still starting holds the election and has no document, so no stop route:
+    // the stop reaches its process through the election record. The holder here is a
+    // rift server process serving another folder, named by a held election that never
+    // publishes.
+    let holder_directory = workspace()?;
+    let _holder_cleanup = StopOnDrop::new(holder_directory.path());
+    let mut holder = rift_command()?
+        .args(["server", "start", "--foreground"])
+        .current_dir(holder_directory.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let holder_stderr = StderrWatch::spawn(&mut holder, FOREGROUND_LABEL)?;
+    wait_for_foreground_server(holder_directory.path(), &mut holder, &holder_stderr)?;
+
+    let directory = workspace()?;
+    let root = directory.path();
+    let failure_window = harness::FailureWindow::begin(root);
+    let election = rift_mcp::claim(root)?;
+    let state_directory = root.join(".rift");
+    fs::write(state_directory.join("server.pid"), holder.id().to_string())?;
+    assert!(matches!(probe(root), ServerPresence::Starting));
+    let status = rift(root, &["server", "status"])?;
+    assert!(
+        stdout_of(&status).contains(&holder.id().to_string()),
+        "status names the starting process: {:?}",
+        stdout_of(&status)
+    );
+
+    let stop_began = std::time::Instant::now();
+    let stopped = rift(root, &["server", "stop"])?;
+    let stop_took = stop_began.elapsed();
+    require_success(&stopped, "stop of a starting server")?;
+    assert!(reports_stopped(&stopped), "{:?}", stdout_of(&stopped));
+    assert!(stop_took < STOP_WAIT_MAX, "the stop took {stop_took:?}");
+    let status = wait_for(
+        GONE_POLL_ATTEMPT_COUNT,
+        "the starting server's process to exit",
+        || exited(&mut holder),
+    )?;
+    assert!(
+        status.success(),
+        "the signalled server stops cleanly: {status:?}"
+    );
+    drop(election);
+    holder_stderr.finished()?;
+    failure_window.passed();
+    Ok(())
+}
+
 /// A repository fixture: the [`workspace`] committed in a main worktree, and a linked
 /// worktree of it below the second folder, whose `lib.rs` declares two more functions.
 fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile::TempDir, PathBuf)>
