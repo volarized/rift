@@ -15,7 +15,6 @@ use crate::analyzer::module::SelectedFile;
 
 type Request = (Vec<String>, macros::Export);
 
-#[derive(Clone)]
 pub(super) struct Glob {
     namespace: Vec<String>,
     file: ProjectPath,
@@ -26,25 +25,51 @@ pub(super) struct Glob {
 
 /// Public glob imports, and the names private imports bind in the modules those globs
 /// write: an explicit import shadows a glob member of the same name.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Globs {
     members: Vec<Glob>,
-    shadows: BTreeSet<(Vec<String>, String)>,
+    shadows: BTreeSet<Shadow>,
 }
+
+/// A module and a name a private import binds in it.
+pub(super) type Shadow = (Vec<String>, String);
 
 impl Globs {
     pub(super) const fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
+
+    /// The public glob imports held.
+    pub(super) const fn members(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Takes back the public glob imports added past the first `members`.
+    pub(super) fn truncate(&mut self, members: usize) {
+        self.members.truncate(members);
+    }
+
+    /// Takes back the name a private import binds.
+    pub(super) fn forget(&mut self, shadow: &Shadow) {
+        self.shadows.remove(shadow);
+    }
+
+    /// The entries held.
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> usize {
+        self.members.len() + self.shadows.len()
+    }
 }
 
-/// Ordinary imports use the same authored module scopes as declarations.
+/// Ordinary imports use the same authored module scopes as declarations. `shadowed`
+/// hears each name a private import binds that `globs` did not hold.
 pub(super) fn collect(
     file: &SelectedFile<'_>,
     namespace: &[String],
     anchors: &BTreeMap<String, SymbolAddress>,
     requested: &mut Vec<Request>,
     globs: &mut Globs,
+    mut shadowed: impl FnMut(&Shadow),
 ) {
     let Some(facts) = file.syntax.static_facts() else {
         return;
@@ -111,7 +136,11 @@ pub(super) fn collect(
             module_scope.module_of(imported.scope),
             module_scope.name(file.source, imported),
         ) {
-            globs.shadows.insert((module.to_vec(), name));
+            let shadow = (module.to_vec(), name);
+            if !globs.shadows.contains(&shadow) {
+                shadowed(&shadow);
+                globs.shadows.insert(shadow);
+            }
         }
     }
 }

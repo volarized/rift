@@ -4375,6 +4375,60 @@ fn examples_that_spend_the_work_together_leave_the_library_its_addresses() {
 }
 
 #[test]
+fn the_closing_pass_takes_back_a_refused_example_by_its_journal_alone() {
+    // Each of eighty examples includes a hub of 30 files ten times: 311 steps for the
+    // read of its root and for its walk. The reads and the walks of the first pass spend
+    // the work inside one example. The closing pass reads the other roots again and walks
+    // them one by one, each on top of what every example before it placed, until its own
+    // steps end inside one more example. That one is taken back by the entries its walk
+    // added; the examples behind it are left out.
+    let mut files = hub_files(30);
+    files.extend((0..80).map(|index| (format!("ex/e{index}.rs"), hub_example(10))));
+    for (path, _) in &mut files {
+        if let Some(rest) = path.strip_prefix("ex/") {
+            *path = format!("examples/{rest}");
+        }
+    }
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert_addresses(&prepared, &[("src/lib.rs", "Root", "app#Root")]);
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (passes, steps) = super::WALK_WORK.get();
+    assert_eq!(passes, 2);
+    assert!(steps > steps_max, "{steps}");
+    assert!(steps <= 2 * steps_max + files.len(), "{steps}");
+
+    let seen = super::WALK_JOURNAL.get();
+    assert!(seen.targets > 40, "{seen:?}");
+    assert_eq!(seen.refused, 1, "{seen:?}");
+    // The walk of an example adds entries for its root and for the 310 module paths of
+    // the hub and its files; the walk before it holds those of every example it kept.
+    assert!(seen.added > 310, "{seen:?}");
+    assert_eq!(seen.taken, seen.added, "{seen:?}");
+    assert_eq!(seen.after, seen.before, "{seen:?}");
+    assert!(seen.before > 40 * 310, "{seen:?}");
+    assert!(seen.added < seen.before / 20, "{seen:?}");
+
+    let kept = (0..80)
+        .filter(|index| {
+            prepared
+                .anchors
+                .contains_key(&format!("examples/e{index}.rs"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kept.len(), seen.targets - 1, "{seen:?}");
+    let leaves = projected_addresses(&prepared, "examples/hub/n0.rs", "Leaf");
+    assert_eq!(leaves.len(), 10 * kept.len(), "{}", leaves.len());
+    for index in kept {
+        let expected = format!("rift://symbol/rust/e{index}/m9/n0#Leaf");
+        assert!(leaves.contains(&expected), "{expected}");
+    }
+}
+
+#[test]
 fn examples_refused_on_successive_walks_leave_a_sound_example_its_addresses() {
     // `first` and `third` declare themselves through the `mod` item a transparent macro
     // passes on, which only the walk itself reads: the first walk refuses both. Both

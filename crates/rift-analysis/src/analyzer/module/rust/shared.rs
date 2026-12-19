@@ -1,5 +1,6 @@
 //! Multiple logical module owners backed by the same authored Rust source file.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolAddress;
@@ -50,7 +51,6 @@ impl SharedRustModule {
 /// The module paths the walk of one target root holds each file at. Cargo compiles each
 /// target as its own crate, so module cycles are judged inside one walk; a library and
 /// the binary named after its package walk apart.
-#[derive(Clone)]
 pub(super) struct Reach {
     held: BTreeMap<String, BTreeSet<Vec<String>>>,
     /// Whether the walk already left a module path out for the spent work of its inventory.
@@ -149,11 +149,22 @@ impl Reach {
     }
 
     /// Records that the walk holds `path` at module `namespace`, as it holds its root.
-    pub(super) fn hold(&mut self, path: &str, namespace: &[String]) {
+    /// Answers whether the walk did not hold it there before.
+    pub(super) fn hold(&mut self, path: &str, namespace: &[String]) -> bool {
         self.held
             .entry(path.to_owned())
             .or_default()
-            .insert(namespace.to_vec());
+            .insert(namespace.to_vec())
+    }
+
+    /// Takes back that the walk holds `path` at module `namespace`.
+    fn release(&mut self, path: &str, namespace: &[String]) {
+        if let Some(held) = self.held.get_mut(path) {
+            held.remove(namespace);
+            if held.is_empty() {
+                self.held.remove(path);
+            }
+        }
     }
 
     /// Whether the walk holds `path` at module `namespace`.
@@ -196,8 +207,69 @@ impl Reach {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Entries the journals of this thread kept, counted as each one is added.
+    pub(super) static JOURNAL_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What a walk added to one part of its state for the target root it follows, oldest
+/// first. The closing pass keeps these entries, so a refused module tree takes back what
+/// it added and nothing else; an earlier pass keeps none. The entries grow with what the
+/// walk of one target adds, never with the state the walks before it built.
+pub(super) struct Journal<Added> {
+    added: Option<Vec<Added>>,
+}
+
+impl<Added> Journal<Added> {
+    /// A journal that keeps no entry.
+    pub(super) const fn new() -> Self {
+        Self { added: None }
+    }
+
+    /// Starts the entries of the next target root and drops those of the one before.
+    pub(super) fn begin(&mut self) {
+        self.added = Some(Vec::new());
+    }
+
+    /// Keeps the entry `added` builds, when the journal keeps entries.
+    pub(super) fn add(&mut self, added: impl FnOnce() -> Added) {
+        if let Some(entries) = &mut self.added {
+            entries.push(added());
+            #[cfg(test)]
+            JOURNAL_ADDED.set(JOURNAL_ADDED.get() + 1);
+        }
+    }
+
+    /// Ends the journal: what the walk added stays.
+    pub(super) fn end(&mut self) {
+        self.added = None;
+    }
+
+    /// Ends the journal and answers its entries, newest first.
+    pub(super) fn take(&mut self) -> std::iter::Rev<std::vec::IntoIter<Added>> {
+        self.added.take().unwrap_or_default().into_iter().rev()
+    }
+}
+
+/// One entry the walk of a target root added to the routes.
+enum RouteAdded {
+    /// The first module path of a walk.
+    Walk(usize),
+    /// A module path a walk holds a file at.
+    Held(usize, String, Vec<String>),
+    /// The first module path a walk left out for the spent work.
+    Spent(usize),
+    Reached(RouteKey),
+    Projecting(RouteKey),
+    /// The first literal route of a module path.
+    Literal(RouteKey),
+    /// One more literal route of a module path, with what the path held before.
+    Repeated(RouteKey, Option<Route>),
+    Alternative(String, Vec<String>),
+}
+
 /// Direct literal declarations are the only supported authority for projecting a unit twice.
-#[derive(Clone)]
 pub(super) struct Routes {
     literals: BTreeMap<RouteKey, Option<Route>>,
     alternatives: BTreeMap<String, BTreeSet<Vec<String>>>,
@@ -207,6 +279,7 @@ pub(super) struct Routes {
     reached: BTreeSet<RouteKey>,
     /// What each target-root walk holds, by the ordinal of its root.
     walks: BTreeMap<usize, Reach>,
+    journal: Journal<RouteAdded>,
 }
 
 impl Routes {
@@ -218,17 +291,89 @@ impl Routes {
             projecting: BTreeSet::new(),
             reached: BTreeSet::new(),
             walks: BTreeMap::new(),
+            journal: Journal::new(),
         }
+    }
+
+    /// Starts the journal of the next target root.
+    pub(super) fn begin(&mut self) {
+        self.journal.begin();
+    }
+
+    /// Ends the journal: the walks keep what they added.
+    pub(super) fn keep(&mut self) {
+        self.journal.end();
+    }
+
+    /// Takes back every entry of the journal, newest first, and answers their count.
+    pub(super) fn take_back(&mut self) -> usize {
+        let mut taken = 0_usize;
+        for added in self.journal.take() {
+            taken += 1;
+            match added {
+                RouteAdded::Walk(walk) => {
+                    self.walks.remove(&walk);
+                }
+                RouteAdded::Held(walk, path, namespace) => {
+                    if let Some(reach) = self.walks.get_mut(&walk) {
+                        reach.release(&path, &namespace);
+                    }
+                }
+                RouteAdded::Spent(walk) => {
+                    if let Some(reach) = self.walks.get_mut(&walk) {
+                        reach.spent = false;
+                    }
+                }
+                RouteAdded::Reached(key) => {
+                    self.reached.remove(&key);
+                }
+                RouteAdded::Projecting(key) => {
+                    self.projecting.remove(&key);
+                }
+                RouteAdded::Literal(key) => {
+                    self.literals.remove(&key);
+                }
+                RouteAdded::Repeated(key, previous) => {
+                    self.literals.insert(key, previous);
+                }
+                RouteAdded::Alternative(path, namespace) => {
+                    if let Some(alternatives) = self.alternatives.get_mut(&path) {
+                        alternatives.remove(&namespace);
+                        if alternatives.is_empty() {
+                            self.alternatives.remove(&path);
+                        }
+                    }
+                }
+            }
+        }
+        taken
+    }
+
+    /// The entries the routes hold.
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> usize {
+        let held = |reach: &Reach| 1 + reach.held.values().map(BTreeSet::len).sum::<usize>();
+        self.literals.len()
+            + self.alternatives.values().map(BTreeSet::len).sum::<usize>()
+            + self.projecting.len()
+            + self.reached.len()
+            + self.walks.values().map(held).sum::<usize>()
     }
 
     /// What `walk` holds.
     fn walk(&mut self, walk: usize) -> &mut Reach {
-        self.walks.entry(walk).or_insert_with(Reach::new)
+        self.walks.entry(walk).or_insert_with(|| {
+            self.journal.add(|| RouteAdded::Walk(walk));
+            Reach::new()
+        })
     }
 
     /// Records that `walk` holds its root `path` at module `namespace`.
     pub(super) fn enter(&mut self, walk: usize, path: &str, namespace: &[String]) {
-        self.walk(walk).hold(path, namespace);
+        if self.walk(walk).hold(path, namespace) {
+            self.journal
+                .add(|| RouteAdded::Held(walk, path.to_owned(), namespace.to_vec()));
+        }
     }
 
     /// Whether `walk` reaches `path` at `namespace` below a module path it already holds
@@ -255,9 +400,23 @@ impl Routes {
         namespace: &[String],
         spent: bool,
     ) -> Reached {
-        let reached = self.walk(walk).reach(path, namespace, spent);
-        if reached == Reached::Held {
-            self.reached.insert((path.to_owned(), namespace.to_vec()));
+        let reach = self.walk(walk);
+        let held = reach.holds(path, namespace);
+        let reached = reach.reach(path, namespace, spent);
+        match reached {
+            Reached::Held => {
+                if !held {
+                    self.journal
+                        .add(|| RouteAdded::Held(walk, path.to_owned(), namespace.to_vec()));
+                }
+                let key = (path.to_owned(), namespace.to_vec());
+                if !self.reached.contains(&key) {
+                    self.journal.add(|| RouteAdded::Reached(key.clone()));
+                    self.reached.insert(key);
+                }
+            }
+            Reached::Past => self.journal.add(|| RouteAdded::Spent(walk)),
+            Reached::PastAgain => {}
         }
         reached
     }
@@ -270,8 +429,11 @@ impl Routes {
 
     /// Records that a walk projects `path` at module `namespace`.
     pub(super) fn project(&mut self, path: &str, namespace: &[String]) {
-        self.projecting
-            .insert((path.to_owned(), namespace.to_vec()));
+        let key = (path.to_owned(), namespace.to_vec());
+        if !self.projecting.contains(&key) {
+            self.journal.add(|| RouteAdded::Projecting(key.clone()));
+            self.projecting.insert(key);
+        }
     }
 
     /// Whether a walk projects `path` at module `namespace`.
@@ -305,10 +467,18 @@ impl Routes {
                 continue;
             };
             let logical = module.iter().chain(name).cloned().collect::<Vec<_>>();
-            self.literals
-                .entry((path.clone(), logical))
-                .and_modify(|previous| *previous = None)
-                .or_insert_with(|| Some((file.path.as_str().to_owned(), *item, scope.clone())));
+            match self.literals.entry((path.clone(), logical)) {
+                Entry::Occupied(mut literal) => {
+                    let previous = literal.get_mut().take();
+                    self.journal
+                        .add(|| RouteAdded::Repeated(literal.key().clone(), previous));
+                }
+                Entry::Vacant(literal) => {
+                    self.journal
+                        .add(|| RouteAdded::Literal(literal.key().clone()));
+                    literal.insert(Some((file.path.as_str().to_owned(), *item, scope.clone())));
+                }
+            }
         }
     }
 
@@ -334,8 +504,13 @@ impl Routes {
             return false;
         }
         let alternatives = self.alternatives.entry(path.to_owned()).or_default();
-        alternatives.insert(former.1);
-        alternatives.insert(latter.1);
+        for (_, namespace) in [former, latter] {
+            if !alternatives.contains(&namespace) {
+                self.journal
+                    .add(|| RouteAdded::Alternative(path.to_owned(), namespace.clone()));
+                alternatives.insert(namespace);
+            }
+        }
         true
     }
 
