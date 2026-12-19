@@ -125,24 +125,30 @@
   --sidebar: var(--card);
 }
 
+/* Fumadocs code blocks color every `code span` with --shiki-light and --shiki-dark. */
 .answer-text .answer-address {
-  color: var(--answer-address);
+  --shiki-light: var(--answer-address);
+  --shiki-dark: var(--answer-address);
 }
 
 .answer-text .answer-header {
-  color: var(--answer-header);
+  --shiki-light: var(--answer-header);
+  --shiki-dark: var(--answer-header);
 }
 
 .answer-text .answer-kind {
-  color: var(--answer-kind);
+  --shiki-light: var(--answer-kind);
+  --shiki-dark: var(--answer-kind);
 }
 
 .answer-text .answer-place {
-  color: var(--answer-place);
+  --shiki-light: var(--answer-place);
+  --shiki-dark: var(--answer-place);
 }
 
 .answer-text .answer-error {
-  color: var(--answer-error);
+  --shiki-light: var(--answer-error);
+  --shiki-dark: var(--answer-error);
 }
 
 /* Fumadocs uses its primary color for both text and fills. */
