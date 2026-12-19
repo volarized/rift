@@ -404,16 +404,59 @@ mod tests {
     }
 
     #[test]
-    fn feedback_advertises_a_non_idempotent_external_write() {
-        let tool = tool_listing()
-            .into_iter()
-            .find(|tool| tool.name == "feedback")
-            .expect("feedback is advertised");
-        let annotations = tool.annotations.expect("feedback has annotations");
-        assert_eq!(annotations.read_only_hint, Some(false));
-        assert_eq!(annotations.destructive_hint, Some(false));
-        assert_eq!(annotations.idempotent_hint, Some(false));
-        assert_eq!(annotations.open_world_hint, Some(true));
+    fn every_tool_lists_its_title_and_annotations() {
+        let expected = [
+            ("change", "Compare two states"),
+            ("edges", "Read edges"),
+            ("feedback", "Send feedback"),
+            ("flows", "Find flows"),
+            ("search", "Search"),
+            ("symbols", "Read symbols"),
+        ];
+        let tools = tool_listing();
+        assert_eq!(tools.len(), expected.len());
+        for (tool, (name, title)) in tools.iter().zip(expected) {
+            assert_eq!(tool.name, name);
+            let tool = serde_json::to_value(tool).expect("tool serializes");
+            assert_eq!(tool["title"], title, "{name}");
+            let annotations = if name == "feedback" {
+                json!({
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "openWorldHint": true
+                })
+            } else {
+                json!({"readOnlyHint": true})
+            };
+            assert_eq!(tool["annotations"], annotations, "{name}");
+        }
+    }
+
+    #[test]
+    fn tool_listing_output_schemas_follow_the_output_policy() {
+        // Served tools/list coverage: proxy::tests::
+        // text_output_strips_schemas_and_structured_content_through_the_handlers.
+        use crate::output::OutputPolicy;
+
+        let listing = rmcp::model::ListToolsResult::with_all_items(tool_listing());
+        let all = OutputPolicy::All.select_listing(listing.clone());
+        assert_eq!(all, listing);
+        for tool in &all.tools {
+            let tool = serde_json::to_value(tool).expect("tool serializes");
+            assert!(tool["outputSchema"].is_object(), "{}", tool["name"]);
+        }
+
+        let text = OutputPolicy::default().select_listing(listing);
+        let mut expected = serde_json::to_value(all).expect("listing serializes");
+        for tool in expected["tools"].as_array_mut().expect("tool listing") {
+            tool.as_object_mut()
+                .expect("tool object")
+                .remove("outputSchema");
+        }
+        assert_eq!(
+            serde_json::to_value(text).expect("listing serializes"),
+            expected
+        );
     }
 
     #[test]

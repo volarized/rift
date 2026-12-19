@@ -1,6 +1,105 @@
-//! Which representations of a tool answer a proxy forwards.
+//! Result metadata and the representations of a tool answer a proxy forwards.
 
-use rmcp::model::{CallToolResult, ListToolsResult, ReadResourceResult, ResourceContents};
+use std::borrow::Cow;
+
+use rmcp::model::{
+    CallToolResult, ClientNotification, ClientRequest, CustomResult, JsonObject, ListToolsResult,
+    ProtocolVersion, ReadResourceResult, ResourceContents, ServerConfig, ServerResult,
+};
+use rmcp::service::{NotificationContext, RequestContext, RoleServer};
+use rmcp::{ErrorData, Service};
+use serde_json::json;
+
+/// Cache lifetime of the server discovery and tool listing, in milliseconds.
+pub(crate) const LISTING_TTL_MS: u64 = 3_600_000;
+const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+/// Adds server metadata to every stdio result after rmcp dispatch.
+#[derive(Clone)]
+pub(crate) struct ServedResults<S>(pub(crate) S);
+
+impl<S: Service<RoleServer>> Service<RoleServer> for ServedResults<S> {
+    async fn handle_request(
+        &self,
+        request: ClientRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ServerResult, ErrorData> {
+        server_info(self.0.handle_request(request, context).await?)
+    }
+
+    async fn handle_notification(
+        &self,
+        notification: ClientNotification,
+        context: NotificationContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.0.handle_notification(notification, context).await
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        self.0.get_info()
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        self.0.supported_protocol_versions()
+    }
+}
+
+/// Sets the server identity, retaining the result's other metadata and fields.
+fn server_info(mut result: ServerResult) -> Result<ServerResult, ErrorData> {
+    let meta = match &mut result {
+        ServerResult::DiscoverResult(result) => &mut result.meta,
+        ServerResult::ListToolsResult(result) => &mut result.meta,
+        ServerResult::InitializeResult(result) => &mut result.meta,
+        ServerResult::CompleteResult(result) => &mut result.meta,
+        ServerResult::GetPromptResult(result) => &mut result.meta,
+        ServerResult::ListPromptsResult(result) => &mut result.meta,
+        ServerResult::ListResourcesResult(result) => &mut result.meta,
+        ServerResult::ListResourceTemplatesResult(result) => &mut result.meta,
+        ServerResult::ReadResourceResult(result) => &mut result.meta,
+        ServerResult::ListSkillsResult(result) => &mut result.meta,
+        ServerResult::GetSkillResult(result) => &mut result.meta,
+        ServerResult::ElicitResult(result) => &mut result.meta,
+        ServerResult::CreateTaskResult(result) => &mut result.meta,
+        ServerResult::GetTaskResult(result) => &mut result.meta,
+        ServerResult::CallToolResult(result) => &mut result.meta,
+        ServerResult::InputRequiredResult(result) => &mut result.meta,
+        ServerResult::TaskAckResult(result) => &mut result.meta,
+        ServerResult::SubscriptionsListenResult(listen) => {
+            set_server_info(&mut listen.meta.0);
+            return Ok(result);
+        }
+        // EmptyResult has no metadata field. Custom results and future result
+        // types carry the same metadata in their JSON object.
+        _ => {
+            let mut value = serde_json::to_value(result)
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            result_metadata(&mut value)?;
+            return Ok(ServerResult::CustomResult(CustomResult(value)));
+        }
+    };
+    set_server_info(&mut meta.get_or_insert_default().0);
+    Ok(result)
+}
+
+/// Adds metadata to a result serialized by the HTTP service.
+pub(crate) fn result_metadata(result: &mut serde_json::Value) -> Result<(), ErrorData> {
+    let meta = result
+        .as_object_mut()
+        .ok_or_else(|| ErrorData::internal_error("result must be an object", None))?
+        .entry("_meta")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| ErrorData::internal_error("result _meta must be an object", None))?;
+    set_server_info(meta);
+    Ok(())
+}
+
+fn set_server_info(meta: &mut JsonObject) {
+    meta.insert(
+        SERVER_INFO.to_owned(),
+        json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+    );
+}
 
 /// The media type of the JSON content of a resource read.
 const JSON_MEDIA_TYPE: &str = "application/json";
@@ -87,11 +186,80 @@ fn is_json(content: &ResourceContents) -> bool {
 mod tests {
     use rmcp::model::{
         CallToolResult, ContentBlock, Icon, JsonObject, ListToolsResult, MetaObject,
-        ReadResourceResult, ResourceContents, Tool, ToolAnnotations,
+        ReadResourceResult, ResourceContents, ServerResult, Tool, ToolAnnotations,
     };
     use serde_json::json;
 
-    use super::OutputPolicy;
+    use super::{OutputPolicy, SERVER_INFO, server_info};
+
+    #[test]
+    fn every_result_kind_carries_server_info_and_keeps_other_metadata() {
+        macro_rules! result {
+            ($kind:ident, $body:tt) => {{
+                let mut value = json!($body);
+                value["_meta"]["page"] = json!(true);
+                value["_meta"][SERVER_INFO] = json!({"name": "other", "version": "0.0.0"});
+                ServerResult::$kind(serde_json::from_value(value).expect(stringify!($kind)))
+            }};
+        }
+
+        let results = vec![
+            result!(DiscoverResult, {
+                "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                "capabilities": {}, "ttlMs": 5, "cacheScope": "public"
+            }),
+            result!(InitializeResult, {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "serverInfo": {"name": "rift", "version": "0.0.0"}
+            }),
+            result!(CompleteResult, {"completion": {"values": []}}),
+            result!(GetPromptResult, {"messages": []}),
+            result!(ListPromptsResult, {"prompts": []}),
+            result!(ListResourcesResult, {"resources": []}),
+            result!(ListResourceTemplatesResult, {"resourceTemplates": []}),
+            result!(ReadResourceResult, {"contents": []}),
+            result!(SubscriptionsListenResult, {
+                "resultType": "complete",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 1}
+            }),
+            result!(ListToolsResult, {
+                "resultType": "complete", "tools": [], "nextCursor": "page-2"
+            }),
+            result!(ListSkillsResult, {"skills": []}),
+            result!(GetSkillResult, {"skill": crate::skills::entry()}),
+            result!(ElicitResult, {"action": "cancel"}),
+            result!(CreateTaskResult, {
+                "resultType": "task", "taskId": "task-1", "status": "working",
+                "createdAt": "2026-01-01T00:00:00Z", "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                "ttlMs": null
+            }),
+            result!(GetTaskResult, {
+                "resultType": "complete", "taskId": "task-1", "status": "working",
+                "createdAt": "2026-01-01T00:00:00Z", "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                "ttlMs": null
+            }),
+            result!(CallToolResult, {"content": [], "isError": false}),
+            result!(CallToolResult, {"content": [], "isError": true}),
+            result!(InputRequiredResult, {"resultType": "input_required", "requestState": "opaque"}),
+            result!(TaskAckResult, {"resultType": "complete"}),
+            result!(CustomResult, {"resultType": "complete", "extension": true}),
+        ];
+        for result in results {
+            let mut expected = serde_json::to_value(&result).expect("result serializes");
+            expected["_meta"][SERVER_INFO] =
+                json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")});
+            let result = server_info(result).expect("result metadata");
+            assert_eq!(
+                serde_json::to_value(result).expect("result serializes"),
+                expected
+            );
+        }
+        let empty = server_info(ServerResult::empty(())).expect("empty result metadata");
+        assert_eq!(
+            serde_json::to_value(empty).expect("empty result serializes"),
+            json!({"_meta": {SERVER_INFO: {"name": "rift", "version": env!("CARGO_PKG_VERSION")}}})
+        );
+    }
 
     fn object(value: serde_json::Value) -> JsonObject {
         serde_json::from_value(value).expect("test schema must be a JSON object")

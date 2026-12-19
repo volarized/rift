@@ -24,10 +24,10 @@ check:
 dashes *args:
     {{ rift_dev }} dashes {{ args }}
 
-# The MCP specification's own conformance runner, over a throwaway workspace
-# one foreground server serves. `tools/mcp-conformance/expected-failures.yml`
-# carries the scenarios the served surface fails today; anything else fails
-# the gate.
+# The MCP specification's own conformance runner, at revision 2026-07-28, over a
+# throwaway workspace one foreground server serves.
+# `tools/mcp-conformance/expected-failures.yml` names the checks the served
+# surface fails today, each with its reason; anything else fails the gate.
 conformance *args:
     {{ rift_dev }} conformance {{ args }}
 

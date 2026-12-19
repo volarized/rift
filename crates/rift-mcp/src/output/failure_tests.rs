@@ -185,7 +185,7 @@ fn a_tool_failure_displays_and_sources_as_the_error_it_carries() {
 #[test]
 fn a_failure_with_another_code_stays_the_json_rpc_error() {
     let data = serde_json::to_value(limit_failure()).expect("wire error serializes");
-    let error = ErrorData::new(RpcCode::INTERNAL_ERROR, "protocol failure", Some(data));
+    let error = ErrorData::new(RpcCode::INVALID_PARAMS, "protocol failure", Some(data));
     let Err(passed) = ToolFailure::from(error.clone()).into_call_tool_result() else {
         panic!("a non-Rift code must stay an error");
     };

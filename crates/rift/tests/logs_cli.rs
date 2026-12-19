@@ -115,9 +115,11 @@ async fn the_proxy_omits_log_resources_and_refuses_their_reads() -> TestResult {
         let rmcp::ServiceError::McpError(error) = error else {
             return Err(format!("removed resource returned a transport error: {error:?}").into());
         };
+        // The proxy reads the workspace server on revision 2026-07-28, which answers an
+        // unknown resource with -32602, and forwards the code unchanged.
         assert_eq!(
             error.code,
-            rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
             "{error:?}"
         );
     }

@@ -13,21 +13,19 @@ use std::fmt;
 
 use crate::output::ToolFailure;
 
-/// JSON-RPC error code of the error object that carries a Rift operating failure: the
-/// first code of the server-defined range (-32000 to -32099), which rmcp
-/// exports no constant for - its constants name only MCP-defined codes. The
-/// machine-readable classification is the [`wire::ErrorData`] in `data`.
+/// JSON-RPC error code of the error object that carries a Rift operating failure.
+/// The machine-readable classification is the [`wire::ErrorData`] in `data`.
 /// `RiftMcp::call_tool` reads this code to complete a tool-path failure as a result with
 /// `isError`; a failure raised outside a tool call is served under this code as the error
 /// object.
-pub(crate) const RIFT_ERROR_CODE: ErrorCode = ErrorCode(-32000);
+pub(crate) const RIFT_ERROR_CODE: ErrorCode = ErrorCode::INTERNAL_ERROR;
 
 /// Most `causes` entries one wire error carries, matching the advertised
 /// schema bound.
 pub(crate) const ERROR_CAUSES_MAX: usize = 8;
 
 /// Boundary view of a read failure: the JSON-RPC error object a tool path
-/// returns - code `-32000`, the rendered failure line as `message`, and the
+/// returns - code `-32603`, the rendered failure line as `message`, and the
 /// typed [`wire::ErrorData`] as `data`. `RiftMcp::call_tool` completes that
 /// object as a tool result with `isError`; a failure raised outside a tool
 /// call is served as the object itself.

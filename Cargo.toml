@@ -129,7 +129,7 @@ regex-automata = { version = "0.4.18", default-features = false, features = [
 regex-syntax = "0.8.11"
 # The index and history store link the same bundled SQLite.
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
-rmcp = { version = "=3.11.0", default-features = false, features = ["macros", "server", "transport-io"] }
+rmcp = { version = "=3.16.0", default-features = false, features = ["macros", "server", "skill-digest", "transport-io"] }
 same-file = "1.0.6"
 schemars = { version = "=1.2.3", default-features = false, features = ["derive", "std"] }
 semver = "1.0.28"
