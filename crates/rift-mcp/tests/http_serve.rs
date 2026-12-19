@@ -503,6 +503,111 @@ async fn foreign_host_and_origin_are_refused_at_the_boundary() -> TestResult {
     stopped_within_deadline(server).await
 }
 
+/// A `tools/list` request at revision 2026-07-28, its `_meta` naming the revision.
+const MODERN_TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"agent-a","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+
+/// A POST of `MODERN_TOOLS_LIST` to the MCP route with the token and the media types set;
+/// each case adds the request headers it checks.
+fn modern_tools_list(
+    http: &reqwest::Client,
+    server: &HttpServer,
+    headers: &[(&'static str, &'static str)],
+) -> reqwest::RequestBuilder {
+    let mut request = http
+        .post(mcp_url(server))
+        .bearer_auth(server.token())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(MODERN_TOOLS_LIST);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
+}
+
+/// The request headers rmcp checks at revision 2026-07-28: a request whose `_meta` names
+/// the revision needs `MCP-Protocol-Version`, and a request that carries the header needs an
+/// `Mcp-Method` matching its body. Each refusal answers `400` with the JSON-RPC `-32020`
+/// error for the same request id; the request with both headers is served.
+#[tokio::test]
+async fn modern_request_headers_are_checked_on_the_wire() -> TestResult {
+    let directory = workspace_with(None)?;
+    let (shutdown, server) = served(directory.path()).await?;
+    let http = reqwest::Client::new();
+    for (headers, detail) in [
+        (&[][..], "MCP-Protocol-Version"),
+        (&[("MCP-Protocol-Version", "2026-07-28")][..], "Mcp-Method"),
+        (
+            &[
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+            ][..],
+            "Mcp-Method",
+        ),
+    ] {
+        let refused = modern_tools_list(&http, &server, headers).send().await?;
+        assert_eq!(
+            refused.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{headers:?}"
+        );
+        let answer: serde_json::Value = refused.json().await?;
+        assert_eq!(answer["id"], json!(7), "{answer}");
+        assert_eq!(answer["error"]["code"], json!(-32020), "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(detail), "{answer}");
+    }
+
+    let served_list = modern_tools_list(
+        &http,
+        &server,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/list"),
+        ],
+    )
+    .send()
+    .await?;
+    assert_eq!(served_list.status(), reqwest::StatusCode::OK);
+    let answer: serde_json::Value = served_list.json().await?;
+    assert_eq!(
+        answer["result"]["resultType"],
+        json!("complete"),
+        "{answer}"
+    );
+    shutdown.cancel();
+    stopped_within_deadline(server).await
+}
+
+/// A foreign `Origin` on the MCP route is refused before rmcp reads the request, even when
+/// every MCP header is right; a loopback `Origin` on the same request is served.
+#[tokio::test]
+async fn foreign_origin_is_refused_on_the_mcp_route() -> TestResult {
+    let directory = workspace_with(None)?;
+    let (shutdown, server) = served(directory.path()).await?;
+    let http = reqwest::Client::new();
+    let headers = [
+        ("MCP-Protocol-Version", "2026-07-28"),
+        ("Mcp-Method", "tools/list"),
+    ];
+
+    let forged_origin = modern_tools_list(&http, &server, &headers)
+        .header(reqwest::header::ORIGIN, "http://rift.example")
+        .send()
+        .await?;
+    assert_eq!(forged_origin.status(), reqwest::StatusCode::BAD_REQUEST);
+    let detail = forged_origin.text().await?;
+    assert!(detail.contains("Origin"), "{detail}");
+
+    let loopback_origin = modern_tools_list(&http, &server, &headers)
+        .header(reqwest::header::ORIGIN, "http://localhost:5500")
+        .send()
+        .await?;
+    assert_eq!(loopback_origin.status(), reqwest::StatusCode::OK);
+    shutdown.cancel();
+    stopped_within_deadline(server).await
+}
+
 #[tokio::test]
 async fn http_tools_list_preserves_object_output_unions() -> TestResult {
     let directory = workspace_with(None)?;
