@@ -32,10 +32,11 @@ use crate::http::{
     mint_token, watch_idle,
 };
 use crate::identity::BuildCheckout;
-use crate::repository::{RepositoryServing, discover_common_directory};
+use crate::repository::{RepositoryServing, discover_common_directory, held_configuration};
 use crate::server::{BlockingExecutor, EngineHold};
 use crate::storage::WorkspaceStorage;
 use crate::validation::IndexSupervisor;
+use crate::validation::{ConfigurationFingerprint, ConfigurationState, configuration_fingerprint};
 
 /// Maximum body bytes read from one index job request.
 const JOB_REQUEST_BYTES_MAX: usize = 65_536;
@@ -67,6 +68,22 @@ const _: () = assert!(
 
 // Every workspace a repository process retains gets a log consumer of its own.
 const _: () = assert!(RunningLogDrain::WORKSPACE_CONSUMERS_MAX as u64 >= SERVER_WORKSPACES_MAX);
+
+/// Interval between reads of the main worktree's `rift.toml` file state.
+const CONFIGURATION_WATCH_TICK: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(1)
+};
+
+/// How long a changed server-start property waits before the server restarts on it. A
+/// `rift config set` that restarts the server itself sends its stop well inside this wait,
+/// and a stop ends the wait without a restart.
+const CONFIGURATION_RESTART_SETTLE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(2)
+};
 
 /// The lock a repository request's admission is recorded under, waits and holds alike.
 const REPOSITORY_ADMISSION_LOCK: &str = "repository.admission";
@@ -117,6 +134,7 @@ pub(crate) async fn serve_repository_http(
                 .source(error)
                 .error()
         })?;
+    let started_settings = started_settings(&authority_root);
     let token = mint_token()?;
     let (port, listener) = bind_loopback_listener(server_configuration.serving_ports())?;
     let stop = shutdown.child_token();
@@ -138,6 +156,7 @@ pub(crate) async fn serve_repository_http(
         build_gate: AsyncMutex::new(()),
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
         stopped_readings: std::sync::Mutex::default(),
+        restart: ServerRestart::default(),
     });
     registry.route_server_records();
     let router =
@@ -154,6 +173,12 @@ pub(crate) async fn serve_repository_http(
     ));
     let repository_idle_watch =
         tokio::spawn(watch_repository_idle(Arc::clone(&registry), stop.clone()));
+    // The watch ends with the stop it waits on; nothing joins it.
+    drop(tokio::spawn(watch_main_configuration(
+        Arc::clone(&registry),
+        started_settings,
+        stop.clone(),
+    )));
     rift_tracing::info!(
         component = "mcp",
         transport = "http",
@@ -229,6 +254,31 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     >,
     /// The database readings of the workspaces the process's stop closed.
     stopped_readings: std::sync::Mutex<StoppedReadings>,
+    /// Set when the process stops to restart on a change of the main worktree's `rift.toml`.
+    restart: ServerRestart,
+}
+
+/// Whether a repository server stopped to restart: the main worktree's `rift.toml` changed
+/// a property the server reads when it starts. The process that served starts the new
+/// server once its own election is released.
+#[derive(Clone, Debug, Default)]
+pub struct ServerRestart(Arc<std::sync::atomic::AtomicBool>);
+
+impl ServerRestart {
+    /// Whether the server stopped to restart.
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// An explicit stop wins over a restart the watch asked for.
+    fn withdraw(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// The readings of the index and metrics databases of the workspaces a process's stop
@@ -628,14 +678,18 @@ impl RepositoryWorkspaceRegistry {
             close_refused_storage(&database, &logs, deadline).await;
             return Err(refusal);
         };
-        if server.server_configuration().await != self.server_configuration {
+        // The main worktree's own change restarts the process through its watch; a linked
+        // worktree's [server] table is never read.
+        if root != self.authority_root
+            && server.server_configuration().await != self.server_configuration
+        {
             rift_tracing::warn!(
                 component = "mcp",
                 operation = "server.selection",
                 root = %root.display(),
                 authority = %self.authority_root.display(),
-                "the workspace's server settings differ from the serving process; the \
-                 process keeps the settings it started with"
+                "the linked worktree's [server] settings are ignored: the server reads \
+                 rift.toml of the main worktree only"
             );
         }
         let supervisor = server.index_supervisor();
@@ -773,6 +827,11 @@ impl RepositoryWorkspaceRegistry {
             stopped.index.push(index);
         }
         stopped.metrics.push(workspace.logs.readings());
+    }
+
+    /// The restart mark the configuration watch sets before it stops the process.
+    pub(crate) fn restart(&self) -> ServerRestart {
+        self.restart.clone()
     }
 
     /// The readings of the databases [`Self::shutdown`] closed, for the caller to hold
@@ -965,6 +1024,113 @@ async fn watch_repository_idle(
     }
 }
 
+/// The file state of the main worktree's `rift.toml` at `authority_root` and the
+/// server-start settings this process runs with: an invalid file starts it with the default
+/// tables.
+fn started_settings(
+    authority_root: &Path,
+) -> (ConfigurationFingerprint, Option<Vec<serde_json::Value>>) {
+    let started = ConfigurationState::accept(authority_root);
+    let settings = started.server_start_settings().or_else(|| {
+        ConfigurationState {
+            accepted: Ok(rift_protocol::configuration::WorkspaceConfiguration::default()),
+            fingerprint: started.fingerprint.clone(),
+        }
+        .server_start_settings()
+    });
+    (started.fingerprint, settings)
+}
+
+/// Restarts the server when the main worktree's `rift.toml` changes a property the server
+/// reads when it starts, committed or not.
+///
+/// `started` holds the file state and the server-start settings the process started with.
+/// The watch reads the file state every [`CONFIGURATION_WATCH_TICK`] and parses the file
+/// only when that state changed. A changed setting that still holds after
+/// [`CONFIGURATION_RESTART_SETTLE`] marks the restart and stops the process; a stop that
+/// arrives first ends the watch without one. An invalid file restarts nothing: the process
+/// keeps its settings until the file is valid again. A file state a
+/// `rift config set --no-restart` held keeps the settings too, and its values count as the
+/// ones the process runs with. A `rift.toml` in a linked worktree is never read here.
+async fn watch_main_configuration(
+    registry: Arc<RepositoryWorkspaceRegistry>,
+    started: (ConfigurationFingerprint, Option<Vec<serde_json::Value>>),
+    stop: CancellationToken,
+) {
+    let (mut seen, mut kept) = started;
+    let root = registry.authority_root.clone();
+    let common_directory = registry.common_directory.clone();
+    let read = |root: PathBuf, common_directory: PathBuf| async move {
+        tokio::task::spawn_blocking(move || {
+            let fingerprint = configuration_fingerprint(&root);
+            let held = match (&fingerprint, held_configuration(&common_directory)) {
+                (ConfigurationFingerprint::Captured { stat, .. }, Some(held)) => *stat == held,
+                _ => false,
+            };
+            let settings = ConfigurationState::accept(&root).server_start_settings();
+            (fingerprint, held, settings)
+        })
+        .await
+        .ok()
+    };
+    let mut tick = tokio::time::interval(CONFIGURATION_WATCH_TICK);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        if configuration_fingerprint(&root) == seen {
+            continue;
+        }
+        let Some((fingerprint, held, settings)) =
+            read(root.clone(), common_directory.clone()).await
+        else {
+            continue;
+        };
+        seen = fingerprint;
+        // An invalid file, or one whose server-start settings the process already runs
+        // with, restarts nothing.
+        let Some(settings) = settings.filter(|settings| Some(settings) != kept.as_ref()) else {
+            continue;
+        };
+        if held {
+            kept = Some(settings);
+            continue;
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(CONFIGURATION_RESTART_SETTLE) => {}
+        }
+        let Some((fingerprint, held, settings)) =
+            read(root.clone(), common_directory.clone()).await
+        else {
+            continue;
+        };
+        seen = fingerprint;
+        let Some(settings) = settings.filter(|settings| Some(settings) != kept.as_ref()) else {
+            continue;
+        };
+        // `rift config set --no-restart` wrote the file: the process keeps its settings.
+        if held {
+            kept = Some(settings);
+            continue;
+        }
+        if stop.is_cancelled() {
+            return;
+        }
+        rift_tracing::info!(
+            component = "mcp",
+            operation = "server.restart",
+            root = %root.display(),
+            "the main worktree's rift.toml changed a setting the server reads when it \
+             starts; the server restarts"
+        );
+        registry.restart.request();
+        stop.cancel();
+        return;
+    }
+}
+
 fn authenticated_repository_router(
     registry: Arc<RepositoryWorkspaceRegistry>,
     token: &str,
@@ -1070,6 +1236,7 @@ struct RepositoryRouterState {
 }
 
 async fn repository_stop_server(State(state): State<RepositoryRouterState>) -> StatusCode {
+    state.registry.restart.withdraw();
     state.stop.cancel();
     StatusCode::ACCEPTED
 }
@@ -1645,6 +1812,74 @@ mod tests {
         Ok(())
     }
 
+    /// Waits up to `window` for the server's stop, and answers whether it stopped.
+    async fn stops_within(server: &HttpServer, window: Duration) -> bool {
+        tokio::time::timeout(window, server.stop.cancelled())
+            .await
+            .is_ok()
+    }
+
+    /// The server reads `rift.toml` of the main worktree only: an uncommitted `[server]` edit
+    /// in a linked worktree restarts nothing, and the same edit in the main worktree stops
+    /// the server with the restart marked.
+    #[tokio::test]
+    async fn only_the_main_worktree_rift_toml_restarts_the_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+
+        std::fs::write(linked.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "a linked worktree's rift.toml restarts nothing"
+        );
+        assert!(!server.restart().requested());
+
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        assert!(
+            stops_within(&server, Duration::from_secs(10)).await,
+            "the main worktree's uncommitted edit stops the server"
+        );
+        assert!(server.restart().requested(), "the stop is a restart");
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A main worktree edit that leaves every server-start property as it was, that leaves
+    /// the file invalid, or that `rift config set --no-restart` held, restarts nothing.
+    #[tokio::test]
+    async fn a_live_invalid_or_held_main_edit_restarts_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+
+        std::fs::write(main.join("rift.toml"), "[source]\nexclude = [\"vendor\"]\n")?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "a live table restarts nothing"
+        );
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = \"many\"\n")?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "an invalid file restarts nothing"
+        );
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        crate::repository::hold_configuration(&main)?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "a held edit restarts nothing"
+        );
+        assert!(!server.restart().requested());
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Moves the modification time of every one of `files` below `root` a minute back,
     /// so the Git index written after them is never racy and each clean file names its
     /// blob.
@@ -2004,6 +2239,7 @@ mod tests {
             build_gate: tokio::sync::Mutex::new(()),
             workspaces: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped_readings: std::sync::Mutex::default(),
+            restart: super::ServerRestart::default(),
         })
     }
 

@@ -3,6 +3,10 @@
 //! One process serves the main worktree and every linked worktree of a repository. It
 //! holds its election under the common Git directory and takes `[server]` from the main
 //! worktree. A folder outside Git is served by its own process.
+//!
+//! Only the main worktree's `rift.toml` restarts the process, whatever branch it has checked
+//! out and whether or not the change is committed: a `rift.toml` in a linked worktree is
+//! ignored for restarts.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +15,23 @@ use rift_history::Repository;
 use rift_protocol::configuration::ServerConfiguration;
 
 use crate::validation::ConfigurationState;
+
+/// The properties of `rift.toml` a server reads once, when it starts, by their leading keys:
+/// a change to one of them in the main worktree restarts the server.
+///
+/// `[server]` and `[logs]` configure the process; the search tier opens once with the
+/// workspace, with its index database pool, and the ranking shares and pattern bounds every
+/// request reads from it.
+pub const SERVER_START_PROPERTIES: &[&[&str]] = &[
+    &["server"],
+    &["logs"],
+    &["search", "pool_slots"],
+    &["search", "busy_timeout"],
+    &["search", "journal_size_limit"],
+    &["search", "lexical"],
+    &["search", "ranking"],
+    &["search", "pattern_compiled_size"],
+];
 
 /// The process that serves every worktree of one Git repository.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +66,64 @@ pub fn repository_serving(workspace_root: &Path) -> Option<RepositoryServing> {
     })
 }
 
+/// The canonical main worktree of the repository when `folder` lies in one of its linked
+/// worktrees, and `None` in the main worktree, outside Git, or when the main worktree is
+/// gone.
+///
+/// The server reads `rift.toml` of the main worktree only, so a `rift.toml` in a linked
+/// worktree restarts nothing.
+#[must_use]
+pub fn linked_worktree_main(folder: &Path) -> Option<PathBuf> {
+    let repository = Repository::open(folder).ok()?;
+    let main = repository.main_worktree_root()?;
+    (repository.worktree_root() != main).then_some(main)
+}
+
+/// The file in the repository's serving state directory that names the state of the main
+/// worktree's `rift.toml` a `rift config set --no-restart` wrote: the running server keeps
+/// its settings for that file state instead of restarting.
+pub const CONFIGURATION_HOLD_FILE_NAME: &str = "configuration-hold.json";
+
+/// Asks the server of the repository holding `folder` to keep its settings for the current
+/// state of `folder`'s `rift.toml`: `rift config set --no-restart` calls it once the file is
+/// written. Outside a Git repository it writes nothing, since no server there watches the
+/// file.
+///
+/// # Errors
+///
+/// Returns the failure to read the file's state or to write the hold file.
+pub fn hold_configuration(folder: &Path) -> std::io::Result<()> {
+    let Some(common_directory) = discover_common_directory(folder) else {
+        return Ok(());
+    };
+    let stat = match crate::validation::configuration_fingerprint(folder) {
+        crate::validation::ConfigurationFingerprint::Captured { stat, .. } => stat,
+        crate::validation::ConfigurationFingerprint::MissingOrUnreadable => {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+    };
+    let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
+    std::fs::create_dir_all(&state_directory)?;
+    std::fs::write(
+        state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
+        serde_json::to_vec(&stat).map_err(std::io::Error::other)?,
+    )
+}
+
+/// The `rift.toml` state a `rift config set --no-restart` asked the server of the repository
+/// at `common_directory` to keep its settings for.
+pub(crate) fn held_configuration(
+    common_directory: &Path,
+) -> Option<rift_protocol::file_identity::FileStat> {
+    let bytes = std::fs::read(
+        common_directory
+            .join(RIFT_STATE_DIRECTORY)
+            .join(CONFIGURATION_HOLD_FILE_NAME),
+    )
+    .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// Discovers the canonical common Git directory of the repository holding `workspace_root`.
 #[must_use]
 pub fn discover_common_directory(workspace_root: &Path) -> Option<PathBuf> {
@@ -75,7 +154,7 @@ mod tests {
     use rift_history::fixture::{commit_all, git, init};
     use rift_protocol::configuration::ServerConfiguration;
 
-    use super::{repository_serving, serving_state_directory};
+    use super::{linked_worktree_main, repository_serving, serving_state_directory};
 
     fn repository_fixture() -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().expect("repository fixture");
@@ -150,6 +229,21 @@ mod tests {
 
         assert_eq!(selected.authority_root, main_root);
         assert_eq!(selected.server, ServerConfiguration::default());
+    }
+
+    #[test]
+    fn only_a_linked_worktree_names_the_main_worktree() {
+        let (_main, main_root) = repository_fixture();
+        let linked_parent = tempfile::tempdir().expect("linked parent");
+        let linked = add_linked_worktree(&main_root, linked_parent.path());
+        fs::create_dir(linked.join("nested")).expect("nested folder");
+
+        assert_eq!(linked_worktree_main(&linked), Some(main_root.clone()));
+        assert_eq!(
+            linked_worktree_main(&linked.join("nested")),
+            Some(main_root.clone())
+        );
+        assert_eq!(linked_worktree_main(&main_root), None);
     }
 
     #[test]

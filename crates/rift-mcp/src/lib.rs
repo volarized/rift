@@ -50,6 +50,7 @@ pub use index_sync::{read_index_sync, request_index_sync};
 pub use logs::logs_configuration;
 pub use output::OutputPolicy;
 pub use proxy::{forward_budget, serve_proxy};
+pub use repository_http::ServerRestart;
 pub use served_jobs::JobRequestFailure;
 pub use server::RiftMcp;
 pub use spawn::{
