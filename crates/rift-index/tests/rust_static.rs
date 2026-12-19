@@ -3766,6 +3766,14 @@ fn test_rust_thread_local_statics_are_addressed_in_each_placement_of_their_modul
 /// Every call whose owner or target is declared below a `state` module, as the address
 /// tails after the project.
 fn state_calls(index: &WorkspaceIndex) -> std::collections::BTreeSet<(String, String)> {
+    calls_owned_by(index, "/state#")
+}
+
+/// Every call whose owner address holds `owner`, as the address tails after the project.
+fn calls_owned_by(
+    index: &WorkspaceIndex,
+    owner: &str,
+) -> std::collections::BTreeSet<(String, String)> {
     let tail = |address: &rift_protocol::identity::SymbolAddress| {
         let address = address.as_str();
         let start = address
@@ -3783,7 +3791,7 @@ fn state_calls(index: &WorkspaceIndex) -> std::collections::BTreeSet<(String, St
                 tail(&edge.target.candidate.owner),
             )
         })
-        .filter(|(from, _)| from.contains("/state#"))
+        .filter(|(from, _)| from.contains(owner))
         .collect()
 }
 
@@ -3910,4 +3918,126 @@ fn test_rust_a_factory_result_calls_the_method_of_each_crate_that_shares_the_pac
     ]
     .map(|(from, to)| (from.to_owned(), to.to_owned()));
     assert_eq!(state_calls(&index), expected.into_iter().collect());
+}
+
+const SHARED_NAME_LIBRARY: &str =
+    "pub struct Library;\nimpl Library { pub fn run(&self) {} }\npub use Library as State;\n";
+const SHARED_NAME_BINARY: &str =
+    "pub struct Binary;\nimpl Binary { pub fn run(&self) {} }\npub use Binary as State;\n";
+
+#[test]
+fn test_rust_a_binary_root_reads_a_factory_result_in_the_binary() {
+    // The binary compiles `src/state.rs` in its own module tree, where `crate::State`
+    // names `Binary`, so `value.run()` in the binary root names `Binary::run`.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                &format!("pub mod state;\n{SHARED_NAME_LIBRARY}"),
+            ),
+            (
+                "src/main.rs",
+                &format!(
+                    "mod state;\n{SHARED_NAME_BINARY}fn main() {{ let value = state::make(); value.run(); }}\n"
+                ),
+            ),
+            (
+                "src/state.rs",
+                "pub fn make() -> crate::State { crate::State }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/app#main", "/app/state#make"),
+        ("/app#main", "/app#Binary/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(
+        calls_owned_by(&index, "#main"),
+        expected.into_iter().collect()
+    );
+}
+
+#[test]
+fn test_rust_a_factory_named_through_the_library_returns_the_library_type() {
+    // `app::state::make` names the factory of the library in the library, through
+    // `extern crate self as app`, and in the binary, through its dependency on the
+    // library. `crate::State` names `Library` there, so both name `Library::run`.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                &format!(
+                    "extern crate self as app;\npub mod state;\npub mod shared;\n{SHARED_NAME_LIBRARY}"
+                ),
+            ),
+            (
+                "src/main.rs",
+                &format!("mod state;\nmod shared;\n{SHARED_NAME_BINARY}fn main() {{}}\n"),
+            ),
+            (
+                "src/state.rs",
+                "pub fn make() -> crate::State { crate::State }\n",
+            ),
+            (
+                "src/shared.rs",
+                "pub fn invoke() { let value = app::state::make(); value.run(); }\n",
+            ),
+        ],
+    );
+    let expected = [
+        ("/app/shared#invoke", "/app/state#make"),
+        ("/app/shared#invoke", "/app#Library/run"),
+    ]
+    .map(|(from, to)| (from.to_owned(), to.to_owned()));
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        expected.into_iter().collect()
+    );
+}
+
+/// A package whose binary module tree returns to a file it already holds leaves the
+/// declarations of the binary root without an address.
+fn assert_circular_binary_keeps_its_root_unaddressed(files: &[(&str, &str)]) {
+    let (_directory, index) = fixture_index("[package]\nname='app'\nversion='0.1.0'\n", files);
+    let view = index.symbol_view().expect("symbols");
+    let root = view
+        .files()
+        .find(|file| file.path().as_str() == "src/main.rs")
+        .expect("binary root");
+    assert!(!root.syntax().symbols().is_empty());
+    assert!(
+        (0..root.syntax().symbols().len())
+            .all(|position| view.symbol_fqdn_at(root.path(), position).is_none())
+    );
+    assert!(
+        !index
+            .identity_coverage_complete(root.syntax().language())
+            .expect("coverage")
+    );
+}
+
+#[test]
+fn test_rust_a_binary_root_that_declares_itself_keeps_no_address() {
+    // The library holds `src/main.rs` at `app::main`; the binary root declares
+    // `mod main;` as well, which names the root itself: circular modules.
+    assert_circular_binary_keeps_its_root_unaddressed(&[
+        ("src/lib.rs", "mod main;\n"),
+        ("src/main.rs", "pub struct Root;\nmod main;\nfn main() {}\n"),
+        ("src/main/main.rs", "pub struct Leaf;\n"),
+    ]);
+}
+
+#[test]
+fn test_rust_a_binary_root_a_shared_module_declares_keeps_no_address() {
+    // `src/c.rs` is a module of the library and of the binary, and declares the binary
+    // root again through `#[path]`: circular modules below a file both crates hold.
+    assert_circular_binary_keeps_its_root_unaddressed(&[
+        ("src/lib.rs", "mod c;\n"),
+        ("src/main.rs", "pub struct Root;\nmod c;\nfn main() {}\n"),
+        ("src/c.rs", "#[path = \"main.rs\"]\nmod b;\n"),
+        ("src/main/c.rs", "pub struct Leaf;\n"),
+    ]);
 }

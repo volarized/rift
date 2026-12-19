@@ -63,6 +63,15 @@ pub(super) enum ExternCallee<'source> {
     Runtime(Vec<String>),
 }
 
+/// The crate that declares a callable for one call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalleeCrate {
+    /// The crate the calling file is read in.
+    Reader,
+    /// A crate the reader depends on, named by its crate name.
+    Dependency,
+}
+
 /// Qualified Rust declarations grouped by their admitted crate and module path.
 #[derive(Default)]
 pub(super) struct Namespaces<'source> {
@@ -548,13 +557,11 @@ impl<'source> Namespaces<'source> {
     }
 
     /// The position, among the crate contexts of the file that declares `callable`, of the
-    /// crate `reader` is read in; `None` when that is the file's own crate.
+    /// crate `reader` is read in; `None` when that is the file's own crate. A file read in
+    /// its own crate is read under its first crate key, a binary root included.
     fn callable_context(&self, reader: &File<'source>, callable: Target<'source>) -> Option<usize> {
-        let context = reader.rust_crate_context?;
-        let key = self
-            .crate_keys
-            .get(reader.document.path.as_str())?
-            .get(context + 1)?;
+        let keys = self.crate_keys.get(reader.document.path.as_str())?;
+        let key = keys.get(reader.rust_crate_context.map_or(0, |context| context + 1))?;
         self.crate_keys
             .get(callable.file.path.as_str())?
             .iter()
@@ -562,17 +569,21 @@ impl<'source> Namespaces<'source> {
             .checked_sub(1)
     }
 
-    /// The return owner of a callable in the crate `reader` is read in: the one of its
-    /// own placement for a shared source, the one of the reader's crate context for a
-    /// file that crate declares as well.
+    /// The return owner of a callable in the crate that declares it for the call: the one
+    /// of its own placement for a shared source, the one of the reader's crate for a file
+    /// that crate declares as well, and the one of the callable's own crate when the call
+    /// names it through a dependency.
     fn returned(
         &self,
         reader: &File<'source>,
         callable: Target<'source>,
+        declared: CalleeCrate,
     ) -> Option<&CallableReturn<'source>> {
         let path = callable.file.path.as_str();
         let name = callable.symbol.name_range?;
-        if let Some(context) = self.callable_context(reader, callable) {
+        if declared == CalleeCrate::Reader
+            && let Some(context) = self.callable_context(reader, callable)
+        {
             return self.context_return_owners.get(&(path, context, name));
         }
         if let Some(module) = callable.file.placement.module()
@@ -986,6 +997,18 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
         depth: usize,
     ) -> Option<Target<'source>> {
+        self.call_in_crate(file, call, work, depth)
+            .map(|(target, _)| target)
+    }
+
+    /// The callable a call names, with the crate that declares it for this call.
+    fn call_in_crate(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+        depth: usize,
+    ) -> Option<(Target<'source>, CalleeCrate)> {
         if depth == 0 {
             return None;
         }
@@ -993,18 +1016,22 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         self.module(file, call.range.start, work)?;
-        match call.callee {
-            StaticCallee::Direct => self
-                .direct_call(file, call, work)
-                .or_else(|| self.local_crate_call(file, call, work)),
-            StaticCallee::Qualified => self
-                .qualified_call(file, call, work)
-                .or_else(|| self.local_crate_call(file, call, work)),
+        let own = match call.callee {
+            StaticCallee::Direct => self.direct_call(file, call, work),
+            StaticCallee::Qualified => self.qualified_call(file, call, work),
             StaticCallee::Member { receiver, member } => {
                 self.receiver_method_at_depth(file, receiver, file.text(member)?, work, depth)
             }
-            StaticCallee::Unsupported | StaticCallee::Constructor => None,
+            StaticCallee::Unsupported | StaticCallee::Constructor => return None,
+        };
+        if let Some(target) = own {
+            return Some((target, CalleeCrate::Reader));
         }
+        if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
+            return None;
+        }
+        self.local_crate_call(file, call, work)
+            .map(|target| (target, CalleeCrate::Dependency))
     }
 
     pub(super) fn import(
