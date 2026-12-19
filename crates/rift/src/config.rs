@@ -28,6 +28,8 @@ use crate::server::{self, ServerOutcome};
 use crate::style::{
     Format, Glyph, Output, OutputStyle, Report, Role, StatusLine, Stream, Table, Verbosity,
 };
+use rift_mcp::ServerPresence;
+use rift_protocol::lock::{ServerIndexStatus, ServerLock};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
@@ -83,9 +85,8 @@ pub(super) struct Written {
     property: String,
     /// The new value, as TOML.
     value: String,
-    /// The value the file gave the property before the write, defaults included, as TOML;
-    /// read for a property the server reads when it starts.
-    previous: Option<String>,
+    /// The keys of the property, in order.
+    keys: Vec<String>,
     /// How a running server applies the property.
     application: Application,
 }
@@ -103,7 +104,12 @@ pub(crate) enum ServerAction {
     /// No server serves the folder; its next start reads the new value.
     NotRunning,
     /// `--no-restart`: the running server keeps the value it started with until it restarts.
-    Skipped,
+    Skipped {
+        /// The value the running server started with, as TOML; none when its lock document
+        /// does not record the property or the server has not published it yet.
+        #[serde(skip)]
+        running: Option<String>,
+    },
     /// The running server applies the new value without a restart, or reads it before every
     /// request.
     AppliesLive,
@@ -171,8 +177,8 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
         folder,
         property,
         value,
-        previous,
         application,
+        ..
     } = written;
     let mut lines = match server {
         ServerAction::Restarted { started, .. } => return started.lines(style),
@@ -188,17 +194,17 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
                 .value(format!("{property} = {value}"))
                 .text("."),
         ),
-        ServerAction::Skipped => {
-            let kept = previous.as_ref().map_or_else(
+        ServerAction::Skipped { running } => {
+            let kept = running.as_ref().map_or_else(
                 || {
                     StatusLine::new(Glyph::Hint)
                         .text("The running server keeps its value of ")
                         .value(property.clone())
                 },
-                |previous| {
+                |running| {
                     StatusLine::new(Glyph::Hint)
                         .text("The running server keeps ")
-                        .value(format!("{property} = {previous}"))
+                        .value(format!("{property} = {running}"))
                 },
             );
             lines.extend([
@@ -700,21 +706,49 @@ async fn server_action(
     no_restart: bool,
     output: &Output,
 ) -> Result<ServerAction, RiftError> {
+    match written.application {
+        Application::ClientReconnect => return Ok(ServerAction::ReconnectClients),
+        Application::EveryRequest => return Ok(ServerAction::AppliesLive),
+        Application::Live | Application::ServerStart => {}
+    }
+    let lock = match rift_mcp::probe(&written.folder) {
+        ServerPresence::Serving(lock) => Some(lock),
+        ServerPresence::Starting => None,
+        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(ServerAction::NotRunning),
+    };
     let action = match written.application {
-        Application::ClientReconnect => ServerAction::ReconnectClients,
-        Application::Live | Application::ServerStart if !server::serves(&written.folder) => {
-            ServerAction::NotRunning
-        }
-        Application::EveryRequest | Application::Live => ServerAction::AppliesLive,
-        Application::ServerStart if no_restart => ServerAction::Skipped,
-        Application::ServerStart => return restart(written, output).await,
+        Application::ServerStart if no_restart => ServerAction::Skipped {
+            running: lock
+                .as_deref()
+                .and_then(|lock| running_value(lock, &written.keys)),
+        },
+        Application::ServerStart => return restart(written, lock.as_deref(), output).await,
+        _ => ServerAction::AppliesLive,
     };
     Ok(action)
 }
 
+/// The value the server that published `lock` started with at `keys`, as TOML: the lock
+/// records the `[server]` table it accepted, so only a `server.*` property has one.
+fn running_value(lock: &ServerLock, keys: &[String]) -> Option<String> {
+    let (table, keys) = keys.split_first()?;
+    if table != "server" {
+        return None;
+    }
+    let mut value = &serde_json::to_value(&lock.server).ok()?;
+    for key in keys {
+        value = value.get(key)?;
+    }
+    toml_value(value).map(toml_text)
+}
+
 /// Restarts the server of the written folder, printing the written file, the restart, and the
-/// stop as each completes.
-async fn restart(written: &Written, output: &Output) -> Result<ServerAction, RiftError> {
+/// stop as each completes; `lock` names the serving server, none while it is still starting.
+async fn restart(
+    written: &Written,
+    lock: Option<&ServerLock>,
+    output: &Output,
+) -> Result<ServerAction, RiftError> {
     progress(
         output,
         &[
@@ -724,8 +758,21 @@ async fn restart(written: &Written, output: &Output) -> Result<ServerAction, Rif
                 .value(format!("{} = {}", written.property, written.value)),
         ],
     );
+    // The stop ends an index build in progress at once: its progress is read first.
+    let build = match lock {
+        Some(lock) => rift_mcp::request_status(lock, &written.folder)
+            .await
+            .and_then(|status| status.index)
+            .filter(|index| index.indexing),
+        None => None,
+    };
     let (stopped, started) = server::restart_then(&written.folder, output, |stopped| {
-        progress(output, &stopped.lines(output.stdout));
+        let mut lines = Vec::new();
+        if let (Some(build), ServerOutcome::Stopped) = (&build, stopped) {
+            lines.push(build_stopped_line(build));
+        }
+        lines.extend(stopped.lines(output.stdout));
+        progress(output, &lines);
     })
     .await
     .map_err(|cause| errors::cli::config_restart_failed().source(cause).error())?;
@@ -733,6 +780,19 @@ async fn restart(written: &Written, output: &Output) -> Result<ServerAction, Rif
         stopped: Box::new(stopped),
         started: Box::new(started),
     })
+}
+
+/// The line that says the stop ended the index build `build` names, with the share of its
+/// files prepared once the server counted them.
+fn build_stopped_line(build: &ServerIndexStatus) -> StatusLine {
+    let line = StatusLine::new(Glyph::Halt).text("Index build stopped");
+    let line = match (build.prepared, build.total) {
+        (Some(prepared), Some(total)) if total > 0 => line
+            .text(" at ")
+            .value(format!("{}%", prepared.min(total) * 100 / total)),
+        _ => line,
+    };
+    line.text("; the new server starts it again")
 }
 
 /// Writes `lines` on stdout while the command runs, where its outcome lines go; nothing under
@@ -792,9 +852,6 @@ fn set_property(
     let property = keys.join(".");
     let given = toml_text(value.clone());
     let application = property::application(&keys, *user);
-    let previous = (application == Application::ServerStart)
-        .then(|| previous_value(root, &keys))
-        .flatten();
     let written = set(&path, &keys, value, target, writing)?;
     // The outcome names the file from the file system root, as a pipe or another folder reads it.
     let path = std::path::absolute(&path).unwrap_or(path);
@@ -810,7 +867,7 @@ fn set_property(
         folder: root.to_path_buf(),
         property,
         value: given,
-        previous,
+        keys,
         application,
     }))
 }
@@ -819,17 +876,6 @@ fn set_property(
 fn toml_text(mut value: Value) -> String {
     value.decor_mut().clear();
     value.to_string()
-}
-
-/// The value the project at `root` gives the property at `keys`, defaults included, as TOML;
-/// none when the project does not load or the value has no TOML form.
-fn previous_value(root: &Path, keys: &[String]) -> Option<String> {
-    let configuration = rift_server::load_configuration(root).ok()?;
-    let mut value = &serde_json::to_value(configuration).ok()?;
-    for key in keys {
-        value = value.get(key)?;
-    }
-    toml_value(value).map(toml_text)
 }
 
 /// A JSON value of the configuration as the TOML value it was read from.
