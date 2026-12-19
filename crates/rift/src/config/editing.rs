@@ -264,13 +264,20 @@ mod tests {
         let original = "# kept as written\r\ntelemetry = {disabled=true}   # spacing\r\n";
         fs::write(&path, original)?;
         let keys = ["telemetry".to_owned(), "disabled".to_owned()];
-        let outcome = set(&path, &keys, Value::from(true), Target::User)?;
+        let mut writes = 0;
+        let outcome = set(&path, &keys, Value::from(true), Target::User, &mut || {
+            writes += 1;
+        })?;
         assert_eq!(outcome, Write::Unchanged);
+        assert_eq!(writes, 0);
         assert_eq!(fs::read(&path)?, original.as_bytes());
         assert_eq!(
-            set(&path, &keys, Value::from(false), Target::User)?,
+            set(&path, &keys, Value::from(false), Target::User, &mut || {
+                writes += 1;
+            })?,
             Write::Written
         );
+        assert_eq!(writes, 1);
         assert_ne!(fs::read(&path)?, original.as_bytes());
         Ok(())
     }
