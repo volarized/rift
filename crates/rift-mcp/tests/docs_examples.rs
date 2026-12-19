@@ -809,7 +809,7 @@ fn normalize_context_worktrees(value: &mut Value, workspace: &Path) {
                 && (Path::new(worktree) == workspace
                     || fs::canonicalize(&*worktree).is_ok_and(|root| root == workspace))
             {
-                *worktree = "/work/example-project".to_owned();
+                "/work/example-project".clone_into(worktree);
             }
             for value in fields.values_mut() {
                 normalize_context_worktrees(value, workspace);
