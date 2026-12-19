@@ -506,8 +506,79 @@ fn test_config_cli_running_server_restarts_skips_and_applies_live() -> TestResul
     assert_eq!(restarted["server"]["started"]["outcome"], "listening");
     assert_eq!(restarted["server"]["started"]["pid"], third);
     assert!(fs::read_to_string(&file)?.contains("workspaces = 17"));
+
     failure_window.passed();
     Ok(())
+}
+
+/// In a Git repository, values a `rift config set --no-restart` held for one server hold
+/// nothing for its replacement: after an explicit restart, an edit of the main worktree's
+/// rift.toml away from the held value and an edit back to it each restart the server with
+/// the file's value.
+#[test]
+fn test_config_cli_held_values_end_with_the_server_they_were_held_for() -> TestResult {
+    let directory = harness::workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    rift_history::fixture::init(&root);
+    rift_history::fixture::commit_all(&root, "add the workspace");
+    let _cleanup = harness::StopOnDrop::new(&root);
+    let failure_window = harness::FailureWindow::begin(&root);
+    let started = rift_in(&root, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let held = rift_in(
+        &root,
+        &["config", "set", "server.workspaces", "19", "--no-restart"],
+    )?;
+    assert!(held.status.success(), "{held:?}");
+    let restarted = rift_in(&root, &["server", "restart"])?;
+    assert!(restarted.status.success(), "{restarted:?}");
+    let (pid, workspaces) = repository_server(&root)?;
+    assert_eq!(workspaces, 19, "the restart applies the held value");
+
+    let file = root.join("rift.toml");
+    let pid = edited_and_restarted(&root, &file, ("workspaces = 19", "workspaces = 20"), pid)?;
+    assert_eq!(repository_server(&root)?.1, 20);
+    edited_and_restarted(&root, &file, ("workspaces = 20", "workspaces = 19"), pid)?;
+    assert_eq!(
+        repository_server(&root)?.1,
+        19,
+        "an edit back to a value held for an earlier server restarts and applies it"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
+/// The pid and `server.workspaces` of the server of the Git repository at `root`, from its
+/// lock document.
+fn repository_server(root: &Path) -> Result<(u32, u64), Box<dyn std::error::Error>> {
+    let document: rift_protocol::lock::ServerLock = serde_json::from_slice(&fs::read(
+        rift_mcp::repository::serving_state_directory(root).join("server.json"),
+    )?)?;
+    Ok((document.pid, document.server.workspaces))
+}
+
+/// Replaces `edit.0` with `edit.1` in `file` and waits for the watch of the server of the
+/// Git repository at `root` to replace the server that runs as `pid`; answers the pid of its
+/// replacement.
+fn edited_and_restarted(
+    root: &Path,
+    file: &Path,
+    edit: (&str, &str),
+    pid: u32,
+) -> Result<u32, Box<dyn std::error::Error>> {
+    let text = fs::read_to_string(file)?;
+    assert!(text.contains(edit.0), "{text}");
+    fs::write(file, text.replace(edit.0, edit.1))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Ok((next, _)) = repository_server(root)
+            && next != pid
+        {
+            return Ok(next);
+        }
+    }
+    Err(format!("the edit to {} restarted no server", edit.1).into())
 }
 
 /// A restart while the server builds its first index names the stopped build between the

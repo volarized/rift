@@ -737,8 +737,19 @@ async fn server_action(
     let action = match written.application {
         Application::ServerStart if no_restart => {
             // The server of a repository restarts on a change of the main worktree's
-            // rift.toml unless the change is held; a hold that fails leaves that restart.
-            if let Err(error) = rift_mcp::repository::hold_configuration(&written.folder) {
+            // rift.toml unless the change is held for that server's process; a hold that
+            // fails leaves that restart.
+            let server = lock.as_deref().map(|lock| lock.pid).or_else(|| {
+                rift_mcp::election_record(&rift_mcp::repository::serving_state_directory(
+                    &written.folder,
+                ))
+                .map(|record| record.pid)
+            });
+            let held = server.map_or_else(
+                || Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                |server| rift_mcp::repository::hold_configuration(&written.folder, server),
+            );
+            if let Err(error) = held {
                 rift_tracing::warn!(
                     component = "cli",
                     operation = "config.set",
