@@ -534,7 +534,7 @@ fn stop_line_of(stderr: &str) -> TestResult<&str> {
         .ok_or_else(|| format!("serving must end before the process leaves: {stderr:?}").into())
 }
 
-fn serving_document(root: &Path) -> Option<ServerLock> {
+pub(crate) fn serving_document(root: &Path) -> Option<ServerLock> {
     match probe(root) {
         ServerPresence::Serving(lock) => Some(*lock),
         ServerPresence::Starting | ServerPresence::Stale(_) | ServerPresence::Absent => None,
@@ -1029,7 +1029,7 @@ fn server_table(port: u16) -> String {
 /// A repository whose first index build outlasts the stops below: the large fixture,
 /// committed, so its server serves through the repository's election and builds each
 /// workspace on its first request.
-fn slow_first_build_repository() -> TestResult<tempfile::TempDir> {
+pub(crate) fn slow_first_build_repository() -> TestResult<tempfile::TempDir> {
     let directory = workspace()?;
     write_large_fixture(directory.path())?;
     rift_history::fixture::init(directory.path());
@@ -1087,7 +1087,7 @@ fn server_status(serving: &ServerLock) -> TestResult<serde_json::Value> {
 }
 
 /// Admits the workspace `serving` names, then requires its first index build in progress.
-fn require_first_build_running(serving: &ServerLock) -> TestResult {
+pub(crate) fn require_first_build_running(serving: &ServerLock) -> TestResult {
     let admitted = admit_workspace(serving)?;
     assert!(
         admitted.starts_with("HTTP/1.1 200"),
