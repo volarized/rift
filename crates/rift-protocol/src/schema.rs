@@ -1950,6 +1950,7 @@ pub fn declare_workspace_map_empty_defaults(schema: &mut Schema) {
     declare_empty_array_defaults(
         schema,
         &[
+            property!(WorkspaceMap, worktrees),
             property!(WorkspaceMap, languages),
             property!(WorkspaceMap, modules),
             property!(WorkspaceMap, hubs),

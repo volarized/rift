@@ -56,6 +56,19 @@ impl PeerIndexes {
         checkouts.insert(root.to_path_buf(), Arc::downgrade(published));
     }
 
+    /// Worktrees whose complete index this serving process holds now.
+    pub(crate) async fn indexed_roots(&self) -> std::collections::BTreeSet<PathBuf> {
+        let mut indexed = std::collections::BTreeSet::new();
+        for (root, state) in self.served(None) {
+            if state.read().await.current.preparation.is_none()
+                && let Ok(root) = tokio::fs::canonicalize(root).await
+            {
+                indexed.insert(root);
+            }
+        }
+        indexed
+    }
+
     /// What the initial preparation of the checkout at `root` starts from, or nothing
     /// when `cancellation` fires first.
     ///
@@ -81,7 +94,7 @@ impl PeerIndexes {
         &self,
         root: &Path,
     ) -> Option<(Arc<rift_index::WorkspaceIndex>, PathBuf)> {
-        for (peer_root, state) in self.served_beside(root) {
+        for (peer_root, state) in self.served(Some(root)) {
             let current = Arc::clone(&state.read().await.current);
             if current.preparation.is_none() {
                 return Some((current.reads.workspace_index_handle(), peer_root));
@@ -90,15 +103,15 @@ impl PeerIndexes {
         None
     }
 
-    /// Every served checkout but the one at `root`, the main worktree first.
-    fn served_beside(&self, root: &Path) -> Vec<(PathBuf, Arc<RwLock<IndexState>>)> {
+    /// Every served checkout except `excluding`, the main worktree first.
+    fn served(&self, excluding: Option<&Path>) -> Vec<(PathBuf, Arc<RwLock<IndexState>>)> {
         let checkouts = self
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut served = checkouts
             .iter()
-            .filter(|(peer_root, _)| peer_root.as_path() != root)
+            .filter(|(peer_root, _)| Some(peer_root.as_path()) != excluding)
             .filter_map(|(peer_root, state)| Some((peer_root.clone(), state.upgrade()?)))
             .collect::<Vec<_>>();
         served.sort_by_key(|(peer_root, _)| peer_root.as_path() != &*self.authority_root);

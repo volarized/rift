@@ -1692,6 +1692,8 @@ pub struct RiftMcp {
     identity: ProductIdentity,
     limits: WorkspaceIndexLimits,
     published: Arc<RwLock<IndexState>>,
+    /// Index states held by this repository process.
+    peers: Option<crate::peers::PeerIndexes>,
     validation: Arc<IndexValidation>,
     /// Cancels the index supervisor when the last clone drops. The
     /// supervisor task and the watcher hold [`IndexValidation`] directly,
@@ -2089,7 +2091,7 @@ impl RiftMcp {
             &population,
             &lexical,
         );
-        if let Some(peers) = options.peers {
+        if let Some(peers) = options.peers.clone() {
             peers.serve(&root, &published);
             context.peers = Some(peers);
         }
@@ -2103,6 +2105,7 @@ impl RiftMcp {
             identity,
             limits,
             published,
+            peers: options.peers,
             validation,
             supervisor_cancellation,
             blocking,
@@ -4668,12 +4671,52 @@ impl RiftMcp {
                 .await
                 .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
         }
-        let map = current.workspace_map();
+        let mut map = current.workspace_map().clone();
+        let root = self.root.clone();
+        let worktrees = self
+            .blocking
+            .run(
+                "map worktrees",
+                move || match rift_history::Repository::open(&root) {
+                    Ok(repository) => repository.worktrees(),
+                    Err(_) => Ok(Vec::new()),
+                },
+            )
+            .await
+            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
+        let indexed = match &self.peers {
+            Some(peers) => peers.indexed_roots().await,
+            None => tokio::fs::canonicalize(&self.root)
+                .await
+                .ok()
+                .into_iter()
+                .filter(|_| current.preparation.is_none())
+                .collect(),
+        };
+        map.worktrees = worktrees
+            .into_iter()
+            .map(|worktree| rift_protocol::map::MapWorktree {
+                context: rift_protocol::context::ReadContext::default()
+                    .with_worktree(
+                        worktree
+                            .name()
+                            .map_or(rift_protocol::context::Worktree::Main, |name| {
+                                rift_protocol::context::Worktree::Name(name.to_owned())
+                            }),
+                    )
+                    .value(),
+                folder: worktree.root().display().to_string(),
+                branch: worktree.branch().map(str::to_owned),
+                head: worktree
+                    .head()
+                    .map(rift_history::ResolvedRevision::commit_id),
+                indexed: indexed.contains(worktree.root()),
+            })
+            .collect();
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
-            return resource::map_answer(uri, map);
+            return resource::map_answer(uri, &map);
         }
         let pool = self.engine_pool_for(&current).await;
-        let mut map = map.clone();
         for language in &mut map.languages {
             if let Some(lsp) = &mut language.lsp {
                 lsp.state = pool

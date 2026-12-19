@@ -778,11 +778,21 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
     Ok(())
 }
 
-/// The protocol's `is_tree_revision` grammar is exactly `<origin>.<serial>`:
-/// a 16-character hex store identity and a decimal publication counter, with no
-/// content digest. Normalize these transient fields while keeping stores distinct,
-/// equal revisions equal, and serial order within each store intact. Commits,
-/// releases, and all fixture content remain exact.
+/// Writes map worktree folders as the example project in both resource contents.
+fn normalize_map_worktrees(map: &mut Value) -> TestResult<()> {
+    let mut text = map["text"].as_str().ok_or("map text")?.to_owned();
+    for worktree in map["json"]["worktrees"]
+        .as_array_mut()
+        .ok_or("map worktrees")?
+    {
+        let folder = worktree["folder"].as_str().ok_or("map worktree folder")?;
+        text = text.replace(&format!(" | {folder} | "), " | /work/example-project | ");
+        worktree["folder"] = json!("/work/example-project");
+    }
+    map["text"] = json!(text);
+    Ok(())
+}
+
 /// Writes the folder of every answer context as the example project, since each capture
 /// serves a temporary folder.
 fn normalize_context_worktrees(value: &mut Value) {
@@ -803,6 +813,11 @@ fn normalize_context_worktrees(value: &mut Value) {
     }
 }
 
+/// The protocol's `is_tree_revision` grammar is exactly `<origin>.<serial>`:
+/// a 16-character hex store identity and a decimal publication counter, with no
+/// content digest. Normalize these transient fields while keeping stores distinct,
+/// equal revisions equal, and serial order within each store intact. Commits,
+/// releases, and all fixture content remain exact.
 fn normalize_tree_revisions(value: &mut Value) {
     let mut stores: Vec<(String, Vec<u64>)> = Vec::new();
     visit_revisions(value, &mut |revision| {
@@ -977,6 +992,38 @@ fn capture_check_requires_the_generated_file_and_exact_content() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn docs_map_example_uses_the_example_project_folder() -> TestResult {
+    let (_directory, client, server) =
+        served_prepared_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None, |workspace| {
+            init(workspace);
+            commit_all_at(workspace, "Add source", "2024-01-01T00:00:00Z");
+        })
+        .await?;
+    let mut map = capture_resource(&client, MAP_URI).await?;
+    normalize_map_worktrees(&mut map)?;
+    let text = map["text"].as_str().ok_or("map text")?;
+    assert!(text.contains("worktrees (1/1 indexed):\n"), "{text}");
+    let head = map["json"]["worktrees"][0]["head"]
+        .as_str()
+        .ok_or("worktree HEAD")?;
+    assert!(
+        text.contains(&format!(
+            "\tcontext: worktree=. | /work/example-project | main | HEAD {} | indexed\n",
+            &head[..8],
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        map["json"]["worktrees"][0]["folder"],
+        "/work/example-project"
+    );
+    assert_eq!(map["json"]["worktrees"][0]["indexed"], true);
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
 /// Serves the docs fixture and checks the edges example outside the ignored capture, so the
 /// fast test tier fails when the edges answer of the docs example changes.
 #[tokio::test]
@@ -1045,7 +1092,8 @@ async fn capture_docs_examples() -> TestResult {
     capture_local_search_examples(&client, &mut queries).await?;
     capture_local_symbol_examples(&client, &mut queries).await?;
 
-    let map = capture_resource(&client, MAP_URI).await?;
+    let mut map = capture_resource(&client, MAP_URI).await?;
+    normalize_map_worktrees(&mut map)?;
 
     client.cancel().await?;
     server.await?;

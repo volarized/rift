@@ -85,6 +85,7 @@ pub(crate) fn build_workspace_map(
         .collect();
     WorkspaceMap {
         revision,
+        worktrees: Vec::new(),
         languages,
         modules: module_tree(&directory_counts),
         hubs: hubs(graph, &records_by_identity),

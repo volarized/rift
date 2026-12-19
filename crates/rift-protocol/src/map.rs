@@ -1,5 +1,5 @@
 //! Wire model for the `rift://map` resource: a workspace orientation snapshot computed once
-//! per index publication.
+//! per index publication, with current worktree state attached when the server answers.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,13 +20,18 @@ pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
 /// Workspace orientation snapshot served by `rift://map`. Carries per-language totals, the
 /// directory tree indexed files sit under, the most-referenced symbols, entry points,
 /// documentation paths, and the packages the workspace depends on. Computed once when the
-/// index publishes and served from cache until the next publication.
+/// index publishes and served from cache until the next publication. Worktree state is
+/// read for each answer.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema::declare_workspace_map_empty_defaults)]
 pub struct WorkspaceMap {
     /// Tree revision of the publication this map was computed from.
     pub revision: TreeRevision,
+    /// Repository worktrees, with the main worktree first. The server reads their current
+    /// Git state and index state when it answers. Absent outside a Git repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<MapWorktree>,
     /// Per-language totals and effective settings. Indexed languages come first; each
     /// group is sorted by language identity. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -65,6 +70,24 @@ pub struct WorkspaceMap {
     /// Conditions that qualify this map. Absent when empty.
     #[serde(default, skip_serializing)]
     pub warnings: Vec<ReadWarning>,
+}
+
+/// One repository worktree and the index the server holds for it.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapWorktree {
+    /// Context value that reads this worktree's live files.
+    pub context: String,
+    /// Canonical folder of the worktree.
+    pub folder: String,
+    /// Checked-out branch. Absent when detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Full commit id that `HEAD` names. Absent on an unborn branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Whether the serving process holds a complete index for this worktree.
+    pub indexed: bool,
 }
 
 /// Indexed totals and effective settings for one exact language.
@@ -234,6 +257,7 @@ mod tests {
     fn map() -> WorkspaceMap {
         WorkspaceMap {
             revision: TreeRevision("4e1b6c1ab5d6ddbd.1764460800000123".to_owned()),
+            worktrees: Vec::new(),
             languages: vec![MapLanguage::indexed(
                 Language::from_identity_segment("rust").expect("rust language"),
                 214,
@@ -411,6 +435,7 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(WorkspaceMap)).expect("map schema");
         let properties = &schema["properties"];
         for name in [
+            "worktrees",
             "languages",
             "modules",
             "hubs",
