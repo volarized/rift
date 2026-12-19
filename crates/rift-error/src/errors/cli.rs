@@ -20,7 +20,7 @@ error_namespace! {
 
     config_restart_failed {
         message = "the configuration was written, but the rift server did not restart",
-        action = "fix the value, for example `rift config set server.port 39123`, which starts the server again",
+        action = "fix the value, for example `rift config set server.port 39123`, then start the server with `rift server start`",
         fields = {
             source: required(cause, hidden),
         },

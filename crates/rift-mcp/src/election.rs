@@ -399,7 +399,7 @@ impl ElectionGuard {
 /// open, while `std::fs::rename` retries that refusal as a POSIX-semantics
 /// rename, which replaces it. A staged file the rename leaves behind is
 /// removed best effort.
-fn stage_and_rename_in(
+pub(crate) fn stage_and_rename_in(
     state_directory: &Path,
     target: &Path,
     bytes: &[u8],
@@ -926,7 +926,7 @@ fn server_file_options() -> OpenOptions {
 }
 
 /// Opens a regular file, using the opened handle to check its type.
-fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(not(any(unix, windows)))]
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));

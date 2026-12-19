@@ -28,12 +28,13 @@ rift config set server.workspaces 19 --no-restart
 
 Without a running server, the command writes the value for the next start. An equal value
 leaves the file untouched. A failed restart exits with code 1 and `config_restart_failed`;
-the new value stays in the file.
+the new value stays in the file and no server runs. Fix the value, then run `rift server start`.
 
 `source.exclude` applies live, and `telemetry.disabled` and `--user` writes keep the running
 server. `--path <dir>` selects the folder whose configuration changes and whose server
-restarts. In a Git repository, only the main worktree's `rift.toml` controls restarts;
-the command names that file when run in a linked worktree.
+restarts. In a Git repository, only the `rift.toml` at the main worktree's root controls
+restarts; the command names that file when run in a linked worktree or in a folder below the
+root.
 
 ### rift config recommend
 
