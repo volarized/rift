@@ -31,6 +31,10 @@ struct AdmittedSource {
 pub(super) struct AdmittedSources {
     owner: Option<rift_protocol::identity::SymbolNamespace>,
     files: BTreeMap<rift_core::ProjectPath, AdmittedSource>,
+    /// The module of each Rust unit several crates or module paths reach, at the placement
+    /// its own occurrences were resolved in.
+    pub(super) resolved_modules:
+        BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
 }
 
 impl AdmittedSources {
@@ -60,7 +64,9 @@ impl AdmittedSources {
                     tracker,
                 )
             });
-        (owner.saturating_add(files), tracker)
+        let (modules, tracker) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.resolved_modules, tracker);
+        (owner.saturating_add(files).saturating_add(modules), tracker)
     }
 
     fn document_anchors(
@@ -331,6 +337,8 @@ impl PreparedProjectSemantics<'_> {
         trace_admission(graph, &self.admitted, moved.map_or(0, BTreeSet::len));
         if resolve_static && admitted_all {
             built.semantics.captured_sources.owner = Some(self.input.namespace().clone());
+            built.semantics.captured_sources.resolved_modules =
+                resolved_modules(&placements, &self.shared);
             for ((document, placement), admission) in
                 self.documents.iter().zip(placements).zip(self.admitted)
             {
@@ -542,6 +550,21 @@ impl WorkspaceSemantics {
             }),
         })
     }
+}
+
+/// The module of each shared Rust unit at the placement of its document, where its own
+/// occurrences are resolved.
+fn resolved_modules(
+    placements: &[Arc<DocumentPlacement>],
+    shared: &[(usize, DocumentPlacement)],
+) -> BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress> {
+    shared
+        .iter()
+        .filter_map(|(index, _)| {
+            let placement = &placements[*index];
+            Some((placement.unit().clone(), placement.module()?.clone()))
+        })
+        .collect()
 }
 
 /// The facts of a document, with the declarations macros generate in it when it has any.
