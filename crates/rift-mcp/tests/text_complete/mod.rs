@@ -107,8 +107,8 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
 }
 
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first
-/// step, then each further step led by the exact kind of the edge that reaches it, each step
-/// followed by its source when the answer names one.
+/// step, then each further step led by `↳` and the exact kind of the edge that reaches it, each
+/// step followed by the path and line of its declaration when the answer names them.
 fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let mut lines = text.lines();
     for (index, flow) in structured["flows"]
@@ -126,17 +126,19 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
         }
         for step in steps {
             let symbol = step["symbol"].as_str().ok_or("$.flows[].steps[].symbol")?;
-            let symbol = match step.get("source").and_then(serde_json::Value::as_str) {
-                Some(source) => format!("{symbol} {source}"),
-                None => symbol.to_owned(),
-            };
-            let line_text = match step.get("kind") {
-                None => symbol.clone(),
-                Some(kind) => {
-                    let kind = kind.as_str().ok_or("$.flows[].steps[].kind")?;
-                    format!("↳ [{kind}] {symbol}")
-                }
-            };
+            let mut cells = Vec::with_capacity(3);
+            if let Some(kind) = step.get("kind") {
+                let kind = kind.as_str().ok_or("$.flows[].steps[].kind")?;
+                cells.push(format!("↳ {kind}"));
+            }
+            cells.push(symbol.to_owned());
+            if let Some(path) = step.get("path").and_then(serde_json::Value::as_str) {
+                cells.push(match step.get("line").and_then(serde_json::Value::as_u64) {
+                    Some(line) => format!("{path}:{line}"),
+                    None => path.to_owned(),
+                });
+            }
+            let line_text = cells.join(" | ");
             if !lines.any(|line| line.trim() == line_text) {
                 return Err(format!("missing the step `{line_text}` of `{title}`"));
             }
