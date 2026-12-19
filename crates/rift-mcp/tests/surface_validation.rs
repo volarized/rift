@@ -1382,33 +1382,16 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     Ok(())
 }
 
-/// A revision spelling past the advertised form - a reflog selector, or an ancestry suffix
-/// followed by a path - refuses `invalid_request` naming the field that carried it.
-/// Every read reports the revision it answered at: a git reference answers at the commit
-/// it resolves to, a reported tree revision pins a later read, and a tree the index no
-/// longer serves refuses `resource_not_found` naming the tree it serves. A `cached=true`
-/// source reads the index state and answers sources that read back the same bytes.
+/// A read at a commit reports the commit it answered at: a context revision answers at the
+/// commit it resolves to, as a source with the same revision does. A `cached=true` source
+/// reads the index state and answers sources that read back the same bytes.
 #[tokio::test]
-async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
+async fn reads_report_their_revision_and_cached_sources_read_the_index() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
     let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
     let request = workspace_client::symbol_request(&id)?;
-    let address = request["fqdn"].clone();
-    let current = structured_answer(&client, "symbols", &request).await?;
-    let query = serde_json::to_value(workspace_client::query::declaration("beacon_one", "lib.rs"))?;
-    let captured = structured_answer(&client, "search", &query).await?;
-    let tree = captured["revision"]
-        .as_str()
-        .ok_or("tree revision")?
-        .to_owned();
-    assert!(tree.starts_with("rift://revision/tree/"), "{captured:#}");
-    let pinned = json!({ "fqdn": address, "revision": tree });
-    let selected = structured_answer(&client, "symbols", &pinned).await?;
-    assert_eq!(
-        selected, current,
-        "the selected tree keeps its candidate sources"
-    );
-    let at_main = json!({ "fqdn": address, "revision": "rift://revision/git/main" });
+    let address = request["symbol"].clone();
+    let at_main = json!({ "symbol": address, "context": "revision=main" });
     let committed = structured_answer(&client, "symbols", &at_main).await?;
     let source = &committed["symbols"][0]["candidates"][0]["sources"][0]["uri"];
     let uri =
@@ -1422,7 +1405,8 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         let source = format!(
             "rift://source?namespace=local&project=local&worktree=local&revision={revision}&path=lib.rs"
         );
-        let request = json!({"fqdn":address,"revision":"rift://revision/git/main","source":source,"binding":{}});
+        let request =
+            json!({"symbol":address,"context":"revision=main","source":source,"binding":{}});
         if expected {
             let answer = structured_answer(&client, "symbols", &request).await?;
             assert_eq!(answer, committed, "references to the same commit agree");
@@ -1436,14 +1420,13 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
             assert!(failure.text.contains("selection"), "{}", failure.text);
         }
     }
-    let source_only =
-        json!({"fqdn":address,"source":"rift://source?namespace=local&revision=main&path=lib.rs"});
+    let source_only = json!({"symbol":address,"source":"rift://source?namespace=local&revision=main&path=lib.rs"});
     assert_eq!(
         structured_answer(&client, "symbols", &source_only).await?,
         committed
     );
     let cached =
-        json!({"fqdn":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
+        json!({"symbol":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
     let staged = structured_answer(&client, "symbols", &cached).await?;
     let staged_source = rift_protocol::identity::SourceAddress::parse(
         staged["symbols"][0]["candidates"][0]["sources"][0]["uri"]
@@ -1472,19 +1455,6 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
     }
     assert!(texts[0].contains("beacon_one"), "{}", texts[0]);
     assert_eq!(texts[0], texts[1]);
-    let moved = json!({ "fqdn": address, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
-    let refused = workspace_client::failed_call(
-        client
-            .call_tool(tools_call_request("symbols", &moved)?)
-            .await,
-    )?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::ResourceNotFound,
-        "{}",
-        refused.text
-    );
-    assert!(refused.message.contains(&tree), "{}", refused.message);
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -1513,7 +1483,7 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     let refused = [
         (
             "symbols",
-            json!({ "fqdn": workspace_client::symbol_request(&id)?["symbol"], "revision": "rift://revision/git/HEAD@{1}" }),
+            json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "context": "revision=HEAD@{1}" }),
             "field revision",
         ),
         (
@@ -1792,7 +1762,9 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
                 rows.as_array().ok_or("answer rows")?.len(),
                 usize::from(page <= total)
             );
-            request["revision"] = revision;
+            if name == "search" {
+                request["revision"] = revision;
+            }
         }
         for (field, value) in [
             ("page", 0),

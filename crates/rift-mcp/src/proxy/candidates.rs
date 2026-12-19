@@ -20,6 +20,7 @@ use crate::server::candidates::{
 use super::RiftProxy;
 
 mod read;
+pub(in crate::proxy) use read::candidate_route;
 #[cfg(test)]
 pub(in crate::proxy) use read::dispatch_symbols_request;
 

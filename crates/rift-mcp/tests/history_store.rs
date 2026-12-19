@@ -113,9 +113,7 @@ async fn identity(
         candidates["symbols"][0]["candidates"][0]["symbol"]["name"],
         name
     );
-    let mut pinned = request;
-    pinned["revision"] = candidates["revision"].clone();
-    let repeated = call_retrying_acceptance(client, tool_request("symbols", &pinned)).await?;
+    let repeated = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
     assert_eq!(repeated["revision"], candidates["revision"]);
     assert_eq!(repeated["symbols"], candidates["symbols"]);
     Ok(id.to_owned())

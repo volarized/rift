@@ -42,7 +42,9 @@ pub(crate) fn symbol_source_request(
 ) -> TestResult<Value> {
     use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolNamespace};
     let mut request = symbol_request(id)?;
-    request["context"] = json!(context);
+    if let SymbolNamespace::ProfileLocal { name } = context {
+        request["context"] = json!(format!("profile={name}"));
+    }
     let (project, profile) = match context.clone() {
         SymbolNamespace::Local => ("local".into(), None),
         SymbolNamespace::NamedLocal { name } => (name, None),

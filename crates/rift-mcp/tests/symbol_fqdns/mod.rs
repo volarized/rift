@@ -56,7 +56,7 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
             path,
         )
         .map_err(|error| format!("{path} ({id}): {error}"))?;
-        let logical = request["fqdn"].clone();
+        let logical = request["symbol"].clone();
         let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request))
             .await
             .map_err(|error| format!("{path} ({id}): {error}"))?;
