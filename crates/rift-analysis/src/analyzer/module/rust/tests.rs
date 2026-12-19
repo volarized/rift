@@ -173,7 +173,8 @@ fn prepared_for_context(
         .zip(&metadata_keys)
         .map(|((path, (_, text)), key)| keyed(path, text, key))
         .collect::<Vec<_>>();
-    let limits = ExactPackageLimits::new(21, 16 * 1024 * 1024);
+    let files_max = u32::try_from(selected.len().max(20) + 1).expect("selected file count");
+    let limits = ExactPackageLimits::new(files_max, 16 * 1024 * 1024);
     let input = match owner {
         SymbolNamespace::Local
         | SymbolNamespace::NamedLocal { .. }
@@ -4194,8 +4195,7 @@ fn a_module_one_target_declares_sixty_five_times_has_every_address() {
 }
 
 #[test]
-fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
-    // Each level doubles the module paths of the files below it.
+fn a_diamond_of_path_includes_doubles_the_module_paths_of_each_level() {
     let shallow = path_diamond(1);
     let mut leaves = projected_addresses(&shallow, "src/l1.rs", "Leaf");
     leaves.sort();
@@ -4206,24 +4206,99 @@ fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
             "rift://symbol/rust/app/right/left#Leaf",
         ]
     );
-    // Eight levels that each include the next file three times give the walk 9840 module
-    // paths, past the 4096 repeated ones it holds: the walk refuses the inventory instead
-    // of placing every path.
-    let include = |level: usize| {
-        (0..3)
-            .map(|index| format!("#[path = \"t{level}.rs\"]\npub mod m{index};\n"))
-            .collect::<Vec<_>>()
-            .concat()
-    };
-    let mut files = vec![("src/lib.rs".to_owned(), include(0))];
-    files.extend((0..7).map(|level| (format!("src/t{level}.rs"), include(level + 1))));
-    files.push(("src/t7.rs".to_owned(), "pub struct Leaf;\n".to_owned()));
+}
+
+#[test]
+fn a_target_that_repeats_includes_past_its_budget_leaves_the_other_crates_their_addresses() {
+    // The example includes one file 200 times, and that file includes 260 others once:
+    // no file has more than 200 module paths, and the walk of the example 52200. The
+    // example alone leaves the inventory, after a count of steps its budget bounds.
+    let repeated = (0..200)
+        .map(|index| format!("#[path = \"wide/hub.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let hub = (0..260)
+        .map(|index| format!("#[path = \"n{index}.rs\"]\npub mod n{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "pub struct Root;\nmod inner;\n".to_owned(),
+        ),
+        ("src/inner.rs".to_owned(), "pub struct Inner;\n".to_owned()),
+        ("examples/sound.rs".to_owned(), "fn main() {}\n".to_owned()),
+        (
+            "examples/wide.rs".to_owned(),
+            format!("{repeated}fn main() {{}}\n"),
+        ),
+        ("examples/wide/hub.rs".to_owned(), hub),
+    ];
+    files.extend((0..260).map(|index| {
+        (
+            format!("examples/wide/n{index}.rs"),
+            "pub struct Leaf;\n".to_owned(),
+        )
+    }));
     let selected = files
         .iter()
         .map(|(path, source)| (path.as_str(), source.as_str()))
         .collect::<Vec<_>>();
-    let tripled = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
-    assert!(tripled.anchors.is_empty());
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "Root", "app#Root"),
+            ("src/inner.rs", "Inner", "app/inner#Inner"),
+            ("examples/sound.rs", "main", "sound#main"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("examples/wide.rs"));
+    assert!(!prepared.anchors.contains_key("examples/wide/n0.rs"));
+    let budget = super::shared::placement_budget(files.len());
+    let (_, steps) = super::WALK_WORK.get();
+    assert!(steps <= budget + 2 * files.len(), "{steps}");
+}
+
+#[test]
+fn examples_refused_on_successive_walks_leave_a_sound_example_its_addresses() {
+    // `first` and `third` declare themselves through the `mod` item a transparent macro
+    // passes on, which only the walk itself reads: the first walk refuses both. Both
+    // include `ex/t.rs`, so the walk of `second` stops at that file, which they contest
+    // at other module paths. Without them it follows the file back to its own root, and
+    // the second walk refuses `second`. `sound` declares no module: every walk keeps it.
+    let keep = "macro_rules! keep { ($($item:item)*) => { $( #[cfg(all())] $item )* } }\n";
+    let (first, second, third) = (
+        format!("{keep}keep! {{ mod a; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod mid; }}\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod c; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+    );
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nautoexamples=false\n\
+         [[example]]\nname='first'\npath='ex/a.rs'\n\
+         [[example]]\nname='second'\npath='ex/b.rs'\n\
+         [[example]]\nname='third'\npath='ex/c.rs'\n\
+         [[example]]\nname='sound'\npath='ex/sound.rs'\n",
+        &[
+            ("src/lib.rs", "pub struct Root;\n"),
+            ("ex/a.rs", first.as_str()),
+            ("ex/b.rs", second.as_str()),
+            ("ex/c.rs", third.as_str()),
+            ("ex/mid.rs", "#[path = \"t.rs\"]\npub mod u;\n"),
+            ("ex/t.rs", "#[path = \"b.rs\"]\npub mod back;\n"),
+            ("ex/sound.rs", "fn main() {}\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "Root", "app#Root"),
+            ("ex/sound.rs", "main", "sound#main"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("ex/b.rs"));
+    let (passes, _) = super::WALK_WORK.get();
+    assert_eq!(passes, 3);
 }
 
 #[test]
@@ -4266,9 +4341,11 @@ fn circular_examples_cost_one_more_walk_whatever_their_count() {
         );
         let (passes, steps) = super::WALK_WORK.get();
         assert_eq!(passes, 2, "{count} examples");
-        // The first pass takes the two library files and the root of each example the
-        // walk itself refuses, the second the library files alone.
-        assert_eq!(steps, count / 2 + 4, "{count} examples");
+        // The read of the target roots takes two steps for each example that names itself
+        // through `#[path]` and one for each other one. The first pass takes the two
+        // library files and the root of each example the walk itself refuses, the second
+        // the library files alone.
+        assert_eq!(steps, 2 * count + 4, "{count} examples");
     }
 }
 
