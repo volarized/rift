@@ -75,6 +75,7 @@ fn versions_from_text(files: &[(&str, String)]) -> JvmVersions {
                     .split_once('=')
                     .map(|(key, value)| (key.trim(), value.trim()))
                 {
+                    let value = value.rsplit_once('-').map_or(value, |(version, _)| version);
                     collect(&mut java, 8, version_kind(value), value, file);
                 }
             }
@@ -114,13 +115,14 @@ fn gradle_versions(
         if let Some((rank, kind)) = rank {
             collect(java, rank, kind, &value, file);
         }
-        if path.ends_with("jdkRelease") {
-            collect(kotlin_jdk, 0, LanguageVersionKind::Version, &value, file);
-        } else if path.ends_with("jvmToolchain") || path.ends_with("jvmToolchain.languageVersion") {
-            collect(kotlin_jdk, 1, version_kind(&value), &value, file);
+        if path.ends_with("jvmToolchain") || path.ends_with("jvmToolchain.languageVersion") {
+            collect(kotlin_jdk, 2, version_kind(&value), &value, file);
         }
     }
     for (index, token) in tokens.iter().enumerate() {
+        if let Some(value) = literal(token).and_then(|word| word.strip_prefix("-Xjdk-release=")) {
+            collect(kotlin_jdk, 0, LanguageVersionKind::Version, value, file);
+        }
         if let Some(value) =
             literal(token).and_then(|word| word.strip_prefix("org.jetbrains.kotlin:kotlin-stdlib:"))
         {
@@ -184,10 +186,10 @@ fn maven_versions(
     for (index, node) in nodes.iter().enumerate() {
         let value = resolve_property(&nodes, node.text.trim());
         let rank = match node.name.as_str() {
-            "maven.compiler.release" if parent_is(&nodes, index, "properties") => {
+            "maven.compiler.release" if project_property(&nodes, index) => {
                 Some((1, LanguageVersionKind::Version))
             }
-            "maven.compiler.source" if parent_is(&nodes, index, "properties") => {
+            "maven.compiler.source" if project_property(&nodes, index) => {
                 Some((6, LanguageVersionKind::Minimum))
             }
             "release" if in_plugin(&nodes, index, "maven-compiler-plugin") => {
@@ -215,6 +217,8 @@ fn maven_versions(
         }
         if node.name == "jdkRelease" && in_plugin(&nodes, index, "kotlin-maven-plugin") {
             collect(kotlin_jdk, 0, LanguageVersionKind::Version, &value, file);
+        } else if node.name == "kotlin.compiler.jdkRelease" && project_property(&nodes, index) {
+            collect(kotlin_jdk, 1, LanguageVersionKind::Version, &value, file);
         }
         if node.name == "version" {
             if sibling_is(&nodes, index, "artifactId", "kotlin-stdlib")
@@ -358,8 +362,6 @@ fn gradle_values(tokens: &[String]) -> Vec<(String, String)> {
             let mut next = index + 1;
             if tokens.get(next).is_some_and(|t| t == "=" || t == "(") {
                 next += 1;
-            } else {
-                continue;
             }
             let Some(token) = tokens.get(next) else {
                 continue;
@@ -448,6 +450,12 @@ fn parent_is(nodes: &[XmlNode], index: usize, name: &str) -> bool {
         .is_some_and(|parent| nodes[parent].name == name)
 }
 
+fn project_property(nodes: &[XmlNode], index: usize) -> bool {
+    nodes[index].parent.is_some_and(|parent| {
+        nodes[parent].name == "properties" && parent_is(nodes, parent, "project")
+    })
+}
+
 fn sibling_is(nodes: &[XmlNode], index: usize, name: &str, text: &str) -> bool {
     nodes.iter().any(|node| {
         node.parent == nodes[index].parent && node.name == name && node.text.trim() == text
@@ -474,12 +482,11 @@ fn resolve_property(nodes: &[XmlNode], value: &str) -> String {
         let Some(name) = value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) else {
             break;
         };
-        let Some(node) = nodes.iter().find(|node| {
-            node.name == name
-                && node
-                    .parent
-                    .is_some_and(|parent| nodes[parent].name == "properties")
-        }) else {
+        let Some((_, node)) = nodes
+            .iter()
+            .enumerate()
+            .find(|(index, node)| node.name == name && project_property(nodes, *index))
+        else {
             break;
         };
         value = node.text.trim();
@@ -682,6 +689,7 @@ mod tests {
         for text in [
             "sourceCompatibility = JavaVersion.VERSION_1_8",
             "java { sourceCompatibility = '1.8' }",
+            "sourceCompatibility JavaVersion.VERSION_1_8",
         ] {
             assert_eq!(
                 read(&[("build.gradle", text), (".java-version", "21")]).java,
@@ -721,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn java_sdkman_version_keeps_vendor() {
+    fn java_sdkman_version_strips_vendor() {
         assert_eq!(
             read(&[(
                 ".sdkmanrc",
@@ -729,7 +737,7 @@ mod tests {
             )])
             .java,
             Some(declared(
-                "21.0.2-tem",
+                "21.0.2",
                 ".sdkmanrc",
                 LanguageVersionKind::Version
             ))
@@ -805,11 +813,90 @@ mod tests {
     }
 
     #[test]
-    fn kotlin_jdk_release_precedes_toolchain_and_java_release() {
-        assert_eq!(read(&[("build.gradle.kts", "kotlin { compilerOptions { jdkRelease.set(17) }; jvmToolchain(21) }; tasks.withType<JavaCompile> { options.release = 11 }")]).kotlin_jdk, Some(declared("17", "build.gradle.kts", LanguageVersionKind::Version)));
+    fn kotlin_gradle_jdk_release_precedes_toolchain_and_java_release() {
+        for (file, arguments) in [
+            (
+                "build.gradle.kts",
+                "compilerOptions { freeCompilerArgs.add(\"-Xjdk-release=17\") }",
+            ),
+            (
+                "build.gradle.kts",
+                "compilerOptions { freeCompilerArgs.set(listOf(\"-Xjdk-release=17\")) }",
+            ),
+            (
+                "build.gradle",
+                "kotlinOptions { freeCompilerArgs = ['-Xjdk-release=17'] }",
+            ),
+            ("build.gradle", "compilerArgs = ['-Xjdk-release=17']"),
+        ] {
+            let text = format!(
+                "kotlin {{ {arguments}; jvmToolchain(21) }}; tasks.withType<JavaCompile> {{ options.release = 11 }}"
+            );
+            assert_eq!(
+                read(&[(file, &text)]).kotlin_jdk,
+                Some(declared("17", file, LanguageVersionKind::Version))
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_maven_jdk_release_precedes_property_and_java_order() {
         let pom = pom_plugin("kotlin-maven-plugin", "<jdkRelease>17</jdkRelease>");
+        let pom = pom.replace("<project>", "<project><properties><kotlin.compiler.jdkRelease>11</kotlin.compiler.jdkRelease></properties>");
         assert_eq!(
             read(&[("pom.xml", &pom), (".java-version", "21")]).kotlin_jdk,
+            Some(declared("17", "pom.xml", LanguageVersionKind::Version))
+        );
+    }
+
+    #[test]
+    fn kotlin_maven_jdk_release_property_precedes_toolchain_and_java_order() {
+        assert_eq!(
+            read(&[
+                ("pom.xml", "<project><properties><kotlin.compiler.jdkRelease>17</kotlin.compiler.jdkRelease></properties></project>"),
+                ("build.gradle.kts", "kotlin { jvmToolchain(21) }; options.release = 11"),
+            ]).kotlin_jdk,
+            Some(declared("17", "pom.xml", LanguageVersionKind::Version))
+        );
+    }
+
+    #[test]
+    fn java_kotlin_jvm_toolchain_precedes_source_and_pins() {
+        for toolchain in [
+            "jvmToolchain(21)",
+            "jvmToolchain 21",
+            "jvmToolchain { languageVersion.set(JavaLanguageVersion.of(21)) }",
+        ] {
+            let text = format!("kotlin {{ {toolchain} }}; sourceCompatibility = '17'");
+            assert_eq!(
+                read(&[("build.gradle", &text), (".java-version", "11")]).java,
+                Some(declared("21", "build.gradle", LanguageVersionKind::Version))
+            );
+        }
+    }
+
+    #[test]
+    fn java_maven_project_properties_win_over_profile_properties() {
+        for (name, kind) in [
+            ("maven.compiler.release", LanguageVersionKind::Version),
+            ("maven.compiler.source", LanguageVersionKind::Minimum),
+        ] {
+            let pom = format!(
+                "<project><profiles><profile><properties><{name}>11</{name}></properties></profile></profiles><properties><{name}>17</{name}></properties></project>"
+            );
+            assert_eq!(
+                read(&[("pom.xml", &pom)]).java,
+                Some(declared("17", "pom.xml", kind))
+            );
+        }
+    }
+
+    #[test]
+    fn maven_property_references_use_project_properties() {
+        let pom = pom_plugin("maven-compiler-plugin", "<release>${java.version}</release>")
+            .replace("<project>", "<project><profiles><profile><properties><java.version>11</java.version></properties></profile></profiles><properties><java.version>17</java.version></properties>");
+        assert_eq!(
+            read(&[("pom.xml", &pom)]).java,
             Some(declared("17", "pom.xml", LanguageVersionKind::Version))
         );
     }
