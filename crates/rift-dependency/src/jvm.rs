@@ -1,12 +1,12 @@
 //! Maven and Gradle project files.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rift_protocol::read::ProjectPath;
 
-use crate::manifest::read_static_file;
 use crate::resolver::StaticInputs;
-use crate::stdlib::{LanguageVersion, LanguageVersionKind};
+use crate::stdlib::{LanguageVersion, LanguageVersionKind, file_text};
 
 /// Files read for Java and Kotlin declarations, in file order within each source.
 pub(crate) const VERSION_FILES: [&str; 7] = [
@@ -36,10 +36,12 @@ pub(crate) fn declared_versions(
         .into_iter()
         .map(|file| {
             watched.push(ProjectPath(file.to_owned()));
-            let text = read_static_file(root, file, inputs)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default();
+            let maximum = if JvmBuildFile::from_name(file).is_some() {
+                inputs.collection().project_size.bytes()
+            } else {
+                inputs.collection().pin_size.bytes()
+            };
+            let text = file_text(inputs, &root.join(file), maximum).unwrap_or_default();
             (file, text)
         })
         .collect();
@@ -99,27 +101,27 @@ fn gradle_versions(
     kotlin_jdk: &mut Declarations,
 ) {
     let tokens = gradle_tokens(text);
-    for (path, value) in gradle_values(&tokens) {
+    gradle_values(&tokens, |path, value| {
         let rank = if path.ends_with("options.release") {
             Some((0, LanguageVersionKind::Version))
         } else if path.ends_with("toolchain.languageVersion")
             || path.ends_with("jvmToolchain")
             || path.ends_with("jvmToolchain.languageVersion")
         {
-            Some((2, version_kind(&value)))
+            Some((2, version_kind(value)))
         } else if path.ends_with("sourceCompatibility") {
             Some((5, LanguageVersionKind::Minimum))
         } else {
             None
         };
         if let Some((rank, kind)) = rank {
-            collect(java, rank, kind, &value, file);
+            collect(java, rank, kind, value, file);
         }
         if path.ends_with("jvmToolchain") || path.ends_with("jvmToolchain.languageVersion") {
-            collect(kotlin_jdk, 2, version_kind(&value), &value, file);
+            collect(kotlin_jdk, 2, version_kind(value), value, file);
         }
-    }
-    for (index, token) in tokens.iter().enumerate() {
+    });
+    for (index, &token) in tokens.iter().enumerate() {
         if let Some(value) = literal(token).and_then(|word| word.strip_prefix("-Xjdk-release=")) {
             collect(kotlin_jdk, 0, LanguageVersionKind::Version, value, file);
         }
@@ -128,16 +130,16 @@ fn gradle_versions(
         {
             collect(kotlin, 0, version_kind(value), value, file);
         }
-        if token == "kotlin" && tokens.get(index + 1).is_some_and(|t| t == "(") {
+        if token == "kotlin" && tokens.get(index + 1).is_some_and(|t| *t == "(") {
             let name = tokens.get(index + 2).and_then(|t| literal(t));
             if name.is_some_and(|name| name.starts_with("stdlib")) {
                 let version = tokens
                     .get(index + 3)
-                    .filter(|token| *token == ",")
+                    .filter(|token| **token == ",")
                     .and_then(|_| {
                         let next = if tokens
                             .get(index + 4)
-                            .is_some_and(|token| token == "version")
+                            .is_some_and(|token| *token == "version")
                         {
                             index + 6
                         } else {
@@ -153,7 +155,7 @@ fn gradle_versions(
             }
         }
         if token == "id"
-            && tokens.get(index + 1).is_some_and(|t| t == "(")
+            && tokens.get(index + 1).is_some_and(|t| *t == "(")
             && tokens
                 .get(index + 2)
                 .and_then(|t| literal(t))
@@ -183,52 +185,55 @@ fn maven_versions(
     kotlin_jdk: &mut Declarations,
 ) {
     let nodes = xml_nodes(text);
-    for (index, node) in nodes.iter().enumerate() {
-        let value = resolve_property(&nodes, node.text.trim());
+    let index = XmlIndex::new(&nodes);
+    for (position, node) in nodes.iter().enumerate() {
+        let Some((value, kind)) = index.version(position) else {
+            continue;
+        };
         let rank = match node.name.as_str() {
-            "maven.compiler.release" if project_property(&nodes, index) => {
+            "maven.compiler.release" if project_property(&nodes, position) => {
                 Some((1, LanguageVersionKind::Version))
             }
-            "maven.compiler.source" if project_property(&nodes, index) => {
+            "maven.compiler.source" if project_property(&nodes, position) => {
                 Some((6, LanguageVersionKind::Minimum))
             }
-            "release" if in_plugin(&nodes, index, "maven-compiler-plugin") => {
+            "release" if index.in_plugin(position, "maven-compiler-plugin") => {
                 Some((0, LanguageVersionKind::Version))
             }
-            "source" if in_plugin(&nodes, index, "maven-compiler-plugin") => {
+            "source" if index.in_plugin(position, "maven-compiler-plugin") => {
                 Some((5, LanguageVersionKind::Minimum))
             }
             "version"
-                if parent_is(&nodes, index, "jdkToolchain")
-                    && in_plugin(&nodes, index, "maven-compiler-plugin") =>
+                if parent_is(&nodes, position, "jdkToolchain")
+                    && index.in_plugin(position, "maven-compiler-plugin") =>
             {
-                Some((3, version_kind(&value)))
+                Some((3, kind))
             }
             "version"
-                if parent_is(&nodes, index, "jdk")
-                    && in_plugin(&nodes, index, "maven-toolchains-plugin") =>
+                if parent_is(&nodes, position, "jdk")
+                    && index.in_plugin(position, "maven-toolchains-plugin") =>
             {
-                Some((4, version_kind(&value)))
+                Some((4, kind))
             }
             _ => None,
         };
         if let Some((rank, kind)) = rank {
-            collect(java, rank, kind, &value, file);
+            collect(java, rank, kind, value, file);
         }
-        if node.name == "jdkRelease" && in_plugin(&nodes, index, "kotlin-maven-plugin") {
-            collect(kotlin_jdk, 0, LanguageVersionKind::Version, &value, file);
-        } else if node.name == "kotlin.compiler.jdkRelease" && project_property(&nodes, index) {
-            collect(kotlin_jdk, 1, LanguageVersionKind::Version, &value, file);
+        if node.name == "jdkRelease" && index.in_plugin(position, "kotlin-maven-plugin") {
+            collect(kotlin_jdk, 0, LanguageVersionKind::Version, value, file);
+        } else if node.name == "kotlin.compiler.jdkRelease" && project_property(&nodes, position) {
+            collect(kotlin_jdk, 1, LanguageVersionKind::Version, value, file);
         }
         if node.name == "version" {
-            if sibling_is(&nodes, index, "artifactId", "kotlin-stdlib")
-                && sibling_is(&nodes, index, "groupId", "org.jetbrains.kotlin")
+            if index.sibling_is(position, "artifactId", "kotlin-stdlib")
+                && index.sibling_is(position, "groupId", "org.jetbrains.kotlin")
             {
-                collect(kotlin, 0, version_kind(&value), &value, file);
-            } else if sibling_is(&nodes, index, "artifactId", "kotlin-maven-plugin")
-                && sibling_is(&nodes, index, "groupId", "org.jetbrains.kotlin")
+                collect(kotlin, 0, kind, value, file);
+            } else if index.sibling_is(position, "artifactId", "kotlin-maven-plugin")
+                && index.sibling_is(position, "groupId", "org.jetbrains.kotlin")
             {
-                collect(kotlin, 1, version_kind(&value), &value, file);
+                collect(kotlin, 1, kind, value, file);
             }
         }
     }
@@ -241,11 +246,11 @@ fn collect(
     value: &str,
     file: &str,
 ) {
+    if values.iter().any(|(previous, _)| *previous <= rank) {
+        return;
+    }
     let value = value.trim();
-    if value.is_empty()
-        || value.contains(['$', '<', '>'])
-        || !value.bytes().any(|byte| byte.is_ascii_digit())
-    {
+    if !valid_version(value) {
         return;
     }
     values.push((
@@ -256,6 +261,38 @@ fn collect(
             file: Some(ProjectPath(file.to_owned())),
         },
     ));
+}
+
+fn numeric_version(value: &str) -> bool {
+    value
+        .split('.')
+        .all(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn valid_version(value: &str) -> bool {
+    if numeric_version(value) {
+        return true;
+    }
+    if let Some(prefix) = value.strip_suffix('+') {
+        return numeric_version(prefix.strip_suffix('.').unwrap_or(prefix));
+    }
+    if let Some(prefix) = value.strip_suffix('*') {
+        return prefix.is_empty() || prefix.strip_suffix('.').is_some_and(numeric_version);
+    }
+    let Some(range) = value
+        .strip_prefix(['[', '('])
+        .and_then(|v| v.strip_suffix([']', ')']))
+    else {
+        return false;
+    };
+    if let Some((lower, upper)) = range.split_once(',') {
+        (!lower.trim().is_empty() || !upper.trim().is_empty())
+            && [lower.trim(), upper.trim()]
+                .into_iter()
+                .all(|bound| bound.is_empty() || numeric_version(bound))
+    } else {
+        value.starts_with('[') && value.ends_with(']') && numeric_version(range.trim())
+    }
 }
 
 fn first(values: Vec<(u8, LanguageVersion)>) -> Option<LanguageVersion> {
@@ -274,128 +311,121 @@ fn version_kind(value: &str) -> LanguageVersionKind {
 }
 
 fn literal(token: &str) -> Option<&str> {
-    token.strip_prefix('\'')
+    token.strip_prefix(['\'', '"'])
 }
 
-fn following_version(tokens: &[String], start: usize) -> Option<&str> {
+fn following_version<'a>(tokens: &[&'a str], start: usize) -> Option<&'a str> {
     let mut index = start;
-    if tokens.get(index)? == ")" {
+    if *tokens.get(index)? == ")" {
         index += 1;
     }
-    if tokens.get(index)? != "version" {
+    if *tokens.get(index)? != "version" {
         return None;
     }
     index += 1;
-    if tokens.get(index)? == "(" {
+    if *tokens.get(index)? == "(" {
         index += 1;
     }
     literal(tokens.get(index)?)
 }
 
-fn gradle_tokens(text: &str) -> Vec<String> {
-    let mut chars = text.chars().peekable();
+fn gradle_tokens(text: &str) -> Vec<&str> {
+    let mut chars = text.char_indices().peekable();
     let mut tokens = Vec::new();
-    while let Some(ch) = chars.next() {
+    while let Some((start, ch)) = chars.next() {
         if ch.is_whitespace() {
             continue;
         }
-        if ch == '/' && chars.peek() == Some(&'/') {
-            for ch in chars.by_ref() {
+        if ch == '/' && chars.peek().is_some_and(|(_, ch)| *ch == '/') {
+            for (_, ch) in chars.by_ref() {
                 if ch == '\n' {
                     break;
                 }
             }
-        } else if ch == '/' && chars.peek() == Some(&'*') {
+        } else if ch == '/' && chars.peek().is_some_and(|(_, ch)| *ch == '*') {
             chars.next();
-            while let Some(ch) = chars.next() {
-                if ch == '*' && chars.peek() == Some(&'/') {
+            while let Some((_, ch)) = chars.next() {
+                if ch == '*' && chars.peek().is_some_and(|(_, ch)| *ch == '/') {
                     chars.next();
                     break;
                 }
             }
         } else if ch == '\'' || ch == '"' {
-            let mut word = String::from("'");
-            while let Some(next) = chars.next() {
+            let mut end = text.len();
+            while let Some((position, next)) = chars.next() {
                 if next == ch {
+                    end = position;
                     break;
                 }
                 if next == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        word.push(escaped);
-                    }
-                } else {
-                    word.push(next);
+                    chars.next();
                 }
             }
-            tokens.push(word);
+            tokens.push(&text[start..end]);
         } else if ch.is_alphanumeric() || ch == '_' {
-            let mut word = String::from(ch);
             while chars
                 .peek()
-                .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.'))
+                .is_some_and(|(_, ch)| ch.is_alphanumeric() || matches!(ch, '_' | '.'))
             {
-                word.push(chars.next().expect("peeked character"));
+                chars.next();
             }
-            tokens.push(word);
+            let end = chars.peek().map_or(text.len(), |(position, _)| *position);
+            tokens.push(&text[start..end]);
         } else {
-            tokens.push(ch.to_string());
+            tokens.push(&text[start..start + ch.len_utf8()]);
         }
     }
     tokens
 }
 
-fn gradle_values(tokens: &[String]) -> Vec<(String, String)> {
+fn gradle_values(tokens: &[&str], mut visit: impl FnMut(&str, &str)) {
     let mut scopes = Vec::new();
-    let mut values = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
+    let mut path = String::new();
+    for (index, &token) in tokens.iter().enumerate() {
         if token == "{" {
-            scopes.push(
-                index
-                    .checked_sub(1)
-                    .map_or("", |previous| tokens[previous].as_str()),
-            );
+            scopes.push(path.len());
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(index.checked_sub(1).map_or("", |previous| tokens[previous]));
         } else if token == "}" {
-            scopes.pop();
-        } else if !token.starts_with('\'') && token.chars().next().is_some_and(char::is_alphabetic)
+            if let Some(length) = scopes.pop() {
+                path.truncate(length);
+            }
+        } else if literal(token).is_none() && token.chars().next().is_some_and(char::is_alphabetic)
         {
             let key = token.strip_suffix(".set").unwrap_or(token);
             let mut next = index + 1;
-            if tokens.get(next).is_some_and(|t| t == "=" || t == "(") {
+            if tokens.get(next).is_some_and(|t| *t == "=" || *t == "(") {
                 next += 1;
             }
-            let Some(token) = tokens.get(next) else {
+            let Some(&token) = tokens.get(next) else {
                 continue;
             };
-            let value = if token == "JavaLanguageVersion.of" || token == "JavaVersion.toVersion" {
-                tokens
-                    .get(next + 2)
-                    .map(|t| literal(t).unwrap_or(t).to_owned())
-            } else if let Some(value) = token.strip_prefix("JavaVersion.VERSION_") {
-                Some(value.replace('_', "."))
-            } else if let Some(value) = literal(token) {
-                Some(value.to_owned())
-            } else if token
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
-            {
-                Some(token.clone())
-            } else {
-                None
-            };
-            if let Some(value) = value {
-                values.push((
-                    scopes
-                        .iter()
-                        .copied()
-                        .chain([key])
-                        .collect::<Vec<_>>()
-                        .join("."),
-                    value,
-                ));
+            let length = path.len();
+            if !path.is_empty() {
+                path.push('.');
             }
+            path.push_str(key);
+            if token == "JavaLanguageVersion.of" || token == "JavaVersion.toVersion" {
+                if tokens.get(next + 1) == Some(&"(")
+                    && let Some(&argument) = tokens.get(next + 2)
+                    && tokens.get(next + 3) == Some(&")")
+                    && let Some(value) =
+                        literal(argument).or_else(|| numeric_version(argument).then_some(argument))
+                {
+                    visit(&path, value);
+                }
+            } else if let Some(value) = token.strip_prefix("JavaVersion.VERSION_") {
+                visit(&path, &value.replace('_', "."));
+            } else if let Some(value) =
+                literal(token).or_else(|| numeric_version(token).then_some(token))
+            {
+                visit(&path, value);
+            }
+            path.truncate(length);
         }
     }
-    values
 }
 
 struct XmlNode {
@@ -456,42 +486,96 @@ fn project_property(nodes: &[XmlNode], index: usize) -> bool {
     })
 }
 
-fn sibling_is(nodes: &[XmlNode], index: usize, name: &str, text: &str) -> bool {
-    nodes.iter().any(|node| {
-        node.parent == nodes[index].parent && node.name == name && node.text.trim() == text
-    })
+struct XmlIndex<'a> {
+    nodes: &'a [XmlNode],
+    siblings: Vec<u8>,
+    plugins: Vec<Option<usize>>,
+    values: Vec<&'a str>,
+    references: Vec<Option<usize>>,
+    kinds: Vec<Option<LanguageVersionKind>>,
 }
 
-fn in_plugin(nodes: &[XmlNode], mut index: usize, artifact: &str) -> bool {
-    while let Some(parent) = nodes[index].parent {
-        if nodes[parent].name == "plugin" {
-            return nodes.iter().any(|node| {
-                node.parent == Some(parent)
-                    && node.name == "artifactId"
-                    && node.text.trim() == artifact
-            });
+fn artifact_flag(value: &str) -> u8 {
+    match value {
+        "maven-compiler-plugin" => 1,
+        "maven-toolchains-plugin" => 2,
+        "kotlin-maven-plugin" => 4,
+        "kotlin-stdlib" => 8,
+        _ => 0,
+    }
+}
+
+impl<'a> XmlIndex<'a> {
+    fn new(nodes: &'a [XmlNode]) -> Self {
+        let mut siblings = vec![0; nodes.len()];
+        let mut plugins = vec![None; nodes.len()];
+        let mut properties = HashMap::new();
+        let values: Vec<_> = nodes.iter().map(|node| node.text.trim()).collect();
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                match node.name.as_str() {
+                    "artifactId" => siblings[parent] |= artifact_flag(values[index]),
+                    "groupId" if values[index] == "org.jetbrains.kotlin" => siblings[parent] |= 16,
+                    _ => {}
+                }
+                plugins[index] = if nodes[parent].name == "plugin" {
+                    Some(parent)
+                } else {
+                    plugins[parent]
+                };
+            }
+            if project_property(nodes, index) {
+                properties.entry(node.name.as_str()).or_insert(index);
+            }
         }
-        index = parent;
-    }
-    false
-}
-
-fn resolve_property(nodes: &[XmlNode], value: &str) -> String {
-    let mut value = value;
-    for _ in 0..8 {
-        let Some(name) = value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) else {
-            break;
-        };
-        let Some((_, node)) = nodes
+        let references = values
             .iter()
-            .enumerate()
-            .find(|(index, node)| node.name == name && project_property(nodes, *index))
-        else {
-            break;
-        };
-        value = node.text.trim();
+            .map(|value| {
+                value
+                    .strip_prefix("${")
+                    .and_then(|v| v.strip_suffix('}'))
+                    .and_then(|name| properties.get(name).copied())
+            })
+            .collect();
+        let kinds = values
+            .iter()
+            .map(|value| valid_version(value).then(|| version_kind(value)))
+            .collect();
+        Self {
+            nodes,
+            siblings,
+            plugins,
+            values,
+            references,
+            kinds,
+        }
     }
-    value.to_owned()
+
+    fn sibling_is(&self, index: usize, name: &str, value: &str) -> bool {
+        let flag = if name == "groupId" {
+            16
+        } else {
+            artifact_flag(value)
+        };
+        self.nodes[index]
+            .parent
+            .is_some_and(|parent| self.siblings[parent] & flag != 0)
+    }
+
+    fn in_plugin(&self, index: usize, artifact: &str) -> bool {
+        self.plugins[index]
+            .is_some_and(|plugin| self.siblings[plugin] & artifact_flag(artifact) != 0)
+    }
+
+    fn version(&self, mut index: usize) -> Option<(&'a str, LanguageVersionKind)> {
+        for _ in 0..8 {
+            let Some(reference) = self.references[index] else {
+                break;
+            };
+            index = reference;
+        }
+        Some((self.values[index], self.kinds[index]?))
+    }
 }
 
 /// One JVM build system recognized by its project files.
@@ -964,6 +1048,158 @@ mod tests {
                 ".java-version",
                 LanguageVersionKind::Version
             ))
+        );
+    }
+
+    #[test]
+    fn digit_bearing_identifiers_fall_through_to_pin() {
+        for argument in ["libs.versions.jdk17.get()", "JAVA_17", "java17Version"] {
+            for call in ["JavaLanguageVersion.of", "JavaVersion.toVersion"] {
+                let text =
+                    format!("java {{ toolchain {{ languageVersion.set({call}({argument})) }} }}");
+                assert_eq!(
+                    read(&[("build.gradle.kts", &text), (".java-version", "21")]).java,
+                    Some(declared(
+                        "21",
+                        ".java-version",
+                        LanguageVersionKind::Version
+                    ))
+                );
+            }
+        }
+        for value in ["jdk17", "17..0", "17foo", "[jdk17,23)", "17..+"] {
+            let pom = pom_plugin(
+                "maven-compiler-plugin",
+                &format!("<release>{value}</release>"),
+            );
+            assert_eq!(
+                read(&[("pom.xml", &pom), (".java-version", "21")]).java,
+                Some(declared(
+                    "21",
+                    ".java-version",
+                    LanguageVersionKind::Version
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn jvm_files_use_project_and_pin_bounds() {
+        use crate::fixture::RecordedInspector;
+        use rift_protocol::dependencies::DependenciesCollectionConfiguration;
+        let collection = DependenciesCollectionConfiguration::default();
+        for file in VERSION_FILES {
+            let maximum = if JvmBuildFile::from_name(file).is_some() {
+                collection.project_size.bytes()
+            } else {
+                collection.pin_size.bytes()
+            };
+            let declaration = match file {
+                "pom.xml" => pom_plugin("maven-compiler-plugin", "<release>17</release>"),
+                ".java-version" => "17".to_owned(),
+                ".sdkmanrc" => "java=17-tem".to_owned(),
+                _ => "options.release = 17".to_owned(),
+            };
+            let padded = format!(
+                "{declaration}{}",
+                " ".repeat(usize::try_from(maximum).expect("collection bound fits usize") + 1)
+            );
+            let mut inputs =
+                RecordedInspector::default().with_file(format!("{ROOT}/{file}"), padded);
+            let fallback = if file == ".java-version" {
+                ".sdkmanrc"
+            } else {
+                ".java-version"
+            };
+            inputs = inputs.with_file(
+                format!("{ROOT}/{fallback}"),
+                if fallback == ".sdkmanrc" {
+                    "java=21-tem"
+                } else {
+                    "21"
+                },
+            );
+            assert_eq!(
+                declared_versions(Path::new(ROOT), &mut inputs, &mut Vec::new()).java,
+                Some(declared("21", fallback, LanguageVersionKind::Version)),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_adversarial_pom_finishes_with_the_declared_version() {
+        let count = 40_000;
+        let pom = format!(
+            "<project><dependencies><dependency>{}</dependency></dependencies><properties><maven.compiler.release>21</maven.compiler.release></properties></project>",
+            "<version/>".repeat(count)
+        );
+        let nested = format!(
+            "<project><build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>{}{}{}</plugin></plugins></build></project>",
+            "<configuration>".repeat(count),
+            "<release>21</release>".repeat(count),
+            "</configuration>".repeat(count)
+        );
+        let properties = format!(
+            "<project><properties>{}<jdk>21</jdk></properties><build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration>{}</configuration></plugin></plugins></build></project>",
+            "<unused/>".repeat(count),
+            "<release>${jdk}</release>".repeat(count)
+        );
+        for text in [pom, nested, properties] {
+            let start = std::time::Instant::now();
+            let versions = versions_from_text(&[("pom.xml", text)]);
+            assert_eq!(
+                versions.java,
+                Some(declared("21", "pom.xml", LanguageVersionKind::Version))
+            );
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "pom.xml: {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_maven_property_values_finish_with_the_declared_version() {
+        let value = format!("{}1", "1.".repeat(40_000));
+        let pom = format!(
+            "<project><properties><jdk>{value}</jdk></properties><build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration>{}</configuration></plugin></plugins></build></project>",
+            "<release>${jdk}</release>".repeat(40_000)
+        );
+        let start = std::time::Instant::now();
+        let versions = versions_from_text(&[("pom.xml", pom)]);
+        assert_eq!(
+            versions.java,
+            Some(declared(&value, "pom.xml", LanguageVersionKind::Version))
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "pom.xml: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn large_adversarial_gradle_finishes_with_the_declared_version() {
+        let count = 40_000;
+        let gradle = format!(
+            "{}{}{}{}; options.release = 21",
+            "a{".repeat(count),
+            "b=1;".repeat(count),
+            "}".repeat(count),
+            ";".repeat(1 << 20)
+        );
+        let start = std::time::Instant::now();
+        let versions = versions_from_text(&[("build.gradle", gradle)]);
+        assert_eq!(
+            versions.java,
+            Some(declared("21", "build.gradle", LanguageVersionKind::Version))
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "build.gradle: {:?}",
+            start.elapsed()
         );
     }
 

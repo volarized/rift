@@ -63,19 +63,14 @@ pub(crate) struct Lockfile {
 }
 
 impl Lockfile {
-    /// The exact version installed for `name`, preferring the hoisted copy.
+    /// The exact version installed at the root for `name`.
     pub(crate) fn version(&self, name: &str) -> Option<&str> {
-        let hoisted = format!("{NODE_MODULES_SEGMENT}{name}");
-        self.packages
-            .get_key_value(&hoisted)
-            .into_iter()
-            .chain(self.packages.iter())
-            .find_map(|(key, package)| {
-                let installed = installed_package(key, package)?;
-                let installed_name = package.name.as_deref().unwrap_or(installed.name);
-                (installed_name == name && is_whole_version(installed.version))
-                    .then_some(installed.version)
-            })
+        let (key, package) = self
+            .packages
+            .get_key_value(&format!("{NODE_MODULES_SEGMENT}{name}"))?;
+        let installed = installed_package(key, package)?;
+        let installed_name = package.name.as_deref().unwrap_or(installed.name);
+        (installed_name == name && is_whole_version(installed.version)).then_some(installed.version)
     }
 }
 
