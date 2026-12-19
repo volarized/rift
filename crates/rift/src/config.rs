@@ -117,9 +117,11 @@ pub(crate) enum ServerAction {
     ReconnectClients,
     /// The file already held the value: nothing written, nothing restarted.
     Unchanged,
-    /// The folder lies in a linked worktree: the server reads `rift.toml` of the main worktree
-    /// at `main` only, so nothing restarted.
-    LinkedWorktree { main: PathBuf },
+    /// The folder is not the root of the main worktree at `main`: a linked worktree or a
+    /// folder below a worktree's root. The server reads `rift.toml` of the main worktree only,
+    /// so nothing restarted.
+    #[serde(rename = "skipped")]
+    MainWorktreeOnly { main: PathBuf },
 }
 
 impl Report for ConfigOutcome {
@@ -189,7 +191,7 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
     };
     match server {
         ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
-        ServerAction::LinkedWorktree { main } => lines.extend([
+        ServerAction::MainWorktreeOnly { main } => lines.extend([
             StatusLine::new(Glyph::Hint)
                 .text("Nothing restarted. The server reads rift.toml of the main worktree only:"),
             StatusLine::bare(),
@@ -723,11 +725,12 @@ async fn server_action(
         Application::EveryRequest => return Ok(ServerAction::AppliesLive),
         Application::Live | Application::ServerStart => {}
     }
-    // Only the main worktree's rift.toml restarts the server, `--no-restart` or not.
+    // Only the rift.toml at the main worktree's root restarts the server, `--no-restart` or
+    // not: the server reads no other folder's file.
     if written.application == Application::ServerStart
-        && let Some(main) = rift_mcp::repository::linked_worktree_main(&written.folder)
+        && let Some(main) = rift_mcp::repository::other_than_main_worktree(&written.folder)
     {
-        return Ok(ServerAction::LinkedWorktree { main });
+        return Ok(ServerAction::MainWorktreeOnly { main });
     }
     let lock = match rift_mcp::probe(&written.folder) {
         ServerPresence::Serving(lock) => Some(lock),

@@ -1067,12 +1067,21 @@ async fn serve_foreground(
     // A detached server's panic reaches its stderr file at best; the hook
     // records it through the same lane every other diagnostic takes.
     install_panic_hook();
-    let shutdown = CancellationToken::new();
+    // A stop signal cancels `signalled` and, through it, `shutdown`; the stop cancels
+    // `shutdown` alone, so `signalled` still tells a later stop signal from the stop's own.
+    let signalled = CancellationToken::new();
+    let shutdown = signalled.child_token();
     // Installed before the election is claimed: a stop that meets the server still
     // starting signals it, and the serving that start leads to stops at once.
-    let stop_signals = cancel_on_stop_signal(shutdown.clone());
+    let stop_signals = cancel_on_stop_signal(signalled.clone());
     let selection = rift_mcp::repository::repository_serving(root);
     let repository = selection.is_some();
+    // A restart the main worktree's rift.toml asked for starts the replacement there: the
+    // folder this server started in may be a linked worktree removed since.
+    let replacement_root = selection.as_ref().map_or_else(
+        || root.to_path_buf(),
+        |selection| selection.authority_root.clone(),
+    );
     let (log_drain, serving) = if let Some(selection) = selection {
         let log_drain = start_log_drain(drain, None, retention_records);
         let serving = rift_mcp::serve_repository_elected(
@@ -1130,13 +1139,10 @@ async fn serve_foreground(
     let (guard, deadline, stopped, mut database) = server
         .stopped_before_database(SERVER_STOP_DEADLINE, later_stages_reserve(repository))
         .await;
-    // A stop signal wins over a restart the main worktree's rift.toml asked for.
-    let restart = server_restart.requested() && !shutdown.is_cancelled();
+    let restart = server_restart.requested();
     // A stopped server leaves the machine's listing first.
     drop(registered);
     shutdown.cancel();
-    stop_signals.abort();
-    let _ = stop_signals.await;
     let flush_deadline = deadline - log_flush_end_reserve(repository);
     let search = database
         .close_search(deadline - later_stages_reserve(repository))
@@ -1149,8 +1155,12 @@ async fn serve_foreground(
     // outcomes; its own shutdown result reaches stderr after the provider closes.
     let _ = stop_export(&export, deadline).await;
     retire_before_exit(guard);
-    if restart {
-        start_replacement(root);
+    // A stop signal wins over a restart the main worktree's rift.toml asked for, also one
+    // that arrives during the later stages: the listener runs until this decision.
+    stop_signals.abort();
+    let _ = stop_signals.await;
+    if restart && !signalled.is_cancelled() {
+        start_replacement(&replacement_root);
     }
     stopped.and(search).and(logs)
 }
