@@ -469,7 +469,7 @@ fn artifact_filenames_select_independent_publications() {
 mod read_context {
     use rift_error::errors;
 
-    use super::{MAIN_WORKTREE_NOTE, PackageUrl, ReadContext, Worktree};
+    use super::{CONTEXT_BYTES_MAX, MAIN_WORKTREE_NOTE, PackageUrl, ReadContext, Worktree};
 
     fn parsed(value: &str) -> ReadContext {
         ReadContext::parse(value).unwrap_or_else(|error| panic!("{value}: {error}"))
@@ -510,14 +510,14 @@ mod read_context {
         let path = parsed("worktree=/work/example-project/.claude/worktrees/agent-a/src");
         assert_eq!(
             path.worktree(),
-            Some(&Worktree::Path(
-                "/work/example-project/.claude/worktrees/agent-a/src".into()
-            ))
+            &Worktree::Path("/work/example-project/.claude/worktrees/agent-a/src".into())
         );
         let head = parsed("worktree=agent-a&revision=HEAD~1");
-        assert_eq!(head.worktree(), Some(&Worktree::Name("agent-a".into())));
+        assert_eq!(head.worktree(), &Worktree::Name("agent-a".into()));
         assert_eq!(head.revision(), Some("HEAD~1"));
-        assert_eq!(parsed("worktree=.").worktree(), Some(&Worktree::Main));
+        assert_eq!(parsed("worktree=.").worktree(), &Worktree::Main);
+        assert_eq!(parsed("worktree=."), parsed(""));
+        assert_eq!(parsed("revision=main"), parsed("worktree=.&revision=main"));
         assert!(parsed("worktree=.&staged=true").staged());
         assert!(!parsed("staged=false").staged());
         assert_eq!(parsed("profile=docs").profile(), Some("docs"));
@@ -570,20 +570,78 @@ mod read_context {
         assert_eq!(parsed("revision=main").value(), "worktree=.&revision=main");
     }
 
+    fn assert_round_trip(value: &str) {
+        let context = parsed(value);
+        let written = context.to_string();
+        let again = parsed(&written);
+        assert_eq!(again, context, "{value}");
+        assert_eq!(again.to_string(), written, "{value}");
+        assert_eq!(parsed(&context.value()), context, "{value}");
+    }
+
     #[test]
     fn display_parses_back_to_the_same_value() {
         for example in EXAMPLES {
-            let context = parsed(example);
-            let written = context.to_string();
-            let again = parsed(&written);
-            let expected = match context.worktree() {
-                Some(_) => context.clone(),
-                None => context.clone().with_worktree(Worktree::Main),
-            };
-            assert_eq!(again, expected, "{example}");
-            assert_eq!(again.to_string(), written, "{example}");
-            assert_eq!(parsed(&context.value()), expected, "{example}");
+            assert_round_trip(example);
         }
+    }
+
+    #[test]
+    fn spaces_in_values_survive_the_round_trip() {
+        let trailing = parsed("worktree=agent-a%20");
+        assert_eq!(trailing.worktree(), &Worktree::Name("agent-a ".into()));
+        assert_eq!(trailing.to_string(), "worktree=agent-a%20");
+        let noted = parsed("worktree=/work/example-project/a%20(main%20worktree)");
+        assert_eq!(
+            noted.worktree(),
+            &Worktree::Path("/work/example-project/a (main worktree)".into())
+        );
+        assert_eq!(
+            noted.to_string(),
+            "worktree=/work/example-project/a%20(main%20worktree)"
+        );
+        for value in [
+            "worktree=agent-a%20",
+            "worktree=/work/example-project/a%20(main%20worktree)",
+            "revision=%20main",
+            "profile=docs&revision=a%20b",
+        ] {
+            assert_round_trip(value);
+        }
+    }
+
+    #[test]
+    fn the_length_bound_holds_for_the_written_line() {
+        let written_extra = "worktree=.&".len() + 1 + MAIN_WORKTREE_NOTE.len();
+        let longest = format!(
+            "revision={}",
+            "a".repeat(CONTEXT_BYTES_MAX - "revision=".len() - written_extra)
+        );
+        assert_eq!(parsed(&longest).to_string().len(), CONTEXT_BYTES_MAX);
+        assert_round_trip(&longest);
+        let cases = [
+            format!("{longest}a"),
+            format!(
+                "revision={}",
+                "a".repeat(CONTEXT_BYTES_MAX - "revision=".len())
+            ),
+            format!("revision={}", "a".repeat(CONTEXT_BYTES_MAX)),
+            format!("revision={}a", "a ".repeat(CONTEXT_BYTES_MAX / 3)),
+        ];
+        for value in cases {
+            let error = refused(&value);
+            assert_eq!(error.slug(), errors::server::context_invalid::SLUG);
+            assert_eq!(
+                error.message(),
+                "context is not key=value pairs joined by &: key context, violation length"
+            );
+        }
+        let spaced_extra = "worktree=.&revision=".len() + 1 + MAIN_WORKTREE_NOTE.len();
+        let spaced = format!(
+            "revision=a{}",
+            "%20a".repeat((CONTEXT_BYTES_MAX - spaced_extra - 1) / 4)
+        );
+        assert_round_trip(&spaced);
     }
 
     #[test]
@@ -655,6 +713,9 @@ mod read_context {
             "^main",
             "HEAD^@",
             "HEAD^!",
+            "HEAD^-",
+            "HEAD^-1",
+            "main^-12",
         ] {
             let error = refused(&format!("revision={value}"));
             assert_eq!(
