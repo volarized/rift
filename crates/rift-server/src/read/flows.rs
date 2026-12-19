@@ -6,15 +6,15 @@ use rift_error::RiftError;
 use rift_index::{OccurrenceFlowEvidence, ProviderClaims};
 use rift_protocol::{
     context::LocalContext,
-    mcp_edges::CandidateEdge,
-    mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult},
+    mcp_flows::{
+        CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult,
+        SeveralTargets,
+    },
     occurrence::OccurrenceTarget,
     read::ReadWarning,
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
-use rift_provider::traversal::{
-    self, FlowEnd, FlowWalk, FlowWalkLimits, StoppedOccurrence, WalkStep,
-};
+use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, WalkStep};
 
 use super::ReadService;
 
@@ -107,14 +107,14 @@ impl ReadService {
                     .error()
             })?;
         let warnings = walk_warnings(&walked);
-        let unresolved = walked.stopped.iter().flat_map(unresolved_edges).collect();
         if walked.flows.is_empty() && request.cursor.is_none() {
             return Ok(FlowsToolResult::Unavailable {
                 from: request.from.clone(),
                 to: request.to.clone(),
                 revision: served,
+                context: None,
                 reason: SymbolUnavailableReason::NoResultsFound,
-                unresolved,
+                several_targets: several_targets(&walked),
                 warnings,
             });
         }
@@ -124,7 +124,7 @@ impl ReadService {
             .map(|steps| CandidateFlow {
                 steps: steps
                     .iter()
-                    .map(|step| flow_step(&evidence, step))
+                    .map(|step| flow_step(self.index(), &evidence, step))
                     .collect(),
             })
             .collect();
@@ -132,9 +132,9 @@ impl ReadService {
             from: request.from.clone(),
             to: request.to.clone(),
             revision: served,
+            context: None,
             flows,
             next_cursor: walked.next_cursor,
-            unresolved,
             warnings,
         })
     }
@@ -218,14 +218,19 @@ fn endpoint_visits(
 }
 
 /// One wire step. `source` and `binding` appear when the symbol address alone leaves several
-/// choices.
-fn flow_step(evidence: &OccurrenceFlowEvidence<'_>, step: &WalkStep) -> CandidateFlowStep {
+/// choices; `path` and `line` place the declaration when the project holds its file.
+fn flow_step(
+    index: &rift_index::WorkspaceIndex,
+    evidence: &OccurrenceFlowEvidence<'_>,
+    step: &WalkStep,
+) -> CandidateFlowStep {
     let choices = evidence.choices(&step.visit);
     let source = step
         .visit
         .scope
         .clone()
         .or_else(|| step.visit.source.clone());
+    let (path, line) = place(index, step.visit.source.as_ref().or(source.as_ref()));
     CandidateFlowStep {
         symbol: step.visit.symbol.clone(),
         kind: step.kind.clone(),
@@ -235,7 +240,47 @@ fn flow_step(evidence: &OccurrenceFlowEvidence<'_>, step: &WalkStep) -> Candidat
         binding: (choices.bindings > 1)
             .then(|| binding(&step.visit.candidate.binding))
             .flatten(),
+        path,
+        line,
     }
+}
+
+/// The project path of a local declaration source, and the line its range starts on when the
+/// index holds the file.
+fn place(
+    index: &rift_index::WorkspaceIndex,
+    source: Option<&rift_protocol::identity::SourceAddress>,
+) -> (Option<rift_protocol::read::ProjectPath>, Option<u64>) {
+    use rift_protocol::identity::{SourceNamespace, SourceTarget};
+    let Some(source) = source.filter(|source| source.namespace() == SourceNamespace::Local) else {
+        return (None, None);
+    };
+    let SourceTarget::Path(path) = source.target() else {
+        return (None, None);
+    };
+    let line = rift_core::ProjectPath::new(path.clone())
+        .ok()
+        .and_then(|path| index.file(&path))
+        .zip(source.range())
+        .map(|(file, range)| rift_core::line::line_number_at(file.source(), range.start));
+    (Some(rift_protocol::read::ProjectPath(path.clone())), line)
+}
+
+/// The symbols whose calls stopped the walk with several possible targets, each with its
+/// count of such calls, in address order. Ambiguity of other relations is not a call.
+fn several_targets(walked: &FlowWalk) -> Vec<SeveralTargets> {
+    let mut calls = std::collections::BTreeMap::<_, u64>::new();
+    for caller in walked
+        .stopped
+        .iter()
+        .filter_map(traversal::StoppedOccurrence::ambiguous_caller)
+    {
+        *calls.entry(caller.clone()).or_default() += 1;
+    }
+    calls
+        .into_iter()
+        .map(|(symbol, calls)| SeveralTargets { symbol, calls })
+        .collect()
 }
 
 /// Operator warnings for a walk that a coverage gap or stopped branch interrupted.
@@ -255,25 +300,4 @@ fn walk_warnings(walked: &FlowWalk) -> Vec<ReadWarning> {
 
 fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
     (!binding.is_empty()).then(|| binding.clone())
-}
-
-/// The competing claims of one stopped occurrence, one edge per claim.
-fn unresolved_edges(stopped: &StoppedOccurrence) -> Vec<CandidateEdge> {
-    stopped
-        .claims
-        .iter()
-        .filter_map(|claim| {
-            let owner = claim.owner.as_ref()?;
-            Some(CandidateEdge {
-                from: owner.source.clone(),
-                from_symbol: Some(stopped.visit.symbol.clone()),
-                from_binding: binding(&owner.candidate.binding),
-                to: claim.target.symbol.clone(),
-                providers: BTreeSet::from([claim.provider]),
-                kind: claim.kind.clone(),
-                kinds: claim.kinds.clone(),
-                entries: vec![super::edges::entry(claim, &claim.source, &owner.source)],
-            })
-        })
-        .collect()
 }

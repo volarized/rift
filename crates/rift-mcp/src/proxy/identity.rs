@@ -60,9 +60,6 @@ pub(super) fn qualify_flows(
             qualify_source(source, "flows", &owner)?;
         }
     }
-    for edge in result.unresolved_mut() {
-        qualify_candidate_edge(edge, "flows", &owner)?;
-    }
     Ok(())
 }
 

@@ -2269,18 +2269,47 @@ impl RiftMcp {
         Box::pin(self.read_edges(params)).await
     }
 
-    /// Reads the flows from `from` to `to`: paths of established edges, shortest first, each
-    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
-    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
-    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
-    /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
-    /// direct edges of one symbol.
+    /// Finds the paths from one symbol to another along their edges, shortest first.
+    ///
+    /// Each step names the kind of the edge that reaches it.
     #[tool]
     async fn flows(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
-        Box::pin(self.read_flows(params)).await
+        let requested = params
+            .revision
+            .clone()
+            .filter(|revision| revision.git_revision().is_some());
+        let Json(mut answer) = Box::pin(self.read_flows(params)).await?;
+        let (rift_protocol::mcp_flows::FlowsToolResult::Unavailable { revision, .. }
+        | rift_protocol::mcp_flows::FlowsToolResult::Flows { revision, .. }) = &answer;
+        let selected = self.selected_context(requested.as_ref().unwrap_or(revision));
+        answer.set_context(selected);
+        Ok(Json(answer))
+    }
+
+    /// The root this server reads and the context value of a read in it at `revision`.
+    /// Git names the worktree; branch and HEAD appear when that root is the checkout root.
+    fn selected_context(
+        &self,
+        revision: &rift_protocol::revision::Revision,
+    ) -> rift_protocol::mcp_flows::FlowsContext {
+        let repository = rift_history::Repository::open(&self.root).ok();
+        let name = repository
+            .as_ref()
+            .and_then(rift_history::Repository::worktree_name);
+        let checkout = repository
+            .as_ref()
+            .filter(|repository| repository.worktree_root() == repository.root());
+        rift_protocol::mcp_flows::FlowsContext {
+            value: crate::output::context_value(name.as_deref(), Some(revision)),
+            worktree: self.root.display().to_string(),
+            branch: checkout.and_then(rift_history::Repository::head_branch),
+            head: checkout
+                .and_then(|repository| repository.resolve("HEAD").ok())
+                .map(|head| head.commit_id()),
+        }
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges

@@ -274,6 +274,35 @@ fn an_incoming_walk_stops_where_providers_disagree_on_the_target() -> TestResult
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(found.stopped[0].visit, label);
     assert_eq!(found.stopped[0].claims.len(), 2);
+    assert_eq!(found.stopped[0].ambiguous_caller(), Some(&button.symbol));
+    Ok(())
+}
+
+#[test]
+fn only_call_claims_make_an_ambiguous_call() -> TestResult {
+    let button = visit("Button", "src/Button.tsx", 0, 200)?;
+    let label = visit("label", "src/label.ts", 0, 57)?;
+    let other = visit("other", "src/other.ts", 0, 40)?;
+    let mut read = claim(&button, (20, 31), &other, EdgeProvider::Lsp)?;
+    read.kind = ExactKind("reads".to_owned());
+    read.kinds = vec![EdgeKind::Reads];
+    let mut claims = Claims {
+        records: vec![call(&button, (20, 31), &label)?, read],
+        ..Claims::default()
+    };
+    let found = walk_with(
+        &mut claims,
+        &button,
+        &end(&[&other]),
+        LIMITS,
+        &FlowFilter::outgoing(),
+    )?;
+    assert_eq!(found.stopped.len(), 1, "providers disagree on the use");
+    assert_eq!(
+        found.stopped[0].ambiguous_caller(),
+        None,
+        "the call itself has one target"
+    );
     Ok(())
 }
 
@@ -662,6 +691,7 @@ fn one_symbol_reached_in_two_closure_scopes_stops_the_branch() -> TestResult {
     assert!(found.flows.is_empty(), "{:?}", found.flows);
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(found.stopped[0].claims.len(), 2);
+    assert_eq!(found.stopped[0].ambiguous_caller(), Some(&caller.symbol));
     Ok(())
 }
 
@@ -689,6 +719,7 @@ fn syntax_establishes_structural_relations_but_no_invocation() -> TestResult {
     let invoked = run(&mut claims, &module, &end(&[&label]), LIMITS)?;
     assert!(invoked.flows.is_empty());
     assert_eq!(invoked.stopped.len(), 1);
+    assert_eq!(invoked.stopped[0].ambiguous_caller(), None);
     Ok(())
 }
 

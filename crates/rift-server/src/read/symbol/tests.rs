@@ -1909,6 +1909,101 @@ fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
     Ok(())
 }
 
+/// A use where providers disagree on a relation other than `calls` stops its branch but is no
+/// ambiguous call: the answer names only the caller whose call has several possible targets.
+#[test]
+fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
+    use rift_index::OccurrenceFlowEvidence;
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_flows::{FlowsToolParams, FlowsToolResult, SeveralTargets},
+        read::{EdgeKind, EdgeProvider, ExactKind, ReadWarning, TraversalDirection},
+    };
+    use rift_provider::traversal::FlowEvidence as _;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); }\nexport function other() { second(); }\n\
+         export function main() { busy(); other(); }\nexport function unreached() {}\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let address =
+        |name: &str| SymbolAddress::parse(&format!("rift://symbol/typescript/index#{name}"));
+    let static_call = |owner: &str, target: &str| -> TestResult<String> {
+        let mut evidence = OccurrenceFlowEvidence::new(&service.index, &context)
+            .map_err(|reason| format!("{reason:?}"))?;
+        let visit = evidence
+            .symbol_visits(&flow_request(owner)?)
+            .map_err(|reason| format!("{reason:?}"))?
+            .into_iter()
+            .next()
+            .ok_or("owner visit")?;
+        let target = address(target)?;
+        Ok(evidence
+            .claims(&visit, TraversalDirection::Out)
+            .map_err(|reason| format!("{reason:?}"))?
+            .records
+            .into_iter()
+            .find(|row| row.kinds.contains(&EdgeKind::Calls) && row.target.symbol == target)
+            .ok_or("static call")?
+            .key)
+    };
+    let mut read = engine_call(
+        &address("other")?,
+        address("first")?,
+        &static_call("other", "second")?,
+    )?;
+    read.kind = ExactKind("reads".to_owned());
+    read.kinds = vec![EdgeKind::Reads];
+    let claims = rift_index::ProviderClaims {
+        rows: vec![
+            engine_call(
+                &address("busy")?,
+                address("second")?,
+                &static_call("busy", "first")?,
+            )?,
+            read,
+        ],
+        coverage: std::collections::BTreeMap::from([(EdgeProvider::Engine, true)]),
+    };
+    let request: FlowsToolParams = serde_json::from_value(serde_json::json!({
+        "from": "rift://symbol/typescript/index#main",
+        "to": "rift://symbol/typescript/index#unreached"
+    }))?;
+    let FlowsToolResult::Unavailable {
+        several_targets,
+        warnings,
+        ..
+    } = service.flows_in_context(&request, &context, &claims)?
+    else {
+        return Err("a flow to an unreached symbol".into());
+    };
+    assert_eq!(
+        several_targets,
+        vec![SeveralTargets {
+            symbol: address("busy")?,
+            calls: 1
+        }]
+    );
+    assert!(
+        warnings.iter().any(|warning| matches!(
+            warning,
+            ReadWarning::EdgeCoverageMissing { detail, .. } if detail.contains("2 stopped")
+        )),
+        "both uses stop their branch: {warnings:?}"
+    );
+    Ok(())
+}
+
 fn assert_captured_release_revision(
     service: &ReadService,
     records: &[rift_protocol::occurrence::StoredOccurrence],

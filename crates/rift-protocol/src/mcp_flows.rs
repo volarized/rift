@@ -4,8 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SymbolAddress};
-use crate::mcp_edges::CandidateEdge;
-use crate::read::{ExactKind, ReadWarning};
+use crate::read::{ExactKind, ProjectPath, ReadWarning};
 use crate::revision::Revision;
 use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
@@ -87,14 +86,14 @@ pub struct FlowsToolParams {
     /// Selects the defining registry of a package pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::KnownRegistry>,
-    /// Where each flow starts: a symbol address, a source address, or an endpoint object.
+    /// Address of a symbol or a source.
     pub from: FlowEndpoint,
-    /// Where each flow ends. An exact source filters established paths.
+    /// Address of a symbol or a source.
     pub to: FlowEndpoint,
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
-    /// Flows to return, at most 32.
+    /// Flows per page, at most 32.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
     pub max_results: u64,
@@ -118,6 +117,51 @@ pub struct CandidateFlowStep {
     /// Candidate binding of the step, when several candidates share the address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,
+    /// Path of the step's declaration relative to `context.worktree`, when the project holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ProjectPath>,
+    /// One-based line where the step's declaration begins, with `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+}
+
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Public address of the calling symbol.
+    pub symbol: SymbolAddress,
+    /// Calls in the symbol that have several possible targets.
+    #[schemars(range(min = 1_u64))]
+    pub calls: u64,
+}
+
+/// The state a flow read answered from, written in the form of the `context` argument.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowsContext {
+    /// The context value: `worktree=` with the worktree name, `.` for the main worktree, then
+    /// `revision=` or `package=` when the read names one.
+    pub value: String,
+    /// Root folder read by the server; step paths are relative to it.
+    pub worktree: String,
+    /// Branch checked out at this root. Absent for a subfolder or detached HEAD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Commit at HEAD of the checkout at this root. Absent for a subfolder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+}
+
+impl FlowsContext {
+    /// Whether the value reads the main worktree, which Git does not name.
+    #[must_use]
+    pub fn is_main_worktree(&self) -> bool {
+        self.value
+            .strip_prefix("worktree=.")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('&'))
+    }
 }
 
 /// One path of edges between two endpoints.
@@ -160,12 +204,16 @@ pub enum FlowsToolResult {
         to: FlowEndpoint,
         /// Publication the selection was attempted in.
         revision: Revision,
+        /// The worktree and state the read selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<FlowsContext>,
         /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
         /// selection or read failure.
         reason: SymbolUnavailableReason,
-        /// Competing claims where a branch stopped, one edge per claim.
+        /// Symbols with calls the walk did not follow because each has several possible
+        /// targets. Read their edges to see the targets.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unresolved: Vec<CandidateEdge>,
+        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -179,16 +227,15 @@ pub enum FlowsToolResult {
         to: FlowEndpoint,
         /// Publication the walk read.
         revision: Revision,
+        /// The worktree and state the read selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<FlowsContext>,
         /// Distinct flows, shortest first.
         #[schemars(length(max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
         /// Opaque continuation for the next page. Absence means enumeration ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_cursor: Option<String>,
-
-        /// Competing claims where a branch stopped, one edge per claim.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unresolved: Vec<CandidateEdge>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -207,8 +254,9 @@ impl FlowsToolResult {
             from: request.from.clone(),
             to: request.to.clone(),
             revision,
+            context: None,
             reason,
-            unresolved: Vec::new(),
+            several_targets: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -220,26 +268,25 @@ impl FlowsToolResult {
         to.clone_from(&request.to);
     }
 
+    /// The worktree and state the read selected, when the server named them.
+    #[must_use]
+    pub const fn context(&self) -> Option<&FlowsContext> {
+        match self {
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => context.as_ref(),
+        }
+    }
+
+    /// Names the worktree and state the read selected.
+    pub fn set_context(&mut self, selected: FlowsContext) {
+        let (Self::Unavailable { context, .. } | Self::Flows { context, .. }) = self;
+        *context = Some(selected);
+    }
+
     /// The requested start and end.
     #[must_use]
     pub const fn endpoints(&self) -> (&FlowEndpoint, &FlowEndpoint) {
         match self {
             Self::Unavailable { from, to, .. } | Self::Flows { from, to, .. } => (from, to),
-        }
-    }
-
-    /// Competing claims where a branch stopped, one edge per claim.
-    #[must_use]
-    pub fn unresolved(&self) -> &[CandidateEdge] {
-        match self {
-            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
-        }
-    }
-
-    /// Competing claims where a branch stopped, for rewriting their sources.
-    pub const fn unresolved_mut(&mut self) -> &mut Vec<CandidateEdge> {
-        match self {
-            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
         }
     }
 

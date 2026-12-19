@@ -184,6 +184,24 @@ impl Repository {
         &self.worktree_root
     }
 
+    /// The Git name of this checkout's worktree: `None` for the main worktree, which Git does
+    /// not name, otherwise the name of its administrative directory.
+    #[must_use]
+    pub fn worktree_name(&self) -> Option<String> {
+        (self.git_directory != self.common_directory)
+            .then(|| self.git_directory.file_name())
+            .flatten()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// The branch this checkout has checked out, by its short name; `None` when HEAD is
+    /// detached or unreadable.
+    #[must_use]
+    pub fn head_branch(&self) -> Option<String> {
+        let name = self.inner.head_name().ok()??;
+        Some(name.shorten().to_str_lossy().into_owned())
+    }
+
     /// Whether `root` itself is a linked Git worktree, excluding submodules.
     ///
     /// Classification examines the root's `.git` entry without discovering a parent.
@@ -636,6 +654,19 @@ mod tests {
             ],
         );
         assert!(!Repository::is_linked_worktree(&main.path().join("module")));
+    }
+
+    #[test]
+    fn checkouts_name_their_worktree_and_branch() {
+        let main = repository_fixture();
+        let linked_parent = tempfile::tempdir().expect("linked parent");
+        let linked = add_linked_worktree(main.path(), linked_parent.path());
+        let main_repository = Repository::open(main.path()).expect("main repository");
+        let linked_repository = Repository::open(&linked).expect("linked repository");
+        assert_eq!(main_repository.worktree_name(), None);
+        assert_eq!(main_repository.head_branch().as_deref(), Some("main"));
+        assert_eq!(linked_repository.worktree_name().as_deref(), Some("linked"));
+        assert_eq!(linked_repository.head_branch(), None, "detached");
     }
 
     #[test]

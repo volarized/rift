@@ -10,6 +10,7 @@ mod error;
 mod facts;
 mod flow;
 mod layout;
+pub(crate) use layout::context_value;
 mod map;
 mod query;
 mod search;
@@ -213,21 +214,36 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         record_warnings(self.warnings_mut());
     }
 
-    /// Writes one numbered block per flow, a blank line between two flows: the first step, then
-    /// each further step led by the exact kind of the edge that reaches it. Then each stopped
-    /// branch and the revision the walk read.
+    /// Writes one block per flow, a blank line between two flows: the title, the context line,
+    /// an empty line, then the steps. Without a flow, names the requested pair and each symbol
+    /// whose calls have several possible targets.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_flows::FlowsToolResult;
+        use rift_protocol::symbol_read::SymbolUnavailableReason;
 
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
+        let (FlowsToolResult::Unavailable { revision, .. }
+        | FlowsToolResult::Flows { revision, .. }) = self;
+        let context = self.context().map_or_else(
+            || layout::context_line(&layout::context_value(None, Some(revision)), true),
+            |context| layout::context_line(&context.value, context.is_main_worktree()),
+        );
         match self {
             FlowsToolResult::Unavailable {
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                reason: SymbolUnavailableReason::NoResultsFound,
+                several_targets,
                 ..
-            } => out.raw_line(0, &format!("no flow from {from} to {to}"))?,
+            } => {
+                layout::element_head(out, &format!("no flow from {from} to {to}"), &context)?;
+                if !several_targets.is_empty() {
+                    out.blank_line()?;
+                    flow::several_targets(out, several_targets)?;
+                }
+            }
             FlowsToolResult::Unavailable { reason, .. } => {
-                out.raw_line(0, &format!("flows from {from} to {to}"))?;
+                layout::element_head(out, &format!("flows from {from} to {to}"), &context)?;
+                out.blank_line()?;
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
@@ -237,24 +253,13 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                     if index > 0 {
                         out.blank_line()?;
                     }
-                    flow::candidate(out, index.saturating_add(1), candidate)?;
+                    flow::flow(out, index.saturating_add(1), &context, candidate)?;
                 }
                 if let Some(cursor) = next_cursor {
                     out.raw_line(0, &format!("next_cursor {cursor}"))?;
                 }
             }
         }
-        for edge in self.unresolved() {
-            let line = format!(
-                "unresolved: {} [{}] {}",
-                edge.from,
-                edge.kind.0,
-                edge.to.as_str()
-            );
-            out.raw_line(0, &line)?;
-        }
-        let (FlowsToolResult::Unavailable { revision, .. }
-        | FlowsToolResult::Flows { revision, .. }) = self;
-        layout::selected_revision(out, Some(revision))
+        Ok(())
     }
 }

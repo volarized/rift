@@ -234,16 +234,55 @@ pub(super) fn revision(
     }
 }
 
-/// Names a historical commit or release. The working tree is the default.
-pub(super) fn selected_revision(
+/// Note on a context that reads the main worktree, which Git does not name.
+const MAIN_WORKTREE_NOTE: &str = " (main worktree)";
+
+/// Writes the first line of an answer element, then its `context:` line.
+///
+/// # Errors
+///
+/// Returns the first failure of the writer.
+pub(super) fn element_head(
     out: &mut TextWriter,
-    revision: Option<&rift_protocol::revision::Revision>,
+    head: &str,
+    context: &str,
 ) -> Result<(), TextError> {
+    out.raw_line(0, &visible(head))?;
+    out.raw_line(0, &format!("context: {context}"))
+}
+
+/// The `context:` line value: `value`, with the main worktree note when it reads the main
+/// worktree.
+pub(super) fn context_line(value: &str, main_worktree: bool) -> String {
+    if main_worktree {
+        format!("{value}{MAIN_WORKTREE_NOTE}")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// The context value of a read in the worktree `worktree` (`None` for the main worktree) at
+/// `revision`: `worktree=` with the name, then `revision=` for a Git revision or `package=` for
+/// a package release. The live files add nothing.
+pub(crate) fn context_value(
+    worktree: Option<&str>,
+    revision: Option<&rift_protocol::revision::Revision>,
+) -> String {
+    use rift_protocol::identity::SymbolNamespace;
     use rift_protocol::revision::RevisionPoint;
 
-    match revision.map(rift_protocol::revision::Revision::point) {
-        Some(RevisionPoint::Commit(commit)) => out.raw_line(0, &format!("commit {}", &commit[..8])),
-        Some(RevisionPoint::Release(_, version)) => out.raw_line(0, &format!("release: {version}")),
-        _ => Ok(()),
+    let worktree = format!("worktree={}", worktree.unwrap_or("."));
+    let Some(revision) = revision else {
+        return worktree;
+    };
+    match revision.point() {
+        RevisionPoint::Tree(_) => worktree,
+        RevisionPoint::Commit(spelling) | RevisionPoint::Reference(spelling) => {
+            format!("{worktree}&revision={spelling}")
+        }
+        RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) => {
+            format!("{worktree}&package=pkg:{manager}/{name}@{version}")
+        }
+        RevisionPoint::Release(..) => format!("{worktree}&revision={revision}"),
     }
 }

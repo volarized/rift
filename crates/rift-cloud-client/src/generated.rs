@@ -2387,7 +2387,7 @@ pub struct FlowsToolParams {
         regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
-    /// Flows to return, at most 32.
+    /// Flows per page, at most 32.
     #[validate(range(min = 1, max = 32))]
     #[default(Some(5u64))]
     pub max_results: Option<u64>,
@@ -2445,65 +2445,28 @@ pub enum FlowsToolResult {
     /// Both endpoints are selected and the walk ran.
     Object2(FlowsToolResultObject2),
 }
-/// Occurrences of one source contribution reaching one target candidate under one exact kind.
+/// The state a flow read answered from, written in the form of the `context` argument.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct CandidateEdge {
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub from: String,
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub from_symbol: Option<String>,
-    pub from_binding: Option<std::collections::HashMap<String, String>>,
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub to: String,
-    /// Providers that reported these occurrences, with `include.providers`.
-    pub providers: Option<Vec<EdgeProvider>>,
-    /// A provider-local kind preserving the construct name used by that language implementation.
-    pub kind: String,
-    /// Portable relations. Empty keeps an unmapped exact kind.
-    pub kinds: Vec<EdgeKind>,
-    /// Physical occurrences in source order.
-    pub entries: Vec<EdgeEntry>,
+pub struct FlowsContext {
+    /// The context value: `worktree=` with the worktree name, `.` for the main worktree, then
+    /// `revision=` or `package=` when the read names one.
+    pub value: String,
+    /// Root folder read by the server; step paths are relative to it.
+    pub worktree: String,
+    /// Branch checked out at this root. Absent for a subfolder or detached HEAD.
+    pub branch: Option<String>,
+    /// Commit at HEAD of the checkout at this root. Absent for a subfolder.
+    pub head: Option<String>,
 }
-/// One physical occurrence of an edge.
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct EdgeEntry {
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: Option<TextRange>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub source: Option<String>,
-    /// How this edge was established. Every edge reaches Rift from a provider, and this field
-    /// records whether the provider resolved the edge semantically, read it from syntax, or
-    /// inferred it.
-    pub derivation: EdgeDerivation,
-    /// Likelihood of a `heuristic` occurrence, from 0 to 1.
-    pub confidence: Option<f64>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub target_source: Option<String>,
-    /// Exact target coordinates and resolver facts the provider established for one occurrence.
-    pub target_binding: Option<EdgeTargetBinding>,
-    /// The external program that produced a fact, and its revision. A fact without one was
-    /// produced by Rift's built-in analyzer.
-    pub producer: Option<FactProducer>,
-}
-/// Exact target coordinates and resolver facts the provider established for one occurrence.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeTargetBinding {
-    pub facts: Option<std::collections::HashMap<String, String>>,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: Option<TextRange>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub source: Option<String>,
+pub struct SeveralTargets {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: String,
+    /// Calls in the symbol that have several possible targets.
+    pub calls: u64,
 }
 /// One path of edges between two endpoints.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2523,6 +2486,15 @@ pub struct CandidateFlowStep {
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
+    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
+    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
+    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
+    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
+    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
+    /// fails the read that touches them with `content_unavailable`.
+    pub path: Option<String>,
+    /// One-based line where the step's declaration begins, with `path`.
+    pub line: Option<u64>,
 }
 /// Reads the edges of each selected candidate of one symbol address, or of a list.
 #[serde_with::skip_serializing_none]
@@ -2611,6 +2583,66 @@ pub struct CandidateEdges {
     pub sources: Vec<String>,
     /// This page of edges in the selected directions. Empty adjacency keeps its candidate.
     pub edges: Vec<CandidateEdge>,
+}
+/// Occurrences of one source contribution reaching one target candidate under one exact kind.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateEdge {
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub from: String,
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub from_symbol: Option<String>,
+    pub from_binding: Option<std::collections::HashMap<String, String>>,
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub to: String,
+    /// Providers that reported these occurrences, with `include.providers`.
+    pub providers: Option<Vec<EdgeProvider>>,
+    /// A provider-local kind preserving the construct name used by that language implementation.
+    pub kind: String,
+    /// Portable relations. Empty keeps an unmapped exact kind.
+    pub kinds: Vec<EdgeKind>,
+    /// Physical occurrences in source order.
+    pub entries: Vec<EdgeEntry>,
+}
+/// One physical occurrence of an edge.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeEntry {
+    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
+    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
+    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
+    /// another, so that `end` is never below `start` is asserted by the surface
+    /// validation tests instead.
+    pub range: Option<TextRange>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub source: Option<String>,
+    /// How this edge was established. Every edge reaches Rift from a provider, and this field
+    /// records whether the provider resolved the edge semantically, read it from syntax, or
+    /// inferred it.
+    pub derivation: EdgeDerivation,
+    /// Likelihood of a `heuristic` occurrence, from 0 to 1.
+    pub confidence: Option<f64>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub target_source: Option<String>,
+    /// Exact target coordinates and resolver facts the provider established for one occurrence.
+    pub target_binding: Option<EdgeTargetBinding>,
+    /// The external program that produced a fact, and its revision. A fact without one was
+    /// produced by Rift's built-in analyzer.
+    pub producer: Option<FactProducer>,
+}
+/// Exact target coordinates and resolver facts the provider established for one occurrence.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeTargetBinding {
+    pub facts: Option<std::collections::HashMap<String, String>>,
+    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
+    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
+    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
+    /// another, so that `end` is never below `start` is asserted by the surface
+    /// validation tests instead.
+    pub range: Option<TextRange>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub source: Option<String>,
 }
 /// One edge operation the reader establishes from its existing collected facts.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3991,10 +4023,13 @@ pub struct FlowsToolResultObject {
     pub to: Box<FlowEndpoint>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The state a flow read answered from, written in the form of the `context` argument.
+    pub context: Option<FlowsContext>,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
-    /// Competing claims where a branch stopped, one edge per claim.
-    pub unresolved: Option<Vec<CandidateEdge>>,
+    /// Symbols with calls the walk did not follow because each has several possible
+    /// targets. Read their edges to see the targets.
+    pub several_targets: Option<Vec<SeveralTargets>>,
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -4006,12 +4041,12 @@ pub struct FlowsToolResultObject2 {
     pub to: Box<FlowEndpoint>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The state a flow read answered from, written in the form of the `context` argument.
+    pub context: Option<FlowsContext>,
     /// Distinct flows, shortest first.
     pub flows: Vec<CandidateFlow>,
     /// Opaque continuation for the next page. Absence means enumeration ended.
     pub next_cursor: Option<String>,
-    /// Competing claims where a branch stopped, one edge per claim.
-    pub unresolved: Option<Vec<CandidateEdge>>,
 }
 
 /// Stable warning code.

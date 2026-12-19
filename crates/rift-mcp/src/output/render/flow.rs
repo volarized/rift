@@ -1,76 +1,100 @@
-//! The lines of one flow: a numbered title that counts its hops, then each step in call order.
+//! The text of a flows answer.
 //!
-//! The first step is one entry. Each further step is one entry led by `↳ [kind]`, the wire name of
-//! the kind of the edge that leads to it from the step before, or `↳ [edge]` when the answer
-//! names no kind for that edge.
+//! ```text
+//! flow 1 (2 hops):
+//! context: worktree=. (main worktree)
+//!
+//! rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17
+//! ↳ calls | rift://symbol/rust/example_project/config#load_config | src/config.rs:11
+//! ↳ calls | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21
+//! ```
+//!
+//! Each flow opens with a numbered title that counts its hops and the context line, then an
+//! empty line and its steps from the left margin. The first step is its address and place. Each
+//! further step leads with `↳` and the kind of the edge that reaches it. A place is the path and
+//! line of the step's declaration. A blank line separates two flows.
+//!
+//! An answer without a flow names the requested pair. When calls the walk met have several
+//! possible targets, one sentence per calling symbol says so.
+
+use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, SeveralTargets};
 
 use super::layout;
 use crate::output::text::{TextError, TextWriter};
 
 /// Label of a hop whose edge kind the answer does not name.
 const UNNAMED_EDGE: &str = "edge";
+/// Separator between the cells of one step.
+const CELL_SEPARATOR: &str = " | ";
 
-/// Writes flow `number` from `first` through `hops`, each hop the kind of the edge that reaches a
-/// step, when known, and that step.
+/// Writes flow `number`: its title, the context line, an empty line, then its steps.
 ///
 /// # Errors
 ///
 /// Returns the first failure of the writer.
-pub(super) fn chain<'a, I>(
+pub(super) fn flow(
     out: &mut TextWriter,
     number: usize,
-    first: &str,
-    hops: I,
-) -> Result<(), TextError>
-where
-    I: ExactSizeIterator<Item = (Option<&'a str>, &'a str)>,
-{
-    out.raw_line(
-        0,
-        &format!("flow {number} ({}):", layout::counted(hops.len(), "hop")),
+    context: &str,
+    flow: &CandidateFlow,
+) -> Result<(), TextError> {
+    let hops = flow.steps.len().saturating_sub(1);
+    layout::element_head(
+        out,
+        &format!("flow {number} ({}):", layout::counted(hops, "hop")),
+        context,
     )?;
-    layout::entry(out, 0, first)?;
-    for (kind, step) in hops {
-        let kind = kind.unwrap_or(UNNAMED_EDGE);
-        layout::entry(out, 0, &format!("↳ [{kind}] {step}"))?;
+    out.blank_line()?;
+    for (index, step) in flow.steps.iter().enumerate() {
+        let mut cells = Vec::with_capacity(3);
+        if index > 0 {
+            let kind = step
+                .kind
+                .as_ref()
+                .map_or(UNNAMED_EDGE, |kind| kind.0.as_str());
+            cells.push(format!("↳ {kind}"));
+        }
+        cells.push(step.symbol.as_str().to_owned());
+        cells.extend(place(step));
+        out.raw_line(0, &cells.join(CELL_SEPARATOR))?;
     }
     Ok(())
 }
 
-/// Writes candidate flow `number`: each step is its symbol, then its source when the answer
-/// names one.
+/// `path:line` of the step's declaration, the path alone without a line, or nothing.
+fn place(step: &CandidateFlowStep) -> Option<String> {
+    let path = step.path.as_ref()?;
+    Some(match step.line {
+        Some(line) => format!("{}:{line}", path.0),
+        None => path.0.clone(),
+    })
+}
+
+/// Writes the sentence for each symbol whose calls have several possible targets.
 ///
 /// # Errors
 ///
 /// Returns the first failure of the writer.
-pub(super) fn candidate(
+pub(super) fn several_targets(
     out: &mut TextWriter,
-    number: usize,
-    flow: &rift_protocol::mcp_flows::CandidateFlow,
+    several: &[SeveralTargets],
 ) -> Result<(), TextError> {
-    let labels = flow
-        .steps
-        .iter()
-        .map(|step| match &step.source {
-            Some(source) => format!("{} {source}", step.symbol.as_str()),
-            None => step.symbol.as_str().to_owned(),
-        })
-        .collect::<Vec<_>>();
-    let Some((first, rest)) = labels.split_first() else {
-        return Ok(());
-    };
-    let hops = flow.steps.iter().skip(1).zip(rest).map(|(step, label)| {
-        (
-            step.kind.as_ref().map(|kind| kind.0.as_str()),
-            label.as_str(),
-        )
-    });
-    chain(out, number, first, hops)
+    for SeveralTargets { symbol, calls } in several {
+        let verb = if *calls == 1 { "has" } else { "have" };
+        out.raw_line(
+            0,
+            &format!(
+                "{} in {} {verb} several possible targets. Read its edges to see them.",
+                layout::counted(*calls, "call"),
+                symbol.as_str()
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// The text of one requested endpoint: its address, or its symbol address and source.
-pub(super) fn endpoint(endpoint: &rift_protocol::mcp_flows::FlowEndpoint) -> String {
-    use rift_protocol::mcp_flows::FlowEndpoint;
+pub(super) fn endpoint(endpoint: &FlowEndpoint) -> String {
     match endpoint {
         FlowEndpoint::Symbol(symbol) => symbol.as_str().to_owned(),
         FlowEndpoint::Source(source) => source.to_string(),
