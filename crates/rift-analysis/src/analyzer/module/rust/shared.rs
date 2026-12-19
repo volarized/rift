@@ -53,18 +53,20 @@ impl SharedRustModule {
 #[derive(Default)]
 pub(super) struct Reach {
     held: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// Module paths the walk holds beside the first one of each file.
+    repeated: usize,
 }
 
-/// Module paths one walk may reach one file at.
-const PLACEMENTS_PER_FILE_MAX: usize = 256;
+/// Module paths one walk may hold beside the first one of each of its files.
+const REPEATED_PLACEMENTS_MAX: usize = 4096;
 
 impl Reach {
     /// Records that the walk holds `path` at module `namespace`, as it holds its root.
     pub(super) fn hold(&mut self, path: &str, namespace: &[String]) {
-        self.held
-            .entry(path.to_owned())
-            .or_default()
-            .insert(namespace.to_vec());
+        let held = self.held.entry(path.to_owned()).or_default();
+        if held.insert(namespace.to_vec()) && held.len() > 1 {
+            self.repeated = self.repeated.saturating_add(1);
+        }
     }
 
     /// Whether the walk holds `path` at module `namespace`.
@@ -90,13 +92,15 @@ impl Reach {
     }
 
     /// Records that the walk reaches `path` at module `namespace`. Answers `false` once
-    /// the walk reaches the file at more module paths than its budget. A file takes one
-    /// module path for each one of each file that declares it, so includes repeated at
-    /// several levels multiply, and diamonds of includes double the module paths at each
-    /// level; the budget ends that growth.
+    /// the walk holds more repeated module paths than its budget. A file takes one module
+    /// path for each one of each file that declares it, so includes repeated at several
+    /// levels multiply, and diamonds of includes double the module paths at each level.
+    /// The module paths of the declaring files do not bound that growth, so the budget
+    /// counts the repeated module paths of the whole walk; a module tree that places each
+    /// file once spends none of it.
     pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
         self.hold(path, namespace);
-        self.held.get(path).map_or(0, BTreeSet::len) <= PLACEMENTS_PER_FILE_MAX
+        self.repeated <= REPEATED_PLACEMENTS_MAX
     }
 }
 
