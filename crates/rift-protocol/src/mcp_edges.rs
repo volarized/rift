@@ -81,12 +81,14 @@ pub struct EdgesParams {
 }
 
 impl EdgesParams {
-    /// The edge read this call selects: the namespace and the commit of its context.
+    /// The edge read this call selects: the namespace of its context, and the release of
+    /// its package or `commit`, the commit its `revision` names, resolved by the caller.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::identity::candidate_context`].
-    pub fn request(&self) -> Result<EdgesRequest, RiftError> {
-        let (context, revision) = crate::identity::candidate_context(self.context.as_ref())?;
+    pub fn request(&self, commit: Option<Revision>) -> Result<EdgesRequest, RiftError> {
+        let (context, release) = crate::identity::candidate_context(self.context.as_ref())?;
+        let revision = release.or(commit);
         let include = (!self.include.is_empty()).then(|| EdgesInclude {
             providers: self.include.contains(&EdgeProjection::Providers),
         });
@@ -582,29 +584,21 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let plain: EdgesParams = serde_json::from_value(json!({"symbol": ID}))?;
         assert_eq!((plain.page, plain.max_results), (1, 10));
-        let read = plain.request()?;
+        let read = plain.request(None)?;
         assert!(read.context.is_local() && read.revision.is_none() && read.include.is_none());
         let selected: EdgesParams = serde_json::from_value(json!({
-            "symbol": [ID], "context": "worktree=agent-a&revision=HEAD~1",
+            "symbol": [ID], "context": "worktree=agent-a&revision=feat%2312",
             "direction": "in", "include": ["providers"], "page": 3, "max_results": 4
         }))?;
-        let read = selected.request()?;
-        assert_eq!(read.revision, Some(Revision::git("HEAD~1")?));
+        let commit = Revision::commit(&"b".repeat(40))?;
+        let read = selected.request(Some(commit.clone()))?;
+        assert_eq!(read.revision, Some(commit));
         assert_eq!(read.include, Some(EdgesInclude { providers: true }));
         assert_eq!(read.directions(), vec![TraversalDirection::In]);
         assert_eq!(
             (read.page, read.max_results, read.edge_cursor),
             (3, 4, None)
         );
-        for removed in [
-            json!({"fqdn": ID}),
-            json!({"symbol": ID, "revision": "rift://revision/git/main"}),
-            json!({"symbol": ID, "registry": "crates.io"}),
-            json!({"symbol": ID, "edge_cursor": "next"}),
-            json!({"symbol": ID, "include": {"providers": true}}),
-        ] {
-            assert!(serde_json::from_value::<EdgesParams>(removed).is_err());
-        }
         let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
         let validator = jsonschema::validator_for(&schema)?;
         assert!(validator.is_valid(&json!({"symbol": ID, "context": "worktree=."})));

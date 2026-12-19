@@ -161,7 +161,7 @@ async fn a_source_outside_the_symbol_is_invalid_request() -> TestResult {
             client
                 .call_tool(workspace_client::tool_request(
                     tool,
-                    &json!({"fqdn": FLOW_ENTRY, "source": source}),
+                    &json!({"symbol": FLOW_ENTRY, "source": source}),
                 ))
                 .await,
         )?;
@@ -368,7 +368,7 @@ async fn observed_symbol_call(
     let (client, server_task) = workspace_client::served_root(root).await?;
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
     let internal = rift_protocol::identity::SymbolAddress::parse(&id)?;
-    request["fqdn"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
+    request["symbol"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
         &internal.language(),
         &internal.path(),
     )?)?;
@@ -415,11 +415,9 @@ async fn revision_read_without_a_repository_names_the_remedy() -> TestResult {
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
-    let failure = failing_observed_symbol_error(
-        directory.path(),
-        json!({ "revision": "rift://revision/git/main" }),
-    )
-    .await?;
+    let failure =
+        failing_observed_symbol_error(directory.path(), json!({ "context": "revision=main" }))
+            .await?;
     assert_eq!(failure.code, ErrorCode::CapabilityUnavailable);
     assert_eq!(failure.retry, RetryDirective::OperatorAction);
     let message = &failure.message;
@@ -493,11 +491,9 @@ async fn revision_read_with_history_disabled_is_refused() -> TestResult {
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
-    let failure = failing_observed_symbol_error(
-        directory.path(),
-        json!({ "revision": "rift://revision/git/main" }),
-    )
-    .await?;
+    let failure =
+        failing_observed_symbol_error(directory.path(), json!({ "context": "revision=main" }))
+            .await?;
     assert_eq!(failure.code, ErrorCode::CapabilityUnavailable);
     let message = &failure.message;
     assert!(

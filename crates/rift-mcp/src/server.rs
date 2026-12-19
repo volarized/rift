@@ -2249,7 +2249,8 @@ impl RiftMcp {
         Parameters(params): Parameters<rift_protocol::mcp_symbol::SymbolsParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<Json<rift_protocol::mcp_symbol::SymbolsResult>, ToolFailure> {
-        let result = match params.request() {
+        let commit = self.context_commit(params.context.as_ref()).await;
+        let result = match commit.and_then(|commit| params.request(commit)) {
             Ok(request) => Box::pin(self.read_symbols(request)).await,
             Err(error) => Err(candidates::read_failure(error)),
         };
@@ -2269,7 +2270,10 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
     ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
-        let request = params.request().map_err(candidates::read_failure)?;
+        let commit = self.context_commit(params.context.as_ref()).await;
+        let request = commit
+            .and_then(|commit| params.request(commit))
+            .map_err(candidates::read_failure)?;
         Box::pin(self.read_edges(request)).await
     }
 
@@ -10058,7 +10062,7 @@ done
         let params = serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
             symbol_request(&id)?,
         )?
-        .request()?;
+        .request(None)?;
 
         let result = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
             .await

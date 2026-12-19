@@ -144,17 +144,11 @@ pub(crate) async fn prepared_corpus(
             } else {
                 discovered_id(client, &discovery, &name, None).await?
             };
-            let context = (request["scope"] == "global").then(
-                || json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}),
-            );
             let object = request.as_object_mut().ok_or("corpus request object")?;
             for field in ["name", "scope", "packages"] {
                 object.remove(field);
             }
-            object.insert("fqdn".to_owned(), json!(id));
-            if let Some(context) = context {
-                object.insert("context".to_owned(), context);
-            }
+            object.insert("symbol".to_owned(), json!(id));
         }
         if *tool == "symbols"
             && let Some(name) = request["symbol_name"].as_str()
@@ -164,11 +158,22 @@ pub(crate) async fn prepared_corpus(
             let object = request.as_object_mut().ok_or("corpus request object")?;
             object.remove("symbol_name");
             object.remove("symbol_path");
-            object.insert("fqdn".to_owned(), json!(id));
+            object.insert("symbol".to_owned(), json!(id));
         }
         if matches!(*tool, "symbols" | "edges") {
-            let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
-            request["fqdn"] = crate::workspace_client::symbol_request(id)?["symbol"].clone();
+            let id = request["symbol"]
+                .as_str()
+                .ok_or("observed internal symbol")?;
+            request["symbol"] = crate::workspace_client::symbol_request(id)?["symbol"].clone();
+            // A symbol read takes the commit as its context: `revision=main`.
+            let object = request.as_object_mut().ok_or("corpus request object")?;
+            if let Some(revision) = object.remove("revision") {
+                let reference = revision
+                    .as_str()
+                    .and_then(|revision| revision.strip_prefix("rift://revision/git/"))
+                    .ok_or("corpus revision reference")?;
+                object.insert("context".to_owned(), json!(format!("revision={reference}")));
+            }
         }
         if *tool == "flows" {
             for (field, name, path) in [
