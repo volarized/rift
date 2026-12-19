@@ -246,7 +246,10 @@ impl RiftProxy {
         if result.is_error == Some(true) {
             return Ok(response);
         }
-        let answer: QueryReadResult = decode(result)?;
+        let mut answer: QueryReadResult = decode(result)?;
+        if let QueryReadResult::Results(result) = &mut answer {
+            super::candidates::restore_profile(&mut result.context, backend);
+        }
         let mut meta = result.meta.clone();
         let display = QueryOutput::take_display(&mut meta);
         let mut qualified = render(QueryOutput::new(answer, display));
@@ -270,14 +273,9 @@ impl RiftProxy {
             params.max_results,
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
-        let paging = (params.page, params.max_results);
-        if let Some(requested) = &params.revision {
-            let key = answer_key(&query, params.language, requested)?;
-            if let Some((view, bytes)) = self.query_routes.retained(&key, SystemTime::now()) {
-                return self
-                    .retained_page(view, bytes, (paging, params.include), requested.clone())
-                    .await;
-            }
+        let context = self.combined_context(request).await?;
+        if let Some(response) = self.retained_page(&query, &params, &context).await? {
+            return Ok(response);
         }
         let selected = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
@@ -358,8 +356,36 @@ impl RiftProxy {
         }
         if let QueryReadResult::Results(result) = &mut answer.result {
             result.revision = revision;
+            result.context = Some(context);
         }
         Ok(render(answer))
+    }
+
+    /// The context a combined query names: the worktree its `context` string names, which
+    /// the call is routed to, or with none the worktree that holds this proxy's root, read
+    /// live.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::context::resolve_context`].
+    async fn combined_context(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<rift_protocol::context::AnswerContext, RiftError> {
+        let context = match request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("context"))
+        {
+            Some(serde_json::Value::String(value)) => {
+                rift_protocol::context::ReadContext::parse(value)?
+            }
+            _ => crate::context::served_context(&self.root),
+        };
+        let root = Arc::clone(&self.root);
+        self.query_routes
+            .work(move || crate::context::resolve_context(&root, &context))
+            .await
+            .map(|resolved| resolved.answer())
     }
 
     /// Reads every retrieval request of `query` from its producers, or the response that
@@ -396,14 +422,23 @@ impl RiftProxy {
         Ok(Ok(selected))
     }
 
-    /// Pages a retained combined answer at the revision it was evaluated at.
+    /// Pages the retained combined answer to `query` at the revision `params` names, which
+    /// it was evaluated at, in `context`; `None` when no answer is retained at that revision.
     async fn retained_page(
         &self,
-        view: CapturedView,
-        bytes: Arc<[u8]>,
-        (paging, include): ((u64, u64), rift_protocol::query::QueryInclude),
-        revision: Revision,
-    ) -> Result<Response, RiftError> {
+        query: &GraphQuery,
+        params: &QueryParams,
+        context: &rift_protocol::context::AnswerContext,
+    ) -> Result<Option<Response>, RiftError> {
+        let Some(revision) = &params.revision else {
+            return Ok(None);
+        };
+        let key = answer_key(query, params.language, revision)?;
+        let Some((view, bytes)) = self.query_routes.retained(&key, SystemTime::now()) else {
+            return Ok(None);
+        };
+        let (include, page, max_results) =
+            (params.include.clone(), params.page, params.max_results);
         let root = Arc::clone(&self.root);
         let mut answer = self
             .query_routes
@@ -419,8 +454,8 @@ impl RiftProxy {
                     QueryPageOptions {
                         include,
                         configuration: &configuration,
-                        page: paging.0,
-                        max_results: paging.1,
+                        page,
+                        max_results,
                         warnings,
                         display,
                     },
@@ -428,9 +463,10 @@ impl RiftProxy {
             })
             .await?;
         if let QueryReadResult::Results(result) = &mut answer.result {
-            result.revision = Some(revision);
+            result.revision = Some(revision.clone());
+            result.context = Some(context.clone());
         }
-        Ok(render(answer))
+        Ok(Some(render(answer)))
     }
 
     async fn combined_pattern(

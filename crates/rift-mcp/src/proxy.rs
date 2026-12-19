@@ -4708,47 +4708,135 @@ mod tests {
         Ok(())
     }
 
-    /// A profile read prints a context line that names the profile again: the backend reads
-    /// the context without it, and the proxy restores it, so the printed value passed back as
-    /// `context` reads the same profile.
+    /// A backend that answers `symbols`, `edges` and `flows` with nothing found and the
+    /// context its server names for a call that names none: the live files of the main
+    /// worktree, with no profile, since it serves the profile as its own files.
+    #[derive(Clone)]
+    struct ContextUpstream {
+        worktree: String,
+    }
+
+    impl rmcp::ServerHandler for ContextUpstream {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
+            let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
+            let context = json!({"value": "worktree=.", "worktree": self.worktree});
+            let revision = "rift://revision/tree/aaaaaaaaaaaaaaaa.1";
+            let answer = match request.name.as_ref() {
+                "symbols" | "edges" => json!({
+                    "context": context,
+                    "revision": revision,
+                    "symbols": [{
+                        "fqdn": arguments["symbol"],
+                        "candidates": [],
+                        "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                    }]
+                }),
+                "flows" => json!({
+                    "outcome": "unavailable",
+                    "context": context,
+                    "from": arguments["from"],
+                    "to": arguments["to"],
+                    "revision": revision,
+                    "reason": "no_results_found"
+                }),
+                other => {
+                    return std::future::ready(Err(ErrorData::invalid_params(
+                        format!("unknown tool {other}"),
+                        None,
+                    )));
+                }
+            };
+            std::future::ready(Ok(CallToolResult::structured(answer).into()))
+        }
+    }
+
+    /// A profile read prints a context line that names the profile, whether the context or
+    /// a source or flow endpoint selected it: the backend serves the profile as its own files
+    /// and names none, and the proxy names the profile of the backend it read. The printed
+    /// value passed back as `context` reads the same profile.
     #[tokio::test]
     async fn a_profile_answer_prints_a_context_that_reads_the_same_profile() -> TestResult {
-        use rift_protocol::context::{AnswerContext, ReadContext};
+        use rmcp::ServiceExt as _;
 
         let primary = tempfile::tempdir()?;
         let proxy = profile_proxy(primary.path())?;
         let docs = primary.path().join("docs").canonicalize()?;
-        let id = "rift://symbol/rust/app#beacon";
-        for (requested, line) in [
-            ("profile=docs", "worktree=.&profile=docs (main worktree)"),
-            (
-                "revision=main&profile=docs",
-                "worktree=.&revision=main&profile=docs (main worktree)",
-            ),
-        ] {
-            let requested = ReadContext::parse(requested)?;
-            let mut answer = Some(AnswerContext {
-                value: requested.clone().without_profile(),
-                worktree: docs.display().to_string(),
-                branch: None,
-                head: None,
-                reference: None,
-                commit: None,
+        let backend = proxy.backends.get(":docs").ok_or("docs backend")?;
+        let (client_half, server_half) = tokio::io::duplex(64 * 1024);
+        let (running, upstream) = tokio::join!(
+            Box::pin(().serve(client_half)),
+            Box::pin(
+                ContextUpstream {
+                    worktree: primary.path().display().to_string()
+                }
+                .serve(server_half)
+            )
+        );
+        {
+            let mut slot = backend.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running: running?,
+                generation: 0,
             });
-            super::candidates::restore_profile(&mut answer, Some(&requested));
-            let printed = answer.ok_or("answer context")?.to_string();
-            assert_eq!(printed, line);
-            let replayed = ReadContext::parse(&printed)?;
-            assert_eq!(replayed, requested);
-            for tool in ["symbols", "edges", "flows"] {
-                let request = CallToolRequestParams::new(tool).with_arguments(
-                    serde_json::from_value(json!({"symbol": id, "context": printed}))?,
-                );
-                let route = super::candidates::candidate_route(Some(&replayed))?;
-                let backend = proxy.candidate_backend(&request, &route, None)?;
-                assert_eq!(backend.root.as_ref(), docs.as_path(), "{tool} {printed}");
-            }
+            slot.generation_next = 1;
         }
+        let upstream = upstream?;
+        let id = "rift://symbol/rust/app#beacon";
+        let source = "rift://source?namespace=local&profile=docs&path=lib.rs";
+        let ranged = "rift://source?namespace=local&profile=docs&path=lib.rs#0-14";
+        let calls = [
+            ("symbols", json!({"symbol": id, "source": source})),
+            ("edges", json!({"symbol": id, "source": source})),
+            ("flows", json!({"from": ranged, "to": id})),
+            ("symbols", json!({"symbol": id, "context": "profile=docs"})),
+            ("edges", json!({"symbol": id, "context": "profile=docs"})),
+            (
+                "flows",
+                json!({"from": id, "to": id, "context": "profile=docs"}),
+            ),
+        ];
+        for (tool, arguments) in calls {
+            let request =
+                CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
+            let CallToolResponse::Complete(answer) = proxy
+                .routed_read(&request)
+                .await?
+                .ok_or("a routed read")??
+            else {
+                return Err("a complete answer".into());
+            };
+            let structured = answer.structured_content.ok_or("typed answer")?;
+            assert_eq!(
+                structured["context"]["value"], "worktree=.&profile=docs",
+                "{tool} {structured}"
+            );
+            let text = &answer.content[0].as_text().ok_or("text answer")?.text;
+            assert!(
+                text.contains("context: worktree=.&profile=docs (main worktree)\n"),
+                "{tool} {text}"
+            );
+            let replayed = rift_protocol::context::ReadContext::parse(
+                structured["context"]["value"]
+                    .as_str()
+                    .ok_or("context value")?,
+            )?;
+            let replay = CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(
+                json!({"symbol": id, "context": replayed.to_string()}),
+            )?);
+            let route = super::candidates::candidate_route(Some(&replayed))?;
+            let selected = proxy.candidate_backend(&replay, &route, None)?;
+            assert_eq!(selected.root.as_ref(), docs.as_path(), "{tool} {replayed}");
+        }
+        assert_eq!(proxy.upstream.lock().await.generation_next, 0);
+        upstream.cancel().await?;
         Ok(())
     }
 

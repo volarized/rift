@@ -2351,8 +2351,10 @@ impl RiftMcp {
     }
 
     /// The context a search of this server's own files reads, as its answer names it: the
-    /// live files, or the commit or branch its `revision` names. A search another owner
-    /// answers, or one at a release or a served tree, names none.
+    /// live files of the worktree that holds this server's root, which is the worktree a
+    /// call's context routed it to, or the commit or branch its `revision` names in that
+    /// worktree. A search another owner answers, or one at a release or a served tree,
+    /// names none.
     async fn search_context(
         &self,
         params: &rift_protocol::query::QueryParams,
@@ -2362,14 +2364,17 @@ impl RiftMcp {
         if params.context != rift_protocol::identity::SymbolNamespace::Local {
             return None;
         }
+        let served = crate::context::served_context(&self.root);
         let context = match params
             .revision
             .as_ref()
             .map(rift_protocol::revision::Revision::point)
         {
-            None => rift_protocol::context::ReadContext::default(),
+            None => served,
             Some(RevisionPoint::Commit(revision) | RevisionPoint::Reference(revision)) => {
-                rift_protocol::context::ReadContext::parse(&format!("revision={revision}")).ok()?
+                rift_protocol::context::ReadContext::parse(&format!("revision={revision}"))
+                    .ok()?
+                    .with_worktree(served.worktree().clone())
             }
             Some(RevisionPoint::Release(..) | RevisionPoint::Tree(_)) => return None,
         };
@@ -12815,6 +12820,64 @@ done
                 assert_eq!(rows.len(), expected);
             }
         }
+        Ok(())
+    }
+
+    /// A search served from a linked worktree names that worktree in its context, and the
+    /// printed value passed back as `context` from the main worktree reads the same one.
+    #[tokio::test]
+    async fn a_linked_worktree_search_prints_a_context_that_reads_it_again() -> TestResult {
+        use rift_protocol::context::ReadContext;
+        use rift_protocol::query::{QueryLanguage, QueryParams, QueryReadResult};
+
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let agent = main.join(".claude/worktrees/agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/agent",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = agent.canonicalize()?;
+        super::hermetic_workspace(&agent, "")?;
+        let server = RiftMcp::build_settled(&agent, WorkspaceIndexLimits::default()).await?;
+        search_after_population(&server, "amber").await?;
+
+        let output = server
+            .search_query(Parameters(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
+                include: rift_protocol::query::QueryInclude::default(),
+                language: QueryLanguage::Sparql,
+                page: 1,
+                max_results: 10,
+                revision: None,
+                query: "SELECT ?symbol { SERVICE :search { ?hit :query 'amber'; :target 'symbol'; :symbol ?symbol } }".to_owned(),
+            }))
+            .await?
+            .0;
+        let QueryReadResult::Results(result) = output.result else {
+            return Err("the search answers results".into());
+        };
+        let context = result.context.ok_or("the search names its context")?;
+        assert_eq!(context.to_string(), "worktree=agent-a");
+        assert_eq!(context.worktree, agent.display().to_string());
+        assert_eq!(context.branch.as_deref(), Some("feat/agent"));
+        let replayed = crate::context::resolve_context(
+            &main,
+            &ReadContext::parse(&format!("context: {context}"))?,
+        )?;
+        assert_eq!(replayed.worktree().root(), agent.as_path());
+        assert_eq!(replayed.answer(), context);
         Ok(())
     }
 

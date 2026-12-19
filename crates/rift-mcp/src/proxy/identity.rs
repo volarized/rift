@@ -45,6 +45,12 @@ pub(super) fn profile_key(name: &str) -> String {
     format!("{PROFILE_SEPARATOR}{name}")
 }
 
+/// The profile of the primary project whose backend `key` names; `None` for the primary
+/// project itself and for a registered project or one of its profiles.
+pub(super) fn key_profile(key: &str) -> Option<&str> {
+    key.strip_prefix(PROFILE_SEPARATOR)
+}
+
 use rift_error::{RiftError, errors};
 use rift_protocol::symbol_read::SymbolCandidatesResult;
 /// Qualifies the pair and every step of each flow with `backend`.
