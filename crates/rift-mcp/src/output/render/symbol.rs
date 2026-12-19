@@ -10,13 +10,14 @@ use crate::output::text::TextError;
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
     result: &SymbolCandidatesResult,
+    context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
     let SymbolCandidatesResult {
         fqdn,
         candidates,
         pagination,
     } = result;
-    out.raw_line(0, fqdn.as_str())?;
+    super::layout::element(out, fqdn.as_str(), &context_label(context))?;
     if pagination.pages > 0 || pagination.page > 1 {
         out.raw_line(
             0,
@@ -82,6 +83,7 @@ fn push_evidence(
 pub(super) fn edges(
     out: &mut crate::output::text::TextWriter,
     result: &rift_protocol::mcp_edges::SymbolEdgesResult,
+    context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
 
@@ -91,7 +93,7 @@ pub(super) fn edges(
         pagination,
         next_cursor,
     } = result;
-    out.raw_line(0, fqdn.as_str())?;
+    super::layout::element(out, fqdn.as_str(), &context_label(context))?;
     if pagination.pages > 1 || pagination.page > 1 {
         out.raw_line(
             0,
@@ -148,4 +150,14 @@ pub(super) fn edges(
         }
     }
     Ok(())
+}
+
+/// The context line of an element, labelled `context`, when the answer names one.
+fn context_label(
+    context: Option<&rift_protocol::context::AnswerContext>,
+) -> Vec<(&'static str, &rift_protocol::context::AnswerContext)> {
+    context
+        .map(|context| (rift_protocol::context::CONTEXT_LABEL, context))
+        .into_iter()
+        .collect()
 }

@@ -403,6 +403,9 @@ impl CandidateEdges {
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"sources":["rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48"],"edges":[{"from":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","to":"rift://symbol/typescript/app/lexer#next","kind":"calls","kinds":["calls"],"entries":[{"range":{"start":30,"end":36},"derivation":"resolution","target_source":"rift://source?namespace=local&project=local&worktree=local&path=lexer.ts#0-31"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
 ]))]
 pub struct EdgesResult {
+    /// What the answer read, as its context line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::context::AnswerContext>,
     /// Publication shared by every candidate in this result.
     pub revision: Revision,
     /// Candidate edges for each requested address.

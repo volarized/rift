@@ -2211,7 +2211,7 @@ impl RiftMcp {
         Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
     ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
         let root = self.root.clone();
-        let params = self
+        let (params, from, to) = self
             .blocking
             .run("change context resolution", move || {
                 crate::context::change_selection(&root, params)
@@ -2244,7 +2244,11 @@ impl RiftMcp {
                 rift_server::local_change(&root, &params, &current, limits)
             })
             .await
-            .map(Json)
+            .map(|mut answer| {
+                answer.from = Some(from);
+                answer.to = Some(to);
+                Json(answer)
+            })
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
@@ -2258,11 +2262,19 @@ impl RiftMcp {
         Parameters(params): Parameters<rift_protocol::mcp_symbol::SymbolsParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<Json<rift_protocol::mcp_symbol::SymbolsResult>, ToolFailure> {
-        let commit = self.context_commit(params.context.as_ref()).await;
-        let result = match commit.and_then(|commit| params.request(commit)) {
-            Ok(request) => Box::pin(self.read_symbols(request)).await,
-            Err(error) => Err(candidates::read_failure(error)),
-        };
+        let resolved = self.call_context(params.context.as_ref()).await;
+        let result =
+            match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
+                Ok((request, context)) => {
+                    Box::pin(self.read_symbols(request))
+                        .await
+                        .map(|Json(mut answer)| {
+                            answer.context = Some(context);
+                            Json(answer)
+                        })
+                }
+                Err(error) => Err(candidates::read_failure(error)),
+            };
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
@@ -2279,11 +2291,14 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
     ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
-        let commit = self.context_commit(params.context.as_ref()).await;
-        let request = commit
-            .and_then(|commit| params.request(commit))
+        let (commit, context) = self
+            .call_context(params.context.as_ref())
+            .await
             .map_err(candidates::read_failure)?;
-        Box::pin(self.read_edges(request)).await
+        let request = params.request(commit).map_err(candidates::read_failure)?;
+        let Json(mut answer) = Box::pin(self.read_edges(request)).await?;
+        answer.context = Some(context);
+        Ok(Json(answer))
     }
 
     /// Finds the paths from one symbol to another along their edges, shortest first. Each step
@@ -2295,11 +2310,14 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
-        let commit = self.context_commit(params.context.as_ref()).await;
-        let request = commit
-            .and_then(|commit| params.request(commit))
+        let (commit, context) = self
+            .call_context(params.context.as_ref())
+            .await
             .map_err(candidates::read_failure)?;
-        Box::pin(self.read_flows(request)).await
+        let request = params.request(commit).map_err(candidates::read_failure)?;
+        let Json(mut answer) = Box::pin(self.read_flows(request)).await?;
+        answer.set_context(context);
+        Ok(Json(answer))
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges

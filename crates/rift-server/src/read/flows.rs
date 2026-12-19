@@ -114,6 +114,7 @@ impl ReadService {
         let unresolved = walked.stopped.iter().flat_map(unresolved_edges).collect();
         if walked.flows.is_empty() && request.page == 1 {
             return Ok(FlowsToolResult::Unavailable {
+                context: None,
                 from: request.from.clone(),
                 to: request.to.clone(),
                 revision: served,
@@ -133,6 +134,7 @@ impl ReadService {
             })
             .collect();
         Ok(FlowsToolResult::Flows {
+            context: None,
             from: request.from.clone(),
             to: request.to.clone(),
             revision: served,

@@ -271,3 +271,73 @@ fn worktree_rows_match_the_mock_layout() {
          context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached"
     );
 }
+
+#[test]
+fn a_printed_context_line_reads_the_same_worktree_or_branch() {
+    let fixture = Fixture::new();
+    let folder = fixture.agent().join("src");
+    let contexts = [
+        String::new(),
+        format!("worktree={}", folder.display()),
+        "worktree=agent-a".to_owned(),
+        "revision=main".to_owned(),
+        "worktree=agent-a&revision=HEAD~1".to_owned(),
+        "staged=true".to_owned(),
+        "revision=dual".to_owned(),
+    ];
+
+    for context in contexts {
+        let first = fixture.resolve(&context).answer();
+        let line = format!("context: {first}");
+        let again = resolve_context(
+            &fixture.agent(),
+            &ReadContext::parse(&line).expect("printed line parses"),
+        )
+        .expect("printed line resolves")
+        .answer();
+
+        assert_eq!(again, first, "{line}");
+    }
+}
+
+#[test]
+fn the_answer_context_names_the_checkout_and_the_revision() {
+    let fixture = Fixture::new();
+
+    let live = fixture.resolve("");
+    let branch = fixture.resolve("revision=main");
+    let parent = fixture.resolve("worktree=agent-a&revision=HEAD~1");
+    let tag = fixture.resolve("revision=dual");
+
+    let head = fixture.commit("HEAD");
+    assert_eq!(
+        serde_json::to_value(live.answer()).expect("json"),
+        serde_json::json!({
+            "value": "worktree=.",
+            "worktree": fixture.root.display().to_string(),
+            "branch": "main",
+            "head": head,
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(branch.answer()).expect("json"),
+        serde_json::json!({
+            "value": "worktree=.&revision=main",
+            "worktree": fixture.root.display().to_string(),
+            "ref": "refs/heads/main",
+            "commit": head,
+        })
+    );
+    assert_eq!(
+        branch.answer().to_string(),
+        "worktree=.&revision=main (main worktree)"
+    );
+    let parent_answer = parent.answer();
+    assert_eq!(
+        parent_answer.to_string(),
+        "worktree=agent-a&revision=HEAD~1"
+    );
+    assert_eq!(parent_answer.reference, None);
+    assert_eq!(parent_answer.commit, Some(head));
+    assert_eq!(tag.answer().reference.as_deref(), Some("refs/tags/dual"));
+}

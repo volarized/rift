@@ -141,6 +141,7 @@ impl SelectedEdges {
 
     fn finish(self, params: &EdgesRequest) -> Result<EdgesResult, RiftError> {
         let result = EdgesResult {
+            context: None,
             revision: self.revision,
             symbols: self.symbols,
             warnings: Vec::new(),

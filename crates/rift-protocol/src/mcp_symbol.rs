@@ -156,6 +156,9 @@ impl SymbolsRequest {
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
 ]))]
 pub struct SymbolsResult {
+    /// What the answer read, as its context line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::context::AnswerContext>,
     /// Publication shared by every candidate and absence in this result.
     pub revision: Revision,
     /// Candidates for each requested address.
