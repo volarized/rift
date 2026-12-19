@@ -18,6 +18,23 @@ lines; their outcome output keeps its existing format.
 
 <CliCommand path="config set" />
 
+Changes to `[server]` and `[logs]` restart the running server so that it reads the new value.
+The restart stops reads in progress. Add `--no-restart` to write the file and restart later
+with `rift server restart`:
+
+```sh
+rift config set server.workspaces 19 --no-restart
+```
+
+Without a running server, the command writes the value for the next start. An equal value
+leaves the file untouched. A failed restart exits with code 1 and `config_restart_failed`;
+the new value stays in the file.
+
+`source.exclude` applies live, and `telemetry.disabled` and `--user` writes keep the running
+server. `--path <dir>` selects the folder whose configuration changes and whose server
+restarts. In a Git repository, only the main worktree's `rift.toml` controls restarts;
+the command names that file when run in a linked worktree.
+
 ### rift config recommend
 
 <CliCommand path="config recommend" />

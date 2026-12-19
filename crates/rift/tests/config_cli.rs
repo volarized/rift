@@ -324,6 +324,7 @@ fn test_config_cli_equal_value_prints_only_the_unchanged_report() -> TestResult 
         "a changed value prints the writing line"
     );
     let written = fs::read(&path)?;
+    let modified = fs::metadata(&path)?.modified()?;
     let output = run(root.path(), home.path(), &arguments)?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
@@ -338,6 +339,7 @@ fn test_config_cli_equal_value_prints_only_the_unchanged_report() -> TestResult 
         ["✨ server.workspaces is already 19. Nothing written, nothing restarted."]
     );
     assert_eq!(fs::read(&path)?, written);
+    assert_eq!(fs::metadata(&path)?.modified()?, modified);
     Ok(())
 }
 
@@ -356,8 +358,9 @@ fn rift_in(folder: &Path, arguments: &[&str]) -> std::io::Result<Output> {
 
 /// The pid of the server that serves `root`, from its lock document.
 fn serving_pid(root: &Path) -> Result<u32, Box<dyn std::error::Error>> {
-    let document: rift_protocol::lock::ServerLock =
-        serde_json::from_slice(&fs::read(root.join(".rift/server.json"))?)?;
+    let document: rift_protocol::lock::ServerLock = serde_json::from_slice(&fs::read(
+        rift_mcp::repository::serving_state_directory(root).join("server.json"),
+    )?)?;
     Ok(document.pid)
 }
 
@@ -372,6 +375,159 @@ fn said(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout)
         .trim_end()
         .to_owned()
+}
+
+/// A port change held with `--no-restart` keeps the serving process and port. A later
+/// change through `--path` starts a new process on the new port and keeps the caller's server.
+/// A failed start keeps the written port and reports `config_restart_failed`.
+#[test]
+fn test_config_cli_server_port_restarts_the_server_selected_by_path() -> TestResult {
+    let directory = harness::workspace()?;
+    let caller = harness::workspace()?;
+    let root = directory.path();
+    let _cleanup = harness::StopOnDrop::new(root);
+    let _caller_cleanup = harness::StopOnDrop::new(caller.path());
+    let failure_window = harness::FailureWindow::begin(root);
+    for folder in [root, caller.path()] {
+        rift_history::fixture::init(folder);
+        rift_history::fixture::commit_all(folder, "add the workspace");
+        let started = rift_in(folder, &["server", "start"])?;
+        assert!(started.status.success(), "{started:?}");
+    }
+    let first = server_cli::serving_document(root).ok_or("the started server serves")?;
+    let caller_pid = serving_pid(caller.path())?;
+    let held_port = harness::assigned_port()?.to_string();
+    let skipped = document(&rift_in(
+        root,
+        &[
+            "--json",
+            "config",
+            "set",
+            "server.port",
+            &held_port,
+            "--no-restart",
+        ],
+    )?)?;
+    assert_eq!(skipped["server"]["action"], "skipped", "{skipped}");
+    assert_eq!(
+        rift_server::load_configuration(root)?.server.port,
+        Some(held_port.parse()?)
+    );
+    // Let the configuration watch read the held change and pass its restart delay.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let held = server_cli::serving_document(root).ok_or("the held server still serves")?;
+    assert_eq!(held.pid, first.pid);
+    assert_eq!(held.port, first.port);
+
+    let file = root.join("rift.toml");
+    let written = fs::read(&file)?;
+    let modified = fs::metadata(&file)?.modified()?;
+    let unchanged = document(&rift_in(
+        root,
+        &["--json", "config", "set", "server.port", &held_port],
+    )?)?;
+    assert_eq!(unchanged["outcome"], "unchanged", "{unchanged}");
+    assert_eq!(unchanged["server"]["action"], "unchanged");
+    assert_eq!(fs::read(&file)?, written);
+    assert_eq!(fs::metadata(&file)?.modified()?, modified);
+    assert_eq!(serving_pid(root)?, first.pid);
+
+    let port = loop {
+        let port = harness::assigned_port()?.to_string();
+        if port != held_port {
+            break port;
+        }
+    };
+    let folder = root.to_str().ok_or("the fixture path is UTF-8")?;
+    let restarted = document(&rift_in(
+        caller.path(),
+        &[
+            "--json",
+            "config",
+            "set",
+            "server.port",
+            &port,
+            "--path",
+            folder,
+        ],
+    )?)?;
+    let second = server_cli::serving_document(root).ok_or("the new server serves")?;
+    assert_ne!(second.pid, first.pid);
+    assert_ne!(second.port, first.port);
+    assert_eq!(second.port.to_string(), port);
+    assert_eq!(restarted["server"]["action"], "restarted", "{restarted}");
+    assert_eq!(restarted["server"]["stopped"]["outcome"], "stopped");
+    assert_eq!(restarted["server"]["started"]["pid"], second.pid);
+    assert_eq!(restarted["server"]["started"]["port"], second.port);
+    assert_eq!(
+        rift_server::load_configuration(root)?.server.port,
+        Some(second.port)
+    );
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = occupied.local_addr()?.port().to_string();
+    let failed = rift_in(root, &["config", "set", "server.port", &port])?;
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("code: config_restart_failed"), "{stderr}");
+    assert!(
+        said(&failed).contains("🛑 rift server stopped"),
+        "{}",
+        said(&failed)
+    );
+    assert_eq!(
+        rift_server::load_configuration(root)?.server.port,
+        Some(port.parse()?)
+    );
+    assert_eq!(serving_pid(caller.path())?, caller_pid);
+    failure_window.passed();
+    Ok(())
+}
+
+/// Live properties and user telemetry writes keep the process that already serves the folder.
+#[test]
+fn test_config_cli_live_and_user_writes_keep_the_running_server() -> TestResult {
+    let directory = harness::workspace()?;
+    let home = tempfile::tempdir()?;
+    let root = directory.path();
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    let _cleanup = harness::StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = run(root, home.path(), &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let first = serving_pid(root)?;
+    let live = document(&run(
+        root,
+        home.path(),
+        &["--json", "config", "set", "source.exclude", r#"["out/**"]"#],
+    )?)?;
+    assert_eq!(live["outcome"], "written", "{live}");
+    assert_eq!(live["server"]["action"], "applies_live", "{live}");
+    assert_eq!(serving_pid(root)?, first);
+    for user in [false, true] {
+        for value in ["true", "false"] {
+            let mut arguments = vec!["--json", "config", "set", "telemetry.disabled", value];
+            if user {
+                arguments.push("--user");
+            }
+            let answer = document(&run(root, home.path(), &arguments)?)?;
+            assert_eq!(answer["outcome"], "written", "{arguments:?}: {answer}");
+            assert_eq!(answer["server"]["action"], "applies_live", "{answer}");
+            let path = if user {
+                home.path().join(".rift/config.toml")
+            } else {
+                root.join("rift.toml")
+            };
+            assert!(fs::read_to_string(path)?.contains(&format!("disabled = {value}")));
+            assert_eq!(serving_pid(root)?, first, "{arguments:?}");
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let serving = server_cli::serving_document(root).ok_or("the same server still serves")?;
+    assert_eq!(serving.pid, first);
+    failure_window.passed();
+    Ok(())
 }
 
 /// With a server running: `--no-restart` writes only and the server keeps its pid; a live
@@ -689,8 +845,9 @@ fn test_config_cli_without_a_server_starts_nothing() -> TestResult {
             file.display()
         )
     );
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 6] = [
         (&["server.workspaces", "18"], "not_running"),
+        (&["server.port", "39123"], "not_running"),
         (&["source.exclude", r#"["target/**"]"#], "not_running"),
         (&["projects.web", "web"], "reconnect_clients"),
         (&["telemetry.disabled", "true"], "applies_live"),
