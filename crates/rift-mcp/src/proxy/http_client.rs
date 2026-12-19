@@ -3,14 +3,16 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::{StreamExt as _, stream};
 use sse_stream::SseStream;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
+use rift_error::{RiftError, errors};
 use rift_protocol::message::MessageBuffer;
-use rmcp::model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, GetExtensions as _, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::common::http_header::{
     HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID, JSON_MIME_TYPE,
@@ -21,7 +23,45 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde::Serialize;
 
+use crate::http::WORKSPACE_ROOT_HEADER;
 use crate::transport::INBOUND_FRAME_BYTES_MAX;
+
+/// The worktree one forwarded request reads, carried in the extensions of the request and
+/// sent as the workspace root header of the POST that carries it, in place of the root the
+/// connection names. Two requests on one connection so read two worktrees at once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WorktreeRoute(HeaderValue);
+
+impl WorktreeRoute {
+    /// The route to the worktree whose canonical root is `root`.
+    ///
+    /// # Errors
+    /// Returns `forward_failed` for a root that is not UTF-8 or holds a byte a
+    /// header value cannot carry.
+    pub(crate) fn for_root(root: &Path) -> Result<Self, RiftError> {
+        let refused = || {
+            errors::mcp::forward_failed()
+                .source(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("worktree root {} cannot travel in a header", root.display()),
+                ))
+                .error()
+        };
+        let root = root.to_str().ok_or_else(refused)?;
+        HeaderValue::from_bytes(root.as_bytes())
+            .map(Self)
+            .map_err(|_| refused())
+    }
+
+    /// The route `message` carries; `None` for a message that reads the worktree its
+    /// connection names.
+    fn of_message(message: &ClientJsonRpcMessage) -> Option<&Self> {
+        match message {
+            JsonRpcMessage::Request(request) => request.request.extensions().get::<Self>(),
+            _ => None,
+        }
+    }
+}
 
 /// Bounded JSON and SSE POST responses from Rift's loopback HTTP services.
 #[derive(Clone, Debug)]
@@ -66,6 +106,7 @@ impl StreamableHttpClient for HttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+        let route = WorktreeRoute::of_message(&message).cloned();
         let mut request = self
             .inner
             .post(uri.as_ref())
@@ -87,7 +128,13 @@ impl StreamableHttpClient for HttpClient {
                     name.to_string(),
                 ));
             }
+            if route.is_some() && name.as_str().eq_ignore_ascii_case(WORKSPACE_ROOT_HEADER) {
+                continue;
+            }
             request = request.header(name, value);
+        }
+        if let Some(WorktreeRoute(root)) = route {
+            request = request.header(WORKSPACE_ROOT_HEADER, root);
         }
         if let Some(token) = auth_header {
             request = request.bearer_auth(token);
