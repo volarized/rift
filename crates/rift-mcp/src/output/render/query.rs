@@ -171,10 +171,12 @@ fn render_result(
         .map_or((rows as u64, 1, 1, 0), |page| {
             (page.total, page.page, page.pages, page.offset())
         });
+    let context = super::layout::context_label(result.context.as_ref());
     if total == 0 {
-        return out.raw_line(
-            0,
+        return super::layout::element(
+            out,
             "No results were found. Please check the query examples to build it correctly.",
+            &context,
         );
     }
 
@@ -188,8 +190,10 @@ fn render_result(
             format!("rows {first}-{last} of {total}")
         }
     };
-    out.raw_line(0, &format!("{range} | page {page}/{pages}"))?;
-    out.blank_line()?;
+    super::layout::element(out, &format!("{range} | page {page}/{pages}"), &context)?;
+    if context.is_empty() {
+        out.blank_line()?;
+    }
 
     let terms = Terms {
         blank_prefix: display.blank_prefix.max(BLANK_PREFIX_MIN),
@@ -639,6 +643,7 @@ mod tests {
         let page = |page, value| {
             QueryOutput::new(
                 QueryReadResult::Results(Box::new(QueryResult {
+                    context: None,
                     answer: QueryAnswer::Bindings {
                         variables: variables.clone(),
                         bindings: vec![row(value)],

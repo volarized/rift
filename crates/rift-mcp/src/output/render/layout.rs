@@ -283,3 +283,13 @@ pub(super) fn context_lines(
     }
     out.blank_line()
 }
+
+/// The context line of an element, labelled `context`, when the answer names one.
+pub(super) fn context_label(
+    context: Option<&rift_protocol::context::AnswerContext>,
+) -> Vec<(&'static str, &rift_protocol::context::AnswerContext)> {
+    context
+        .map(|context| (rift_protocol::context::CONTEXT_LABEL, context))
+        .into_iter()
+        .collect()
+}

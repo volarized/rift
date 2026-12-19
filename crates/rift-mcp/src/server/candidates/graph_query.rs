@@ -1186,6 +1186,7 @@ pub(crate) fn query_page(
     let answer = answer.project(options.include);
     let output = QueryOutput::new(
         QueryReadResult::Results(Box::new(QueryResult {
+            context: None,
             answer,
             view: Some(view.clone()),
             revision: None,

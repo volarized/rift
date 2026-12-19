@@ -2274,7 +2274,11 @@ impl RiftMcp {
         Parameters(params): Parameters<rift_protocol::mcp_symbol::SymbolsParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<Json<rift_protocol::mcp_symbol::SymbolsResult>, ToolFailure> {
-        let resolved = self.call_context(params.context.as_ref()).await;
+        // A request the parameters refuse is refused before its context is resolved.
+        let resolved = match params.request(None) {
+            Ok(_) => self.call_context(params.context.as_ref()).await,
+            Err(error) => Err(error),
+        };
         let result =
             match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
                 Ok((request, context)) => {
@@ -2303,6 +2307,7 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
     ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
+        params.request(None).map_err(candidates::read_failure)?;
         let (commit, context) = self
             .call_context(params.context.as_ref())
             .await
@@ -2322,13 +2327,14 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
+        params.request(None).map_err(candidates::read_failure)?;
         let (commit, context) = self
             .call_context(params.context.as_ref())
             .await
             .map_err(candidates::read_failure)?;
         let request = params.request(commit).map_err(candidates::read_failure)?;
         let Json(mut answer) = Box::pin(self.read_flows(request)).await?;
-        answer.set_context(context);
+        *answer.context_mut() = Some(context);
         Ok(Json(answer))
     }
 
@@ -2348,7 +2354,39 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::query::QueryParams>,
     ) -> Result<Json<crate::output::QueryOutput>, ToolFailure> {
-        Box::pin(self.graph_query(params)).await
+        let context = self.search_context(&params).await;
+        let Json(mut output) = Box::pin(self.graph_query(params)).await?;
+        if let rift_protocol::query::QueryReadResult::Results(result) = &mut output.result {
+            result.context = context;
+        }
+        Ok(Json(output))
+    }
+
+    /// The context a search of this server's own files reads, as its answer names it: the
+    /// live files, or the commit or branch its `revision` names. A search another owner
+    /// answers, or one at a release or a served tree, names none.
+    async fn search_context(
+        &self,
+        params: &rift_protocol::query::QueryParams,
+    ) -> Option<rift_protocol::context::AnswerContext> {
+        use rift_protocol::revision::RevisionPoint;
+
+        if params.context != rift_protocol::identity::SymbolNamespace::Local {
+            return None;
+        }
+        let context = match params
+            .revision
+            .as_ref()
+            .map(rift_protocol::revision::Revision::point)
+        {
+            None => rift_protocol::context::ReadContext::default(),
+            Some(RevisionPoint::Commit(revision) | RevisionPoint::Reference(revision)) => {
+                rift_protocol::context::ReadContext::parse(&format!("revision={revision}")).ok()?
+            }
+            Some(RevisionPoint::Release(..) | RevisionPoint::Tree(_)) => return None,
+        };
+        let (_, answer) = self.call_context(Some(&context)).await.ok()?;
+        Some(answer)
     }
 
     async fn graph_search(

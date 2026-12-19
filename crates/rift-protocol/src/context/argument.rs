@@ -286,6 +286,14 @@ impl ReadContext {
         self
     }
 
+    /// The same context with `profile`, as the proxy names a profile it routed to the
+    /// backend that serves it.
+    #[must_use]
+    pub fn with_profile(mut self, profile: Option<&str>) -> Self {
+        self.profile = profile.map(str::to_owned);
+        self
+    }
+
     /// Whether the context names the main worktree, absent or `.`.
     #[must_use]
     pub fn reads_main_worktree(&self) -> bool {
