@@ -1808,7 +1808,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             request["max_results"] = json!(1);
             request[field] = json!(value);
             assert!(!input.is_valid(&request));
-            assert_page_refusal(&client, name, &request).await?;
+            assert_page_refusal(&client, name, &request, field, value > maximum).await?;
         }
     }
     for query in [
@@ -1842,18 +1842,23 @@ async fn assert_page_refusal(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     name: &'static str,
     request: &Value,
+    field: &str,
+    above_maximum: bool,
 ) -> TestResult {
     let failure =
         workspace_client::failed_call(client.call_tool(tools_call_request(name, request)?).await)?;
     assert_eq!(
         failure.code,
-        if name == "symbols" {
+        if name == "symbols" && above_maximum {
             ErrorCode::LimitExceeded
         } else {
             ErrorCode::InvalidRequest
         },
         "{name}: {failure:?}"
     );
+    if name == "symbols" {
+        assert!(failure.text.contains(field), "{name}: {failure:?}");
+    }
     Ok(())
 }
 

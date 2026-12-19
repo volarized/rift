@@ -176,7 +176,7 @@ impl SymbolCandidateCatalog {
         Ok(self)
     }
     /// Whether every declaration of the address's language has identity, so the
-    /// candidates found are all of them.
+    /// candidates found are all of them. Reads answer the candidates found either way.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.complete
@@ -286,10 +286,6 @@ impl SymbolCandidateCatalog {
         let explicit = request.source.is_some() || request.binding.is_some();
         if selected.is_empty() && explicit {
             return Err(SymbolUnavailableReason::Selection);
-        }
-        // Every candidate must be established before the selection can answer.
-        if !self.complete {
-            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if selected.values().any(|rows| {
             rows.split_first()

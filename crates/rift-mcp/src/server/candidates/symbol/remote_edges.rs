@@ -263,7 +263,6 @@ async fn acquire(
                 "edges",
                 &rift_protocol::symbol_read::SymbolReadErrorContext::new(
                     "remote max_ids does not fit in usize",
-                    "symbol",
                 ),
             ))
         })?);
@@ -284,7 +283,6 @@ async fn acquire(
                     "edges",
                     &rift_protocol::symbol_read::SymbolReadErrorContext::new(
                         "requested symbol list",
-                        "symbol",
                     ),
                 ))
             })?;
@@ -292,11 +290,10 @@ async fn acquire(
         let answer =
             within_deadline(deadline, "edges", client.edges_with_evidence(&request)).await?;
         agreement.observe(&answer.evidence).map_err(|_| {
-            read_failure(SymbolUnavailableReason::ViewContext.read_error(
+            read_failure(SymbolUnavailableReason::ReadFailed.read_error(
                 "edges",
                 &rift_protocol::symbol_read::SymbolReadErrorContext::new(
                     "the released publication",
-                    "max_results",
                 ),
             ))
         })?;
@@ -310,7 +307,6 @@ fn invalid() -> RiftError {
         "edges",
         &rift_protocol::symbol_read::SymbolReadErrorContext::new(
             "the released symbol or occurrence selection failed validation",
-            "symbol",
         ),
     )
 }

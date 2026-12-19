@@ -615,7 +615,7 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                         serde_json::from_value(result.structured_content.ok_or("typed result")?)?;
                     assert!(matches!(result, rift_protocol::query::QueryReadResult::Unavailable(
                         rift_protocol::search_read::SearchUnavailable::Unavailable {
-                            reason: rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext, ..
+                            reason: rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed, ..
                         })), "pattern={pattern}, empty={empty}: {result:?}");
                 } else {
                     // Both projects hold the same local address, one fact each, so each

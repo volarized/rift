@@ -84,7 +84,7 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
 }
 
 #[tokio::test]
-async fn malformed_python_source_fails_the_whole_declaration_read() -> TestResult {
+async fn malformed_python_source_leaves_the_valid_declarations_readable() -> TestResult {
     let (_directory, client, task) = served_workspace(
         &[
             ("src/pkg/main.py", "def python_beacon():\n    return 1\n"),
@@ -100,26 +100,23 @@ async fn malformed_python_source_fails_the_whole_declaration_read() -> TestResul
         None,
     )
     .await?;
-    for (name, path) in [
-        ("python_beacon", "src/pkg/main.py"),
-        ("valid_beacon", "pkg/bad.py"),
-    ] {
-        let request = workspace_client::query::declaration(name, path);
-        let failure = workspace_client::failed_call(
-            client
-                .call_tool(tool_request("search", &serde_json::to_value(request)?))
-                .await,
-        )?;
-        assert_eq!(
-            failure.code,
-            rift_protocol::error::ErrorCode::ResourceNotFound
-        );
-        assert!(
-            failure.text.contains("no result exists"),
-            "{}",
-            failure.text
-        );
-    }
+    let path = "src/pkg/main.py";
+    let id = captured_seed(&client, "python_beacon", path).await?;
+    let request = workspace_client::symbol_source_request(
+        &id,
+        &rift_protocol::identity::SymbolNamespace::Local,
+        path,
+    )?;
+    let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+    let candidate = &symbol["symbols"][0]["candidates"][0];
+    assert_eq!(candidate["symbol"]["name"], "python_beacon", "{symbol}");
+    let elements = workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str()).await?;
+    assert!(
+        elements.iter().any(|element| element["source"]["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("python_beacon"))),
+        "{elements:?}"
+    );
     client.cancel().await?;
     task.await?;
     Ok(())

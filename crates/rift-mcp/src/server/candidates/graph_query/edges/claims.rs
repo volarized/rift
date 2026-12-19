@@ -45,13 +45,9 @@ impl RiftMcp {
                 Err(reason) => {
                     return Err(reason.read_error(
                         "flows",
-                        &rift_protocol::symbol_read::SymbolReadErrorContext {
-                            release: Some(resolved.published.reads.served_revision()?.to_string()),
-                            ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                                "reachable flow occurrence claims",
-                                "max_results",
-                            )
-                        },
+                        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                            "reachable flow occurrence claims",
+                        ),
                     ));
                 }
             };

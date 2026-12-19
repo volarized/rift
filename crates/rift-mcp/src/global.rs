@@ -446,10 +446,14 @@ pub(crate) async fn callee_declarations(
                     operation = "declaration_position",
                     "declaration target requires a candidate binding"
                 );
-                return errors::server::read_unavailable()
-                    .operation("declaration position")
-                    .detail("no_results_found: target binding cannot be selected")
-                    .fail();
+                return Err(
+                    rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound.read_error(
+                        "declaration position",
+                        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                            "a target binding for the declaration",
+                        ),
+                    ),
+                );
             }
             let (Some(selected), Some(target)) = (
                 released_source_lookup(&position.unit),
@@ -845,13 +849,12 @@ pub(crate) async fn captured_package_search(
 pub(crate) fn publication_failure(
     reason: rift_protocol::context::SelectionUnavailable,
 ) -> RiftError {
-    errors::server::read_unavailable()
-        .operation("publication agreement")
-        .detail(format!(
-            "selected publication unavailable: {:?}",
-            reason.reason()
-        ))
-        .error()
+    reason.reason().read_error(
+        "publication agreement",
+        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+            "the selected package publication",
+        ),
+    )
 }
 
 /// Package search candidates grouped by ranking phase.

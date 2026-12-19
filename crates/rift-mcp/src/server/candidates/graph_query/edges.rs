@@ -222,9 +222,7 @@ impl AcquiredAdjacency {
             .into_iter()
             .filter(|claim| claim.provider != rift_protocol::read::EdgeProvider::Static)
             .collect::<Vec<_>>();
-        let settled = reads
-            .claim_records(&claims)?
-            .map_err(|reason| records_unavailable(reads, reason))?;
+        let settled = reads.claim_records(&claims)?.map_err(records_unavailable)?;
         for (claim, records) in claims.into_iter().zip(settled) {
             if records.is_empty() {
                 self.edge_facts.push(claim);
@@ -1426,28 +1424,13 @@ fn call_occurrences(calls: &rift_server::GraphCalls) -> Vec<QueryOccurrence> {
 
 /// Every captured use of the snapshot as candidate-bound records.
 fn captured_records(reads: &rift_server::ReadService) -> Result<Vec<StoredOccurrence>, RiftError> {
-    reads
-        .occurrence_records()?
-        .map_err(|reason| records_unavailable(reads, reason))
+    reads.occurrence_records()?.map_err(records_unavailable)
 }
 
-fn records_unavailable(
-    reads: &rift_server::ReadService,
-    reason: SymbolUnavailableReason,
-) -> RiftError {
-    let revision = match reads.served_revision() {
-        Ok(revision) => revision,
-        Err(error) => return error,
-    };
+fn records_unavailable(reason: SymbolUnavailableReason) -> RiftError {
     reason.read_error(
         "search",
-        &rift_protocol::symbol_read::SymbolReadErrorContext {
-            release: Some(revision.to_string()),
-            ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                "captured occurrence records",
-                "query",
-            )
-        },
+        &rift_protocol::symbol_read::SymbolReadErrorContext::new("captured occurrence records"),
     )
 }
 

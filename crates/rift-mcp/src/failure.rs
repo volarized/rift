@@ -278,7 +278,10 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
         (
             Code::ContentUnavailable,
             Retry::OperatorAction,
-            &["rift.server.search_coverage_unavailable"],
+            &[
+                "rift.server.read_incomplete_analysis",
+                "rift.server.search_coverage_unavailable",
+            ],
         ),
         (
             Code::InternalError,
@@ -302,6 +305,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.start_unreachable",
                 "rift.search.graph_identity_invalid",
                 "rift.server.read_corrupt_publication",
+                "rift.server.read_internal_bound",
             ],
         ),
         (
@@ -1203,10 +1207,8 @@ mod symbol_read_tests {
                 "flows",
                 &rift_protocol::symbol_read::SymbolReadErrorContext {
                     release: Some("rust 1.98.0".to_owned()),
-                    ..rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                        "max_results",
-                        "max_results",
-                    )
+                    ..rift_protocol::symbol_read::SymbolReadErrorContext::new("max_results")
+                        .bounded_by("max_results")
                 },
             );
             let message = error.to_string();
@@ -1214,6 +1216,35 @@ mod symbol_read_tests {
             assert_eq!(wire.code, code, "{reason:?}");
             assert_eq!(wire.retry, retry, "{reason:?}");
             assert_eq!(wire.message, message, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_stale_publication_selection_asks_to_resend_the_request() {
+        use rift_protocol::context::SelectionUnavailable as Selection;
+        for (selection, code, retry) in [
+            (
+                Selection::NoResultsFound,
+                Code::ResourceNotFound,
+                Retry::Never,
+            ),
+            (Selection::Conflicting, Code::InvalidRequest, Retry::Never),
+            (
+                Selection::Unavailable,
+                Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                Selection::Stale,
+                Code::TemporarilyUnavailable,
+                Retry::SameRequest,
+            ),
+            (Selection::Bound, Code::InternalError, Retry::OperatorAction),
+        ] {
+            let wire = McpFailure::new(crate::global::publication_failure(selection))
+                .wire_error(ErrorPhase::Read);
+            assert_eq!(wire.code, code, "{selection:?}");
+            assert_eq!(wire.retry, retry, "{selection:?}");
         }
     }
 }

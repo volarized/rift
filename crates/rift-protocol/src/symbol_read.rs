@@ -377,8 +377,9 @@ pub enum SymbolUnavailableReason {
 pub struct SymbolReadErrorContext<'a> {
     /// What the read attempted.
     pub detail: &'a str,
-    /// Request argument to lower when the result exceeds its bound.
-    pub argument: &'a str,
+    /// Request argument to lower when the result exceeds its bound; `None` when no argument
+    /// controls the bound.
+    pub argument: Option<&'a str>,
     /// Release selected by the request.
     pub release: Option<String>,
     /// Source and, when named, symbol selected by the request.
@@ -388,16 +389,23 @@ pub struct SymbolReadErrorContext<'a> {
 }
 
 impl<'a> SymbolReadErrorContext<'a> {
-    /// Starts with the read's detail and the request argument that bounds its result.
+    /// Starts with the read's detail; no request argument bounds its result.
     #[must_use]
-    pub const fn new(detail: &'a str, argument: &'a str) -> Self {
+    pub const fn new(detail: &'a str) -> Self {
         Self {
             detail,
-            argument,
+            argument: None,
             release: None,
             selection: None,
             view: None,
         }
+    }
+
+    /// Names the request argument that bounds the read's result.
+    #[must_use]
+    pub const fn bounded_by(mut self, argument: &'a str) -> Self {
+        self.argument = Some(argument);
+        self
     }
 
     /// Uses the symbol request's release, source and symbol in a failed read.
@@ -419,7 +427,7 @@ impl<'a> SymbolReadErrorContext<'a> {
                 .source
                 .as_ref()
                 .map(|source| (source, Some(&request.fqdn))),
-            ..Self::new(request.fqdn.as_str(), "max_results")
+            ..Self::new(request.fqdn.as_str()).bounded_by("max_results")
         }
     }
 
@@ -428,17 +436,17 @@ impl<'a> SymbolReadErrorContext<'a> {
     pub fn endpoint(endpoint: &'a crate::mcp_flows::FlowEndpoint) -> Self {
         use crate::mcp_flows::FlowEndpoint;
         match endpoint {
-            FlowEndpoint::Symbol(symbol) => Self::new(symbol.as_str(), "max_results"),
+            FlowEndpoint::Symbol(symbol) => Self::new(symbol.as_str()),
             FlowEndpoint::Source(source) => Self {
                 selection: Some((source, None)),
-                ..Self::new(source.as_str(), "max_results")
+                ..Self::new(source.as_str())
             },
             FlowEndpoint::Selection(selected) => Self {
                 selection: selected
                     .source
                     .as_ref()
                     .map(|source| (source, Some(&selected.fqdn))),
-                ..Self::new(selected.fqdn.as_str(), "max_results")
+                ..Self::new(selected.fqdn.as_str())
             },
         }
     }
@@ -468,18 +476,23 @@ impl SymbolUnavailableReason {
                     },
                 ))
                 .error(),
-            Self::ResultBound => server::read_result_bound()
-                .operation(operation)
-                .argument(context.argument)
-                .error(),
+            Self::ResultBound => match context.argument {
+                Some(argument) => server::read_result_bound()
+                    .operation(operation)
+                    .argument(argument)
+                    .error(),
+                None => server::read_internal_bound()
+                    .operation(operation)
+                    .detail(context.detail)
+                    .error(),
+            },
             Self::ExactRelease => match context.release.as_deref() {
                 Some(release) => server::read_exact_release()
                     .operation(operation)
                     .release(release)
                     .error(),
-                None => server::read_corrupt_publication()
+                None => server::search_coverage_unavailable()
                     .operation(operation)
-                    .detail("the failed release read did not name its release")
                     .error(),
             },
             Self::CorruptPublication => server::read_corrupt_publication()
@@ -490,14 +503,17 @@ impl SymbolUnavailableReason {
                 .operation(operation)
                 .detail(context.detail)
                 .error(),
-            Self::ViewExpired => server::search_view_expired()
-                .operation(operation)
-                .view(context.view.unwrap_or(context.detail))
-                .error(),
-            Self::ViewContext => server::search_view_context()
-                .operation(operation)
-                .view(context.view.unwrap_or(context.detail))
-                .error(),
+            Self::ViewExpired | Self::ViewContext => match context.view {
+                None => Self::Selection.read_error(operation, context),
+                Some(view) if self == Self::ViewExpired => server::search_view_expired()
+                    .operation(operation)
+                    .view(view)
+                    .error(),
+                Some(view) => server::search_view_context()
+                    .operation(operation)
+                    .view(view)
+                    .error(),
+            },
         }
     }
 }
