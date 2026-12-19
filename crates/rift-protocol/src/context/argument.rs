@@ -72,7 +72,9 @@ impl Worktree {
         Ok(Self::Name(value.to_owned()))
     }
 
-    fn as_str(&self) -> &str {
+    /// The worktree as a context writes it: `.`, a Git worktree name, or a folder.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Main => MAIN_WORKTREE,
             Self::Name(value) | Self::Path(value) => value,

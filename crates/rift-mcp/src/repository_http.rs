@@ -1645,6 +1645,31 @@ mod tests {
             .collect())
     }
 
+    /// The text of a `symbols` read of `cedar` in the worktree `agent-a`.
+    async fn live_address_text(
+        client: &rmcp::Peer<rmcp::RoleClient>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let answer = client
+            .call_tool(
+                CallToolRequestParams::new("symbols").with_arguments(
+                    serde_json::json!({
+                        "symbol": "rift://symbol/rust/workspace_fixture#cedar",
+                        "context": "worktree=agent-a",
+                    })
+                    .as_object()
+                    .cloned()
+                    .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        Ok(answer
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .map(|block| block.text.clone())
+            .unwrap_or_default())
+    }
+
     /// Two calls on one proxy connection, one with the context `worktree=.` and one with
     /// `worktree=agent-a`, are served at once, and each answer holds the files of the
     /// worktree its context names.
@@ -1720,6 +1745,11 @@ mod tests {
                 .any(|source| source == "pub fn cedar() {}")
                 && !agent_sources.iter().any(|source| source.contains("amber")),
             "worktree=agent-a reads its own worktree: {agent_sources:?}"
+        );
+        let text = live_address_text(peer).await?;
+        assert!(
+            text.contains("rift://source?namespace=local&worktree=agent-a&path=lib.rs"),
+            "a live address names its worktree: {text}"
         );
         let registry = server
             .repository_workspaces
