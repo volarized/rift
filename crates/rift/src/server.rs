@@ -1126,10 +1126,13 @@ async fn serve_foreground(
             pid: std::process::id(),
         },
     );
+    let server_restart = server.restart();
     // Serving ends by the reserves of the later stages this mode runs, so they keep theirs.
     let (guard, deadline, stopped, mut database) = server
         .stopped_before_database(SERVER_STOP_DEADLINE, later_stages_reserve(repository))
         .await;
+    // A stop signal wins over a restart the main worktree's rift.toml asked for.
+    let restart = server_restart.requested() && !shutdown.is_cancelled();
     // A stopped server leaves the machine's listing first.
     drop(registered);
     shutdown.cancel();
@@ -1147,7 +1150,24 @@ async fn serve_foreground(
     // outcomes; its own shutdown result reaches stderr after the provider closes.
     let _ = stop_export(&export, deadline).await;
     retire_before_exit(guard);
+    if restart {
+        start_replacement(root);
+    }
     stopped.and(search).and(logs)
+}
+
+/// Starts the server that replaces this one, once this one released its election: the main
+/// worktree's `rift.toml` changed a setting the server reads when it starts. The new server
+/// is detached, so it outlives this process.
+fn start_replacement(root: &Path) {
+    if let Err(error) = spawn_detached_server(root) {
+        rift_tracing::error!(
+            component = "mcp",
+            operation = "server.restart",
+            error = %error,
+            "the server stopped to restart, and the new server did not start"
+        );
+    }
 }
 
 /// Registers the server serving `root` in the machine's listing, through the lock document

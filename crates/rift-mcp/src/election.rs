@@ -1380,6 +1380,13 @@ impl ElectedServer {
         self.server.port()
     }
 
+    /// The mark the server sets when it stops to restart; the caller reads it once the
+    /// stop released the election, and starts the new server.
+    #[must_use]
+    pub fn restart(&self) -> crate::ServerRestart {
+        self.server.restart()
+    }
+
     /// Waits until the server stopped, bounded by `budget` from the moment
     /// the stop began, and hands the election guard back so the caller
     /// releases it last.
