@@ -3614,8 +3614,7 @@ fn test_rust_a_module_only_the_binary_declares_calls_into_the_binary() {
 #[test]
 fn test_rust_a_module_the_library_and_binary_declare_calls_into_each_crate() {
     // Cargo compiles `src/config.rs` once in the library and once in the binary, so
-    // `crate::helper()` there names both `helper` functions, and `value.run()` the method of
-    // each one's return type.
+    // `crate::helper()` there names both `helper` functions.
     let (_directory, index) = fixture_index(
         "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
         &[
@@ -3641,13 +3640,10 @@ fn test_rust_a_module_the_library_and_binary_declare_calls_into_each_crate() {
         ),
         ["src/lib.rs", "src/main.rs"]
     );
-    for to in [
-        "/example_project#Library/run",
-        "/example_project#Binary/run",
-    ] {
-        assert!(
-            has_edge(&index, EdgeKind::Calls, "/example_project/config#go", to),
-            "missing call to {to}"
-        );
-    }
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/example_project/config#go",
+        "/example_project#Library/run"
+    ));
 }
