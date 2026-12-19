@@ -1620,9 +1620,13 @@ mod tests {
             &main,
         )
         .await?;
-        let (client, connection) =
-            crate::proxy::proxied_client(&main, server.product_identity().clone(), upstream)
-                .await?;
+        let (client, connection) = crate::proxy::proxied_client(
+            &main,
+            server.product_identity().clone(),
+            upstream,
+            vec![],
+        )
+        .await?;
         let peer = client.peer();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1667,6 +1671,103 @@ mod tests {
                 roots
             },
             "one connection reads both worktrees"
+        );
+        client.cancel().await?;
+        connection.await??;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Two calls on one proxy connection with the contexts `worktree=.&profile=docs` and
+    /// `worktree=agent-a&profile=docs` are served at once through the profile's backend, and
+    /// each answer holds the profile files of the worktree its context names.
+    #[tokio::test]
+    async fn two_profile_calls_on_one_connection_read_the_profile_of_their_worktrees()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const MANIFEST: &str =
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n";
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = std::fs::canonicalize(directory.path())?;
+        crate::server::hermetic_workspace(&main, "\n[profiles.docs]\nroot = 'docs'\n")?;
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        std::fs::write(main.join("Cargo.toml"), MANIFEST)?;
+        std::fs::create_dir(main.join("docs"))?;
+        std::fs::write(main.join("docs/lib.rs"), "pub fn birch() {}\n")?;
+        std::fs::write(main.join("docs/Cargo.toml"), MANIFEST)?;
+        rift_history::fixture::init(&main);
+        rift_history::fixture::commit_all(&main, "add workspace and profile sources");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = std::fs::canonicalize(&agent)?;
+        std::fs::write(agent.join("docs/lib.rs"), "pub fn spruce() {}\n")?;
+        let server = repository_server(&main)
+            .await
+            .map_err(|error| error.to_string())?;
+        let lock = recorded_lock(&server);
+        let upstream =
+            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(60), &main).await?;
+        let docs_upstream = crate::proxy::connect_recorded_for_root(
+            &lock,
+            Duration::from_secs(60),
+            &main.join("docs"),
+        )
+        .await?;
+        let (client, connection) = crate::proxy::proxied_client(
+            &main,
+            server.product_identity().clone(),
+            upstream,
+            vec![("docs", docs_upstream)],
+        )
+        .await?;
+        let peer = client.peer();
+
+        let holds = |sources: &[String], text: &str| sources.iter().any(|source| source == text);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (main_sources, agent_sources) = loop {
+            let (main_sources, agent_sources) = tokio::try_join!(
+                context_sources(peer, "worktree=.&profile=docs"),
+                context_sources(peer, "worktree=agent-a&profile=docs"),
+            )?;
+            if (holds(&main_sources, "pub fn birch() {}")
+                && holds(&agent_sources, "pub fn spruce() {}"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                break (main_sources, agent_sources);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            holds(&main_sources, "pub fn birch() {}")
+                && !main_sources.iter().any(|source| source.contains("spruce")),
+            "worktree=.&profile=docs reads the main worktree's profile: {main_sources:?}"
+        );
+        assert!(
+            holds(&agent_sources, "pub fn spruce() {}")
+                && !agent_sources.iter().any(|source| source.contains("birch")),
+            "worktree=agent-a&profile=docs reads agent-a's profile: {agent_sources:?}"
+        );
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let retained = retained_workspaces(registry).await.0;
+        assert!(
+            retained.contains(&main.join("docs")) && retained.contains(&agent.join("docs")),
+            "one connection reads the profile of both worktrees: {retained:?}"
         );
         client.cancel().await?;
         connection.await??;
