@@ -311,6 +311,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::SameRequest,
             &[
                 "rift.cli.config_home_unresolved",
+                "rift.cli.config_restart_failed",
                 "rift.cli.config_write_failed",
                 "rift.cli.configure_link_outside",
                 "rift.cli.configure_mcp_agent_folder_missing",
