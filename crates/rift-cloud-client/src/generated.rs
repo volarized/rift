@@ -407,8 +407,8 @@ pub enum SourceLocationKind {
     /// Owned by one resolved dependency. The ECMAScript built-ins, such as `Array`, belong
     /// to the npm `typescript` package, whose `lib.*.d.ts` files declare them.
     Dependency,
-    /// Installed with the language toolchain: `stdlib/rust`, `stdlib/node`, or
-    /// `stdlib/python`.
+    /// Installed with the language toolchain: `stdlib/rust`, `stdlib/node`,
+    /// `stdlib/python`, `stdlib/java`, or `stdlib/kotlin`.
     Stdlib,
     /// Outside the project, dependency graph, and standard library.
     External,

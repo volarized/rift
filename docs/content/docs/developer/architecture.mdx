@@ -250,7 +250,7 @@ it.
 
 #### Standard libraries
 
-<VersionBadge version="v0.0.46" languages={["Rust", "JavaScript", "TypeScript", "Python"]} />
+<VersionBadge version="v0.0.46" languages={["Rust", "JavaScript", "TypeScript", "Python", "Java", "Kotlin"]} />
 
 Code in every language calls its standard library, and no manifest names it. The context
 therefore adds one entry for each standard library a language the workspace uses relies on, under
@@ -260,13 +260,16 @@ visible file, so a Rust repository holding one `tool.py` names `stdlib/python` t
 
 | Language | Entries | Version, in the order it is read |
 | --- | --- | --- |
-| Rust | `stdlib/rust` | `rustc --version`, then the channel `rust-toolchain.toml` or `rust-toolchain` names |
-| JavaScript, TypeScript | `stdlib/node`, npm `typescript` | `.nvmrc`, `.node-version`, `volta.node` in `package.json`, `.tool-versions`, `mise.toml`, then `node --version`, then `engines.node` |
+| Rust | `stdlib/rust` | `rustc --version`, then the channel `rust-toolchain.toml` or `rust-toolchain` names, then `rust-version` in `Cargo.toml` as a minimum |
+| JavaScript, TypeScript | `stdlib/node`, npm `typescript` | `.nvmrc`, `.node-version`, `volta.node` in `package.json`, `.tool-versions`, `mise.toml`, then `node --version`, then `engines.node`, then the major version of the root `@types/node` copy in the lockfile |
 | Python | `stdlib/python` | the project environment's `.venv/pyvenv.cfg`, then `.python-version`, then `requires-python` in `pyproject.toml` |
+| Java | `stdlib/java` | Gradle `options.release` or Maven `<release>` in `maven-compiler-plugin`, then `maven.compiler.release`; Gradle `java.toolchain` or `kotlin.jvmToolchain`, Maven `jdkToolchain` in `maven-compiler-plugin`, then `maven-toolchains-plugin`; Gradle `sourceCompatibility` or Maven `<source>` in `maven-compiler-plugin` as a minimum, then `maven.compiler.source`; `.java-version`, then `java` in `.sdkmanrc` with the vendor suffix removed |
+| Kotlin | `stdlib/kotlin`, `stdlib/java` | For the Kotlin library: an explicit `kotlin-stdlib` version, then the Kotlin plugin version. For the JDK: Gradle `-Xjdk-release=N` or Maven `<jdkRelease>` in `kotlin-maven-plugin`, then `kotlin.compiler.jdkRelease`; `kotlin.jvmToolchain`, then the Java order |
 
 The npm `typescript` package ships the `lib.*.d.ts` files that declare the ECMAScript built-ins,
-such as `Array` and `Promise`. It goes out at the version the lockfile pins, and otherwise as the
-requirement `>=0`, which the global index answers from its newest collected release.
+such as `Array` and `Promise`. It goes out at the version the lockfile pins for the root copy,
+then the dependency range in `package.json`, then the requirement `>=0`, which the global index
+answers from its newest collected release.
 
 A whole version goes out exact and a partial one as a requirement: `1.98` in
 `rust-toolchain.toml` goes out as `~1.98`, and `3.12` in `.python-version` as `==3.12.*`. A named

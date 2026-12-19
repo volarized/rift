@@ -49,9 +49,8 @@ fn pin_lockfile(
     {
         return;
     }
-    answer
-        .inputs
-        .push(file_beside(manifest, BUN_LOCK_FILE_NAME));
+    let lockfile_path = file_beside(manifest, BUN_LOCK_FILE_NAME);
+    answer.inputs.push(lockfile_path.clone());
     let lockfile = match observed.and_then(|bytes| parse_lockfile(&bytes)) {
         Ok(lockfile) => lockfile,
         Err(failure) => {
@@ -123,7 +122,7 @@ fn pin_lockfile(
             },
         );
         entry.registry = registry;
-        answer.entries.push(entry);
+        answer.push_entry(entry, &lockfile_path);
     }
     registry_degradations.report(answer);
 }

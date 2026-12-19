@@ -1,7 +1,7 @@
 //! Text of the workspace orientation snapshot.
 
-use rift_protocol::dependencies::{PackageAvailability, PackageContextEntry};
-use rift_protocol::map::{MapLanguage, WorkspaceMap};
+use rift_protocol::dependencies::PackageAvailability;
+use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, WorkspaceMap};
 use rift_protocol::read::PathPattern;
 
 use super::facts::{quoted_value, wire_name};
@@ -137,22 +137,30 @@ fn language_patterns(
     sections.entry(1, &format!("{label}: {}", values.join(", ")))
 }
 
-/// One dependency context entry: `name@version` for a pinned release, `name requirement` for a
-/// declared range, then its package manager, and its availability when no public registry
-/// serves it.
-fn package_line(package: &PackageContextEntry) -> String {
-    let selected = match (&package.version, &package.requirement) {
-        (Some(version), _) => format!("{}@{version}", package.name),
-        (None, Some(requirement)) => format!("{} {requirement}", package.name),
-        (None, None) => package.name.clone(),
-    };
-    if package.availability == PackageAvailability::Canonical {
-        format!("{selected} ({})", package.manager)
+/// One package: its name and package manager, its availability when no public registry
+/// serves it, the version stated for it, such as `Version: 1.98.1` or `Version: not
+/// declared`, then the file that states it.
+fn package_line(package: &MapPackage) -> String {
+    let manager = if package.availability == PackageAvailability::Canonical {
+        package.manager.clone()
     } else {
         let availability = serde_json::to_value(package.availability)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_default();
-        format!("{selected} ({} | {availability})", package.manager)
+        format!("{} | {availability}", package.manager)
+    };
+    let label = match package.kind {
+        MapVersionKind::Version | MapVersionKind::NotDeclared => "Version",
+        MapVersionKind::Requirement => "Version requirement",
+        MapVersionKind::Minimum => "Minimum version",
+        MapVersionKind::Channel => "Channel",
+    };
+    let value = package.version.as_deref().unwrap_or("not declared");
+    let mut line = format!("{} ({manager}) | {label}: {value}", package.name);
+    if let Some(file) = &package.file {
+        line.push_str(" | ");
+        line.push_str(&file.0);
     }
+    line
 }

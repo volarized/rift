@@ -60,8 +60,8 @@ pub enum DependencyResolution {
 #[serde(rename_all = "snake_case")]
 pub enum PackageAvailability {
     /// The entry names a package a public registry serves, crates.io, npm, or the
-    /// Python Package Index, or a standard library: `stdlib/rust`, `stdlib/node`, or
-    /// `stdlib/python`.
+    /// Python Package Index, or a standard library: `stdlib/rust`, `stdlib/node`,
+    /// `stdlib/python`, `stdlib/java`, or `stdlib/kotlin`.
     Canonical,
     /// The entry names a path outside the workspace, or an archive at a path, that only
     /// this machine can read.

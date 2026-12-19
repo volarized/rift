@@ -9,9 +9,12 @@ use std::collections::BTreeMap;
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_core::SourceUnitId as CoreSourceUnitId;
 use rift_core::{Contribution, ProviderId, SymbolRecord};
-use rift_dependency::DependencyContext;
+use rift_dependency::{DependencyContext, LanguageVersionKind};
 use rift_index::WorkspaceIndex;
-use rift_protocol::map::{MapHub, MapLanguage, MapModule, MapModuleEdge, WorkspaceMap};
+use rift_protocol::dependencies::{PackageContextEntry, REQUIREMENT_ANY};
+use rift_protocol::map::{
+    MapHub, MapLanguage, MapModule, MapModuleEdge, MapPackage, MapVersionKind, WorkspaceMap,
+};
 use rift_protocol::read::{Language, ProjectPath, SymbolAddress, SymbolKind, TreeRevision};
 use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
 use rift_syntax::ShippedLanguage;
@@ -91,9 +94,58 @@ pub(crate) fn build_workspace_map(
         entry_points: entry_points(graph),
         docs: docs(index),
         module_edges: module_edges(graph, &unit_paths, &records_by_identity),
-        packages: context.entries().to_vec(),
+        packages: context
+            .entries()
+            .iter()
+            .map(|entry| map_package(context, entry))
+            .collect(),
         recommendations: Vec::new(),
         warnings: Vec::new(),
+    }
+}
+
+/// One context entry as the map lists it: the language version the context read for it,
+/// with its kind and file, or else the version or requirement the entry states with the
+/// manifest or lockfile that states it. The requirement every release admits is no stated
+/// version, so it lists as `not_declared`, with no file.
+fn map_package(context: &DependencyContext, entry: &PackageContextEntry) -> MapPackage {
+    let (kind, version, file) = match context.declared_version(entry) {
+        Some(declared) => (
+            match declared.kind {
+                LanguageVersionKind::Version => MapVersionKind::Version,
+                LanguageVersionKind::Requirement => MapVersionKind::Requirement,
+                LanguageVersionKind::Minimum => MapVersionKind::Minimum,
+                LanguageVersionKind::Channel => MapVersionKind::Channel,
+            },
+            Some(declared.value.clone()),
+            declared.file.clone(),
+        ),
+        None => match (&entry.version, &entry.requirement) {
+            (Some(version), _) => (
+                MapVersionKind::Version,
+                Some(version.clone()),
+                context.file(entry).cloned(),
+            ),
+            (None, Some(requirement)) => (
+                MapVersionKind::Requirement,
+                Some(requirement.clone()),
+                context.file(entry).cloned(),
+            ),
+            (None, None) => (MapVersionKind::NotDeclared, None, None),
+        },
+    };
+    let (kind, version, file) = match version {
+        Some(value) if value.trim() == REQUIREMENT_ANY => (MapVersionKind::NotDeclared, None, None),
+        version => (kind, version, file),
+    };
+    MapPackage {
+        manager: entry.manager.clone(),
+        name: entry.name.clone(),
+        registry: entry.registry.clone(),
+        kind,
+        version,
+        file,
+        availability: entry.availability,
     }
 }
 

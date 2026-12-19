@@ -51,6 +51,12 @@ pub enum ResolverName {
     /// The Python standard library, as the project environment's `pyvenv.cfg` names it.
     #[serde(rename = "stdlib/python")]
     StdlibPython,
+    /// The JDK version declared by project files.
+    #[serde(rename = "stdlib/java")]
+    StdlibJava,
+    /// The Kotlin standard library version declared by project files.
+    #[serde(rename = "stdlib/kotlin")]
+    StdlibKotlin,
 }
 
 impl ResolverName {
@@ -65,6 +71,8 @@ impl ResolverName {
             Self::StdlibRust => "stdlib/rust",
             Self::StdlibNode => "stdlib/node",
             Self::StdlibPython => "stdlib/python",
+            Self::StdlibJava => "stdlib/java",
+            Self::StdlibKotlin => "stdlib/kotlin",
         }
     }
 }

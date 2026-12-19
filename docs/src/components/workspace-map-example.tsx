@@ -33,10 +33,26 @@ type WorkspaceMap = {
   modules?: { path: string; files: number; symbols: number }[];
   entry_points?: string[];
   docs?: string[];
-  packages?: { manager: string; name: string; requirement?: string; version?: string }[];
+  packages?: MapPackage[];
 };
 
-const exampleMap: WorkspaceMap = example.json;
+type MapPackage = {
+  manager: string;
+  name: string;
+  kind: "version" | "requirement" | "minimum" | "channel" | "not_declared";
+  version?: string;
+  file?: string;
+};
+
+const versionLabels: Record<MapPackage["kind"], string> = {
+  version: "Version",
+  requirement: "Version requirement",
+  minimum: "Minimum version",
+  channel: "Channel",
+  not_declared: "Version",
+};
+
+const exampleMap = example.json as WorkspaceMap;
 const languageNames: Record<string, string> = {
   markdown: "Markdown",
   rust: "Rust",
@@ -176,9 +192,12 @@ export async function WorkspaceMapExample() {
                       {pkg.manager}
                     </Badge>
                   </div>
-                  <p className="mt-2 text-xs">
-                    {pkg.version === undefined ? "Version requirement" : "Version"}:{" "}
-                    <span className="font-mono">{pkg.version ?? pkg.requirement}</span>
+                  <p className="mt-2 flex flex-wrap gap-x-2 text-xs">
+                    <span>
+                      {versionLabels[pkg.kind]}:{" "}
+                      <span className="font-mono">{pkg.version ?? "not declared"}</span>
+                    </span>
+                    {pkg.file && <code className="text-muted-foreground">{pkg.file}</code>}
                   </p>
                 </div>
               ))}
