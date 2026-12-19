@@ -3929,11 +3929,11 @@ fn files_that_include_each_other_through_path_attributes_refuse_the_inventory() 
 }
 
 #[test]
-fn a_binary_root_that_declares_itself_refuses_the_inventory_the_library_placed() {
+fn a_binary_root_that_declares_itself_leaves_the_library_its_placements() {
     // The library holds `src/main.rs` at `app::main`, where `mod main;` names
     // `src/main/main.rs`. The binary root `src/main.rs` declares `mod main;` as well, which
-    // names the root itself there: rustc refuses the binary as circular modules, though
-    // the library walk already placed the file at `app::main`.
+    // names the root itself there: rustc refuses the binary alone as circular modules,
+    // and the library keeps the file at `app::main`.
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n",
         &[
@@ -3942,16 +3942,15 @@ fn a_binary_root_that_declares_itself_refuses_the_inventory_the_library_placed()
             ("src/main/main.rs", "pub struct Leaf;\n"),
         ],
     );
-    assert!(prepared.anchors.is_empty());
-    assert!(prepared.shared_rust_modules.is_empty());
+    assert_addresses(&prepared, &[("src/main.rs", "Root", "app/main#Root")]);
 }
 
 #[test]
-fn a_binary_root_a_module_the_library_placed_declares_refuses_the_inventory() {
+fn a_binary_root_a_module_the_library_placed_declares_leaves_the_library_its_placements() {
     // The library holds `src/c.rs` at `app::c`, and the binary root `src/main.rs` declares
     // it there as well. `src/c.rs` declares the binary root again through `#[path]`, so
     // the module tree of the binary returns to its root below a module the library walk
-    // placed first: rustc refuses the crate as circular modules.
+    // placed first: rustc refuses the binary alone as circular modules.
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n",
         &[
@@ -3961,8 +3960,7 @@ fn a_binary_root_a_module_the_library_placed_declares_refuses_the_inventory() {
             ("src/main/c.rs", "pub struct Leaf;\n"),
         ],
     );
-    assert!(prepared.anchors.is_empty());
-    assert!(prepared.shared_rust_modules.is_empty());
+    assert_addresses(&prepared, &[("src/main.rs", "Root", "app/c/b#Root")]);
 }
 
 #[test]
@@ -4117,15 +4115,15 @@ fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
 
 #[test]
 fn declarations_of_another_target_leave_the_budget_of_a_walk_alone() {
-    // Four levels give the leaf sixteen module paths in the library, past the eight its
-    // two declarations there allow. The two declarations of the tool belong to its own
-    // walk.
+    // Seven levels give the leaf 128 module paths in the library, past the 120 the
+    // thirty declarations on its chains there allow. The two declarations of the tool
+    // belong to its own walk.
     let prepared = path_diamond_with(
         "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='tool'\npath='src/tool.rs'\n",
-        4,
+        7,
         &[(
             "src/tool.rs",
-            "#[path = \"l4.rs\"]\nmod first;\n#[path = \"l4.rs\"]\nmod second;\nfn main() {}\n",
+            "#[path = \"l7.rs\"]\nmod first;\n#[path = \"l7.rs\"]\nmod second;\nfn main() {}\n",
         )],
     );
     assert!(prepared.anchors.is_empty());
@@ -4204,9 +4202,9 @@ fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
             "rift://symbol/rust/app/right/left#Leaf",
         ]
     );
-    // Past four module paths per route, the walk refuses the inventory instead of placing
-    // every path.
-    assert!(path_diamond(5).anchors.is_empty());
+    // Past four module paths per declaration on the chains to a file, the walk refuses the
+    // inventory instead of placing every path.
+    assert!(path_diamond(7).anchors.is_empty());
 }
 
 #[test]

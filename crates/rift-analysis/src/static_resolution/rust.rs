@@ -129,10 +129,11 @@ pub(super) struct Namespaces<'source> {
     modules: BTreeMap<Vec<String>, Option<Target<'source>>>,
     /// The files at the root of each crate name's module tree.
     root_files: BTreeMap<String, BTreeSet<&'source str>>,
-    /// The crate root of each crate name: `None` when roots of several packages share it.
+    /// The crate root of each crate name and each target crate key: `None` when library
+    /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
-    /// The crate keys of the files of a target that shares the package library's crate
-    /// name, its own first: see [`local_crates::crate_modules`].
+    /// The crate keys of the files of a target that shares its crate name with another
+    /// crate, its own first: see [`local_crates::crate_modules`].
     crate_keys: BTreeMap<&'source str, Vec<String>>,
     /// The module paths of a file in each crate that declares it other than its own, in
     /// the order of its crate keys after the first.
@@ -2450,8 +2451,6 @@ fn inherent_member<'source>(
     })
 }
 
-/// A declaration's qualified path under its file's own crate key: the address path, with
-/// the crate name of a target that shares the package library's name replaced by its key.
 /// Adds a method to the candidates at one path. A file several crates declare lists each
 /// method once per crate key, and the paths of its own types meet under the file's own key.
 fn push_method<'source>(methods: &mut Vec<Method<'source>>, method: Method<'source>) {
@@ -2463,6 +2462,8 @@ fn push_method<'source>(methods: &mut Vec<Method<'source>>, method: Method<'sour
     }
 }
 
+/// A declaration's qualified path under its file's own crate key: the address path, with
+/// the crate name of a target that shares its name with another crate replaced by its key.
 fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
     let mut path = target.admitted_path()?;
     if let (Some(keys), Some(first)) = (keys.get(target.file.path.as_str()), path.first_mut())
