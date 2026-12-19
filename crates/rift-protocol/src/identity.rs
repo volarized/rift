@@ -143,12 +143,52 @@ pub enum SymbolNamespace<RegistryField = String> {
 }
 
 /// Decodes an MCP context with the shipped registry enum before retaining its selected namespace.
+///
+/// A context string selects the namespace its profile names, or the served project: the
+/// worktree it names is the workspace the request reaches, which the proxy routes per call.
 pub(crate) fn deserialize_mcp_context<'de, D>(deserializer: D) -> Result<SymbolNamespace, D::Error>
 where
     D: Deserializer<'de>,
 {
-    SymbolNamespace::<KnownRegistry>::deserialize(deserializer)
-        .map(|namespace| namespace.map_registry(|registry| registry.as_str().to_owned()))
+    let value = serde_json::Value::deserialize(deserializer)?;
+    mcp_context_namespace(value).map_err(serde::de::Error::custom)
+}
+
+/// The namespace the MCP `context` argument `value` selects: a namespace object, or a
+/// context string whose profile names a profile of the served project.
+///
+/// # Errors
+/// Returns the refusal of [`crate::context::ReadContext::parse`] for a malformed string,
+/// `context_invalid` naming `revision`, `staged` or `package` for a string that names one,
+/// which this read does not take, and the namespace grammar violation of an object.
+pub fn mcp_context_namespace(value: serde_json::Value) -> Result<SymbolNamespace, RiftError> {
+    let serde_json::Value::String(text) = value else {
+        return SymbolNamespace::<KnownRegistry>::deserialize(value)
+            .map(|namespace| namespace.map_registry(|registry| registry.as_str().to_owned()))
+            .map_err(|source| {
+                errors::server::context_invalid()
+                    .key("context")
+                    .violation(source.to_string())
+                    .error()
+            });
+    };
+    let context = crate::context::ReadContext::parse(&text)?;
+    let unread = [
+        ("revision", context.revision().is_some()),
+        ("staged", context.staged()),
+        ("package", context.package().is_some()),
+    ];
+    if let Some((key, _)) = unread.into_iter().find(|(_, named)| *named) {
+        return Err(errors::server::context_invalid()
+            .key(key)
+            .violation("this read takes the worktree and the profile of its context")
+            .error());
+    }
+    Ok(context.profile().map_or(SymbolNamespace::Local, |name| {
+        SymbolNamespace::ProfileLocal {
+            name: name.to_owned(),
+        }
+    }))
 }
 
 /// Namespace selected by a symbol address. Package registry selection travels separately.

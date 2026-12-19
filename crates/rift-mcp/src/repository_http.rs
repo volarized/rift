@@ -1547,29 +1547,31 @@ mod tests {
         }
     }
 
-    /// The source of every syntax element the worktree `route` names holds, asked on
-    /// `peer` through a forwarded `tools/call`.
-    async fn routed_sources(
-        peer: &rmcp::Peer<rmcp::RoleClient>,
-        route: crate::proxy::WorktreeRoute,
+    /// The source of every syntax element the worktree `context` names holds, asked on
+    /// `client` through a `tools/call` with that context.
+    async fn context_sources(
+        client: &rmcp::Peer<rmcp::RoleClient>,
+        context: &str,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        use rmcp::model::{CallToolRequest, ClientRequest, GetExtensions as _, ServerResult};
-
         let arguments = serde_json::json!({
-            "query": "SELECT ?source { ?symbol a :Symbol . ?element a :SyntaxElement; :of ?symbol; :source ?source }"
+            "query": "SELECT ?source { ?symbol a :Symbol . ?element a :SyntaxElement; :of ?symbol; :source ?source }",
+            "context": context,
         });
-        let mut request = ClientRequest::CallToolRequest(CallToolRequest::new(
-            CallToolRequestParams::new("search").with_arguments(
-                arguments
-                    .as_object()
-                    .cloned()
-                    .ok_or("tool arguments must be an object")?,
-            ),
-        ));
-        request.extensions_mut().insert(route);
-        let ServerResult::CallToolResult(answer) = peer.send_request(request).await? else {
-            return Err("a tools/call answers a tool result".into());
-        };
+        let answer = client
+            .call_tool(
+                CallToolRequestParams::new("search").with_arguments(
+                    arguments
+                        .as_object()
+                        .cloned()
+                        .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        // A refusal, such as the index still preparing, answers its text in place of
+        // sources, so the caller asks again and reports it past its deadline.
+        if answer.is_error == Some(true) {
+            return Ok(vec![format!("refusal: {:?}", answer.content)]);
+        }
         Ok(answer
             .structured_content
             .as_ref()
@@ -1587,8 +1589,6 @@ mod tests {
     #[tokio::test]
     async fn two_calls_on_one_connection_read_the_worktrees_their_contexts_name()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use rift_protocol::context::ReadContext;
-
         let _log = diagnostic_log()?;
         let directory = tempfile::tempdir()?;
         let main = committed_workspace(directory.path()).map_err(|error| error.to_string())?;
@@ -1614,23 +1614,22 @@ mod tests {
         let server = repository_server(&main)
             .await
             .map_err(|error| error.to_string())?;
-        let connection = crate::proxy::connect_recorded_for_root(
+        let upstream = crate::proxy::connect_recorded_for_root(
             &recorded_lock(&server),
             Duration::from_secs(60),
             &main,
         )
         .await?;
-        let peer = connection.peer();
-        let main_route =
-            crate::proxy::context_route(&main, ReadContext::parse("worktree=.")?).await?;
-        let agent_route =
-            crate::proxy::context_route(&main, ReadContext::parse("worktree=agent-a")?).await?;
+        let (client, connection) =
+            crate::proxy::proxied_client(&main, server.product_identity().clone(), upstream)
+                .await?;
+        let peer = client.peer();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let (main_sources, agent_sources) = loop {
             let (main_sources, agent_sources) = tokio::try_join!(
-                routed_sources(peer, main_route.clone()),
-                routed_sources(peer, agent_route.clone()),
+                context_sources(peer, "worktree=."),
+                context_sources(peer, "worktree=agent-a"),
             )?;
             let holds =
                 |sources: &[String], text: &str| sources.iter().any(|source| source == text);
@@ -1669,7 +1668,8 @@ mod tests {
             },
             "one connection reads both worktrees"
         );
-        connection.cancel().await?;
+        client.cancel().await?;
+        connection.await??;
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;

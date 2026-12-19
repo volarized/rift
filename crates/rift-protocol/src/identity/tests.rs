@@ -223,3 +223,40 @@ fn mcp_contexts_select_known_registries() {
         );
     }
 }
+
+/// A context string selects its profile, or the served project for a worktree alone; a
+/// namespace object selects itself; a string naming what this read does not take is refused.
+#[test]
+fn mcp_context_selects_the_namespace_of_a_string_or_an_object()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::mcp_context_namespace;
+
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("worktree=agent-a"))?,
+        SymbolNamespace::Local
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("worktree=.&profile=docs"))?,
+        SymbolNamespace::ProfileLocal {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!({"kind": "named_local", "name": "oss"}))?,
+        SymbolNamespace::NamedLocal {
+            name: "oss".to_owned()
+        }
+    );
+    for (context, key) in [
+        ("worktree=agent-a&revision=main", "revision"),
+        ("staged=true", "staged"),
+        ("package=pkg:cargo/serde@1.0.228", "package"),
+    ] {
+        let refusal = mcp_context_namespace(serde_json::json!(context))
+            .err()
+            .ok_or("a context naming what the read does not take is refused")?;
+        assert_eq!(refusal.slug().as_str(), "rift.server.context_invalid");
+        assert!(refusal.to_string().contains(key), "{refusal}");
+    }
+    Ok(())
+}
