@@ -117,6 +117,9 @@ pub(crate) enum ServerAction {
     ReconnectClients,
     /// The file already held the value: nothing written, nothing restarted.
     Unchanged,
+    /// The folder lies in a linked worktree: the server reads `rift.toml` of the main worktree
+    /// at `main` only, so nothing restarted.
+    LinkedWorktree { main: PathBuf },
 }
 
 impl Report for ConfigOutcome {
@@ -186,6 +189,15 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
     };
     match server {
         ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
+        ServerAction::LinkedWorktree { main } => lines.extend([
+            StatusLine::new(Glyph::Hint)
+                .text("Nothing restarted. The server reads rift.toml of the main worktree only:"),
+            StatusLine::bare(),
+            StatusLine::bare().plain("    ").command(format!(
+                "rift config set {property} {value} --path {}",
+                main.display()
+            )),
+        ]),
         ServerAction::NotRunning => lines.push(
             StatusLine::new(Glyph::Idle)
                 .text("No rift server runs for ")
@@ -711,17 +723,35 @@ async fn server_action(
         Application::EveryRequest => return Ok(ServerAction::AppliesLive),
         Application::Live | Application::ServerStart => {}
     }
+    // Only the main worktree's rift.toml restarts the server, `--no-restart` or not.
+    if written.application == Application::ServerStart
+        && let Some(main) = rift_mcp::repository::linked_worktree_main(&written.folder)
+    {
+        return Ok(ServerAction::LinkedWorktree { main });
+    }
     let lock = match rift_mcp::probe(&written.folder) {
         ServerPresence::Serving(lock) => Some(lock),
         ServerPresence::Starting => None,
         ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(ServerAction::NotRunning),
     };
     let action = match written.application {
-        Application::ServerStart if no_restart => ServerAction::Skipped {
-            running: lock
-                .as_deref()
-                .and_then(|lock| running_value(lock, &written.keys)),
-        },
+        Application::ServerStart if no_restart => {
+            // The server of a repository restarts on a change of the main worktree's
+            // rift.toml unless the change is held; a hold that fails leaves that restart.
+            if let Err(error) = rift_mcp::repository::hold_configuration(&written.folder) {
+                rift_tracing::warn!(
+                    component = "cli",
+                    operation = "config.set",
+                    error = %error,
+                    "the running server could not be asked to keep its settings"
+                );
+            }
+            ServerAction::Skipped {
+                running: lock
+                    .as_deref()
+                    .and_then(|lock| running_value(lock, &written.keys)),
+            }
+        }
         Application::ServerStart => return restart(written, lock.as_deref(), output).await,
         _ => ServerAction::AppliesLive,
     };

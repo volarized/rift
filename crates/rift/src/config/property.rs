@@ -30,20 +30,11 @@ pub(crate) enum Application {
 
 /// How each property of `rift.toml` applies, by its leading keys; the longest matching row
 /// decides. Every table of the file has a row.
+///
+/// The server-start rows are the server's own
+/// [`SERVER_START_PROPERTIES`](rift_mcp::repository::SERVER_START_PROPERTIES), the properties
+/// whose change in the main worktree restarts it.
 const APPLICATIONS: &[(&[&str], Application)] = &[
-    (&["server"], Application::ServerStart),
-    (&["logs"], Application::ServerStart),
-    // The search tier opens once, with the workspace: its index database pool, and the ranking
-    // shares and pattern bounds every request reads from it.
-    (&["search", "pool_slots"], Application::ServerStart),
-    (&["search", "busy_timeout"], Application::ServerStart),
-    (&["search", "journal_size_limit"], Application::ServerStart),
-    (&["search", "lexical"], Application::ServerStart),
-    (&["search", "ranking"], Application::ServerStart),
-    (
-        &["search", "pattern_compiled_size"],
-        Application::ServerStart,
-    ),
     (&["search"], Application::Live),
     (&["source"], Application::Live),
     (&["languages"], Application::Live),
@@ -67,17 +58,23 @@ pub(super) fn application(keys: &[String], user: bool) -> Application {
     if user {
         return Application::EveryRequest;
     }
-    let named = APPLICATIONS
-        .iter()
+    let named = rows()
         .filter(|(row, _)| row.len() <= keys.len() && leads(row, keys))
         .max_by_key(|(row, _)| row.len())
-        .map_or(Application::ServerStart, |(_, application)| *application);
-    let inside = APPLICATIONS
-        .iter()
+        .map_or(Application::ServerStart, |(_, application)| application);
+    let inside = rows()
         .filter(|(row, _)| row.len() > keys.len() && leads(row, keys))
-        .map(|(_, application)| *application)
+        .map(|(_, application)| application)
         .max();
     inside.map_or(named, |inside| inside.max(named))
+}
+
+/// Every row of the property table: the server-start rows, then [`APPLICATIONS`].
+fn rows() -> impl Iterator<Item = (&'static [&'static str], Application)> {
+    rift_mcp::repository::SERVER_START_PROPERTIES
+        .iter()
+        .map(|row| (*row, Application::ServerStart))
+        .chain(APPLICATIONS.iter().copied())
 }
 
 /// Whether the shorter of `row` and `keys` starts the longer one.
@@ -401,7 +398,7 @@ mod tests {
         assert!(tables.len() > 10, "{tables:?}");
         for table in tables {
             assert!(
-                APPLICATIONS.iter().any(|(row, _)| *row == [table.as_str()]),
+                rows().any(|(row, _)| *row == [table.as_str()]),
                 "{table} has no class"
             );
         }

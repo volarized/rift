@@ -655,3 +655,67 @@ fn test_config_cli_without_a_server_starts_nothing() -> TestResult {
     assert!(!root.path().join(".rift/server.json").exists());
     Ok(())
 }
+
+/// A server-start property written in a linked worktree restarts nothing, `--no-restart` or
+/// not, and names the main worktree's file; a live property there applies as before.
+#[test]
+fn test_config_cli_linked_worktree_restarts_nothing_and_names_the_main_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let main = directory.path().join("main");
+    fs::create_dir(&main)?;
+    rift_history::fixture::init(&main);
+    fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(&main, "add the workspace");
+    rift_history::fixture::git(&main, &["worktree", "add", "-q", "--detach", "../agent-a"]);
+    let main = fs::canonicalize(&main)?;
+    let linked = fs::canonicalize(directory.path().join("agent-a"))?;
+
+    let output = run(
+        &linked,
+        home.path(),
+        &["config", "set", "server.workspaces", "19"],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        said(&output),
+        format!(
+            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml of the main worktree only:\n\n    rift config set server.workspaces 19 --path {}",
+            linked.join("rift.toml").display(),
+            main.display()
+        )
+    );
+    for arguments in [
+        &["--json", "config", "set", "server.workspaces", "18"][..],
+        &[
+            "--json",
+            "config",
+            "set",
+            "logs.retention_records",
+            "500",
+            "--no-restart",
+        ][..],
+    ] {
+        let answer = document(&run(&linked, home.path(), arguments)?)?;
+        assert_eq!(answer["server"]["action"], "linked_worktree", "{answer}");
+        assert_eq!(
+            answer["server"]["main"],
+            main.display().to_string(),
+            "{answer}"
+        );
+    }
+    let live = document(&run(
+        &linked,
+        home.path(),
+        &[
+            "--json",
+            "config",
+            "set",
+            "source.exclude",
+            r#"["target/**"]"#,
+        ],
+    )?)?;
+    assert_eq!(live["server"]["action"], "not_running", "{live}");
+    assert!(!main.join("rift.toml").exists());
+    Ok(())
+}
