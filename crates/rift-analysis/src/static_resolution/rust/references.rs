@@ -1132,9 +1132,12 @@ impl<'source> Namespaces<'source> {
         let read = |owner| ReceiverOwner::Target(owner, ReadCrate::reader(file));
         match file.binding(receiver, range.start, is_value_binding, work) {
             Binding::Found(binding) => match binding.kind {
+                // The members of the value are read in the crate its type path ends in.
                 StaticBindingKind::RustReceiver { type_path } => Some(
-                    self.edge_type_target(file, type_path, work)
-                        .map_or(ReceiverOwner::TypePath(type_path), read),
+                    self.edge_type_target_in_crate(file, type_path, work)
+                        .map_or(ReceiverOwner::TypePath(type_path), |(owner, ended)| {
+                            ReceiverOwner::Target(owner, ended)
+                        }),
                 ),
                 StaticBindingKind::RustValue { initializer } => {
                     self.value_owner(file, initializer, work, depth - 1)
@@ -1183,10 +1186,11 @@ impl<'source> Namespaces<'source> {
             if RustSymbolKind::Struct.matches(callable.symbol.kind) {
                 return Some(ReceiverOwner::Target(callable, declared));
             }
-            // The declared type is read in the crate of the callable, and so is its owner.
-            return self
-                .returned(declared, callable)
-                .map(|returned| ReceiverOwner::Target(returned.owner, declared));
+            // The declared type is read in the crate of the callable; its owner belongs to
+            // the crate that type resolves in.
+            return self.returned(declared, callable).map(|returned| {
+                ReceiverOwner::Target(returned.owner, returned.owner_crate(declared))
+            });
         }
         self.receiver_owner_at_depth(file, initializer, work, depth - 1)
     }
