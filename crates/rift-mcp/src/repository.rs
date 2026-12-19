@@ -79,42 +79,38 @@ pub fn linked_worktree_main(folder: &Path) -> Option<PathBuf> {
     (repository.worktree_root() != main).then_some(main)
 }
 
-/// The file in the repository's serving state directory that names the state of the main
-/// worktree's `rift.toml` a `rift config set --no-restart` wrote: the running server keeps
-/// its settings for that file state instead of restarting.
+/// The file in the repository's serving state directory that names the server-start values
+/// of the main worktree's `rift.toml` a `rift config set --no-restart` wrote: the running
+/// server keeps its settings while the file holds those values, whatever other table a later
+/// edit changes.
 pub const CONFIGURATION_HOLD_FILE_NAME: &str = "configuration-hold.json";
 
-/// Asks the server of the repository holding `folder` to keep its settings for the current
-/// state of `folder`'s `rift.toml`: `rift config set --no-restart` calls it once the file is
-/// written. Outside a Git repository it writes nothing, since no server there watches the
-/// file.
+/// Asks the server of the repository holding `folder` to keep its settings while `folder`'s
+/// `rift.toml` holds its current values of the [`SERVER_START_PROPERTIES`]:
+/// `rift config set --no-restart` calls it once the file is written. Outside a Git repository
+/// it writes nothing, since no server there watches the file.
 ///
 /// # Errors
 ///
-/// Returns the failure to read the file's state or to write the hold file.
+/// Returns the failure to read or accept the file, or to write the hold file.
 pub fn hold_configuration(folder: &Path) -> std::io::Result<()> {
     let Some(common_directory) = discover_common_directory(folder) else {
         return Ok(());
     };
-    let stat = match crate::validation::configuration_fingerprint(folder) {
-        crate::validation::ConfigurationFingerprint::Captured { stat, .. } => stat,
-        crate::validation::ConfigurationFingerprint::MissingOrUnreadable => {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-        }
-    };
+    let settings = ConfigurationState::accept(folder)
+        .server_start_settings()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
     let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
     std::fs::create_dir_all(&state_directory)?;
     std::fs::write(
         state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
-        serde_json::to_vec(&stat).map_err(std::io::Error::other)?,
+        serde_json::to_vec(&settings).map_err(std::io::Error::other)?,
     )
 }
 
-/// The `rift.toml` state a `rift config set --no-restart` asked the server of the repository
-/// at `common_directory` to keep its settings for.
-pub(crate) fn held_configuration(
-    common_directory: &Path,
-) -> Option<rift_protocol::file_identity::FileStat> {
+/// The server-start values a `rift config set --no-restart` asked the server of the
+/// repository at `common_directory` to keep its settings for.
+pub(crate) fn held_configuration(common_directory: &Path) -> Option<Vec<serde_json::Value>> {
     let bytes = std::fs::read(
         common_directory
             .join(RIFT_STATE_DIRECTORY)

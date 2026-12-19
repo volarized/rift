@@ -1052,26 +1052,31 @@ fn started_settings(
 /// only when that state changed. A changed setting that still holds after
 /// [`CONFIGURATION_RESTART_SETTLE`] marks the restart and stops the process; a stop that
 /// arrives first ends the watch without one. An invalid file restarts nothing: the process
-/// keeps its settings until the file is valid again. A file state a
-/// `rift config set --no-restart` held keeps the settings too, and its values count as the
-/// ones the process runs with. A `rift.toml` in a linked worktree is never read here.
+/// keeps its settings until the file is valid again. Server-start values a
+/// `rift config set --no-restart` held keep the settings too, as long as the file holds them:
+/// a later edit of a live table leaves the hold in place. A `rift.toml` in a linked worktree
+/// is never read here.
 async fn watch_main_configuration(
     registry: Arc<RepositoryWorkspaceRegistry>,
     started: (ConfigurationFingerprint, Option<Vec<serde_json::Value>>),
     stop: CancellationToken,
 ) {
-    let (mut seen, mut kept) = started;
+    let (mut seen, kept) = started;
     let root = registry.authority_root.clone();
     let common_directory = registry.common_directory.clone();
-    let read = |root: PathBuf, common_directory: PathBuf| async move {
+    // The file state and the server-start settings that would restart the process: `None`
+    // while the file is invalid, runs with the settings the process kept, or holds the
+    // values a `rift config set --no-restart` held.
+    let read = |root: PathBuf, common_directory: PathBuf, kept: Option<Vec<serde_json::Value>>| async move {
         tokio::task::spawn_blocking(move || {
             let fingerprint = configuration_fingerprint(&root);
-            let held = match (&fingerprint, held_configuration(&common_directory)) {
-                (ConfigurationFingerprint::Captured { stat, .. }, Some(held)) => *stat == held,
-                _ => false,
-            };
-            let settings = ConfigurationState::accept(&root).server_start_settings();
-            (fingerprint, held, settings)
+            let settings = ConfigurationState::accept(&root)
+                .server_start_settings()
+                .filter(|settings| Some(settings) != kept.as_ref())
+                .filter(|settings| {
+                    Some(settings) != held_configuration(&common_directory).as_ref()
+                });
+            (fingerprint, settings)
         })
         .await
         .ok()
@@ -1085,41 +1090,29 @@ async fn watch_main_configuration(
         if configuration_fingerprint(&root) == seen {
             continue;
         }
-        let Some((fingerprint, held, settings)) =
-            read(root.clone(), common_directory.clone()).await
+        let Some((fingerprint, changed)) =
+            read(root.clone(), common_directory.clone(), kept.clone()).await
         else {
             continue;
         };
         seen = fingerprint;
-        // An invalid file, or one whose server-start settings the process already runs
-        // with, restarts nothing.
-        let Some(settings) = settings.filter(|settings| Some(settings) != kept.as_ref()) else {
-            continue;
-        };
-        if held {
-            kept = Some(settings);
+        if changed.is_none() {
             continue;
         }
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(CONFIGURATION_RESTART_SETTLE) => {}
         }
-        let Some((fingerprint, held, settings)) =
-            read(root.clone(), common_directory.clone()).await
+        // A `rift config set --no-restart` that wrote the file holds its values once the
+        // settle ends.
+        let Some((fingerprint, changed)) =
+            read(root.clone(), common_directory.clone(), kept.clone()).await
         else {
             continue;
         };
         seen = fingerprint;
-        let Some(settings) = settings.filter(|settings| Some(settings) != kept.as_ref()) else {
+        if changed.is_none() || stop.is_cancelled() {
             continue;
-        };
-        // `rift config set --no-restart` wrote the file: the process keeps its settings.
-        if held {
-            kept = Some(settings);
-            continue;
-        }
-        if stop.is_cancelled() {
-            return;
         }
         rift_tracing::info!(
             component = "mcp",
@@ -2224,7 +2217,8 @@ mod tests {
     }
 
     /// A main worktree edit that leaves every server-start property as it was, that leaves
-    /// the file invalid, or that `rift config set --no-restart` held, restarts nothing.
+    /// the file invalid, or that `rift config set --no-restart` held, restarts nothing; a
+    /// live edit written right after a held one keeps the hold.
     #[tokio::test]
     async fn a_live_invalid_or_held_main_edit_restarts_nothing()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2244,9 +2238,14 @@ mod tests {
         );
         std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
         crate::repository::hold_configuration(&main)?;
+        // A live edit that follows before the watch reads the file keeps the hold.
+        std::fs::write(
+            main.join("rift.toml"),
+            "[server]\nworkspaces = 3\n\n[source]\nexclude = [\"vendor\"]\n",
+        )?;
         assert!(
             !stops_within(&server, quiet).await,
-            "a held edit restarts nothing"
+            "a held edit, and a live edit after it, restart nothing"
         );
         assert!(!server.restart().requested());
 
