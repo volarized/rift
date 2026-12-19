@@ -20,6 +20,8 @@ use rift_protocol::{
 /// The Rust release whose rust-src lines the docs answers name.
 pub(crate) const VERSION: &str = "1.98.1";
 
+const INSTALL: &str = "rustup toolchain install 1.98.1 --profile minimal --component rust-src";
+
 /// The files of the slice, relative to rust-src's `library/` folder.
 const FILES: [&str; 5] = [
     "std/src/lib.rs",
@@ -111,44 +113,63 @@ pub(crate) fn primary_declarations(
     primary
 }
 
-/// rust-src's `library/` folder and the release of the active toolchain, read from
-/// `rustc --print sysroot` and `rustc --version`.
+/// rust-src's `library/` folder and the exact release pinned by the docs project.
 pub(crate) fn toolchain() -> (PathBuf, String) {
-    let rustc = |argument: &str| {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docs-example");
+    let rustc = |arguments: &[&str]| {
         let output = Command::new("rustc")
-            .arg(argument)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(arguments)
+            .current_dir(&project)
+            // Cargo sets this for its own toolchain; the docs project owns this pin.
+            .env_remove("RUSTUP_TOOLCHAIN")
             .output()
-            .expect("rustc runs");
-        assert!(output.status.success(), "rustc {argument} failed");
+            .unwrap_or_else(|error| panic!("rustc {arguments:?}: {error}; run {INSTALL}"));
+        assert!(
+            output.status.success(),
+            "rustc {arguments:?} failed in {}: {}; run {INSTALL}",
+            project.display(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
         String::from_utf8(output.stdout)
             .expect("rustc prints UTF-8")
             .trim()
             .to_owned()
     };
-    let version = rustc("--version");
+    let version = rustc(&["--version"]);
     let release = version
         .split_whitespace()
         .nth(1)
         .unwrap_or_else(|| panic!("rustc --version printed {version:?}"))
         .to_owned();
-    let library = PathBuf::from(rustc("--print=sysroot")).join("lib/rustlib/src/rust/library");
-    assert!(
-        library.join(FILES[0]).is_file(),
-        "rust-src is missing from {}; install it with rustup component add rust-src",
-        library.display()
+    assert_eq!(
+        release, VERSION,
+        "rustc --version printed {version:?}; the docs project requires {VERSION}; run {INSTALL}"
     );
+    let library =
+        PathBuf::from(rustc(&["--print", "sysroot"])).join("lib/rustlib/src/rust/library");
+    for file in FILES.into_iter().chain(MANIFESTS) {
+        assert!(
+            library.join(file).is_file(),
+            "rust-src file {file} is missing from {}; run {INSTALL}",
+            library.display()
+        );
+    }
     (library, release)
 }
 
 #[test]
 fn slice_publishes_std_and_core_at_the_release() {
     let (library, release) = toolchain();
-    assert_eq!(
-        release, VERSION,
-        "the docs answers name rust-src of {VERSION}"
-    );
     let publication = publication(&library, &release);
+    assert_eq!(publication.units.len(), FILES.len());
+    for file in FILES {
+        let unit = publication
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == file)
+            .unwrap_or_else(|| panic!("{file} has no source unit"));
+        assert!(unit.source_complete, "{file} source is complete");
+    }
     assert_eq!(
         publication.revision,
         Revision::release(&namespace(), VERSION).expect("Rust release revision")
@@ -204,4 +225,23 @@ fn slice_publishes_std_and_core_at_the_release() {
             "{address}"
         );
     }
+    let read_to_string = SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")
+        .expect("standard library address");
+    let range = &primary[&read_to_string].range;
+    assert_eq!((range.start, range.end), (14024, 14496));
+}
+
+#[test]
+fn slice_publication_bytes_are_identical_across_runs() {
+    let (library, release) = toolchain();
+    let analyze = || {
+        serde_json::to_vec(&publication(&library, &release))
+            .expect("Rust standard library publication bytes")
+    };
+    let first = analyze();
+    let second = analyze();
+    assert!(
+        first == second,
+        "Rust standard library publication bytes differ"
+    );
 }
