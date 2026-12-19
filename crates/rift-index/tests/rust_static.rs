@@ -4041,3 +4041,122 @@ fn test_rust_a_binary_root_a_shared_module_declares_keeps_no_address() {
         ("src/main/c.rs", "pub struct Leaf;\n"),
     ]);
 }
+
+const ROOT_LIBRARY: &str =
+    "pub struct Library;\nimpl Library { pub fn run(&self) {} }\npub use Library as Root;\n";
+const ROOT_BINARY: &str =
+    "pub struct Binary;\nimpl Binary { pub fn run(&self) {} }\npub use Binary as Root;\n";
+
+/// The index of a package whose library and binary both declare `src/state.rs` and
+/// `src/shared.rs`, with `Root` naming `Library` in one and `Binary` in the other.
+fn shared_root_index(
+    library: &str,
+    binary: &str,
+    state: &str,
+    shared: &str,
+) -> (tempfile::TempDir, WorkspaceIndex) {
+    fixture_index(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            (
+                "src/lib.rs",
+                &format!(
+                    "extern crate self as app;\npub mod state;\npub mod shared;\n{ROOT_LIBRARY}{library}"
+                ),
+            ),
+            (
+                "src/main.rs",
+                &format!("mod state;\nmod shared;\n{ROOT_BINARY}{binary}"),
+            ),
+            ("src/state.rs", state),
+            ("src/shared.rs", shared),
+        ],
+    )
+}
+
+fn owned_calls(pairs: &[(&str, &str)]) -> std::collections::BTreeSet<(String, String)> {
+    pairs
+        .iter()
+        .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+        .collect()
+}
+
+const FIELD_FACTORY_STATE: &str = "pub struct Holder { pub factory: fn() -> crate::Root }\nfn root() -> crate::Root { crate::Root }\npub fn make() -> Holder { Holder { factory: root } }\n";
+
+#[test]
+fn test_rust_a_function_field_of_a_library_value_returns_the_library_type() {
+    // `app::state::make` makes the `Holder` of the library in both crates, and its
+    // `factory` field is declared there, where `crate::Root` names `Library`.
+    let (_directory, index) = shared_root_index(
+        "",
+        "fn main() {}\n",
+        FIELD_FACTORY_STATE,
+        "pub fn invoke() { let value = app::state::make(); let result = (value.factory)(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_method_factory_of_a_library_value_returns_the_library_type() {
+    // `value` is the `Holder` of the library in both crates, so `value.root()` returns
+    // the `Root` of the library.
+    let (_directory, index) = shared_root_index(
+        "",
+        "fn main() {}\n",
+        "pub struct Holder;\nimpl Holder { pub fn root(&self) -> crate::Root { crate::Root } }\npub fn make() -> Holder { Holder }\n",
+        "pub fn invoke() { let value = app::state::make(); let result = value.root(); result.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app/state#Holder/root"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_factory_the_binary_imports_from_the_library_returns_the_library_type() {
+    // `crate::build` names the factory of the library in both crates: the binary
+    // root imports it through the library's crate name.
+    let (_directory, index) = shared_root_index(
+        "pub use state::make as build;\n",
+        "pub use app::state::make as build;\nfn main() {}\n",
+        "pub fn make() -> crate::Root { crate::Root }\n",
+        "pub fn invoke() { let value = crate::build(); value.run(); }\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "/shared#"),
+        owned_calls(&[
+            ("/app/shared#invoke", "/app/state#make"),
+            ("/app/shared#invoke", "/app#Library/run"),
+        ])
+    );
+}
+
+#[test]
+fn test_rust_a_binary_root_reads_a_function_field_in_the_crate_of_its_value() {
+    // The binary root makes one `Holder` in its own module tree and one in the
+    // library; the `factory` field of each returns the `Root` of its crate.
+    let (_directory, index) = shared_root_index(
+        "",
+        "fn main() { let own = state::make(); let made = (own.factory)(); made.run(); let other = app::state::make(); let result = (other.factory)(); result.run(); }\n",
+        FIELD_FACTORY_STATE,
+        "pub fn idle() {}\n",
+    );
+    assert_eq!(
+        calls_owned_by(&index, "#main"),
+        owned_calls(&[
+            ("/app#main", "/app/state#make"),
+            ("/app#main", "/app#Binary/run"),
+            ("/app#main", "/app#Library/run"),
+        ])
+    );
+}
