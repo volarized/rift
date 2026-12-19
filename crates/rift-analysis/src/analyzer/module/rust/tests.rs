@@ -3677,6 +3677,8 @@ fn a_binary_keeps_a_module_its_library_reaches_under_the_library_name() {
             ("src/shared.rs", "Sender", "engine/shared#Sender"),
         ],
     );
+    assert_projected(&prepared, "src/shared.rs", "Sender", &["app/shared#Sender"]);
+    assert_eq!(prepared.rust_crates["src/shared.rs"], "engine");
 }
 
 #[test]
