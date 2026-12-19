@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::context::ContextAnswer;
+use crate::context::{ContextAnswer, is_whole_version};
 use crate::manifest::StaticFileFailure;
 use crate::node::PACKAGE_MANIFEST_FILE_NAME;
 use crate::resolver::{ContextRequest, DependencyResolver, ResolverName, StaticInputs};
 
 /// The lockfile npm keeps beside the manifest it resolved.
-const PACKAGE_LOCK_FILE_NAME: &str = "package-lock.json";
+pub(crate) const PACKAGE_LOCK_FILE_NAME: &str = "package-lock.json";
 /// The `packages` key of the workspace's own root package.
 const ROOT_PACKAGE_KEY: &str = "";
 /// The directory segment every installed package key carries, with its separator.
@@ -57,9 +57,23 @@ impl DependencyResolver for NpmResolver {
 /// The `package-lock.json` document, the field this resolver reads. A `lockfileVersion`
 /// 1 document carries no `packages` map, so it pins nothing.
 #[derive(Deserialize)]
-struct Lockfile {
+pub(crate) struct Lockfile {
     #[serde(default)]
     packages: BTreeMap<String, LockedPackage>,
+}
+
+impl Lockfile {
+    /// The exact version installed for `name`, preferring the hoisted copy.
+    pub(crate) fn version(&self, name: &str) -> Option<&str> {
+        let hoisted = format!("{NODE_MODULES_SEGMENT}{name}");
+        self.packages
+            .get_key_value(&hoisted)
+            .into_iter()
+            .chain(self.packages.iter())
+            .filter_map(|(key, package)| installed_package(key, package))
+            .find(|package| package.name == name && is_whole_version(package.version))
+            .map(|package| package.version)
+    }
 }
 
 /// One entry of the `packages` map, keyed by its install path below the manifest.
@@ -83,7 +97,7 @@ struct LockedPackage {
 }
 
 /// Parses one lockfile document, naming the parser's message when it is not npm's.
-fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
+pub(crate) fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
     serde_json::from_slice(bytes)
         .map_err(|error| StaticFileFailure::unparsable(PACKAGE_LOCK_FILE_NAME, error.to_string()))
 }

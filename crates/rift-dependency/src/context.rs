@@ -197,6 +197,7 @@ pub struct DependencyContext {
     degradations: Vec<Degradation>,
     libraries: BTreeSet<StandardLibrary>,
     versions: BTreeMap<StandardLibrary, LanguageVersion>,
+    typescript_version: Option<LanguageVersion>,
     environments: Vec<EnvironmentObservation>,
 }
 
@@ -275,6 +276,7 @@ impl DependencyContext {
             || self.install_folders != next.install_folders
             || self.libraries != next.libraries
             || self.versions != next.versions
+            || self.typescript_version != next.typescript_version
             || self.degradations != next.degradations;
         if bindings_changed {
             return true;
@@ -333,6 +335,12 @@ impl DependencyContext {
     #[must_use]
     pub const fn standard_library_versions(&self) -> &BTreeMap<StandardLibrary, LanguageVersion> {
         &self.versions
+    }
+
+    /// The TypeScript library version and the file that declares it.
+    #[must_use]
+    pub const fn typescript_version(&self) -> Option<&LanguageVersion> {
+        self.typescript_version.as_ref()
     }
 
     /// Everything the resolvers and probes could not read, in resolver order.
@@ -418,13 +426,14 @@ impl DependencyContext {
             degradations,
             libraries: self.libraries.clone(),
             versions: self.versions.clone(),
+            typescript_version: self.typescript_version.clone(),
             environments: self.environments.clone(),
         }
     }
 
     /// Adds the standard library entries, one per package: an entry whose manager and
     /// name the context already holds is left out, so a lockfile's exact `typescript`
-    /// wins over the requirement `>=0`, and the service never meets two entries for
+    /// wins over a manifest requirement, and the service never meets two entries for
     /// one package. Past [`PACKAGES_MAX`] an entry is dropped like any other.
     pub fn add_standard_libraries(&mut self, answer: StandardLibraryAnswer) {
         let held: BTreeSet<(String, String)> = self
@@ -445,6 +454,9 @@ impl DependencyContext {
         self.inputs.extend(answer.inputs);
         self.libraries.extend(answer.libraries);
         self.versions.extend(answer.versions);
+        if let Some(version) = answer.typescript_version {
+            self.typescript_version = Some(version);
+        }
         self.degradations
             .extend(
                 answer
@@ -713,6 +725,7 @@ impl ContextMerge {
             degradations: self.degradations,
             libraries: BTreeSet::new(),
             versions: BTreeMap::new(),
+            typescript_version: None,
             environments: self.environments,
         };
         context.locate(self.install_folders);
@@ -1246,30 +1259,58 @@ mod tests {
 
     #[test]
     fn test_standard_library_version_keeps_kind_and_file_in_the_context() {
-        let mut inputs = RecordedInspector::default().with_file(
-            format!("{ROOT}/Cargo.toml"),
-            "[package]\nrust-version = '1.90'\n",
-        );
+        let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/Cargo.toml"),
+                "[package]\nrust-version = '1.90'\n",
+            )
+            .with_file(
+                format!("{ROOT}/bun.lock"),
+                r#"{"packages":{"typescript":["typescript@5.9.3", ""]}}"#,
+            );
         let answer = crate::stdlib::standard_library_answer(
             &crate::StandardLibraryRequest {
                 root: Path::new(ROOT),
-                libraries: &[StandardLibrary::Rust],
+                libraries: &[StandardLibrary::Rust, StandardLibrary::Node],
                 execution: false,
             },
             &mut inputs,
         );
         let expected = answer.versions.clone();
+        let typescript = answer
+            .typescript_version
+            .clone()
+            .expect("TypeScript version");
         let mut context = DependencyContext::default();
         context.add_standard_libraries(answer);
 
         assert_eq!(context.standard_library_versions(), &expected);
+        assert_eq!(context.typescript_version(), Some(&typescript));
         assert!(context.depends_on(&project("Cargo.toml")));
+        for file in ["package.json", "package-lock.json", "bun.lock"] {
+            assert!(context.depends_on(&project(file)));
+        }
         assert_eq!(
             context
                 .with_requested(&[], PACKAGES_MAX)
                 .standard_library_versions(),
             &expected
         );
+        assert_eq!(
+            context
+                .with_requested(&[], PACKAGES_MAX)
+                .typescript_version(),
+            Some(&typescript)
+        );
+        context.add_standard_libraries(crate::stdlib::standard_library_answer(
+            &crate::StandardLibraryRequest {
+                root: Path::new(ROOT),
+                libraries: &[StandardLibrary::Rust],
+                execution: false,
+            },
+            &mut inputs,
+        ));
+        assert_eq!(context.typescript_version(), Some(&typescript));
     }
 
     fn requested(name: &str, version: Option<&str>) -> RequestedPackage {

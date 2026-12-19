@@ -209,6 +209,19 @@ enum Workspaces {
 const NODE_MODULES_GLOB: &str = "!**/node_modules/**";
 
 impl PackageManifest {
+    /// The version text declared for a package, including an npm alias to that package.
+    pub(crate) fn dependency_version(&self, name: &str) -> Option<&str> {
+        [
+            &self.dependencies,
+            &self.dev_dependencies,
+            &self.optional_dependencies,
+        ]
+        .into_iter()
+        .flat_map(|map| map.iter())
+        .map(|(key, version)| declared_version(key, version))
+        .find_map(|(declared_name, version)| (declared_name == name).then_some(version))
+    }
+
     /// The `name` this manifest declares.
     pub(crate) fn name(&self) -> Option<&str> {
         self.name.as_deref()

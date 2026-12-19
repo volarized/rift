@@ -8,7 +8,7 @@ use std::str::Split;
 use serde::Deserialize;
 use serde_json_lenient::Value;
 
-use crate::context::ContextAnswer;
+use crate::context::{ContextAnswer, is_whole_version};
 use crate::manifest::StaticFileFailure;
 use crate::node::{
     ALIAS_VERSION_PREFIX, NODE_MODULES_DIRECTORY_NAME, PACKAGE_MANIFEST_FILE_NAME, SCOPE_PREFIX,
@@ -17,7 +17,7 @@ use crate::node::{
 use crate::resolver::{ContextRequest, DependencyResolver, ResolverName, StaticInputs};
 
 /// The lockfile Bun keeps beside a workspace root manifest.
-const BUN_LOCK_FILE_NAME: &str = "bun.lock";
+pub(crate) const BUN_LOCK_FILE_NAME: &str = "bun.lock";
 /// The version prefix naming one of the workspace's own packages, never reported.
 const WORKSPACE_VERSION_PREFIX: &str = "workspace:";
 /// The character between parent and child in a nested `packages` key, and between a
@@ -66,7 +66,7 @@ impl DependencyResolver for BunResolver {
 /// The document is read into a [`Value`] first. The lenient reader accepts a trailing comma
 /// only through a map or sequence visitor, and a field this resolver does not declare, such
 /// as `overrides`, is otherwise skipped by a reader that refuses the comma before its `}`.
-fn parse_lockfile(bytes: &[u8]) -> Result<BunLock, StaticFileFailure> {
+pub(crate) fn parse_lockfile(bytes: &[u8]) -> Result<BunLock, StaticFileFailure> {
     let unparsable = |error: serde_json_lenient::Error| {
         StaticFileFailure::unparsable(BUN_LOCK_FILE_NAME, error.to_string())
     };
@@ -76,10 +76,27 @@ fn parse_lockfile(bytes: &[u8]) -> Result<BunLock, StaticFileFailure> {
 
 /// The `bun.lock` document, the field this resolver reads.
 #[derive(Deserialize)]
-struct BunLock {
+pub(crate) struct BunLock {
     /// Every pinned package keyed by its install location below `node_modules`.
     #[serde(default)]
     packages: BTreeMap<String, LockedPackage>,
+}
+
+impl BunLock {
+    /// The exact version installed for `name`, preferring the hoisted copy.
+    pub(crate) fn version(&self, name: &str) -> Option<&str> {
+        self.packages
+            .get(name)
+            .into_iter()
+            .chain(self.packages.values())
+            .find_map(|package| match package.pin() {
+                Pin::Package {
+                    name: pinned_name,
+                    version,
+                } if pinned_name == name && is_whole_version(version) => Some(version),
+                _ => None,
+            })
+    }
 }
 
 /// One `packages` tuple: its first element spells `<name>@<version>`, and for a registry
