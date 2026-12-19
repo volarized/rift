@@ -382,39 +382,40 @@ fn rust_version(
     inputs: &mut dyn ContextInputs,
     read: &mut Vec<ProjectPath>,
 ) -> VersionOutcome {
-    let pinned = RUST_TOOLCHAIN_FILES
-        .iter()
-        .find_map(|file| {
-            read.push(ProjectPath((*file).to_owned()));
-            let text = pin_text(inputs, &request.root.join(file))?;
-            let pin = rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])?;
-            let (kind, value) = match &pin {
-                Pin::Exact(value) => (LanguageVersionKind::Version, value),
-                Pin::Requirement(value) => (LanguageVersionKind::Requirement, value),
-                Pin::Named(value) => (LanguageVersionKind::Channel, value),
-            };
-            let version = LanguageVersion {
-                kind,
-                value: value.clone(),
-                file: Some(ProjectPath((*file).to_owned())),
-            };
-            Some((pin.selector(), version))
-        })
-        .or_else(|| {
-            let file = crate::cargo::CARGO_MANIFEST_FILE_NAME;
-            read.push(ProjectPath(file.to_owned()));
-            let maximum = inputs.collection().project_size.bytes();
-            let text = file_text(inputs, &request.root.join(file), maximum)?;
-            let value = crate::cargo::rust_version_minimum(&text)?;
-            Some((
-                PackageSelector::Requirement(format!(">={value}")),
-                LanguageVersion {
-                    kind: LanguageVersionKind::Minimum,
-                    value,
-                    file: Some(ProjectPath(file.to_owned())),
-                },
-            ))
-        });
+    let pinned = RUST_TOOLCHAIN_FILES.iter().find_map(|file| {
+        read.push(ProjectPath((*file).to_owned()));
+        let text = pin_text(inputs, &request.root.join(file))?;
+        let pin = rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])?;
+        let (kind, value) = match &pin {
+            Pin::Exact(value) => (LanguageVersionKind::Version, value),
+            Pin::Requirement(value) => (LanguageVersionKind::Requirement, value),
+            Pin::Named(value) => (LanguageVersionKind::Channel, value),
+        };
+        let version = LanguageVersion {
+            kind,
+            value: value.clone(),
+            file: Some(ProjectPath((*file).to_owned())),
+        };
+        Some((pin.selector(), version))
+    });
+    let toolchain_file = pinned
+        .as_ref()
+        .and_then(|(_, version)| version.file.clone());
+    let pinned = pinned.or_else(|| {
+        let file = crate::cargo::CARGO_MANIFEST_FILE_NAME;
+        read.push(ProjectPath(file.to_owned()));
+        let maximum = inputs.collection().project_size.bytes();
+        let text = file_text(inputs, &request.root.join(file), maximum)?;
+        let value = crate::cargo::rust_version_minimum(&text)?;
+        Some((
+            PackageSelector::Requirement(format!(">={value}")),
+            LanguageVersion {
+                kind: LanguageVersionKind::Minimum,
+                value,
+                file: Some(ProjectPath(file.to_owned())),
+            },
+        ))
+    });
     let mut fallback = match pinned {
         Some((selector, version)) => {
             let mut outcome = VersionOutcome::read(selector);
@@ -437,7 +438,7 @@ fn rust_version(
     outcome.version = Some(LanguageVersion {
         kind: LanguageVersionKind::Version,
         value: version,
-        file: None,
+        file: toolchain_file,
     });
     match probe_sysroot(request.root, inputs) {
         Ok(sysroot) => outcome.locate_rust_library(
@@ -521,7 +522,9 @@ pub(crate) fn rustc_version(stdout: &str) -> Option<String> {
 /// the TOML form or one bare channel line.
 #[must_use]
 pub(crate) fn rust_toolchain_pin(text: &str, legacy: bool) -> Option<Pin> {
-    rust_toolchain_channel(text, legacy).map(|channel| rust_channel_pin(&channel))
+    rust_toolchain_channel(text, legacy)
+        .filter(|channel| !channel.is_empty())
+        .map(|channel| rust_channel_pin(&channel))
 }
 
 /// The unmodified channel selected by a TOML or legacy Rust toolchain file.
@@ -537,7 +540,7 @@ pub fn rust_toolchain_channel(text: &str, legacy: bool) -> Option<String> {
         Err(_) if legacy => first_line(text).trim().to_owned(),
         Err(_) => return None,
     };
-    (!channel.is_empty()).then_some(channel)
+    Some(channel)
 }
 
 /// A rustup channel sorted, its host suffix dropped: `1.98-aarch64-apple-darwin` is `1.98`.
@@ -1033,6 +1036,69 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_rust_toolchain_channel_falls_through_to_manifest_minimum() {
+        for (file, text) in [
+            ("rust-toolchain.toml", "[toolchain]\nchannel = ''\n"),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = '  '\n"),
+            ("rust-toolchain", "[toolchain]\nchannel = ''\n"),
+            ("rust-toolchain", "  \n"),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_file(
+                    format!("{ROOT}/Cargo.toml"),
+                    "[package]\nrust-version = '1.90'\n",
+                );
+            let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), range(">=1.90"));
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind: LanguageVersionKind::Minimum,
+                    value: "1.90".to_owned(),
+                    file: Some(ProjectPath("Cargo.toml".to_owned())),
+                },
+                "{file}: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_probe_keeps_toolchain_origin() {
+        for (file, text, origin) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = 'stable'\n",
+                Some("rust-toolchain.toml"),
+            ),
+            ("rust-toolchain", "1.98.1\n", Some("rust-toolchain")),
+            ("Cargo.toml", "[package]\nrust-version = '1.90'\n", None),
+        ] {
+            let mut inputs =
+                rust_probed(RecordedInspector::default().with_file(format!("{ROOT}/{file}"), text));
+            let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), version("1.98.1"));
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind: LanguageVersionKind::Version,
+                    value: "1.98.1".to_owned(),
+                    file: origin.map(|file| ProjectPath(file.to_owned())),
+                },
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_toolchain_channel_keeps_empty_channel() {
+        assert_eq!(
+            rust_toolchain_channel("[toolchain]\nchannel = '  '\n", false),
+            Some(String::new())
+        );
+    }
+
+    #[test]
     fn test_rust_probe_failure_keeps_the_declared_version() {
         for (file, text, kind, value) in [
             (
@@ -1202,7 +1268,7 @@ mod tests {
             LanguageVersion {
                 kind: LanguageVersionKind::Version,
                 value: "1.98.1".to_owned(),
-                file: None,
+                file: Some(ProjectPath("rust-toolchain.toml".to_owned())),
             }
         );
         assert!(answer.degradations.is_empty());

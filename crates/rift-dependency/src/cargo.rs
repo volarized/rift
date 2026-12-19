@@ -15,7 +15,8 @@ pub(crate) const CARGO_MANIFEST_FILE_NAME: &str = "Cargo.toml";
 /// The lockfile Cargo keeps beside a workspace root manifest.
 const CARGO_LOCK_FILE_NAME: &str = "Cargo.lock";
 
-/// The minimum Rust version declared by a package, or by a workspace for its members.
+/// The minimum Rust version declared by a package, or by a workspace for its members,
+/// read only from the root `Cargo.toml`.
 pub(crate) fn rust_version_minimum(text: &str) -> Option<String> {
     let table = text.parse::<toml::Table>().ok()?;
     let workspace_version = || table.get("workspace")?.get("package")?.get("rust-version");
