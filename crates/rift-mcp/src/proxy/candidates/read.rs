@@ -70,7 +70,7 @@ impl RiftProxy {
             return Err(invalid("symbol", "the project answered another symbol"));
         }
         P::qualify(&mut answer, name)?;
-        restore_profile(P::answer_context(&mut answer), params.context());
+        restore_profile(P::answer_context(&mut answer), name);
         let response = crate::output::Json(answer)
             .into_call_tool_result()
             .map(|mut response| {
@@ -196,7 +196,7 @@ impl RiftProxy {
             return Err(invalid("from", "the project answered another pair"));
         }
         super::super::identity::qualify_flows(&mut answer, name)?;
-        restore_profile(answer.context_mut(), params.context.as_ref());
+        restore_profile(answer.context_mut(), name);
         answer.echo(&requested);
         let response = crate::output::Json(answer)
             .into_call_tool_result()
@@ -305,13 +305,15 @@ pub(in crate::proxy) fn candidate_route(
     })
 }
 
-/// Names in `answer` the profile of `requested` that the proxy routed and dropped before
-/// dispatch, so the context line the answer prints reads the same profile when passed back.
+/// Names in `answer` the profile whose backend, `backend`, read it: the backend serves the
+/// profile as its own files, so its answer names none. The profile is the one the context
+/// selected or the one a source or flow endpoint selected, and the context line the answer
+/// prints reads the same profile when passed back.
 pub(in crate::proxy) fn restore_profile(
     answer: &mut Option<rift_protocol::context::AnswerContext>,
-    requested: Option<&ReadContext>,
+    backend: &str,
 ) {
-    let profile = requested.and_then(ReadContext::profile);
+    let profile = super::super::identity::key_profile(backend);
     if let Some(answer) = answer.as_mut()
         && profile.is_some()
     {

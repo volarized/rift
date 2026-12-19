@@ -20,9 +20,9 @@ use crate::server::candidates::{
 use super::RiftProxy;
 
 mod read;
-pub(in crate::proxy) use read::candidate_route;
 #[cfg(test)]
-pub(in crate::proxy) use read::{dispatch_symbols_request, restore_profile};
+pub(in crate::proxy) use read::dispatch_symbols_request;
+pub(in crate::proxy) use read::{candidate_route, restore_profile};
 
 #[derive(Debug)]
 pub(super) enum CandidateAnswer {

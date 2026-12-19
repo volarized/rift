@@ -155,6 +155,12 @@ impl ResolvedContext {
     }
 }
 
+/// The context of a call that names none, read by the server or proxy at `root`: the live
+/// files of the worktree that holds `root`, which is what such a call reads.
+pub(crate) fn served_context(root: &Path) -> ReadContext {
+    ReadContext::default().with_worktree(Worktree::Path(root.display().to_string()))
+}
+
 /// Resolves `context` in the repository that holds `start`.
 ///
 /// The worktree is found by its Git worktree name, by `.` for the main worktree, or by an

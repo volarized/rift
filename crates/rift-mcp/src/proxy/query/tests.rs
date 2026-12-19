@@ -358,8 +358,9 @@ async fn test_an_unnamed_scope_stays_with_the_primary_project_by_default() -> Te
     Ok(())
 }
 
-/// #743: a combined query names the revision it read. A later page sent with that revision
-/// pages the retained answer without asking any project again; another revision is refused.
+/// #743: a combined query names the revision it read and the context it read, under its
+/// heading. A later page sent with that revision pages the retained answer without asking any
+/// project again, with the same context; another revision is refused.
 #[tokio::test]
 async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult {
     let primary = tempfile::tempdir()?;
@@ -394,7 +395,22 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
         )?)
     };
 
-    let first = result(proxy.query_forward(&paged(1, None)?).await??)?;
+    let CallToolResponse::Complete(answered) = proxy.query_forward(&paged(1, None)?).await?? else {
+        return Err("the query answers a complete result".into());
+    };
+    let text = &answered.content[0].as_text().ok_or("text answer")?.text;
+    let line = "context: worktree=. (main worktree)";
+    assert_eq!(text.lines().nth(1), Some(line), "{text}");
+    assert_eq!(text.lines().nth(2), Some(""), "{text}");
+    let first = result(CallToolResponse::Complete(answered))?;
+    let main = primary.path().canonicalize()?.display().to_string();
+    let named = |answer: &QueryResult| {
+        answer
+            .context
+            .as_ref()
+            .map(|context| (format!("context: {context}"), context.worktree.clone()))
+    };
+    assert_eq!(named(&first), Some((line.to_owned(), main.clone())));
     let revision = first
         .revision
         .ok_or("a combined answer names its revision")?;
@@ -411,6 +427,7 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
 
     let second = result(proxy.query_forward(&paged(2, Some(&pinned))?).await??)?;
     assert_eq!(second.revision.as_ref(), Some(&revision));
+    assert_eq!(named(&second), Some((line.to_owned(), main)));
     let pagination = second.pagination.ok_or("second page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (2, 2));
     assert_ne!(first.answer, second.answer, "pages partition the answer");
