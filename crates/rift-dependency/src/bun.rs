@@ -83,19 +83,15 @@ pub(crate) struct BunLock {
 }
 
 impl BunLock {
-    /// The exact version installed for `name`, preferring the hoisted copy.
+    /// The exact version installed at the root for `name`.
     pub(crate) fn version(&self, name: &str) -> Option<&str> {
-        self.packages
-            .get(name)
-            .into_iter()
-            .chain(self.packages.values())
-            .find_map(|package| match package.pin() {
-                Pin::Package {
-                    name: pinned_name,
-                    version,
-                } if pinned_name == name && is_whole_version(version) => Some(version),
-                _ => None,
-            })
+        match self.packages.get(name)?.pin() {
+            Pin::Package {
+                name: pinned_name,
+                version,
+            } if pinned_name == name && is_whole_version(version) => Some(version),
+            _ => None,
+        }
     }
 }
 

@@ -241,7 +241,7 @@ pub struct StandardLibraryRequest<'a> {
 /// What a language version read establishes about the standard library.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LanguageVersionKind {
-    /// One exact release.
+    /// A release version.
     Version,
     /// A range of releases.
     Requirement,
@@ -263,17 +263,21 @@ pub struct LanguageVersion {
 }
 
 impl LanguageVersion {
-    /// The selector the context entry carries for this version: a release exact, a
-    /// minimum as `>=` that release, a range as stated, and a channel as the requirement
-    /// every release admits.
+    /// The selector the context entry carries for this version: a whole release exact,
+    /// a partial release or range as a requirement, a minimum as `>=` that release,
+    /// and a channel as the requirement every release admits.
     #[must_use]
     pub fn selector(&self) -> PackageSelector {
         match self.kind {
-            LanguageVersionKind::Version => PackageSelector::Version(self.value.clone()),
+            LanguageVersionKind::Version if is_whole_version(&self.value) => {
+                PackageSelector::Version(self.value.clone())
+            }
             LanguageVersionKind::Minimum => {
                 PackageSelector::Requirement(format!(">={}", self.value))
             }
-            LanguageVersionKind::Requirement => PackageSelector::Requirement(self.value.clone()),
+            LanguageVersionKind::Version | LanguageVersionKind::Requirement => {
+                PackageSelector::Requirement(self.value.clone())
+            }
             LanguageVersionKind::Channel => any(),
         }
     }
@@ -1042,7 +1046,11 @@ fn pin_text(inputs: &mut dyn StaticInputs, path: &Path) -> Option<String> {
     file_text(inputs, path, maximum)
 }
 
-fn file_text(inputs: &mut dyn StaticInputs, path: &Path, bytes_max: u64) -> Option<String> {
+pub(crate) fn file_text(
+    inputs: &mut dyn StaticInputs,
+    path: &Path,
+    bytes_max: u64,
+) -> Option<String> {
     match inputs.read_file(path, bytes_max) {
         FileObservation::Bytes { bytes, .. } => String::from_utf8(bytes).ok(),
         FileObservation::Absent | FileObservation::OverBound { .. } => None,
@@ -1896,10 +1904,6 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
                 r#"{"packages":{"node_modules/typescript":{"version":"5.9.3"}}}"#,
             ),
             (
-                "package-lock.json",
-                r#"{"packages":{"node_modules/ts":{"name":"typescript","version":"5.9.3"}}}"#,
-            ),
-            (
                 "bun.lock",
                 r#"{
                     // Bun writes JSONC.
@@ -2051,10 +2055,6 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             (
                 "package-lock.json",
                 r#"{"packages":{"node_modules/@types/node":{"version":"22.10.2"}}}"#,
-            ),
-            (
-                "package-lock.json",
-                r#"{"packages":{"node_modules/node-types":{"name":"@types/node","version":"22.10.2"}}}"#,
             ),
             (
                 "bun.lock",
@@ -2336,7 +2336,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
         for (text, expected, kind) in [
             (
                 "java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }",
-                version("21"),
+                range("21"),
                 LanguageVersionKind::Version,
             ),
             (
@@ -2358,6 +2358,66 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
                 assert!(answer.inputs.contains(&ProjectPath(file.to_owned())));
                 assert!(is_pin_file(&ProjectPath(file.to_owned())));
             }
+        }
+    }
+
+    #[test]
+    fn test_partial_jvm_versions_use_requirement_selectors() {
+        for (library, file, text, name, value) in [
+            (StandardLibrary::Java, ".java-version", "21", "java", "21"),
+            (
+                StandardLibrary::Java,
+                "pom.xml",
+                "<project><properties><maven.compiler.release>17</maven.compiler.release></properties></project>",
+                "java",
+                "17",
+            ),
+            (
+                StandardLibrary::Kotlin,
+                "build.gradle.kts",
+                "plugins { kotlin(\"jvm\") version \"2.1\" }",
+                "kotlin",
+                "2.1",
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default().with_file(format!("{ROOT}/{file}"), text);
+            let answer = answer(&[library], false, &mut inputs);
+            assert_eq!(selector_of(&answer, name), range(value));
+            assert_eq!(answer.versions[&library].kind, LanguageVersionKind::Version);
+            assert_eq!(answer.versions[&library].value, value);
+            let declared = answer.versions[&library].clone();
+            let mut context = crate::context::DependencyContext::default();
+            context.add_standard_libraries(answer);
+            let entry = context
+                .entries()
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("standard library entry");
+            assert_eq!(context.declared_version(entry), Some(&declared));
+        }
+    }
+
+    #[test]
+    fn test_nested_node_packages_fall_through_to_manifest_ranges() {
+        for (file, lockfile) in [
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/agent-a/node_modules/typescript":{"version":"3.9.10"},"node_modules/agent-a/node_modules/@types/node":{"version":"16.0.0"}}}"#,
+            ),
+            (
+                "bun.lock",
+                r#"{"packages":{"agent-a/typescript":["typescript@3.9.10", ""],"agent-a/@types/node":["@types/node@16.0.0", ""]}}"#,
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), lockfile)
+                .with_file(
+                    format!("{ROOT}/package.json"),
+                    r#"{"devDependencies":{"typescript":"~5.9.0"}}"#,
+                );
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "typescript"), range("~5.9.0"));
+            assert_eq!(selector_of(&answer, "node"), range(">=0"));
         }
     }
 
@@ -2385,7 +2445,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             &mut inputs,
         );
         assert_eq!(selector_of(&answer, "kotlin"), version("2.1.0"));
-        assert_eq!(selector_of(&answer, "java"), version("21"));
+        assert_eq!(selector_of(&answer, "java"), range("21"));
         for library in [StandardLibrary::Java, StandardLibrary::Kotlin] {
             assert_eq!(
                 answer.versions[&library].file,
@@ -2400,7 +2460,7 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
         let mut inputs =
             RecordedInspector::default().with_file(format!("{ROOT}/.java-version"), "21");
         let answer = answer(&[StandardLibrary::Kotlin], false, &mut inputs);
-        assert_eq!(selector_of(&answer, "java"), version("21"));
+        assert_eq!(selector_of(&answer, "java"), range("21"));
         assert_eq!(selector_of(&answer, "kotlin"), range(">=0"));
         assert_eq!(
             answer.libraries,
