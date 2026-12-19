@@ -317,6 +317,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.configure_write_failed",
                 "rift.cli.server_already_serving",
                 "rift.cli.server_election_unreleased",
+                "rift.cli.server_holder_unknown",
                 "rift.cli.server_logs_unavailable",
                 "rift.cli.server_spawn_failed",
                 "rift.cli.server_start_exited",

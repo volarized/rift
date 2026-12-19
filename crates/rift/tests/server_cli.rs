@@ -1026,20 +1026,96 @@ fn server_table(port: u16) -> String {
     format!("{PROBES_DISABLED}[server]\nidle_timeout = \"60s\"\nport = {port}\n")
 }
 
+/// A repository whose first index build outlasts the stops below: the large fixture,
+/// committed, so its server serves through the repository's election and builds each
+/// workspace on its first request.
+fn slow_first_build_repository() -> TestResult<tempfile::TempDir> {
+    let directory = workspace()?;
+    write_large_fixture(directory.path())?;
+    rift_history::fixture::init(directory.path());
+    rift_history::fixture::commit_all(directory.path(), "add the workspace");
+    Ok(directory)
+}
+
+/// Longest wait for one request that builds a workspace before it answers.
+const WORKSPACE_BUILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Lists the served tools of the workspace `serving` names: its first request, which
+/// builds the workspace and starts its first index build. Answers the raw HTTP answer.
+fn admit_workspace(serving: &ServerLock) -> TestResult<String> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    }))?;
+    let head = format!(
+        "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Length: {length}\r\nConnection: close\r\n\r\n",
+        port = serving.port,
+        token = serving.token,
+        length = body.len()
+    );
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, serving.port));
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(WORKSPACE_BUILD_REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body)?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    Ok(answer)
+}
+
+/// The `/api/status` document of the server `serving` names.
+fn server_status(serving: &ServerLock) -> TestResult<serde_json::Value> {
+    let head = format!(
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Connection: close\r\n\r\n",
+        port = serving.port,
+        token = serving.token,
+    );
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, serving.port));
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(head.as_bytes())?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    answer_body(&answer)
+}
+
+/// Admits the workspace `serving` names, then requires its first index build in progress.
+fn require_first_build_running(serving: &ServerLock) -> TestResult {
+    let admitted = admit_workspace(serving)?;
+    assert!(
+        admitted.starts_with("HTTP/1.1 200"),
+        "the server answers its first request: {admitted}"
+    );
+    let status = server_status(serving)?;
+    assert_eq!(
+        status["index"]["indexing"], true,
+        "the first index build still runs: {status}"
+    );
+    Ok(())
+}
+
+/// A stop and a restart reach a server whose first index build runs: each ends the build
+/// and returns within the CLI's stop wait, and the restarted process serves under the
+/// changed `[server]` table.
 #[test]
 fn stop_and_restart_during_a_slow_first_build_finish_within_the_stop_timeout() -> TestResult {
-    let directory = workspace()?;
+    let directory = slow_first_build_repository()?;
     let root = directory.path();
-    write_large_fixture(root)?;
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
 
     let started = rift(root, &["server", "start"])?;
     require_success(&started, "start")?;
     let first = serving_document(root).ok_or("probe must report the started server")?;
+    require_first_build_running(&first)?;
 
-    // The first index build of the large fixture still runs: a new `[server]` value and a
-    // restart must not wait for it.
     let port = assigned_port()?;
     fs::write(root.join("rift.toml"), server_table(port))?;
     let restart_began = std::time::Instant::now();
@@ -1047,7 +1123,7 @@ fn stop_and_restart_during_a_slow_first_build_finish_within_the_stop_timeout() -
     let restart_took = restart_began.elapsed();
     require_success(&restarted, "restart during the first build")?;
     assert!(
-        restart_took < STOP_WAIT_MAX + START_WAIT_MAX,
+        restart_took < STOP_WAIT_MAX,
         "the restart took {restart_took:?}"
     );
     let second = serving_document(root).ok_or("probe must report the restarted server")?;
@@ -1060,7 +1136,7 @@ fn stop_and_restart_during_a_slow_first_build_finish_within_the_stop_timeout() -
         "the restart applies the new [server] port"
     );
     assert_eq!(second.server.port, Some(port), "{:?}", second.server);
-    search_request(second.port, &second.token, "beacon")?;
+    require_first_build_running(&second)?;
 
     let stop_began = std::time::Instant::now();
     let stopped = rift(root, &["server", "stop"])?;
