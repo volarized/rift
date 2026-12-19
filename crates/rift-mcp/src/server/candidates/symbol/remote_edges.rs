@@ -7,8 +7,8 @@ use rift_error::{RiftError, errors};
 use rift_protocol::{
     context::PublicationAgreement,
     identity::{Registry, SourceAddress, SourceNamespace, SymbolAddress, SymbolNamespace},
-    mcp_edges::{CandidateEdges, EdgesParams, EdgesResult, SymbolEdgesResult},
-    mcp_symbol::{SymbolsParams, SymbolsResult},
+    mcp_edges::{CandidateEdges, EdgesRequest, EdgesResult, SymbolEdgesResult},
+    mcp_symbol::{SymbolsRequest, SymbolsResult},
     revision::Revision,
     symbol_read::{SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason},
 };
@@ -26,7 +26,7 @@ struct ReleaseGroup {
 pub(super) async fn read(
     server: &RiftMcp,
     resolved: &ResolvedWorkspace,
-    mut params: EdgesParams,
+    mut params: EdgesRequest,
     deadline: RequestDeadline,
 ) -> Result<EdgesResult, ToolFailure> {
     pin_request(resolved, &mut params).map_err(read_failure)?;
@@ -41,7 +41,7 @@ pub(super) async fn read(
                 .map_err(read_failure)?,
         )
         .map_err(read_failure)?;
-    let request = SymbolsParams {
+    let request = SymbolsRequest {
         context: params.context.clone(),
         fqdn: params.fqdn.clone(),
         revision: params.revision.clone(),
@@ -126,7 +126,7 @@ impl SelectedEdges {
         &mut self,
         group: &ReleaseGroup,
         answers: Vec<SymbolEdgesResult>,
-        params: &EdgesParams,
+        params: &EdgesRequest,
     ) {
         for answer in answers {
             if let Some((index, _, _)) = group
@@ -139,7 +139,7 @@ impl SelectedEdges {
         }
     }
 
-    fn finish(self, params: &EdgesParams) -> Result<EdgesResult, RiftError> {
+    fn finish(self, params: &EdgesRequest) -> Result<EdgesResult, RiftError> {
         let result = EdgesResult {
             revision: self.revision,
             symbols: self.symbols,
@@ -152,7 +152,7 @@ impl SelectedEdges {
     }
 }
 
-fn pin_request(resolved: &ResolvedWorkspace, params: &mut EdgesParams) -> Result<(), RiftError> {
+fn pin_request(resolved: &ResolvedWorkspace, params: &mut EdgesRequest) -> Result<(), RiftError> {
     let Some(source) = params.source.as_ref() else {
         return if params
             .revision
@@ -236,7 +236,7 @@ fn release_group(
 
 async fn acquire(
     client: &GlobalClient,
-    params: &EdgesParams,
+    params: &EdgesRequest,
     group: &ReleaseGroup,
     capabilities: &rift_cloud_client::Capabilities,
     agreement: &mut PublicationAgreement,

@@ -1221,7 +1221,7 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
     let requests = [
         (
             "symbols",
-            json!({ "fqdn": workspace_client::symbol_request(&id)?["fqdn"], "unknown": true }),
+            json!({ "fqdn": workspace_client::symbol_request(&id)?["symbol"], "unknown": true }),
         ),
         (
             "search",
@@ -1518,7 +1518,7 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     let refused = [
         (
             "symbols",
-            json!({ "fqdn": workspace_client::symbol_request(&id)?["fqdn"], "revision": "rift://revision/git/HEAD@{1}" }),
+            json!({ "fqdn": workspace_client::symbol_request(&id)?["symbol"], "revision": "rift://revision/git/HEAD@{1}" }),
             "field revision",
         ),
         (

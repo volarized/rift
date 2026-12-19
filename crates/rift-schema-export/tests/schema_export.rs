@@ -913,11 +913,11 @@ fn edges_source_registry_accepts_canonical_endpoints() {
             })
         };
         assert!(
-            serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request(registry))
+            serde_json::from_value::<rift_protocol::mcp_edges::EdgesRequest>(request(registry))
                 .is_ok()
         );
         assert!(
-            serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request("INVALID/"))
+            serde_json::from_value::<rift_protocol::mcp_edges::EdgesRequest>(request("INVALID/"))
                 .is_err()
         );
     }
@@ -926,8 +926,10 @@ fn edges_source_registry_accepts_canonical_endpoints() {
 /// Edge sources use the shared address schema and retain each selected registry.
 #[test]
 fn edges_source_uses_the_shared_source_address_contract() {
-    let schema = serde_json::to_value(schemars::schema_for!(rift_protocol::mcp_edges::EdgesParams))
-        .expect("edge request schema");
+    let schema = serde_json::to_value(schemars::schema_for!(
+        rift_protocol::mcp_edges::EdgesRequest
+    ))
+    .expect("edge request schema");
     let source = dereference(&schema["properties"]["source"], &schema);
     let address = source["anyOf"]
         .as_array()
@@ -948,7 +950,7 @@ fn edges_source_uses_the_shared_source_address_contract() {
         ("npm", "npmjs.org", "typescript"),
         ("pypi", "pypi.org", "python"),
     ] {
-        let request: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(serde_json::json!({
+        let request: rift_protocol::mcp_edges::EdgesRequest = serde_json::from_value(serde_json::json!({
             "fqdn": format!("rift://symbol/{language}/demo#run"),
             "source": format!("rift://source?namespace={namespace}&registry={registry}&package=demo&revision=1.0.0&path=src/main")
         })).expect("source-selected registry");

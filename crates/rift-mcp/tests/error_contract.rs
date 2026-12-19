@@ -568,14 +568,12 @@ async fn package_and_runtime_pages_are_checked_before_release_selection() -> Tes
         workspace_client::served_workspace(&[], Some(configuration)).await?;
     let selections = [
         json!({
-            "fqdn": "rift://symbol/rust/demo#beacon",
-            "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
-            "revision": "rift://revision/cargo/demo@1.0.0",
+            "symbol": "rift://symbol/rust/demo#beacon",
+            "context": "package=pkg:cargo/demo@1.0.0",
         }),
         json!({
-            "fqdn": "rift://symbol/python/os#getcwd",
-            "context": {"kind": "runtime", "runtime": "cpython"},
-            "revision": "rift://revision/stdlib/cpython@3.12.9",
+            "symbol": "rift://symbol/python/os#getcwd",
+            "source": "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&key=os.getcwd",
         }),
     ];
     for tool in ["symbols", "edges"] {

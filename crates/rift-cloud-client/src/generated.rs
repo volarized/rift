@@ -1843,7 +1843,8 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
         }
     }
 }
-/// Reads independent candidates for each public symbol address in request order.
+/// Reads independent candidates for each public symbol address in request order, at one
+/// namespace and revision: the request of the global API and of a resolved `symbols` call.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2524,7 +2525,8 @@ pub struct CandidateFlowStep {
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
-/// Reads the edges of each selected candidate of one symbol address, or of a list.
+/// Reads the edges of each selected candidate of one symbol address, or of a list, at one
+/// namespace and revision: the request of the global API and of a resolved `edges` call.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,

@@ -1,5 +1,5 @@
 use super::{OperationFixture, StatusCode, assert_registered_field, operation_client};
-use rift_protocol::mcp_symbol::SymbolsParams;
+use rift_protocol::mcp_symbol::SymbolsRequest;
 use serde_json::{Value, json};
 
 const OTHER_RESOLVER: &str = "rift://source?namespace=local&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
@@ -9,7 +9,7 @@ const OTHER_PATH: &str = "rift://source?namespace=stdlib&runtime=cpython&path=ty
 
 #[tokio::test]
 async fn runtime_candidates_keep_the_selected_release_and_source() {
-    let request:SymbolsParams=serde_json::from_value(json!({"fqdn":"rift://symbol/python/json#dumps","revision":"rift://revision/stdlib/cpython@3.13.0"})).expect("request");
+    let request:SymbolsRequest=serde_json::from_value(json!({"fqdn":"rift://symbol/python/json#dumps","revision":"rift://revision/stdlib/cpython@3.13.0"})).expect("request");
     let value = json!({"revision":"rift://revision/stdlib/cpython@3.13.0","symbols":[{"fqdn":"rift://symbol/python/json#dumps","candidates":[{"symbol":{"fqdn":"rift://symbol/python/json#dumps","name":"dumps","kind":"function"},"sources":[{"uri":"rift://source?namespace=stdlib&runtime=cpython&revision=3.13.0&path=json/__init__.py#0-5","language":"python","origin":{"location":"stdlib","source_kind":"authored","runtime":{"runtime":"cpython","version":"3.13.0"}}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]});
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(value.clone())).await;
     let answer = client

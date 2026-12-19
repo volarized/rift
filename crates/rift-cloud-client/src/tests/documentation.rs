@@ -65,7 +65,7 @@ fn mixed_search_request() -> PackageSearchRequest {
     request
 }
 
-fn mixed_symbol_request() -> SymbolsParams {
+fn mixed_symbol_request() -> SymbolsRequest {
     let mut request = symbol_request();
     request
         .include

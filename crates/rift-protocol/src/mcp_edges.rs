@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::context::ReadContext;
 use crate::identity::{SourceAddress, SymbolAddress};
 use crate::producer::FactProducer;
 use crate::read::{
@@ -16,6 +17,7 @@ use crate::symbol_read::SymbolFqdns;
 use crate::symbol_read::{
     SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
 };
+use rift_error::RiftError;
 
 /// Optional projections of an edge read. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -27,15 +29,93 @@ pub struct EdgesInclude {
     pub providers: bool,
 }
 
-/// Reads the edges of each selected candidate of one symbol address, or of a list.
+/// One projection an `edges` call adds to each edge.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeProjection {
+    /// The tool that found each edge.
+    Providers,
+}
+
+/// Reads every edge of one symbol, or of a list, in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.109"))]
+#[schemars(extend("examples" = [
+    {"symbol": "rift://symbol/typescript/app/parser#parse"},
+    {"symbol": "rift://symbol/typescript/app/parser#parse", "direction": "out", "include": ["providers"], "context": "worktree=agent-a"}
+]))]
+pub struct EdgesParams {
+    /// What to read. Absent, the live files of the main worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ReadContext>,
+    /// One symbol address, or a list of up to 100.
+    pub symbol: SymbolFqdns,
+    /// `in` or `out`. Absent, both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<TraversalDirection>,
+    /// One source of the symbol. Absent, every source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAddress>,
+    /// Complete resolver binding of one candidate. Partial bindings do not match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SymbolBinding>,
+    /// `providers` adds the tool that found each edge.
+    #[serde(
+        default,
+        deserialize_with = "crate::mcp_projection::deserialize_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<EdgeProjection>")]
+    pub include: BTreeSet<EdgeProjection>,
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Entries per page.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
+    pub max_results: u64,
+}
+
+impl EdgesParams {
+    /// The edge read this call selects: the namespace and the commit of its context.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::identity::candidate_context`].
+    pub fn request(&self) -> Result<EdgesRequest, RiftError> {
+        let (context, revision) = crate::identity::candidate_context(self.context.as_ref())?;
+        let include = (!self.include.is_empty()).then(|| EdgesInclude {
+            providers: self.include.contains(&EdgeProjection::Providers),
+        });
+        Ok(EdgesRequest {
+            context,
+            fqdn: self.symbol.clone(),
+            revision,
+            source: self.source.clone(),
+            binding: self.binding.clone(),
+            direction: self.direction,
+            include,
+            page: self.page,
+            edge_cursor: None,
+            max_results: self.max_results,
+        })
+    }
+}
+
+/// Reads the edges of each selected candidate of one symbol address, or of a list, at one
+/// namespace and revision: the request of the global API and of a resolved `edges` call.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "EdgesParams")]
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
     {"fqdn": "rift://symbol/typescript/app/parser#parse"},
     {"fqdn": "rift://symbol/typescript/app/parser#parse", "direction": "out", "include": {"providers": true}}
 ]))]
-pub struct EdgesParams {
+pub struct EdgesRequest {
     /// Source owner selected for this read. Omitted selects the served project.
     #[serde(
         default,
@@ -85,7 +165,7 @@ fn default_max_results() -> u64 {
     MAX_RESULTS_DEFAULT
 }
 
-impl EdgesParams {
+impl EdgesRequest {
     /// The candidate selection of one address, shared with `symbols`.
     #[must_use]
     pub fn candidate(&self, fqdn: &SymbolAddress) -> SymbolCandidatesParams {
@@ -334,7 +414,7 @@ pub struct EdgesResult {
 impl EdgesResult {
     /// Checks that every result answers its requested public address.
     #[must_use]
-    pub fn is_valid_for_request(&self, request: &EdgesParams) -> bool {
+    pub fn is_valid_for_request(&self, request: &EdgesRequest) -> bool {
         self.symbols.len() == request.fqdn.as_slice().len()
             && self
                 .symbols
@@ -356,7 +436,7 @@ mod tests {
     #[test]
     fn candidates_carry_occurrence_entries_and_empty_selections()
     -> Result<(), Box<dyn std::error::Error>> {
-        let request: EdgesParams = serde_json::from_value(json!({
+        let request: EdgesRequest = serde_json::from_value(json!({
             "fqdn": [ID, "rift://symbol/typescript/app#main"],
             "direction": "out",
             "include": {"providers": true}
@@ -382,7 +462,7 @@ mod tests {
         let mut invalid_cursor = answer.clone();
         invalid_cursor.symbols[0].next_cursor = Some(String::new());
         assert!(!invalid_cursor.is_valid_for_request(&request));
-        let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
+        let schema = serde_json::to_value(schemars::schema_for!(EdgesRequest))?;
         let validator = jsonschema::validator_for(&schema)?;
         assert!(validator.is_valid(&json!({"fqdn": ID})));
         assert!(!validator.is_valid(&json!({"fqdn": ID, "include": ["edges"]})));
@@ -421,7 +501,8 @@ mod tests {
             "kind": "calls", "kinds": ["calls"],
             "entries": [{"range": {"start": 30, "end": 36}, "derivation": "resolution"}]
         });
-        let request: EdgesParams = serde_json::from_value(json!({"fqdn": ID, "direction": "out"}))?;
+        let request: EdgesRequest =
+            serde_json::from_value(json!({"fqdn": ID, "direction": "out"}))?;
         let candidate = request.candidate(&request.fqdn.as_slice()[0]);
         let out = [TraversalDirection::Out];
         let incoming = [TraversalDirection::In];
@@ -433,7 +514,7 @@ mod tests {
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
         }))?;
         assert!(!empty_page.is_valid_for_request(&candidate, &out));
-        let other_file: EdgesParams = serde_json::from_value(json!({
+        let other_file: EdgesRequest = serde_json::from_value(json!({
             "fqdn": ID, "source": "rift://source?namespace=local&path=other.ts"
         }))?;
         let other_file = other_file.candidate(&other_file.fqdn.as_slice()[0]);
@@ -479,7 +560,7 @@ mod tests {
                 "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
             }))
         };
-        let request: EdgesParams = serde_json::from_value(json!({"fqdn": ID, "direction": "in"}))?;
+        let request: EdgesRequest = serde_json::from_value(json!({"fqdn": ID, "direction": "in"}))?;
         let candidate = request.candidate(&request.fqdn.as_slice()[0]);
         let incoming = [TraversalDirection::In];
         let selected = reaching("rift://source?namespace=local&path=parser.ts#0-48", None);
@@ -493,6 +574,41 @@ mod tests {
             .ok_or("entry")?
             .remove("target_source");
         assert!(!answer(vec![binding_only])?.is_valid_for_request(&candidate, &incoming));
+        Ok(())
+    }
+
+    #[test]
+    fn tool_arguments_take_symbol_context_direction_and_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plain: EdgesParams = serde_json::from_value(json!({"symbol": ID}))?;
+        assert_eq!((plain.page, plain.max_results), (1, 10));
+        let read = plain.request()?;
+        assert!(read.context.is_local() && read.revision.is_none() && read.include.is_none());
+        let selected: EdgesParams = serde_json::from_value(json!({
+            "symbol": [ID], "context": "worktree=agent-a&revision=HEAD~1",
+            "direction": "in", "include": ["providers"], "page": 3, "max_results": 4
+        }))?;
+        let read = selected.request()?;
+        assert_eq!(read.revision, Some(Revision::git("HEAD~1")?));
+        assert_eq!(read.include, Some(EdgesInclude { providers: true }));
+        assert_eq!(read.directions(), vec![TraversalDirection::In]);
+        assert_eq!(
+            (read.page, read.max_results, read.edge_cursor),
+            (3, 4, None)
+        );
+        for removed in [
+            json!({"fqdn": ID}),
+            json!({"symbol": ID, "revision": "rift://revision/git/main"}),
+            json!({"symbol": ID, "registry": "crates.io"}),
+            json!({"symbol": ID, "edge_cursor": "next"}),
+            json!({"symbol": ID, "include": {"providers": true}}),
+        ] {
+            assert!(serde_json::from_value::<EdgesParams>(removed).is_err());
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        assert!(validator.is_valid(&json!({"symbol": ID, "context": "worktree=."})));
+        assert!(!validator.is_valid(&json!({"symbol": ID, "include": ["edges"]})));
         Ok(())
     }
 }

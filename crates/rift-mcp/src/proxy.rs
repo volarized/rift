@@ -565,7 +565,12 @@ impl RiftProxy {
                 request.arguments.clone().unwrap_or_default().into(),
             ) {
                 Ok(params) => {
-                    self.candidate_backend(request, &params.context, params.source.as_ref())
+                    match rift_protocol::identity::candidate_context(params.context.as_ref()) {
+                        Ok((owner, _)) => {
+                            self.candidate_backend(request, &owner, params.source.as_ref())
+                        }
+                        Err(_) => Ok(self),
+                    }
                 }
                 Err(_) => Ok(self),
             };

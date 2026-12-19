@@ -7,9 +7,9 @@ use rift_error::{RiftError, errors};
 use rift_index::ProviderClaims;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
-use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
+use rift_protocol::mcp_edges::{EdgesRequest, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
-use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolsRequest, SymbolsResult};
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
 mod release;
@@ -18,7 +18,7 @@ impl RiftMcp {
     /// Reads selected candidates from one accepted workspace publication or released source.
     pub(in crate::server) async fn read_symbols(
         &self,
-        mut params: SymbolsParams,
+        mut params: SymbolsRequest,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
             .map_err(read_failure)?;
@@ -67,7 +67,7 @@ impl RiftMcp {
     async fn release_symbols(
         &self,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
-        mut params: SymbolsParams,
+        mut params: SymbolsRequest,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         let (mut registry, mut revision) = params
             .source
@@ -127,7 +127,7 @@ impl RiftMcp {
         let context = owner
             .with_registry(registry.as_ref())
             .map_err(read_failure)?;
-        let params: SymbolsParams = serde_json::from_value(serde_json::json!({
+        let params: SymbolsRequest = serde_json::from_value(serde_json::json!({
             "fqdn": address, "revision": revision, "context": context
         }))
         .map_err(|error| {
@@ -155,7 +155,7 @@ impl RiftMcp {
     async fn symbols_in_publication(
         &self,
         resolved: &super::super::ResolvedWorkspace,
-        params: SymbolsParams,
+        params: SymbolsRequest,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         let remote = !params.context.is_local()
             || params.source.as_ref().is_some_and(|source| {
@@ -185,7 +185,7 @@ impl RiftMcp {
     /// Reads the edges of each selected candidate from its accepted publication.
     pub(in crate::server) async fn read_edges(
         &self,
-        mut params: EdgesParams,
+        mut params: EdgesRequest,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
             .map_err(read_failure)?;
@@ -532,7 +532,7 @@ fn git_state(
 
 fn candidate_read(
     reads: &rift_server::ReadService,
-    params: &SymbolsParams,
+    params: &SymbolsRequest,
 ) -> Result<SymbolsResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let symbols = params
@@ -557,7 +557,7 @@ fn candidate_read(
 
 fn edge_read(
     reads: &rift_server::ReadService,
-    params: &EdgesParams,
+    params: &EdgesRequest,
     claims: &rift_index::ProviderClaims,
 ) -> Result<EdgesResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
@@ -706,7 +706,7 @@ mod tests {
 
     async fn read_one(
         server: &RiftMcp,
-        params: SymbolsParams,
+        params: SymbolsRequest,
     ) -> Result<SymbolCandidatesResult, ToolFailure> {
         let Json(mut answer) = server.read_symbols(params).await?;
         assert_eq!(
@@ -717,7 +717,7 @@ mod tests {
         Ok(answer.symbols.remove(0))
     }
 
-    fn request() -> TestResult<SymbolsParams> {
+    fn request() -> TestResult<SymbolsRequest> {
         Ok(serde_json::from_value(json!({
             "fqdn": "rift://symbol/typescript/index#known",
             "include": ["signatures", "documentation"]
@@ -773,8 +773,8 @@ mod tests {
             "fqdn": ["rift://symbol/typescript/index#known", "rift://symbol/typescript/index#missing"],
             "source": "rift://source?namespace=local&path=index.ts"
         });
-        let symbols: SymbolsParams = serde_json::from_value(request.clone())?;
-        let edges: EdgesParams = serde_json::from_value(request)?;
+        let symbols: SymbolsRequest = serde_json::from_value(request.clone())?;
+        let edges: EdgesRequest = serde_json::from_value(request)?;
         let Err(ToolFailure::Registered(symbols, _)) = server.read_symbols(symbols).await else {
             return Err("a failed selection must fail the symbol list".into());
         };
@@ -924,7 +924,7 @@ mod tests {
     }
 
     async fn read_edges_of(server: &RiftMcp, name: &str) -> TestResult<EdgesResult> {
-        let params: EdgesParams = serde_json::from_value(json!({
+        let params: EdgesRequest = serde_json::from_value(json!({
             "fqdn": format!("rift://symbol/typescript/index#{name}"),
             "include": {"providers": true}
         }))?;
@@ -1093,7 +1093,7 @@ mod tests {
         source.push_str("export function lonely() { return 0; }\n");
         let (_directory, server) = edge_server(&source).await?;
         for direction in [TraversalDirection::In, TraversalDirection::Out] {
-            let params: EdgesParams = serde_json::from_value(json!({
+            let params: EdgesRequest = serde_json::from_value(json!({
                 "fqdn": "rift://symbol/typescript/index#hub", "direction": direction, "max_results": 100
             }))?;
             let answer = server.read_edges(params).await?.0;
@@ -1147,7 +1147,7 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let params: EdgesParams =
+        let params: EdgesRequest =
             serde_json::from_value(json!({"fqdn": "rift://symbol/python/main#known"}))?;
         let answer = server.read_edges(params).await?.0;
         let candidate = only_candidate(&answer, "known")?;
@@ -1215,10 +1215,10 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let id = |name: &str| format!("rift://symbol/typescript/index#{name}");
-        let one: SymbolsParams = serde_json::from_value(json!({"fqdn":id("load")}))?;
-        let listed: SymbolsParams = serde_json::from_value(json!({"fqdn":[id("load")]}))?;
+        let one: SymbolsRequest = serde_json::from_value(json!({"fqdn":id("load")}))?;
+        let listed: SymbolsRequest = serde_json::from_value(json!({"fqdn":[id("load")]}))?;
         assert_eq!(one, listed);
-        let params: SymbolsParams =
+        let params: SymbolsRequest =
             serde_json::from_value(json!({"fqdn":[id("load"),id("absent"),id("parse")]}))?;
         let answer = server.read_symbols(params.clone()).await?.0;
         assert!(answer.is_valid_for_request(&params));
