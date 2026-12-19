@@ -534,7 +534,7 @@ fn stop_line_of(stderr: &str) -> TestResult<&str> {
         .ok_or_else(|| format!("serving must end before the process leaves: {stderr:?}").into())
 }
 
-fn serving_document(root: &Path) -> Option<ServerLock> {
+pub(crate) fn serving_document(root: &Path) -> Option<ServerLock> {
     match probe(root) {
         ServerPresence::Serving(lock) => Some(*lock),
         ServerPresence::Starting | ServerPresence::Stale(_) | ServerPresence::Absent => None,
@@ -1014,6 +1014,281 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
         "{:?}",
         stdout_of(&stopped_again)
     );
+    failure_window.passed();
+    Ok(())
+}
+
+/// Longest a `rift server stop` waits for a server to leave, as the CLI bounds it.
+const STOP_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// The `[server]` table of a fixture whose server binds `port`.
+fn server_table(port: u16) -> String {
+    format!("{PROBES_DISABLED}[server]\nidle_timeout = \"60s\"\nport = {port}\n")
+}
+
+/// A repository whose first index build outlasts the stops below: the large fixture,
+/// committed, so its server serves through the repository's election and builds each
+/// workspace on its first request.
+fn slow_first_build_repository() -> TestResult<tempfile::TempDir> {
+    let directory = workspace()?;
+    write_large_fixture(directory.path())?;
+    rift_history::fixture::init(directory.path());
+    rift_history::fixture::commit_all(directory.path(), "add the workspace");
+    Ok(directory)
+}
+
+/// Longest wait for one request that builds a workspace before it answers.
+const WORKSPACE_BUILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Lists the served tools of the workspace `serving` names: its first request, which
+/// builds the workspace and starts its first index build. Answers the raw HTTP answer.
+fn admit_workspace(serving: &ServerLock) -> TestResult<String> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    }))?;
+    let head = format!(
+        "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Length: {length}\r\nConnection: close\r\n\r\n",
+        port = serving.port,
+        token = serving.token,
+        length = body.len()
+    );
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, serving.port));
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(WORKSPACE_BUILD_REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body)?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    Ok(answer)
+}
+
+/// The `/api/status` document of the server `serving` names.
+fn server_status(serving: &ServerLock) -> TestResult<serde_json::Value> {
+    let head = format!(
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+         Connection: close\r\n\r\n",
+        port = serving.port,
+        token = serving.token,
+    );
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, serving.port));
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(head.as_bytes())?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    answer_body(&answer)
+}
+
+/// Admits the workspace `serving` names, then requires its first index build in progress.
+fn require_first_build_running(serving: &ServerLock) -> TestResult {
+    let admitted = admit_workspace(serving)?;
+    assert!(
+        admitted.starts_with("HTTP/1.1 200"),
+        "the server answers its first request: {admitted}"
+    );
+    let status = server_status(serving)?;
+    assert_eq!(
+        status["index"]["indexing"], true,
+        "the first index build still runs: {status}"
+    );
+    Ok(())
+}
+
+/// A stop ends the first index build and releases the serving process within the stop wait.
+#[test]
+fn stop_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
+    let directory = slow_first_build_repository()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    require_success(&rift(root, &["server", "start"])?, "start")?;
+    let first = serving_document(root).ok_or("the started server serves")?;
+    require_first_build_running(&first)?;
+
+    let began = std::time::Instant::now();
+    let stopped = rift(root, &["server", "stop"])?;
+    let took = began.elapsed();
+    require_success(&stopped, "stop during the first build")?;
+    assert!(reports_stopped(&stopped), "{:?}", stdout_of(&stopped));
+    assert!(took < STOP_WAIT_MAX, "the stop took {took:?}");
+    assert!(
+        !probe(root).election_held(),
+        "a reported stop released the election"
+    );
+    wait_until_port_refuses(first.port)?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// A restart ends the first index build within the stop wait and applies the new port.
+#[test]
+fn restart_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
+    let directory = slow_first_build_repository()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    require_success(&rift(root, &["server", "start"])?, "start")?;
+    let first = serving_document(root).ok_or("the started server serves")?;
+    require_first_build_running(&first)?;
+
+    let port = assigned_port()?;
+    fs::write(root.join("rift.toml"), server_table(port))?;
+    let began = std::time::Instant::now();
+    let restarted = rift(root, &["server", "restart"])?;
+    let took = began.elapsed();
+    require_success(&restarted, "restart during the first build")?;
+    assert!(took < STOP_WAIT_MAX, "the restart took {took:?}");
+    let second = serving_document(root).ok_or("the restarted server serves")?;
+    assert_ne!(
+        second.pid, first.pid,
+        "a new process serves after the restart"
+    );
+    assert_eq!(
+        second.port, port,
+        "the restart applies the new [server] port"
+    );
+    assert_eq!(second.server.port, Some(port), "{:?}", second.server);
+    require_first_build_running(&second)?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// A config restart ends the first index build within the stop wait, reports its progress,
+/// and starts a new server with the written value.
+#[test]
+fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
+    let directory = slow_first_build_repository()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    require_success(&rift(root, &["server", "start"])?, "start")?;
+    let first = serving_document(root).ok_or("the started server serves")?;
+    require_first_build_running(&first)?;
+
+    // Discovery supplies the total used by the percentage line. Do not wait for a
+    // particular percentage: preparation advances between status and config set.
+    let deadline = std::time::Instant::now() + STOP_WAIT_MAX;
+    loop {
+        let status = server_status(&first)?;
+        assert_eq!(status["index"]["indexing"], true, "{status}");
+        if status["index"]["prepared"].as_u64().is_some()
+            && status["index"]["total"]
+                .as_u64()
+                .is_some_and(|total| total > 0)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "discovery did not finish: {status}"
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    let began = std::time::Instant::now();
+    let restarted = rift(root, &["config", "set", "server.workspaces", "19"])?;
+    let took = began.elapsed();
+    require_success(&restarted, "config restart during the first build")?;
+    assert!(took < STOP_WAIT_MAX, "the config restart took {took:?}");
+    let second = serving_document(root).ok_or("the restarted server serves")?;
+    assert_ne!(
+        second.pid, first.pid,
+        "the config write replaces the process"
+    );
+    assert_eq!(second.server.workspaces, 19, "{:?}", second.server);
+    assert_eq!(rift_server::load_configuration(root)?.server.workspaces, 19);
+
+    let text = stdout_of(&restarted);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(
+        lines[0],
+        format!(
+            "✨ configuration written: {}",
+            fs::canonicalize(root)?.join("rift.toml").display()
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        lines[1], "⏳ Restarting the rift server, so that it uses server.workspaces = 19",
+        "{text}"
+    );
+    let percentage = lines[2]
+        .strip_prefix("✋ Index build stopped at ")
+        .and_then(|line| line.strip_suffix("%; the new server starts it again"))
+        .ok_or_else(|| format!("the stopped build reports its percentage: {text}"))?
+        .parse::<u64>()?;
+    assert!(percentage <= 100, "{text}");
+    assert_eq!(lines[3], "🛑 rift server stopped", "{text}");
+    assert_eq!(
+        lines[4],
+        format!(
+            "🚀 rift server listening on 127.0.0.1:{} (pid {})",
+            second.port, second.pid
+        ),
+        "{text}"
+    );
+    require_first_build_running(&second)?;
+    failure_window.passed();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_a_server_that_holds_the_election_and_published_nothing() -> TestResult {
+    // A server still starting holds the election and has no document, so no stop route:
+    // the stop reaches its process through the election record. The holder here is a
+    // rift server process serving another folder, named by a held election that never
+    // publishes.
+    let holder_directory = workspace()?;
+    let _holder_cleanup = StopOnDrop::new(holder_directory.path());
+    let mut holder = rift_command()?
+        .args(["server", "start", "--foreground"])
+        .current_dir(holder_directory.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let holder_stderr = StderrWatch::spawn(&mut holder, FOREGROUND_LABEL)?;
+    wait_for_foreground_server(holder_directory.path(), &mut holder, &holder_stderr)?;
+
+    let directory = workspace()?;
+    let root = directory.path();
+    let failure_window = harness::FailureWindow::begin(root);
+    let election = rift_mcp::claim(root)?;
+    let state_directory = root.join(".rift");
+    fs::write(state_directory.join("server.pid"), holder.id().to_string())?;
+    assert!(matches!(probe(root), ServerPresence::Starting));
+    let status = rift(root, &["server", "status"])?;
+    assert!(
+        stdout_of(&status).contains(&holder.id().to_string()),
+        "status names the starting process: {:?}",
+        stdout_of(&status)
+    );
+
+    let stop_began = std::time::Instant::now();
+    let stopped = rift(root, &["server", "stop"])?;
+    let stop_took = stop_began.elapsed();
+    require_success(&stopped, "stop of a starting server")?;
+    assert!(reports_stopped(&stopped), "{:?}", stdout_of(&stopped));
+    assert!(stop_took < STOP_WAIT_MAX, "the stop took {stop_took:?}");
+    let status = wait_for(
+        GONE_POLL_ATTEMPT_COUNT,
+        "the starting server's process to exit",
+        || exited(&mut holder),
+    )?;
+    assert!(
+        status.success(),
+        "the signalled server stops cleanly: {status:?}"
+    );
+    drop(election);
+    holder_stderr.finished()?;
     failure_window.passed();
     Ok(())
 }

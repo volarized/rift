@@ -125,6 +125,26 @@ pub fn accept_root_document(root: &Path, file: &str, document: &str) -> Result<(
     .map(drop)
 }
 
+/// [`load_configuration`] of the project at `root` as if its `rift.toml` held `document`,
+/// with the process's `RIFT_*` overrides: the configuration the next load reads once the file
+/// holds `document`. A refusal names the document as `rift.toml`.
+///
+/// # Errors
+///
+/// As [`load_configuration`], without the failure to read the file.
+pub fn load_configuration_document(
+    root: &Path,
+    document: &str,
+) -> Result<WorkspaceConfiguration, RiftError> {
+    let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    accept_root(
+        &normalized,
+        WORKSPACE_CONFIGURATION_FILE,
+        Some(document),
+        &ConfigurationEnvironment::from_process(),
+    )
+}
+
 /// The root project's configuration: shape, profile roots, exclusions, and bounds.
 fn accept_root(
     root: &Path,

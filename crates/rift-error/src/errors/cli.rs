@@ -10,11 +10,28 @@ error_namespace! {
         },
     }
 
+    config_hold_failed {
+        message = "the running rift server could not be asked to keep its settings, so the configuration was not written: {path}",
+        action = "make the file writable by its owner, or run the command without `--no-restart` to restart the server with the new value",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
     config_home_unresolved {
         message = "the operator's home directory could not be resolved",
         action = "set HOME (or USERPROFILE on Windows), then retry the config command",
         fields = {
             checked: required(string),
+        },
+    }
+
+    config_restart_failed {
+        message = "the configuration was written, but the rift server did not restart",
+        action = "fix the value, for example `rift config set server.port 39123`, then start the server with `rift server start`",
+        fields = {
+            source: required(cause, hidden),
         },
     }
 
@@ -141,6 +158,14 @@ error_namespace! {
         action = "retry `rift server stop`; if the refusal repeats, end the reported pid manually",
         fields = {
             pid: required(pid),
+            waited: required(duration),
+        },
+    }
+
+    server_holder_unknown {
+        message = "a rift server holds this workspace's election and names no process to stop: waited {waited}",
+        action = "retry `rift server stop`; if the refusal repeats, end this workspace's rift server process manually",
+        fields = {
             waited: required(duration),
         },
     }

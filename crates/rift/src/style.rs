@@ -271,6 +271,7 @@ pub(crate) enum Glyph {
     Clean,
     Start,
     Stop,
+    Halt,
     Idle,
     Ok,
     Warn,
@@ -281,7 +282,7 @@ pub(crate) enum Glyph {
 impl Glyph {
     /// Every glyph, in the order of the vocabulary.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Wait,
         Self::Info,
         Self::Data,
@@ -291,6 +292,7 @@ impl Glyph {
         Self::Clean,
         Self::Start,
         Self::Stop,
+        Self::Halt,
         Self::Idle,
         Self::Ok,
         Self::Warn,
@@ -310,6 +312,7 @@ impl Glyph {
             Self::Clean => '🧹',
             Self::Start => '🚀',
             Self::Stop => '🛑',
+            Self::Halt => '✋',
             Self::Idle => '💤',
             Self::Ok => '✅',
             Self::Warn => '🚨',
@@ -330,6 +333,7 @@ impl Glyph {
             Self::Clean => "clean",
             Self::Start => "start",
             Self::Stop => "stop",
+            Self::Halt => "halt",
             Self::Idle => "idle",
             Self::Ok => "ok",
             Self::Warn => "warn",
@@ -2031,7 +2035,9 @@ mod status_terminal_tests {
                     },
                     ..Output::plain()
                 };
-                let line = command.start_line();
+                let line = command
+                    .start_line()
+                    .expect("the command prints a start line");
                 let message = line.render(output.stderr);
                 screen
                     .write_line(&output.start_text(&line))

@@ -103,6 +103,21 @@ fn config_recommend_has_one_description() {
 }
 
 #[test]
+fn config_set_has_no_restart_flag() {
+    let reference = rift::reference::reference().expect("valid command schemas");
+    let command = reference
+        .commands
+        .iter()
+        .find(|command| command.path == ["config", "set"])
+        .expect("config set");
+    command
+        .arguments
+        .iter()
+        .find(|argument| argument.long.as_deref() == Some("no-restart"))
+        .expect("config set --no-restart");
+}
+
+#[test]
 fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult {
     let document =
         serde_json::to_value(rift::reference::reference().expect("valid command schemas"))?;

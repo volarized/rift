@@ -175,7 +175,7 @@ mod tests {
         let Some(crate::CliCommand::Config { command }) = cli.command else {
             panic!("the recommendation must parse as config set");
         };
-        super::super::run(&command, root, None)?;
+        super::super::change(&command, root, None, || {})?;
         Ok(())
     }
 
@@ -207,8 +207,13 @@ mod tests {
                 "node_modules/.bin/typescript-language-server",
             )?);
         }
-        let super::super::ConfigOutcome::Recommendations(output) =
-            super::super::run(&super::super::ConfigCommand::Recommend, root.path(), None)?
+        let super::super::Change::Done(super::super::ConfigOutcome::Recommendations(output)) =
+            super::super::change(
+                &super::super::ConfigCommand::Recommend,
+                root.path(),
+                None,
+                || {},
+            )?
         else {
             panic!("recommend answers recommendations");
         };
@@ -585,7 +590,7 @@ mod tests {
         let Some(crate::CliCommand::Config { command }) = cli.command else {
             panic!("config set command expected");
         };
-        super::super::run(&command, root.path(), None)?;
+        super::super::change(&command, root.path(), None, || {})?;
         let configured = rift_server::load_configuration(root.path())?;
         let Some(rift_protocol::configuration::LanguageLspConfiguration::Inline(lsp)) =
             &configured.languages["python"].lsp
@@ -618,7 +623,7 @@ mod tests {
         };
         let before = std::fs::read_to_string(root.path().join("rift.toml"))?;
         assert!(
-            super::super::run(&command, root.path(), None).is_err(),
+            super::super::change(&command, root.path(), None, || {}).is_err(),
             "one selection per language"
         );
         assert_eq!(
@@ -647,7 +652,7 @@ mod tests {
         let Some(crate::CliCommand::Config { command }) = cli.command else {
             panic!("config set command expected");
         };
-        super::super::run(&command, root.path(), None)?;
+        super::super::change(&command, root.path(), None, || {})?;
         let primary = rift_server::load_configuration(root.path())?;
         assert_eq!(primary.profiles["docs"].root, "docs");
         assert!(

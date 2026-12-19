@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rift_core::line::{LineEnding, lines_inclusive};
 use rift_error::RiftError;
-use toml_edit::{Document, Item, Key, TableLike, Value};
+use toml_edit::{Document, InlineTable, Item, Key, TableLike, Value};
 
 pub(super) fn set(
     path: &Path,
@@ -31,6 +31,61 @@ pub(super) fn lookup<'a>(document: &'a Document<&str>, keys: &[&str]) -> Option<
         table = item.as_table_like()?;
     }
     None
+}
+
+/// Whether `raw` already holds `value` at `keys`, whatever its TOML spelling, so that setting it
+/// would change nothing. A document that does not parse holds nothing.
+pub(super) fn holds(raw: &str, keys: &[&str], value: &Value) -> bool {
+    Document::parse(raw)
+        .ok()
+        .and_then(|document| lookup(&document, keys).map(|item| same_item(item, value)))
+        .unwrap_or(false)
+}
+
+fn same_item(item: &Item, value: &Value) -> bool {
+    match (item, value) {
+        (Item::Value(held), _) => same(held, value),
+        (Item::Table(table), Value::InlineTable(given)) => same_table(table, given),
+        (Item::ArrayOfTables(tables), Value::Array(given)) => {
+            tables.len() == given.len()
+                && tables.iter().zip(given.iter()).all(|(table, value)| {
+                    value
+                        .as_inline_table()
+                        .is_some_and(|given| same_table(table, given))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn same(held: &Value, given: &Value) -> bool {
+    match (held, given) {
+        (Value::String(held), Value::String(given)) => held.value() == given.value(),
+        (Value::Integer(held), Value::Integer(given)) => held.value() == given.value(),
+        (Value::Float(held), Value::Float(given)) => {
+            held.value().to_bits() == given.value().to_bits()
+        }
+        (Value::Boolean(held), Value::Boolean(given)) => held.value() == given.value(),
+        (Value::Datetime(held), Value::Datetime(given)) => held.value() == given.value(),
+        (Value::Array(held), Value::Array(given)) => {
+            held.len() == given.len()
+                && held
+                    .iter()
+                    .zip(given.iter())
+                    .all(|(held, given)| same(held, given))
+        }
+        (Value::InlineTable(held), Value::InlineTable(given)) => same_table(held, given),
+        _ => false,
+    }
+}
+
+/// Equal keys with equal values, in any order.
+fn same_table(held: &dyn TableLike, given: &InlineTable) -> bool {
+    held.len() == given.len()
+        && held
+            .iter()
+            .filter(|(_, item)| !item.is_none())
+            .all(|(key, item)| given.get(key).is_some_and(|value| same_item(item, value)))
 }
 
 fn replacement(
@@ -162,4 +217,78 @@ fn key_path(keys: &[&str]) -> String {
         .map(|key| Key::new(*key).to_string())
         .collect::<Vec<_>>()
         .join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use toml_edit::Value;
+
+    use super::holds;
+    use crate::config::{Target, Write, set};
+
+    fn value(text: &str) -> Value {
+        text.parse().expect("test values are TOML")
+    }
+
+    #[test]
+    fn test_equal_values_are_held_whatever_their_spelling() {
+        let raw = "[server] # bounds\nworkspaces = 0x13\nname = 'agent-a'\n[source]\nexclude = [ \"target/**\" ]\n[telemetry]\ndisabled = true\n[projects.web]\npath = \"web\"\n";
+        for (keys, given) in [
+            (&["server", "workspaces"][..], "19"),
+            (&["server", "name"], "\"agent-a\""),
+            (&["source", "exclude"], "[\"target/**\"]"),
+            (&["telemetry"], "{ disabled = true }"),
+            (&["projects"], "{ web = { path = 'web' } }"),
+        ] {
+            assert!(holds(raw, keys, &value(given)), "{keys:?} = {given}");
+        }
+        for (keys, given) in [
+            (&["server", "workspaces"][..], "20"),
+            (&["server", "workspaces"], "19.0"),
+            (&["server", "port"], "19"),
+            (&["source", "exclude"], "[\"target/**\", \"dist/**\"]"),
+            (&["telemetry"], "{ disabled = true, extra = 1 }"),
+        ] {
+            assert!(!holds(raw, keys, &value(given)), "{keys:?} = {given}");
+        }
+        assert!(!holds("[broken", &["server", "workspaces"], &value("19")));
+    }
+
+    #[test]
+    fn test_an_equal_value_leaves_the_file_bytes_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("config.toml");
+        let original = "# kept as written\r\ntelemetry = {disabled=true}   # spacing\r\n";
+        fs::write(&path, original)?;
+        let keys = ["telemetry".to_owned(), "disabled".to_owned()];
+        let mut writes = 0;
+        let outcome = set(
+            &path,
+            &keys,
+            Value::from(true),
+            Target::User,
+            &mut || writes += 1,
+            &mut |_| Ok(()),
+        )?;
+        assert_eq!(outcome, Write::Unchanged);
+        assert_eq!(writes, 0);
+        assert_eq!(fs::read(&path)?, original.as_bytes());
+        assert_eq!(
+            set(
+                &path,
+                &keys,
+                Value::from(false),
+                Target::User,
+                &mut || writes += 1,
+                &mut |_| Ok(()),
+            )?,
+            Write::Written
+        );
+        assert_eq!(writes, 1);
+        assert_ne!(fs::read(&path)?, original.as_bytes());
+        Ok(())
+    }
 }

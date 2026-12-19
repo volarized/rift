@@ -32,11 +32,11 @@ mod transport;
 mod validation;
 
 pub use election::{
-    ElectedServer, ElectionGuard, RegisteredServer, ServerPresence, StaleReason, claim,
-    claim_with_owner, document_path, election_claim_blocked, probe, probe_registered_server,
-    probe_state_directory, probe_with_owner, read_server_registration, read_serving, serve_elected,
-    serve_elected_with_storage, serve_elected_with_storage_for_owner, serve_repository_elected,
-    validate_workspace_lock,
+    ElectedServer, ElectionGuard, ElectionRecord, RegisteredServer, ServerPresence, StaleReason,
+    claim, claim_with_owner, document_path, election_claim_blocked, election_record, probe,
+    probe_registered_server, probe_state_directory, probe_with_owner, read_server_registration,
+    read_serving, serve_elected, serve_elected_with_storage, serve_elected_with_storage_for_owner,
+    serve_repository_elected, validate_workspace_lock,
 };
 pub use failure::{McpErrorExt, McpErrorFailExt, McpFailure};
 pub use http::WorkspaceRefusal;
@@ -50,6 +50,7 @@ pub use index_sync::{read_index_sync, request_index_sync};
 pub use logs::logs_configuration;
 pub use output::OutputPolicy;
 pub use proxy::{forward_budget, serve_proxy};
+pub use repository_http::ServerRestart;
 pub use served_jobs::JobRequestFailure;
 pub use server::RiftMcp;
 pub use spawn::{

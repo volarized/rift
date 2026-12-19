@@ -43,6 +43,12 @@ use crate::storage::WorkspaceStorage;
 /// The protocol crate owns only `server.json`'s name; the election file is
 /// this module's implementation detail.
 const SERVER_ELECTION_FILE_NAME: &str = "server.lock";
+/// The election record's name under the `.rift` state directory: the holder's process id,
+/// written when the election is claimed, so a stop reaches a server that has published no
+/// document yet.
+const ELECTION_RECORD_FILE_NAME: &str = "server.pid";
+/// Most bytes read from one election record: a decimal process id.
+const ELECTION_RECORD_BYTES_MAX: u64 = 32;
 /// Most bytes read from one lock or registration document. Both carry only server fields
 /// and paths. Leave room for the longest absolute paths on supported platforms.
 const SERVER_DOCUMENT_BYTES_MAX: u64 = 1_048_576;
@@ -161,6 +167,9 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
             // now, before serving starts, so a concurrent probe cannot pair
             // the previous holder's document with this holder's lock.
             guard.retire();
+            // A holder no stop can name is no holder: a failed record drops the guard,
+            // which releases the election again.
+            guard.record_holder()?;
             rift_tracing::info!(
                 component = "mcp",
                 operation = "server.start",
@@ -303,59 +312,14 @@ impl ElectionGuard {
     }
 
     /// Writes `bytes` to a fresh temp file in `.rift` and renames it over
-    /// the document path.
-    ///
-    /// The rename is `std::fs::rename`, not `NamedTempFile::persist`: on
-    /// Windows `persist` calls `MoveFileExW` alone, which refuses with
-    /// `Access is denied` to replace a document a concurrent [`probe`] holds
-    /// open, while `std::fs::rename` retries that refusal as a POSIX-semantics
-    /// rename, which replaces it. A staged file the rename leaves behind is
-    /// removed best effort.
+    /// the document path, through [`stage_and_rename_in`].
     fn stage_and_rename(&self, bytes: &[u8]) -> Result<(), RiftError> {
-        let staged = tempfile::NamedTempFile::new_in(&self.state_directory).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        restrict_to_owner(staged.as_file()).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        staged.as_file().write_all(bytes).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        staged.as_file().sync_all().map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        let staged = staged.into_temp_path().keep().map_err(|error| {
-            errors::mcp::election_storage_failed()
-                .operation("stage lock document")
-                .path(&self.state_directory)
-                .source(error.error)
-                .error()
-        })?;
-        std::fs::rename(&staged, &self.document_path).map_err(|error| {
-            let _ = std::fs::remove_file(&staged);
-            errors::mcp::election_storage_failed()
-                .operation("publish lock document")
-                .path(&self.document_path)
-                .source(error)
-                .error()
-        })?;
-        Ok(())
+        stage_and_rename_in(
+            &self.state_directory,
+            &self.document_path,
+            bytes,
+            ("stage lock document", "publish lock document"),
+        )
     }
 
     /// Removes the published document, or empties it when it cannot be removed.
@@ -389,9 +353,123 @@ impl ElectionGuard {
     }
 }
 
+impl ElectionGuard {
+    /// Writes this process's id as the election record.
+    ///
+    /// A server that published no document yet has no stop route; the record is how a
+    /// stop finds its process, so a claim succeeds only once it is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns `election_storage_failed` when the record cannot be written.
+    fn record_holder(&self) -> Result<(), RiftError> {
+        let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
+        stage_and_rename_in(
+            &self.state_directory,
+            &path,
+            std::process::id().to_string().as_bytes(),
+            ("stage election record", "write election record"),
+        )
+    }
+
+    /// Removes the election record, best effort: a leftover record beside a free election
+    /// is never read.
+    fn retire_record(&self) {
+        let path = self.state_directory.join(ELECTION_RECORD_FILE_NAME);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => rift_tracing::warn!(
+                component = "mcp",
+                path = %path.display(),
+                %error,
+                "election record could not be removed"
+            ),
+        }
+    }
+}
+
+/// Writes `bytes` to a fresh owner-only temp file in `state_directory` and renames it over
+/// `target`, so a reader never observes a partial file and a link planted at `target` is
+/// replaced, never followed. `operations` names the staging and the rename for errors.
+///
+/// The rename is `std::fs::rename`, not `NamedTempFile::persist`: on
+/// Windows `persist` calls `MoveFileExW` alone, which refuses with
+/// `Access is denied` to replace a document a concurrent [`probe`] holds
+/// open, while `std::fs::rename` retries that refusal as a POSIX-semantics
+/// rename, which replaces it. A staged file the rename leaves behind is
+/// removed best effort.
+pub(crate) fn stage_and_rename_in(
+    state_directory: &Path,
+    target: &Path,
+    bytes: &[u8],
+    operations: (&'static str, &'static str),
+) -> Result<(), RiftError> {
+    let (stage, rename) = operations;
+    let staging_failed = |source: io::Error| {
+        errors::mcp::election_storage_failed()
+            .operation(stage)
+            .path(state_directory)
+            .source(source)
+            .error()
+    };
+    let staged = tempfile::NamedTempFile::new_in(state_directory).map_err(staging_failed)?;
+    restrict_to_owner(staged.as_file()).map_err(staging_failed)?;
+    staged.as_file().write_all(bytes).map_err(staging_failed)?;
+    staged.as_file().sync_all().map_err(staging_failed)?;
+    let staged = staged
+        .into_temp_path()
+        .keep()
+        .map_err(|error| staging_failed(error.error))?;
+    std::fs::rename(&staged, target).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        errors::mcp::election_storage_failed()
+            .operation(rename)
+            .path(target)
+            .source(error)
+            .error()
+    })
+}
+
+/// The process that holds an election, as its election record names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElectionRecord {
+    /// The holder's process id.
+    pub pid: u32,
+    /// When the holder wrote the record, right after it claimed the election.
+    pub written: std::time::SystemTime,
+}
+
+/// The election record in `state_directory`, when the election there is held and its
+/// record reads as a positive process id.
+///
+/// A server still starting has published no document; its record names the process a
+/// stop ends.
+#[must_use]
+pub fn election_record(state_directory: &Path) -> Option<ElectionRecord> {
+    if !probe_state_directory(state_directory).election_held() {
+        return None;
+    }
+    let path = state_directory.join(ELECTION_RECORD_FILE_NAME);
+    let file = open_regular_file(&path).ok()?;
+    let written = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, ELECTION_RECORD_BYTES_MAX),
+        &mut text,
+    )
+    .ok()?;
+    let pid = text.trim().parse::<u32>().ok().filter(|pid| *pid != 0)?;
+    Some(ElectionRecord { pid, written })
+}
+
 impl Drop for ElectionGuard {
     fn drop(&mut self) {
         self.retire();
+        self.retire_record();
         release_election_lock(&self.election_file);
         rift_tracing::info!(
             component = "mcp",
@@ -423,7 +501,8 @@ pub enum ServerPresence {
     /// token reach a serving `rift server`.
     Serving(Box<ServerLock>),
     /// A live process holds the election but has published no document
-    /// yet: the elected server is still building its first index.
+    /// yet: the elected server is still starting, and its election record
+    /// ([`election_record`]) names its process.
     Starting,
     /// Lock state exists but names no live server.
     Stale(StaleReason),
@@ -847,7 +926,7 @@ fn server_file_options() -> OpenOptions {
 }
 
 /// Opens a regular file, using the opened handle to check its type.
-fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(not(any(unix, windows)))]
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
@@ -1111,7 +1190,9 @@ pub async fn serve_elected_with_storage_for_owner(
 /// Serves every worktree of one repository under the repository's election.
 ///
 /// The election lives in the state directory under `serving.common_directory`. The
-/// process serves under the `[server]` table of `serving`.
+/// process serves under the `[server]` table of `serving`. A holder that has retired its
+/// document may still be exiting; the claim retries within [`crate::STOP_REQUEST_TIMEOUT`]
+/// while no document is published.
 ///
 /// # Errors
 ///
@@ -1126,7 +1207,7 @@ pub async fn serve_repository_elected(
     checkout: BuildCheckout,
 ) -> Result<ElectedServer, RiftError> {
     let state_directory = serving.common_directory.join(RIFT_STATE_DIRECTORY);
-    let guard = Arc::new(claim_state_directory(&state_directory)?);
+    let guard = Arc::new(claim_repository_election(&state_directory, &shutdown).await?);
     let serving_stop = shutdown.child_token();
     let server =
         serve_repository_http(serving, serving_stop.clone(), limits, check, checkout).await?;
@@ -1141,6 +1222,37 @@ pub async fn serve_repository_elected(
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
             .await
             .fail(),
+    }
+}
+
+/// Waits for an unpublished repository holder to release its election before claiming it.
+/// A stopped server can retire its document while a database thread still holds its guard;
+/// that guard releases only when the thread or process exits. Published holders and storage
+/// failures are refused at once, and a stop signal ends the wait.
+async fn claim_repository_election(
+    state_directory: &Path,
+    shutdown: &CancellationToken,
+) -> Result<ElectionGuard, RiftError> {
+    let deadline = Instant::now() + crate::http::STOP_REQUEST_TIMEOUT;
+    loop {
+        let error = match claim_state_directory(state_directory) {
+            Ok(guard) => return Ok(guard),
+            Err(error) => error,
+        };
+        let now = Instant::now();
+        if error.slug() != errors::mcp::election_already_serving::SLUG
+            || published_document_in(state_directory).is_ok()
+            || now >= deadline
+        {
+            return Err(error);
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(error),
+            () = tokio::time::sleep_until(
+                deadline.min(now + crate::spawn::PRESENCE_POLL_INTERVAL),
+            ) => {}
+        }
     }
 }
 
@@ -1301,6 +1413,13 @@ impl ElectedServer {
         self.server.port()
     }
 
+    /// The mark the server sets when it stops to restart; the caller reads it once the
+    /// stop released the election, and starts the new server.
+    #[must_use]
+    pub fn restart(&self) -> crate::ServerRestart {
+        self.server.restart()
+    }
+
     /// Waits until the server stopped, bounded by `budget` from the moment
     /// the stop began, and hands the election guard back so the caller
     /// releases it last.
@@ -1366,8 +1485,9 @@ mod tests {
     use crate::metrics::tests::recorded;
 
     use super::{
-        SERVER_ELECTION_FILE_NAME, SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim,
-        claim_state_directory, election_claim_blocked, probe, probe_state_directory, read_serving,
+        ELECTION_RECORD_FILE_NAME, RIFT_STATE_DIRECTORY, SERVER_ELECTION_FILE_NAME,
+        SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim, claim_state_directory,
+        election_claim_blocked, election_record, probe, probe_state_directory, read_serving,
         serve_elected, serve_elected_at, serve_http, served_document, shut_down_unpublished,
     };
 
@@ -1649,6 +1769,87 @@ mod tests {
         assert_eq!(refused.slug(), errors::mcp::election_already_serving::SLUG);
         drop(first);
         let _reclaimed = claim(directory.path())?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_waits_for_a_retired_holders_last_guard() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().to_path_buf();
+        let holder = Arc::new(claim(&root)?);
+        holder.publish(&valid_document())?;
+        let database = Arc::clone(&holder);
+        holder.retire();
+        drop(holder);
+
+        let state_directory = root.join(RIFT_STATE_DIRECTORY);
+        let claiming = tokio::spawn(async move {
+            super::claim_repository_election(&state_directory, &CancellationToken::new()).await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !claiming.is_finished(),
+            "the database still holds the election"
+        );
+        drop(database);
+        let replacement = claiming.await??;
+        replacement.publish(&valid_document())?;
+        assert_eq!(
+            super::published_document_in(&replacement.state_directory)
+                .ok()
+                .map(|document| document.pid),
+            Some(valid_document().pid)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_refuses_a_published_holder_at_once() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let holder = claim(directory.path())?;
+        holder.publish(&valid_document())?;
+        let started = tokio::time::Instant::now();
+        let error =
+            super::claim_repository_election(&holder.state_directory, &CancellationToken::new())
+                .await
+                .expect_err("a published holder refuses the replacement");
+        assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_bounds_the_wait_for_an_unpublished_holder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let holder = claim(directory.path())?;
+        let started = tokio::time::Instant::now();
+        let error =
+            super::claim_repository_election(&holder.state_directory, &CancellationToken::new())
+                .await
+                .expect_err("an unpublished holder must release within the stop timeout");
+        assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
+        assert_eq!(started.elapsed(), crate::http::STOP_REQUEST_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_stop_ends_the_wait_for_an_unpublished_holder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let holder = claim(directory.path())?;
+        let shutdown = CancellationToken::new();
+        let state_directory = holder.state_directory.clone();
+        let stop = shutdown.clone();
+        let started = tokio::time::Instant::now();
+        let claiming =
+            tokio::spawn(
+                async move { super::claim_repository_election(&state_directory, &stop).await },
+            );
+        tokio::task::yield_now().await;
+        assert!(!claiming.is_finished());
+        shutdown.cancel();
+        let error = claiming.await?.expect_err("the stop ends the claim wait");
+        assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
         Ok(())
     }
 
@@ -2002,6 +2203,84 @@ mod tests {
     }
 
     #[test]
+    fn a_held_election_names_its_holder_until_the_guard_drops() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        let guard = claim(directory.path())?;
+        let record = election_record(&state_directory).ok_or("a held election names its holder")?;
+        assert_eq!(record.pid, std::process::id());
+        drop(guard);
+        assert!(election_record(&state_directory).is_none());
+        assert!(!state_directory.join(ELECTION_RECORD_FILE_NAME).exists());
+        Ok(())
+    }
+
+    /// A link planted in the record's place is replaced by the record, and the file it
+    /// named keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_replaces_a_linked_record_without_writing_its_target() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        fs::create_dir_all(&state_directory)?;
+        let target = outside.path().join("victim");
+        fs::write(&target, b"victim")?;
+        let record_path = state_directory.join(ELECTION_RECORD_FILE_NAME);
+        std::os::unix::fs::symlink(&target, &record_path)?;
+
+        let guard = claim(directory.path())?;
+        assert_eq!(fs::read(&target)?, b"victim");
+        assert!(fs::symlink_metadata(&record_path)?.file_type().is_file());
+        assert_eq!(
+            fs::read_to_string(&record_path)?,
+            std::process::id().to_string()
+        );
+        let record = election_record(&state_directory).ok_or("the record names the holder")?;
+        assert_eq!(record.pid, std::process::id());
+        drop(guard);
+        assert_eq!(fs::read(&target)?, b"victim");
+        Ok(())
+    }
+
+    /// A pipe in the record's place names no holder, and the reader does not wait on it.
+    #[cfg(unix)]
+    #[test]
+    fn election_record_returns_at_once_for_a_pipe() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        let _guard = claim(directory.path())?;
+        let record_path = state_directory.join(ELECTION_RECORD_FILE_NAME);
+        fs::remove_file(&record_path)?;
+        nix::unistd::mkfifo(&record_path, nix::sys::stat::Mode::S_IRUSR)?;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_directory = state_directory.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(election_record(&reader_directory));
+        });
+        let record = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the record reader blocked on a pipe")?;
+        assert!(record.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_whose_record_cannot_be_written_fails_and_releases_the_election() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(RIFT_STATE_DIRECTORY);
+        // A folder in the record's place refuses the write.
+        std::fs::create_dir_all(state_directory.join(ELECTION_RECORD_FILE_NAME))?;
+        let refused = claim(directory.path())
+            .err()
+            .ok_or("a claim without its record fails")?;
+        assert_eq!(refused.slug(), errors::mcp::election_storage_failed::SLUG);
+        assert!(!probe_state_directory(&state_directory).election_held());
+        Ok(())
+    }
+
+    #[test]
     fn probe_reports_a_held_election_without_a_document_as_starting() -> TestResult {
         let directory = tempfile::tempdir()?;
         let _guard = claim(directory.path())?;
@@ -2016,9 +2295,9 @@ mod tests {
         Ok(())
     }
 
-    /// A claim whose scrub cannot unlink the previous holder's document empties it
-    /// instead, so the probe reads a starting server, never the previous holder's port
-    /// under this holder's lock.
+    /// A claim in a read-only state folder cannot unlink the previous holder's document,
+    /// so its scrub empties it; the record cannot be staged there either, so the claim
+    /// fails and releases the election, and no probe reads the previous holder's port.
     #[cfg(unix)]
     #[test]
     fn claim_empties_a_previous_document_it_cannot_remove() -> TestResult {
@@ -2043,11 +2322,15 @@ mod tests {
         let leftover = fs::read(document_path(directory.path()));
         fs::set_permissions(&state_directory, saved)?;
 
-        let _guard = claimed?;
+        let refused = claimed
+            .err()
+            .ok_or("a claim that cannot stage its record fails")?;
+        assert_eq!(refused.slug(), errors::mcp::election_storage_failed::SLUG);
         assert!(
-            matches!(presence, ServerPresence::Starting),
-            "the previous holder's document must not pair with this lock: {presence:?}"
+            !matches!(presence, ServerPresence::Serving(_)),
+            "the previous holder's document must not read as serving: {presence:?}"
         );
+        assert!(!presence.election_held(), "{presence:?}");
         assert!(
             leftover?.is_empty(),
             "the document the scrub could not remove is emptied"

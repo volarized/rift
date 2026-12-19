@@ -22,7 +22,14 @@ use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfig
 use rift_server::{LspRecommendation, LspRecommendationStatus};
 use toml_edit::{Document, DocumentMut, Item, Value};
 
-use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, Verbosity};
+use self::property::Application;
+
+use crate::server::{self, ServerOutcome};
+use crate::style::{
+    Format, Glyph, Output, OutputStyle, Report, Role, StatusLine, Stream, Table, Verbosity,
+};
+use rift_mcp::ServerPresence;
+use rift_protocol::lock::{ServerIndexStatus, ServerLock};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
@@ -40,6 +47,10 @@ pub(super) enum ConfigCommand {
         /// relative folder resolves against the current directory, `..` included.
         #[arg(long, value_name = "DIR", conflicts_with = "user")]
         path: Option<PathBuf>,
+        /// Write the file only: a running server keeps the value it started with until
+        /// `rift server restart`.
+        #[arg(long)]
+        no_restart: bool,
     },
     /// Print the commands that install and select a language server for each detected language.
     Recommend,
@@ -48,17 +59,84 @@ pub(super) enum ConfigCommand {
 /// What a completed `rift config` command prints.
 #[derive(Debug)]
 pub(super) enum ConfigOutcome {
-    Written(PathBuf),
+    /// `rift config set` wrote the file, and `server` says what became of the server that
+    /// reads it.
+    Written {
+        written: Written,
+        server: ServerAction,
+    },
+    /// The file at `path` already holds `value` at `property`: nothing was written.
+    Unchanged {
+        path: PathBuf,
+        property: String,
+        value: String,
+    },
     Recommendations(recommendations::Recommendations),
+}
+
+/// One property `rift config set` wrote.
+#[derive(Debug)]
+pub(super) struct Written {
+    /// The written file.
+    path: PathBuf,
+    /// The folder whose server reads the file.
+    folder: PathBuf,
+    /// The dotted property path.
+    property: String,
+    /// The new value, as TOML.
+    value: String,
+    /// The keys of the property, in order.
+    keys: Vec<String>,
+    /// How a running server applies the property.
+    application: Application,
+}
+
+/// What `rift config set` did about the server of the folder it wrote.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum ServerAction {
+    /// The server read the property when it started: it stopped, and a new server started
+    /// with the new value.
+    Restarted {
+        stopped: Box<ServerOutcome>,
+        started: Box<ServerOutcome>,
+    },
+    /// No server serves the folder; its next start reads the new value.
+    NotRunning,
+    /// Nothing restarted: `--no-restart` kept the running server, which keeps the value it
+    /// started with until it restarts, or the folder is not the root of the main worktree.
+    Skipped {
+        /// The value the running server started with, as TOML; none when its lock document
+        /// does not record the property or the server has not published it yet.
+        #[serde(skip)]
+        running: Option<String>,
+        /// The root of the main worktree when the written folder is another folder of its
+        /// repository, a linked worktree or a folder below a worktree's root: the server
+        /// reads `rift.toml` of the main worktree only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        main: Option<PathBuf>,
+    },
+    /// The running server applies the new value without a restart, or reads it before every
+    /// request.
+    AppliesLive,
+    /// `rift mcp` reads the property when it starts: each agent reconnects its MCP client.
+    ReconnectClients,
+    /// The file already held the value: nothing written, nothing restarted.
+    Unchanged,
 }
 
 impl Report for ConfigOutcome {
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
-            Self::Written(path) => vec![
+            Self::Written { written, server } => written_lines(written, server, style),
+            Self::Unchanged {
+                property, value, ..
+            } => vec![
                 StatusLine::new(Glyph::Write)
-                    .text("configuration written: ")
-                    .value(path.display().to_string()),
+                    .value(property.clone())
+                    .text(" is already ")
+                    .value(value.clone())
+                    .text(". Nothing written, nothing restarted."),
             ],
             Self::Recommendations(recommendations) => recommendation_lines(recommendations, style),
         }
@@ -70,7 +148,20 @@ impl Report for ConfigOutcome {
 
     fn json(&self) -> serde_json::Value {
         let document = match self {
-            Self::Written(path) => ConfigDocument::Written { path: path.clone() },
+            Self::Written { written, server } => ConfigDocument::Written {
+                path: written.path.clone(),
+                server,
+            },
+            Self::Unchanged {
+                path,
+                property,
+                value,
+            } => ConfigDocument::Unchanged {
+                path: path.clone(),
+                property: property.clone(),
+                value: value.clone(),
+                server: &ServerAction::Unchanged,
+            },
             Self::Recommendations(recommendations) => ConfigDocument::Recommendations {
                 root: recommendations.root.clone(),
                 recommendations: recommendations
@@ -84,12 +175,113 @@ impl Report for ConfigOutcome {
     }
 }
 
+/// The lines of a written property; a restart printed its first lines while it ran, so its
+/// outcome adds the started server alone.
+fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -> Vec<StatusLine> {
+    let Written {
+        path,
+        folder,
+        property,
+        value,
+        application,
+        ..
+    } = written;
+    let mut lines = match server {
+        ServerAction::Restarted { started, .. } => return started.lines(style),
+        _ => vec![written_line(path)],
+    };
+    match server {
+        ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
+        ServerAction::Skipped {
+            main: Some(main), ..
+        } => lines.extend([
+            StatusLine::new(Glyph::Hint)
+                .text("Nothing restarted. The server reads rift.toml of the main worktree only:"),
+            StatusLine::bare(),
+            StatusLine::bare().plain("    ").command(format!(
+                "rift config set {property} {value} --path {}",
+                main.display()
+            )),
+        ]),
+        ServerAction::NotRunning => lines.push(
+            StatusLine::new(Glyph::Idle)
+                .text("No rift server runs for ")
+                .value(server::folder_name(folder))
+                .text(". Its next start reads ")
+                .value(format!("{property} = {value}"))
+                .text("."),
+        ),
+        ServerAction::Skipped {
+            running,
+            main: None,
+        } => {
+            let kept = running.as_ref().map_or_else(
+                || {
+                    StatusLine::new(Glyph::Hint)
+                        .text("The running server keeps its value of ")
+                        .value(property.clone())
+                },
+                |running| {
+                    StatusLine::new(Glyph::Hint)
+                        .text("The running server keeps ")
+                        .value(format!("{property} = {running}"))
+                },
+            );
+            lines.extend([
+                kept.text(" until it restarts:"),
+                StatusLine::bare(),
+                StatusLine::bare()
+                    .plain("    ")
+                    .command("rift server restart"),
+            ]);
+        }
+        ServerAction::AppliesLive => {
+            if *application == Application::Live {
+                lines.push(
+                    StatusLine::new(Glyph::Hint)
+                        .text("The running server applies ")
+                        .value(property.clone())
+                        .text(" now and rebuilds the index. No restart is needed."),
+                );
+            }
+        }
+        ServerAction::ReconnectClients => {
+            let table = property.split('.').next().unwrap_or(property);
+            lines.push(
+                StatusLine::new(Glyph::Hint)
+                    .text(format!("Agents read [{table}] when "))
+                    .command("rift mcp")
+                    .text(" starts. Reconnect the MCP client of each agent."),
+            );
+        }
+    }
+    lines
+}
+
+/// The line that names the file `rift config set` wrote.
+fn written_line(path: &Path) -> StatusLine {
+    StatusLine::new(Glyph::Write)
+        .text("configuration written: ")
+        .value(path.display().to_string())
+}
+
 /// `rift config --json`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub(crate) enum ConfigDocument {
-    /// `rift config set` wrote the configuration file at `path`.
-    Written { path: PathBuf },
+pub(crate) enum ConfigDocument<'a> {
+    /// `rift config set` wrote the configuration file at `path`; `server` says what became of
+    /// the server that reads it.
+    Written {
+        path: PathBuf,
+        server: &'a ServerAction,
+    },
+    /// `rift config set` found `value` at `property` in the file at `path` and wrote nothing.
+    Unchanged {
+        path: PathBuf,
+        property: String,
+        value: String,
+        server: &'a ServerAction,
+    },
     /// `rift config recommend` found these language servers for the project at `root`.
     Recommendations {
         root: PathBuf,
@@ -451,19 +643,258 @@ fn recommendation_warning_lines(
     lines
 }
 
-pub(super) fn run(
+/// The line `rift config set` prints before it writes the file or reports a refusal; an equal
+/// value prints only its unchanged report.
+fn writing_line() -> StatusLine {
+    StatusLine::new(Glyph::Write).text("Writing the configuration")
+}
+
+/// Runs `command` in the folder `root`: a set writes the file, then restarts the server of the
+/// folder when the property needs it and `--no-restart` is absent.
+///
+/// # Errors
+///
+/// Returns the refusal of the write, or `config_restart_failed` once the file holds the new
+/// value and the restart did not complete.
+pub(super) async fn run(
+    command: ConfigCommand,
+    root: PathBuf,
+    home: Option<PathBuf>,
+    output: Output,
+) -> Result<ConfigOutcome, RiftError> {
+    let no_restart = matches!(
+        command,
+        ConfigCommand::Set {
+            no_restart: true,
+            ..
+        }
+    );
+    let change = crate::update::run_blocking(move || {
+        change(&command, &root, home.as_deref(), || {
+            output.start_line(&writing_line());
+        })
+    })
+    .await?;
+    match change {
+        Change::Written(written) => {
+            let server = server_action(&written, no_restart, &output).await?;
+            Ok(ConfigOutcome::Written { written, server })
+        }
+        Change::Done(outcome) => Ok(outcome),
+    }
+}
+
+/// What a `rift config` command did before any server step.
+#[derive(Debug)]
+enum Change {
+    /// A set wrote the file.
+    Written(Written),
+    /// The complete outcome: an unchanged value or the recommendations.
+    Done(ConfigOutcome),
+}
+
+/// Runs the file half of `command`; `writing` runs once, before a set writes the file or
+/// returns its refusal, and never when the file already holds the value.
+fn change(
     command: &ConfigCommand,
     root: &Path,
     home: Option<&Path>,
-) -> Result<ConfigOutcome, RiftError> {
+    writing: impl FnOnce(),
+) -> Result<Change, RiftError> {
     if matches!(command, ConfigCommand::Recommend) {
-        return recommendations::recommend(root).map(ConfigOutcome::Recommendations);
+        return recommendations::recommend(root)
+            .map(ConfigOutcome::Recommendations)
+            .map(Change::Done);
     }
+    let mut writing = Some(writing);
+    let mut announce = || {
+        if let Some(writing) = writing.take() {
+            writing();
+        }
+    };
+    let set = set_property(command, root, home, &mut announce);
+    if !matches!(set, Ok(Change::Done(ConfigOutcome::Unchanged { .. }))) {
+        announce();
+    }
+    set
+}
+
+/// What the write of `written` does to the server of its folder: a restart runs here, and
+/// prints its first lines as it goes.
+async fn server_action(
+    written: &Written,
+    no_restart: bool,
+    output: &Output,
+) -> Result<ServerAction, RiftError> {
+    match written.application {
+        Application::ClientReconnect => return Ok(ServerAction::ReconnectClients),
+        Application::EveryRequest => return Ok(ServerAction::AppliesLive),
+        Application::Live | Application::ServerStart => {}
+    }
+    // Only the rift.toml at the main worktree's root restarts the server, `--no-restart` or
+    // not: the server reads no other folder's file.
+    if written.application == Application::ServerStart
+        && let Some(main) = rift_mcp::repository::other_than_main_worktree(&written.folder)
+    {
+        return Ok(ServerAction::Skipped {
+            running: None,
+            main: Some(main),
+        });
+    }
+    let lock = match rift_mcp::probe(&written.folder) {
+        ServerPresence::Serving(lock) => Some(lock),
+        ServerPresence::Starting => None,
+        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(ServerAction::NotRunning),
+    };
+    let action = match written.application {
+        Application::ServerStart if no_restart => {
+            // The hold the write published keeps the server of a repository from restarting.
+            ServerAction::Skipped {
+                running: lock
+                    .as_deref()
+                    .and_then(|lock| running_value(lock, &written.keys)),
+                main: None,
+            }
+        }
+        Application::ServerStart => return restart(written, lock.as_deref(), output).await,
+        _ => ServerAction::AppliesLive,
+    };
+    Ok(action)
+}
+
+/// Asks the running server of the repository whose main worktree's root is `folder` to keep
+/// its settings while that root's `rift.toml` holds `document`, before the file holds it: the
+/// server restarts on a server-start change of that file unless the change is held for its
+/// process. Another folder, or a folder no server runs for, holds nothing.
+///
+/// # Errors
+///
+/// `config_hold_failed` when the server cannot be named or the hold cannot be written.
+fn hold_server_settings(
+    folder: &Path,
+    document: &str,
+) -> Result<Option<rift_mcp::repository::ConfigurationHoldWrite>, RiftError> {
+    if rift_mcp::repository::other_than_main_worktree(folder).is_some() {
+        return Ok(None);
+    }
+    let state_directory = rift_mcp::repository::serving_state_directory(folder);
+    let server = match rift_mcp::probe(folder) {
+        ServerPresence::Serving(lock) => Some(lock.pid),
+        ServerPresence::Starting => {
+            rift_mcp::election_record(&state_directory).map(|record| record.pid)
+        }
+        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(None),
+    };
+    server
+        .map_or_else(
+            || {
+                Err(std::io::Error::other(
+                    "the starting server has not recorded its process yet",
+                ))
+            },
+            |server| rift_mcp::repository::hold_configuration(folder, server, document),
+        )
+        .map_err(|source| hold_failure(folder, source))
+}
+
+fn hold_failure(folder: &Path, source: std::io::Error) -> RiftError {
+    errors::cli::config_hold_failed()
+        .path(
+            rift_mcp::repository::serving_state_directory(folder)
+                .join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME),
+        )
+        .source(source)
+        .error()
+}
+
+/// The value the server that published `lock` started with at `keys`, as TOML: the lock
+/// records the `[server]` table it accepted, so only a `server.*` property has one.
+fn running_value(lock: &ServerLock, keys: &[String]) -> Option<String> {
+    let (table, keys) = keys.split_first()?;
+    if table != "server" {
+        return None;
+    }
+    let mut value = &serde_json::to_value(&lock.server).ok()?;
+    for key in keys {
+        value = value.get(key)?;
+    }
+    toml_value(value).map(toml_text)
+}
+
+/// Restarts the server of the written folder, printing the written file, the restart, and the
+/// stop as each completes; `lock` names the serving server, none while it is still starting.
+async fn restart(
+    written: &Written,
+    lock: Option<&ServerLock>,
+    output: &Output,
+) -> Result<ServerAction, RiftError> {
+    progress(
+        output,
+        &[
+            written_line(&written.path),
+            StatusLine::new(Glyph::Wait)
+                .text("Restarting the rift server, so that it uses ")
+                .value(format!("{} = {}", written.property, written.value)),
+        ],
+    );
+    // The stop ends an index build in progress at once: its progress is read first.
+    let build = match lock {
+        Some(lock) => rift_mcp::request_status(lock, &written.folder)
+            .await
+            .and_then(|status| status.index)
+            .filter(|index| index.indexing),
+        None => None,
+    };
+    let (stopped, started) = server::restart_then(&written.folder, output, |stopped| {
+        let mut lines = Vec::new();
+        if let (Some(build), ServerOutcome::Stopped) = (&build, stopped) {
+            lines.push(build_stopped_line(build));
+        }
+        lines.extend(stopped.lines(output.stdout));
+        progress(output, &lines);
+    })
+    .await
+    .map_err(|cause| errors::cli::config_restart_failed().source(cause).error())?;
+    Ok(ServerAction::Restarted {
+        stopped: Box::new(stopped),
+        started: Box::new(started),
+    })
+}
+
+/// The line that says the stop ended the index build `build` names, with the share of its
+/// files prepared once the server counted them.
+fn build_stopped_line(build: &ServerIndexStatus) -> StatusLine {
+    let line = StatusLine::new(Glyph::Halt).text("Index build stopped");
+    let line = match (build.prepared, build.total) {
+        (Some(prepared), Some(total)) if total > 0 => line
+            .text(" at ")
+            .value(format!("{}%", prepared.min(total) * 100 / total)),
+        _ => line,
+    };
+    line.text("; the new server starts it again")
+}
+
+/// Writes `lines` on stdout while the command runs, where its outcome lines go; nothing under
+/// `--json` or `--quiet`.
+fn progress(output: &Output, lines: &[StatusLine]) {
+    if output.stdout.format == Format::Human && output.stdout.verbosity != Verbosity::Quiet {
+        output.write(Stream::Stdout, lines);
+    }
+}
+
+/// Writes the property a `rift config set` names; `writing` runs before the file changes.
+fn set_property(
+    command: &ConfigCommand,
+    root: &Path,
+    home: Option<&Path>,
+    writing: &mut dyn FnMut(),
+) -> Result<Change, RiftError> {
     let ConfigCommand::Set {
         property,
         value,
         user,
         path: folder,
+        no_restart,
     } = command
     else {
         unreachable!("recommendation commands return before configuration writes")
@@ -497,8 +928,80 @@ pub(super) fn run(
     } else {
         Target::Project { root, file: &file }
     };
-    set(&path, &keys, value, target)?;
-    Ok(ConfigOutcome::Written(path))
+    let property = keys.join(".");
+    let given = toml_text(value.clone());
+    let application = property::application(&keys, *user);
+    let hold = *no_restart && application == Application::ServerStart && !*user;
+    let mut hold_write = None;
+    let written = set(&path, &keys, value, target, writing, &mut |document| {
+        if hold {
+            hold_write = hold_server_settings(root, document)?;
+        }
+        Ok(())
+    });
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => {
+            if let Some(write) = hold_write {
+                write
+                    .rollback()
+                    .map_err(|source| hold_failure(root, source))?;
+            }
+            return Err(error);
+        }
+    };
+    drop(hold_write);
+    // The outcome names the file from the file system root, as a pipe or another folder reads it.
+    let path = std::path::absolute(&path).unwrap_or(path);
+    if written == Write::Unchanged {
+        return Ok(Change::Done(ConfigOutcome::Unchanged {
+            path,
+            property,
+            value: given,
+        }));
+    }
+    Ok(Change::Written(Written {
+        path,
+        folder: root.to_path_buf(),
+        property,
+        value: given,
+        keys,
+        application,
+    }))
+}
+
+/// `value` as TOML text, without the spacing around it.
+fn toml_text(mut value: Value) -> String {
+    value.decor_mut().clear();
+    value.to_string()
+}
+
+/// A JSON value of the configuration as the TOML value it was read from.
+fn toml_value(value: &serde_json::Value) -> Option<Value> {
+    Some(match value {
+        serde_json::Value::Null => return None,
+        serde_json::Value::Bool(value) => Value::from(*value),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(integer) => Value::from(integer),
+            None => Value::from(number.as_f64()?),
+        },
+        serde_json::Value::String(text) => Value::from(text.as_str()),
+        serde_json::Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(toml_value)
+                .collect::<Option<toml_edit::Array>>()?,
+        ),
+        serde_json::Value::Object(fields) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (key, field) in fields {
+                if let Some(field) = toml_value(field) {
+                    table.insert(key, field);
+                }
+            }
+            Value::InlineTable(table)
+        }
+    })
 }
 
 /// The `--path` folder below `root`, without the `.` parts the two paths carry inside.
@@ -539,11 +1042,37 @@ pub(super) fn invalid(path: &Path, field: &str, detail: &str) -> RiftError {
         .error()
 }
 
-/// Writes `value` at `keys`; `target` names the load the written file must pass.
-fn set(path: &Path, keys: &[String], value: Value, target: Target<'_>) -> Result<(), RiftError> {
+/// What one `set` did to the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    /// The file now holds the new value.
+    Written,
+    /// The file already held an equal value; its bytes stay as they were.
+    Unchanged,
+}
+
+/// Writes `value` at `keys`, or nothing when the file already holds an equal value; `target`
+/// names the load the written file must pass, `writing` runs once the file is to change, and
+/// `before_write` receives the accepted document before the file holds it: its refusal
+/// writes nothing.
+fn set(
+    path: &Path,
+    keys: &[String],
+    value: Value,
+    target: Target<'_>,
+    writing: &mut dyn FnMut(),
+    before_write: &mut dyn FnMut(&str) -> Result<(), RiftError>,
+) -> Result<Write, RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
+    let named: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if editing::holds(&raw, &named, &value) {
+        return Ok(Write::Unchanged);
+    }
+    writing();
     let rendered = edit(path, &raw, keys, value, target)?;
-    persist(path, &rendered).map_err(|source| write_failure(path, source))
+    before_write(&rendered)?;
+    persist(path, &rendered).map_err(|source| write_failure(path, source))?;
+    Ok(Write::Written)
 }
 
 fn write_failure(path: &Path, source: std::io::Error) -> RiftError {
@@ -670,12 +1199,27 @@ fn line_ending(raw: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_stopped_build_reports_forty_percent_and_the_next_start() {
+        let build = ServerIndexStatus {
+            indexing: true,
+            prepared: Some(2),
+            total: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_stopped_line(&build).render(OutputStyle::plain()),
+            "✋ Index build stopped at 40%; the new server starts it again"
+        );
+    }
+
     fn disable(user: bool) -> ConfigCommand {
         ConfigCommand::Set {
             property: "telemetry.disabled".to_owned(),
             value: "true".to_owned(),
             user,
             path: None,
+            no_restart: false,
         }
     }
 
@@ -704,7 +1248,59 @@ mod tests {
     }
 
     fn set_disabled(path: &Path, disabled: bool) -> Result<(), RiftError> {
-        set(path, &keys(), Value::from(disabled), Target::User)
+        set(
+            path,
+            &keys(),
+            Value::from(disabled),
+            Target::User,
+            &mut || {},
+            &mut |_| Ok(()),
+        )
+        .map(drop)
+    }
+
+    /// The step before the write receives the new document while the file still holds the
+    /// old one, and its refusal writes nothing.
+    #[test]
+    fn test_config_before_write_runs_before_the_file_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rift.toml");
+        fs::write(&path, "[telemetry]\ndisabled = false\n")?;
+        let mut seen = None;
+        set(
+            &path,
+            &keys(),
+            Value::from(true),
+            Target::User,
+            &mut || {},
+            &mut |document| {
+                seen = Some((document.to_owned(), fs::read_to_string(&path).ok()));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            seen,
+            Some((
+                "[telemetry]\ndisabled = true\n".to_owned(),
+                Some("[telemetry]\ndisabled = false\n".to_owned())
+            ))
+        );
+        let refused = set(
+            &path,
+            &keys(),
+            Value::from(false),
+            Target::User,
+            &mut || {},
+            &mut |_| {
+                Err(errors::cli::config_home_unresolved()
+                    .checked("test")
+                    .error())
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(fs::read_to_string(&path)?, "[telemetry]\ndisabled = true\n");
+        Ok(())
     }
 
     #[test]
@@ -713,7 +1309,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("rift.toml");
         fs::write(&path, "# retained\n[source]\nrespect_gitignore = false\n")?;
-        run(&disable(false), root.path(), None)?;
+        change(&disable(false), root.path(), None, || {})?;
         assert!(
             fs::read_to_string(&path)?
                 .starts_with("# retained\n[source]\nrespect_gitignore = false\n")
@@ -722,7 +1318,7 @@ mod tests {
         assert!(set_disabled(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path)?, "[broken");
         for home in [None, Some(Path::new(""))] {
-            assert!(run(&disable(true), root.path(), home).is_err());
+            assert!(change(&disable(true), root.path(), home, || {}).is_err());
         }
         Ok(())
     }
@@ -743,7 +1339,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         fs::create_dir(home.path().join(".rift"))?;
         fs::write(home.path().join(".rift/config.toml"), UNKNOWN_TABLE)?;
-        let error = run(&disable(true), root.path(), Some(home.path()))
+        let error = change(&disable(true), root.path(), Some(home.path()), || {})
             .expect_err("the unknown table is refused");
         assert_eq!(
             refused_location(&error).as_deref(),
@@ -764,8 +1360,10 @@ mod tests {
             value: "true".to_owned(),
             user: false,
             path: Some(PathBuf::from("sub")),
+            no_restart: false,
         };
-        let error = run(&command, root.path(), None).expect_err("the unknown table is refused");
+        let error =
+            change(&command, root.path(), None, || {}).expect_err("the unknown table is refused");
         assert_eq!(
             refused_location(&error).as_deref(),
             Some("sub/rift.toml:1:9")
@@ -789,7 +1387,9 @@ mod tests {
         let root = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
         let command = disable(true);
-        let ConfigOutcome::Written(path) = run(&command, root.path(), Some(home.path()))? else {
+        let Change::Written(Written { path, .. }) =
+            change(&command, root.path(), Some(home.path()), || {})?
+        else {
             panic!("set must return the written path");
         };
         assert_eq!(path, home.path().join(".rift/config.toml"));
