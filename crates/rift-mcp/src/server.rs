@@ -830,6 +830,72 @@ pub(crate) fn moved_paths(changes: &PathChanges) -> Option<String> {
     })
 }
 
+impl RiftMcp {
+    /// Takes every address in the arguments of `request` that names a worktree by `.` or
+    /// its name, as answers write it, to that worktree's folder, which a read takes.
+    async fn address_folders(&self, request: &mut CallToolRequestParams) -> Result<(), ErrorData> {
+        // An address handed over from another agent names its worktree as answers write it;
+        // the read takes that worktree's folder.
+        if let Some(arguments) = request.arguments.take() {
+            let mut arguments = serde_json::Value::Object(arguments);
+            if arguments.to_string().contains("worktree=") {
+                let root = self.root.clone();
+                arguments = tokio::task::spawn_blocking(move || {
+                    crate::context::address_folders(&root, &mut arguments);
+                    arguments
+                })
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            }
+            if let serde_json::Value::Object(arguments) = arguments {
+                request.arguments = Some(arguments);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes `worktree` into every address of a live file in `result`, in its text and in its
+/// structured content, so an address handed to another agent reads the same worktree.
+fn name_live_worktree(result: &mut rmcp::model::CallToolResult, worktree: &str) {
+    fn named(value: &mut serde_json::Value, worktree: &str) {
+        match value {
+            // Only a whole address is one: file text a read returns keeps its bytes.
+            serde_json::Value::String(text)
+                if rift_protocol::identity::SourceAddress::parse(text).is_ok() =>
+            {
+                if let Some(text_named) =
+                    rift_protocol::identity::name_live_worktree(text, worktree)
+                {
+                    *text = text_named;
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    named(value, worktree);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for value in fields.values_mut() {
+                    named(value, worktree);
+                }
+            }
+            _ => {}
+        }
+    }
+    for block in &mut result.content {
+        if let rmcp::model::ContentBlock::Text(text) = block
+            && let Some(text_named) =
+                rift_protocol::identity::name_live_worktree(&text.text, worktree)
+        {
+            text.text = text_named;
+        }
+    }
+    if let Some(structured) = result.structured_content.as_mut() {
+        named(structured, worktree);
+    }
+}
+
 /// The request-time capture a test forces in place of reading the tree.
 #[cfg(test)]
 type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
@@ -4647,9 +4713,10 @@ impl ServerHandler for RiftMcp {
     /// Any other error stays the JSON-RPC error the router returned.
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        self.address_folders(&mut request).await?;
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -4727,7 +4794,18 @@ impl ServerHandler for RiftMcp {
             elapsed,
             Ending::of_tool_call(&answered),
         );
-        answered
+        let root = self.root.clone();
+        let worktree = tokio::task::spawn_blocking(move || crate::context::address_worktree(&root))
+            .await
+            .ok()
+            .flatten();
+        match (answered, worktree) {
+            (Ok(CallToolResponse::Complete(mut result)), Some(worktree)) => {
+                name_live_worktree(&mut result, worktree.as_str());
+                Ok(CallToolResponse::Complete(result))
+            }
+            (answered, _) => answered,
+        }
     }
 
     /// Lists the served tools. A workspace whose `[search] default_scope` is `global` lists

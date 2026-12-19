@@ -161,6 +161,87 @@ pub(crate) fn served_context(root: &Path) -> ReadContext {
     ReadContext::default().with_worktree(Worktree::Path(root.display().to_string()))
 }
 
+/// The worktree that holds `root`, as a context writes it, when its repository has several
+/// worktrees: the name every live address of an answer read at `root` holds. `None` with one
+/// checkout or outside Git, where live addresses name no worktree.
+pub(crate) fn address_worktree(root: &Path) -> Option<Worktree> {
+    let worktrees: Vec<ContextWorktree> = Repository::open(root)
+        .ok()?
+        .worktrees()
+        .ok()?
+        .iter()
+        .map(ContextWorktree::from_git)
+        .collect();
+    if worktrees.len() < 2 {
+        return None;
+    }
+    let root = std::fs::canonicalize(root).ok()?;
+    worktrees
+        .iter()
+        .filter(|worktree| root.starts_with(&worktree.root))
+        .max_by_key(|worktree| worktree.root.components().count())
+        .map(|worktree| worktree.worktree.clone())
+}
+
+/// `value` with every live address that names a worktree by `.` or its Git worktree name,
+/// as an answer writes it, rewritten to the folder of that worktree, which a read of the
+/// repository that holds `start` takes. An address the repository cannot resolve stays as it
+/// is, and the read refuses it.
+pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
+    use rift_protocol::identity::{SOURCE_ADDRESS_PREFIX, SourceAddress, SourceNamespace};
+
+    match value {
+        serde_json::Value::String(text) if text.starts_with(SOURCE_ADDRESS_PREFIX) => {
+            let Ok(address) = SourceAddress::parse(text) else {
+                return;
+            };
+            let Some(name) = address
+                .selector("worktree")
+                .filter(|name| *name != "local" && !Path::new(name).is_absolute())
+            else {
+                return;
+            };
+            if address.namespace() != SourceNamespace::Local {
+                return;
+            }
+            let Ok(context) = ReadContext::parse(&format!("worktree={name}")) else {
+                return;
+            };
+            let Ok(resolved) = resolve_context(start, &context) else {
+                return;
+            };
+            let Some(folder) = resolved.worktree().root().to_str() else {
+                return;
+            };
+            let mut builder =
+                SourceAddress::builder(SourceNamespace::Local, address.target().clone())
+                    .selector("worktree", folder);
+            for key in ["project", "submodule", "revision", "cached", "profile"] {
+                if let Some(selected) = address.selector(key) {
+                    builder = builder.selector(key, selected);
+                }
+            }
+            if let Some(range) = address.range() {
+                builder = builder.range(range.clone());
+            }
+            if let Ok(address) = builder.build() {
+                address.as_str().clone_into(text);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                address_folders(start, value);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for value in fields.values_mut() {
+                address_folders(start, value);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Resolves `context` in the repository that holds `start`.
 ///
 /// The worktree is found by its Git worktree name, by `.` for the main worktree, or by an

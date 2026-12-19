@@ -33,6 +33,36 @@ const VALUE_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b';')
     .remove(b'=');
 
+/// Selectors of a local address that keep it from naming a worktree: a registered
+/// project, a worktree already named, or a commit, which every worktree shares.
+const WORKTREE_FREE_SELECTORS: [&str; 3] = ["project", "worktree", "revision"];
+
+/// `text` with `worktree=<worktree>` written into every address of a live local file, so
+/// the address reads the same file when another agent passes it back; `None` when `text`
+/// holds no such address. An address with a project, a worktree or a revision keeps its
+/// spelling. The selector lands where the canonical order puts it, after `namespace`.
+#[must_use]
+pub fn name_live_worktree(text: &str, worktree: &str) -> Option<String> {
+    const LOCAL: &str = "rift://source?namespace=local&";
+    let mut named = String::new();
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(found) = rest.find(LOCAL) {
+        let (before, address) = rest.split_at(found + LOCAL.len());
+        named.push_str(before);
+        let key = address.split('=').next().unwrap_or_default();
+        if !WORKTREE_FREE_SELECTORS.contains(&key) {
+            named.push_str("worktree=");
+            named.extend(utf8_percent_encode(worktree, VALUE_ESCAPE_SET));
+            named.push('&');
+            changed = true;
+        }
+        rest = address;
+    }
+    named.push_str(rest);
+    changed.then_some(named)
+}
+
 /// The authority that supplies a source's bytes or fileless origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum SourceNamespace {
@@ -629,6 +659,32 @@ fn address_pattern(namespace: SourceNamespace) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_addresses_name_their_worktree_in_canonical_order() {
+        let text = "rift://source?namespace=local&path=src/config.rs#290-451 :\n\
+            <rift://source?namespace=local&profile=docs&path=a.md>\n\
+            rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs\n\
+            rift://source?namespace=local&project=sample&path=a.rs\n\
+            rift://source?namespace=cargo&package=serde&path=lib.rs";
+        let named = name_live_worktree(text, "agent-a").expect("live addresses");
+        let lines: Vec<&str> = named.lines().collect();
+        assert_eq!(
+            lines[0],
+            "rift://source?namespace=local&worktree=agent-a&path=src/config.rs#290-451 :"
+        );
+        let profile = lines[1].trim_matches(['<', '>']);
+        assert_eq!(
+            SourceAddress::parse(profile).expect("canonical").as_str(),
+            profile
+        );
+        assert_eq!(&lines[2..], &text.lines().collect::<Vec<_>>()[2..]);
+        assert_eq!(
+            name_live_worktree("rift://source?namespace=local&path=a.rs", ".").as_deref(),
+            Some("rift://source?namespace=local&worktree=.&path=a.rs")
+        );
+        assert_eq!(name_live_worktree(lines[0], "agent-a"), None);
+    }
 
     #[test]
     fn local_file_validates_paths_and_preserves_long_addresses() {
