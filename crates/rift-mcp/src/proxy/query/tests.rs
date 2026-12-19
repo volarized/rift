@@ -32,6 +32,8 @@ struct RecordingUpstream {
     publications: Vec<&'static str>,
     empty: bool,
     symbol: Option<String>,
+    /// Answers the revision a call asks for, with a symbol named after it.
+    pinned: bool,
 }
 
 impl RecordingUpstream {
@@ -175,6 +177,18 @@ impl rmcp::ServerHandler for RecordingUpstream {
         }
         if let Some(revision) = &self.revision {
             retrieval["revision"] = json!(revision);
+        }
+        if self.pinned
+            && let Some(revision) = request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("revision"))
+                .and_then(Value::as_str)
+        {
+            let commit = revision.rsplit('/').next().unwrap_or_default();
+            retrieval["revision"] = json!(revision);
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] =
+                json!(format!("rift://symbol/rust/app#beacon_{commit}"));
         }
         std::future::ready(match request.name.as_ref() {
             "search_retrieval" => {
@@ -580,6 +594,73 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
         "another context reads the projects again"
     );
     assert_eq!(tools(&api), ["search_retrieval"; 2]);
+    Ok(())
+}
+
+/// Two services that exchange their contexts read the same producer revisions in another
+/// order, and the answer follows the order.
+#[tokio::test]
+async fn test_services_that_swap_contexts_read_their_new_rows() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    rift_history::fixture::init(primary.path());
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(primary.path(), "baseline");
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() { }\n")?;
+    rift_history::fixture::commit_all(primary.path(), "head");
+    let repository = rift_history::Repository::open(primary.path())?;
+    let commit = |name: &str| -> TestResult<String> {
+        Ok(repository.resolve_named(name)?.revision().commit_id())
+    };
+    let (head, parent) = (commit("HEAD")?, commit("HEAD~1")?);
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let pinned = RecordingUpstream {
+        pinned: true,
+        ..RecordingUpstream::default()
+    };
+    let (local, _connection) = connect_upstream(&proxy, pinned).await?;
+    let statement = |first: &str, second: &str| -> TestResult<CallToolRequestParams> {
+        let service = |context: &str, variable: &str| {
+            format!(
+                "{{ SERVICE :search {{ ?hit :pattern 'beacon'; :context 'revision={context}'; :target 'symbol'; :symbol ?{variable} }} }}"
+            )
+        };
+        let statement = format!(
+            "SELECT ?first ?second {{ {} UNION {} }}",
+            service(first, "first"),
+            service(second, "second")
+        );
+        Ok(CallToolRequestParams::new("search")
+            .with_arguments(serde_json::from_value(json!({"query": statement}))?))
+    };
+    let answered = |response: CallToolResponse| -> TestResult<(QueryResult, String)> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        let structured = answer.structured_content.ok_or("typed query result")?;
+        let first = structured["answer"]["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|binding| binding["first"]["value"].as_str())
+            .ok_or("the first service binds a symbol")?
+            .to_owned();
+        Ok((serde_json::from_value(structured)?, first))
+    };
+    let symbol = |commit: &str| format!("rift://symbol/rust/app#beacon_{commit}");
+
+    let (ordered, ordered_first) =
+        answered(proxy.query_forward(&statement("HEAD~1", "HEAD")?).await??)?;
+    let (swapped, swapped_first) =
+        answered(proxy.query_forward(&statement("HEAD", "HEAD~1")?).await??)?;
+    assert_eq!(
+        ordered.revision, swapped.revision,
+        "both orders read one producer revision set"
+    );
+    assert!(ordered.revision.is_some(), "the answers are retained");
+    assert_eq!(ordered_first, symbol(&parent));
+    assert_eq!(swapped_first, symbol(&head));
+    assert_eq!(tools(&local), ["search_retrieval"; 4]);
     Ok(())
 }
 
