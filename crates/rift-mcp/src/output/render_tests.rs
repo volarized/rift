@@ -3383,8 +3383,19 @@ fn walked_flows(
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: tree_revision(),
+        context: Some(main_worktree_context()),
         flows,
         warnings: Vec::new(),
+    }
+}
+
+/// The live files of the main worktree of `/work/example-project`.
+fn main_worktree_context() -> rift_protocol::mcp_flows::FlowsContext {
+    rift_protocol::mcp_flows::FlowsContext {
+        value: "worktree=.".to_owned(),
+        worktree: "/work/example-project".to_owned(),
+        branch: Some("main".to_owned()),
+        head: Some("038ba410ffc77064f73241cbb1101cada0c8dd6f".to_owned()),
     }
 }
 
@@ -3484,6 +3495,7 @@ fn unavailable_flows(
         from: FlowEndpoint::Symbol(config_address("parse_config")),
         to: FlowEndpoint::Symbol(config_address("load_default_config")),
         revision: tree_revision(),
+        context: Some(main_worktree_context()),
         reason,
         several_targets,
         warnings: Vec::new(),
@@ -3551,18 +3563,60 @@ fn an_unavailable_flow_walk_names_its_reason() {
 }
 
 #[test]
-fn the_context_line_names_a_commit_or_a_package_release() {
+fn the_context_line_names_the_worktree_and_a_commit_or_a_package_release() {
+    use super::layout::{context_line, context_value};
+
     let commit = "1f2080e4".repeat(5);
+    let commit = Revision::commit(&commit).expect("a hex commit id");
     assert_eq!(
-        super::layout::context_of(&Revision::commit(&commit).expect("a hex commit id")),
-        format!("revision={commit}")
+        context_value(None, Some(&commit)),
+        format!("worktree=.&revision={}", "1f2080e4".repeat(5))
+    );
+    let reference = Revision::parse("rift://revision/git/main").expect("a reference");
+    assert_eq!(
+        context_line(&context_value(None, Some(&reference)), true),
+        "worktree=.&revision=main (main worktree)"
+    );
+    assert_eq!(
+        context_value(Some("agent-a"), Some(&reference)),
+        "worktree=agent-a&revision=main"
+    );
+    assert_eq!(
+        context_value(Some("agent-a"), Some(&tree_revision())),
+        "worktree=agent-a"
     );
     let owner =
         rift_protocol::identity::SymbolNamespace::registry_package("cargo", "crates.io", "serde")
             .expect("a package");
     assert_eq!(
-        super::layout::context_of(&Revision::release(&owner, "1.0.228").expect("a release")),
-        "package=pkg:cargo/serde@1.0.228"
+        context_value(
+            None,
+            Some(&Revision::release(&owner, "1.0.228").expect("a release"))
+        ),
+        "worktree=.&package=pkg:cargo/serde@1.0.228"
+    );
+}
+
+#[test]
+fn a_flow_in_a_linked_worktree_names_it_without_the_main_worktree_note() {
+    use rift_protocol::mcp_flows::FlowsContext;
+
+    let mut answer = walked_flows(vec![rift_protocol::mcp_flows::CandidateFlow {
+        steps: vec![
+            config_step("load_default_config", None, Some(17)),
+            config_step("parse_config", Some("calls"), Some(21)),
+        ],
+    }]);
+    answer.set_context(FlowsContext {
+        value: "worktree=agent-a&revision=HEAD~1".to_owned(),
+        worktree: "/work/example-project/.claude/worktrees/agent-a".to_owned(),
+        branch: Some("feat/toml-errors".to_owned()),
+        head: None,
+    });
+    let text = rendered(&answer);
+    assert!(
+        text.lines().nth(1) == Some("context: worktree=agent-a&revision=HEAD~1"),
+        "{text}"
     );
 }
 

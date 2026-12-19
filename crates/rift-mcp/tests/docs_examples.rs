@@ -641,16 +641,44 @@ async fn capture_flows_example(
         address("parse_config")?,
     );
     let example = capture_tool(client, "flows", json!({"from": from, "to": to}), false).await?;
+    let answer: rift_protocol::mcp_flows::FlowsToolResult =
+        serde_json::from_value(example["json"].clone())?;
     assert_eq!(
-        example["json"]["flows"],
-        json!([{"steps": [
-            {"symbol": from, "path": "src/config.rs", "line": 17},
-            {"symbol": through, "kind": "calls", "path": "src/config.rs", "line": 11},
-            {"symbol": to, "kind": "calls", "path": "src/config.rs", "line": 21}
-        ]}]),
+        answer.context().map(|context| context.value.as_str()),
+        Some("worktree=."),
+        "{example}"
+    );
+    assert_eq!(
+        example["json"],
+        json!({
+            "from": from,
+            "to": to,
+            "revision": example["json"]["revision"],
+            "context": example["json"]["context"],
+            "flows": [{"steps": [
+                {"symbol": from, "path": "src/config.rs", "line": 17},
+                {"symbol": through, "kind": "calls", "path": "src/config.rs", "line": 11},
+                {"symbol": to, "kind": "calls", "path": "src/config.rs", "line": 21}
+            ]}]
+        }),
         "{example}"
     );
     queries.insert("flows".to_owned(), example);
+    Ok(())
+}
+
+#[tokio::test]
+async fn flows_example_records_one_flow() -> TestResult {
+    let files: Vec<_> = FIXTURE
+        .iter()
+        .map(|&(path, _, source)| (path, source))
+        .collect();
+    let (_directory, client, server) = served_workspace(&files, None).await?;
+    let symbol = captured_seed(&client, "load_config", "src/config.rs").await?;
+    let mut queries = Map::new();
+    capture_flows_example(&client, &symbol, &mut queries).await?;
+    client.cancel().await?;
+    server.await?;
     Ok(())
 }
 
@@ -771,6 +799,31 @@ fn normalize_tree_revisions(value: &mut Value) {
     });
 }
 
+/// Writes the served worktree's example path, including when Git resolved a symlink.
+fn normalize_context_worktrees(value: &mut Value, workspace: &Path) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(worktree)) = fields
+                .get_mut("context")
+                .and_then(|context| context.get_mut("worktree"))
+                && (Path::new(worktree) == workspace
+                    || fs::canonicalize(&*worktree).is_ok_and(|root| root == workspace))
+            {
+                *worktree = "/work/example-project".to_owned();
+            }
+            for value in fields.values_mut() {
+                normalize_context_worktrees(value, workspace);
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                normalize_context_worktrees(value, workspace);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn tree_revision_parts(revision: &str) -> Option<(&str, u64)> {
     let tree = revision
         .strip_prefix("rift://revision/tree/")
@@ -809,6 +862,34 @@ fn check_generated_capture(artifact: &Path, generated: &str) -> TestResult {
     if previous != generated {
         return Err("docs example capture differs. Run cargo xtask docs-examples generate".into());
     }
+    Ok(())
+}
+
+#[test]
+fn context_worktree_normalization_preserves_content() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let workspace = fs::canonicalize(directory.path())?;
+    let head = "038ba410ffc77064f73241cbb1101cada0c8dd6f";
+    let mut capture = json!({
+        "queries": [{"json": {"context": {
+            "value": "worktree=.", "worktree": directory.path(), "head": head
+        }}}],
+        "map": {"context": {"worktree": workspace}},
+        "source": directory.path(),
+        "other": {"context": {"worktree": "/work/example-project/.claude/worktrees/agent-a"}}
+    });
+    normalize_context_worktrees(&mut capture, &workspace);
+    assert_eq!(
+        capture,
+        json!({
+            "queries": [{"json": {"context": {
+                "value": "worktree=.", "worktree": "/work/example-project", "head": head
+            }}}],
+            "map": {"context": {"worktree": "/work/example-project"}},
+            "source": directory.path(),
+            "other": {"context": {"worktree": "/work/example-project/.claude/worktrees/agent-a"}}
+        })
+    );
     Ok(())
 }
 
@@ -967,6 +1048,7 @@ async fn capture_docs_examples() -> TestResult {
         .collect();
     let mut capture = json!({ "map": map, "queries": queries, "files": files });
     normalize_tree_revisions(&mut capture);
+    normalize_context_worktrees(&mut capture, &fs::canonicalize(directory.path())?);
     let generated = serde_json::to_string_pretty(&capture)? + "\n";
     assert!(
         !generated

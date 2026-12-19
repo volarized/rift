@@ -10,6 +10,7 @@ mod error;
 mod facts;
 mod flow;
 mod layout;
+pub(crate) use layout::context_value;
 mod map;
 mod query;
 mod search;
@@ -224,7 +225,10 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
         let (FlowsToolResult::Unavailable { revision, .. }
         | FlowsToolResult::Flows { revision, .. }) = self;
-        let context = layout::context_of(revision);
+        let context = self.context().map_or_else(
+            || layout::context_line(&layout::context_value(None, Some(revision)), true),
+            |context| layout::context_line(&context.value, context.is_main_worktree()),
+        );
         match self {
             FlowsToolResult::Unavailable {
                 reason: SymbolUnavailableReason::NoResultsFound,

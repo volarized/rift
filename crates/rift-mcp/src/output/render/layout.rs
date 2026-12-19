@@ -251,20 +251,38 @@ pub(super) fn element_head(
     out.raw_line(0, &format!("context: {context}"))
 }
 
-/// The context value of the read at `revision`: the live files of the served worktree, a Git
-/// revision, or a package release.
-pub(super) fn context_of(revision: &rift_protocol::revision::Revision) -> String {
+/// The `context:` line value: `value`, with the main worktree note when it reads the main
+/// worktree.
+pub(super) fn context_line(value: &str, main_worktree: bool) -> String {
+    if main_worktree {
+        format!("{value}{MAIN_WORKTREE_NOTE}")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// The context value of a read in the worktree `worktree` (`None` for the main worktree) at
+/// `revision`: `worktree=` with the name, then `revision=` for a Git revision or `package=` for
+/// a package release. The live files add nothing.
+pub(crate) fn context_value(
+    worktree: Option<&str>,
+    revision: Option<&rift_protocol::revision::Revision>,
+) -> String {
     use rift_protocol::identity::SymbolNamespace;
     use rift_protocol::revision::RevisionPoint;
 
+    let worktree = format!("worktree={}", worktree.unwrap_or("."));
+    let Some(revision) = revision else {
+        return worktree;
+    };
     match revision.point() {
-        RevisionPoint::Tree(_) => format!("worktree=.{MAIN_WORKTREE_NOTE}"),
+        RevisionPoint::Tree(_) => worktree,
         RevisionPoint::Commit(spelling) | RevisionPoint::Reference(spelling) => {
-            format!("revision={spelling}")
+            format!("{worktree}&revision={spelling}")
         }
         RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) => {
-            format!("package=pkg:{manager}/{name}@{version}")
+            format!("{worktree}&package=pkg:{manager}/{name}@{version}")
         }
-        RevisionPoint::Release(..) => format!("revision={revision}"),
+        RevisionPoint::Release(..) => format!("{worktree}&revision={revision}"),
     }
 }

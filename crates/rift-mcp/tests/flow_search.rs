@@ -227,7 +227,7 @@ fn middle() {
 fn finish() {}
 "#,
     );
-    let (_fixture, client, task) = served_workspace(&files, None).await?;
+    let (fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
     let finish = captured_seed(&client, "finish", RUST_PATH).await?;
@@ -237,34 +237,30 @@ fn finish() {}
         &serde_json::json!({ "from": entry, "to": finish }),
     )
     .await?;
-    let answer: rift_protocol::mcp_flows::FlowsToolResult = serde_json::from_value(answer)?;
-    let rift_protocol::mcp_flows::FlowsToolResult::Flows { flows, .. } = answer else {
-        return Err(format!("expected a project flow: {answer:?}").into());
-    };
-    let steps = flows
-        .iter()
-        .map(|flow| {
-            flow.steps
-                .iter()
-                .map(|step| {
-                    (
-                        step.symbol.as_str(),
-                        step.kind.as_ref().map(|kind| kind.0.as_str()),
-                        step.path.as_ref().map(|path| path.0.as_str()),
-                        step.line,
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
     assert_eq!(
-        steps,
-        vec![vec![
-            (entry.as_str(), None, Some(RUST_PATH), Some(2)),
-            (middle.as_str(), Some("calls"), Some(RUST_PATH), Some(3)),
-            (finish.as_str(), Some("calls"), Some(RUST_PATH), Some(7)),
-        ]]
+        answer,
+        serde_json::json!({
+            "from": entry,
+            "to": finish,
+            "revision": answer["revision"],
+            "context": {"value": "worktree=.", "worktree": fixture.path().display().to_string()},
+            "flows": [{"steps": [
+                {"symbol": entry, "path": RUST_PATH, "line": 2},
+                {"symbol": middle, "kind": "calls", "path": RUST_PATH, "line": 3},
+                {"symbol": finish, "kind": "calls", "path": RUST_PATH, "line": 7}
+            ]}]
+        })
     );
+    let tools = client.list_all_tools().await?;
+    let schema = tools
+        .iter()
+        .find(|tool| tool.name == "flows")
+        .and_then(|tool| tool.output_schema.as_deref())
+        .ok_or("flows must advertise its output schema")?;
+    let validator = jsonschema::validator_for(&Value::Object(schema.clone()))?;
+    validator
+        .validate(&answer)
+        .map_err(|error| error.to_string())?;
     let (answer, _warnings) = populated_answer(
         &client,
         "flows",

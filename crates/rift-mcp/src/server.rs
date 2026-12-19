@@ -2277,7 +2277,43 @@ impl RiftMcp {
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
-        Box::pin(self.read_flows(params)).await
+        let requested = params
+            .revision
+            .clone()
+            .filter(|revision| revision.git_revision().is_some());
+        let Json(mut answer) = Box::pin(self.read_flows(params)).await?;
+        let (rift_protocol::mcp_flows::FlowsToolResult::Unavailable { revision, .. }
+        | rift_protocol::mcp_flows::FlowsToolResult::Flows { revision, .. }) = &answer;
+        let selected = self.selected_context(requested.as_ref().unwrap_or(revision));
+        answer.set_context(selected);
+        Ok(Json(answer))
+    }
+
+    /// The worktree this server reads, named as Git names it, with its branch and HEAD, and
+    /// the context value of a read in it at `revision`.
+    fn selected_context(
+        &self,
+        revision: &rift_protocol::revision::Revision,
+    ) -> rift_protocol::mcp_flows::FlowsContext {
+        let repository = rift_history::Repository::open(&self.root).ok();
+        let name = repository
+            .as_ref()
+            .and_then(rift_history::Repository::worktree_name);
+        rift_protocol::mcp_flows::FlowsContext {
+            value: crate::output::context_value(name.as_deref(), Some(revision)),
+            worktree: repository
+                .as_ref()
+                .map_or(self.root.as_path(), rift_history::Repository::worktree_root)
+                .display()
+                .to_string(),
+            branch: repository
+                .as_ref()
+                .and_then(rift_history::Repository::head_branch),
+            head: repository
+                .as_ref()
+                .and_then(|repository| repository.resolve("HEAD").ok())
+                .map(|head| head.commit_id()),
+        }
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges

@@ -2445,6 +2445,20 @@ pub enum FlowsToolResult {
     /// Both endpoints are selected and the walk ran.
     Object2(FlowsToolResultObject2),
 }
+/// The state a flow read answered from, written in the form of the `context` argument.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlowsContext {
+    /// The context value: `worktree=` with the worktree name, `.` for the main worktree, then
+    /// `revision=` or `package=` when the read names one.
+    pub value: String,
+    /// Folder of the worktree.
+    pub worktree: String,
+    /// Branch the worktree has checked out. Absent when it is detached.
+    pub branch: Option<String>,
+    /// Commit at HEAD of the worktree.
+    pub head: Option<String>,
+}
 /// A symbol whose calls have several possible targets, so the walk does not follow them.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -4009,6 +4023,8 @@ pub struct FlowsToolResultObject {
     pub to: Box<FlowEndpoint>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The state a flow read answered from, written in the form of the `context` argument.
+    pub context: Option<FlowsContext>,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
     /// Symbols with calls the walk did not follow because each has several possible
@@ -4025,6 +4041,8 @@ pub struct FlowsToolResultObject2 {
     pub to: Box<FlowEndpoint>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The state a flow read answered from, written in the form of the `context` argument.
+    pub context: Option<FlowsContext>,
     /// Distinct flows, shortest first.
     pub flows: Vec<CandidateFlow>,
     /// Opaque continuation for the next page. Absence means enumeration ended.

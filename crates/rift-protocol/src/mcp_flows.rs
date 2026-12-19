@@ -137,6 +137,33 @@ pub struct SeveralTargets {
     pub calls: u64,
 }
 
+/// The state a flow read answered from, written in the form of the `context` argument.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowsContext {
+    /// The context value: `worktree=` with the worktree name, `.` for the main worktree, then
+    /// `revision=` or `package=` when the read names one.
+    pub value: String,
+    /// Folder of the worktree.
+    pub worktree: String,
+    /// Branch the worktree has checked out. Absent when it is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Commit at HEAD of the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+}
+
+impl FlowsContext {
+    /// Whether the value reads the main worktree, which Git does not name.
+    #[must_use]
+    pub fn is_main_worktree(&self) -> bool {
+        self.value
+            .strip_prefix("worktree=.")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('&'))
+    }
+}
+
 /// One path of edges between two endpoints.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +204,9 @@ pub enum FlowsToolResult {
         to: FlowEndpoint,
         /// Publication the selection was attempted in.
         revision: Revision,
+        /// The worktree and state the read selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<FlowsContext>,
         /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
         /// selection or read failure.
         reason: SymbolUnavailableReason,
@@ -197,6 +227,9 @@ pub enum FlowsToolResult {
         to: FlowEndpoint,
         /// Publication the walk read.
         revision: Revision,
+        /// The worktree and state the read selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<FlowsContext>,
         /// Distinct flows, shortest first.
         #[schemars(length(max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
@@ -221,6 +254,7 @@ impl FlowsToolResult {
             from: request.from.clone(),
             to: request.to.clone(),
             revision,
+            context: None,
             reason,
             several_targets: Vec::new(),
             warnings: Vec::new(),
@@ -232,6 +266,20 @@ impl FlowsToolResult {
         let (Self::Unavailable { from, to, .. } | Self::Flows { from, to, .. }) = self;
         from.clone_from(&request.from);
         to.clone_from(&request.to);
+    }
+
+    /// The worktree and state the read selected, when the server named them.
+    #[must_use]
+    pub const fn context(&self) -> Option<&FlowsContext> {
+        match self {
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => context.as_ref(),
+        }
+    }
+
+    /// Names the worktree and state the read selected.
+    pub fn set_context(&mut self, selected: FlowsContext) {
+        let (Self::Unavailable { context, .. } | Self::Flows { context, .. }) = self;
+        *context = Some(selected);
     }
 
     /// The requested start and end.
