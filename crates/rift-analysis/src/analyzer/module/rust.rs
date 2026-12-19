@@ -333,7 +333,6 @@ impl ModuleWalk {
             input.syntax(),
             (library, &ordinary, configurations),
         );
-        self.routes.declare(walk, &path, &children);
         queue_module_children(
             input.namespace(),
             file.syntax.language(),
@@ -420,7 +419,6 @@ impl ModuleWalk {
                     input.syntax(),
                     (library, &ordinary, configurations),
                 );
-                self.routes.declare(walk, &path, &children);
                 for (child, ..) in &children {
                     self.binding_dependents
                         .entry(path.clone())
@@ -469,7 +467,6 @@ impl ModuleWalk {
             });
             WalkSteps::time(&mut steps.routes, || {
                 self.routes.record(file, &namespace, &ordinary, &children);
-                self.routes.declare(walk, &path, &children);
             });
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
             if !self.in_targets {
@@ -852,7 +849,7 @@ fn queue_module_children(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %child,
-                "Refused a Rust module tree that reaches one file under more module paths than its declarations allow"
+                "Refused a Rust module tree that reaches one file under more module paths than one walk holds"
             );
             return false;
         }
@@ -1348,7 +1345,7 @@ fn reached_files(
 /// The files the module tree of the target root `root` reaches through `mod` items, read
 /// in its own folder at its own module path, and every module path that reaches each
 /// file. Answers `None` when the tree is refused: it reaches a file at more module paths
-/// than the walk budget allows for the declarations that reach it, or below a module path
+/// than the walk budget allows, or below a module path
 /// it already holds the file at, which rustc refuses as circular modules. A file whose
 /// source is not valid ends its branch.
 fn reached_modules(
@@ -1381,7 +1378,7 @@ fn reached_modules(
                 component = "analysis",
                 operation = "analysis.rust_prepare_walk",
                 path = %path,
-                "Refused a Rust module tree that reaches one file under more module paths than its declarations allow"
+                "Refused a Rust module tree that reaches one file under more module paths than one walk holds"
             );
             return None;
         }
@@ -1395,7 +1392,6 @@ fn reached_modules(
             input.syntax(),
             &configurations.file(path.as_str()),
         ) {
-            reach.declare(&path, &child, &local);
             let child_directory = macros::child_directory(&child).to_owned();
             let child_module = module.iter().chain(&local).cloned().collect();
             pending.push_back((child, child_directory, child_module));
