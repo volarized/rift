@@ -380,8 +380,9 @@ pub struct SymbolReadErrorContext<'a> {
     /// Request argument to lower when the result exceeds its bound; `None` when no argument
     /// controls the bound.
     pub argument: Option<&'a str>,
-    /// Release selected by the request.
-    pub release: Option<String>,
+    /// Release the read selected: a package or runtime release, a repository revision, or
+    /// [`SERVED_WORKSPACE`] when no selector names one.
+    pub release: String,
     /// Source and, when named, symbol selected by the request.
     pub selection: Option<(&'a SourceAddress, Option<&'a SymbolAddress>)>,
     /// Captured view selected by the request.
@@ -389,13 +390,14 @@ pub struct SymbolReadErrorContext<'a> {
 }
 
 impl<'a> SymbolReadErrorContext<'a> {
-    /// Starts with the read's detail; no request argument bounds its result.
+    /// Starts with the read's detail; no request argument bounds its result and the read
+    /// selects the served workspace.
     #[must_use]
-    pub const fn new(detail: &'a str) -> Self {
+    pub fn new(detail: &'a str) -> Self {
         Self {
             detail,
             argument: None,
-            release: None,
+            release: SERVED_WORKSPACE.to_owned(),
             selection: None,
             view: None,
         }
@@ -412,11 +414,15 @@ impl<'a> SymbolReadErrorContext<'a> {
     #[must_use]
     pub fn symbol(request: &'a SymbolCandidatesParams) -> Self {
         Self {
-            release: request
-                .revision
-                .as_ref()
-                .map(ToString::to_string)
-                .or_else(|| request.source.as_ref().and_then(source_release)),
+            release: request.revision.as_ref().map_or_else(
+                || {
+                    request
+                        .source
+                        .as_ref()
+                        .map_or_else(|| SERVED_WORKSPACE.to_owned(), source_release)
+                },
+                ToString::to_string,
+            ),
             selection: request
                 .source
                 .as_ref()
@@ -437,7 +443,10 @@ impl<'a> SymbolReadErrorContext<'a> {
                 ..Self::new(source.as_str())
             },
             FlowEndpoint::Selection(selected) => Self {
-                release: selected.source.as_ref().and_then(source_release),
+                release: selected
+                    .source
+                    .as_ref()
+                    .map_or_else(|| SERVED_WORKSPACE.to_owned(), source_release),
                 selection: selected
                     .source
                     .as_ref()
@@ -448,18 +457,25 @@ impl<'a> SymbolReadErrorContext<'a> {
     }
 }
 
-/// The release a source selects: its package or runtime with its `revision` selector, or the
-/// `revision` selector alone for a repository source.
-fn source_release(source: &SourceAddress) -> Option<String> {
-    let revision = source.selector("revision");
-    let Some(owner) = source
+/// The release a read names when no selector names one: the served workspace.
+pub const SERVED_WORKSPACE: &str = "local";
+
+/// The release a source selects: its namespace, then its package or runtime, then its
+/// `revision` selector, as `cargo app@1.0.0` or `local@1f2080e4`.
+fn source_release(source: &SourceAddress) -> String {
+    let mut release = source.namespace().as_str().to_owned();
+    if let Some(owner) = source
         .selector("package")
         .or_else(|| source.selector("runtime"))
-    else {
-        return revision.map(str::to_owned);
-    };
-    let owner = format!("{} {owner}", source.namespace().as_str());
-    Some(revision.map_or_else(|| owner.clone(), |revision| format!("{owner}@{revision}")))
+    {
+        release.push(' ');
+        release.push_str(owner);
+    }
+    if let Some(revision) = source.selector("revision") {
+        release.push('@');
+        release.push_str(revision);
+    }
+    release
 }
 
 impl SymbolUnavailableReason {
@@ -496,15 +512,10 @@ impl SymbolUnavailableReason {
                     .detail(context.detail)
                     .error(),
             },
-            Self::ExactRelease => match context.release.as_deref() {
-                Some(release) => server::read_exact_release()
-                    .operation(operation)
-                    .release(release)
-                    .error(),
-                None => server::search_coverage_unavailable()
-                    .operation(operation)
-                    .error(),
-            },
+            Self::ExactRelease => server::read_exact_release()
+                .operation(operation)
+                .release(&context.release)
+                .error(),
             Self::CorruptPublication => server::read_corrupt_publication()
                 .operation(operation)
                 .detail(context.detail)
