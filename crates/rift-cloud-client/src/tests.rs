@@ -1,5 +1,5 @@
 use super::*;
-use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolsRequest, SymbolsResult};
 use serde_json::json;
 
 fn assert_registered_field(error: &rift_error::RiftError, slug: &str, field: &str) {
@@ -2252,7 +2252,7 @@ fn search_request() -> PackageSearchRequest {
     }
 }
 
-fn symbol_request() -> SymbolsParams {
+fn symbol_request() -> SymbolsRequest {
     serde_json::from_value(json!({"fqdn":"rift://symbol/rust/demo"})).expect("candidate request")
 }
 
@@ -2263,7 +2263,7 @@ fn symbol_result_json(package: &str, suffix: &str) -> serde_json::Value {
 
 async fn canonical_symbol_response(
     value: serde_json::Value,
-    request: &SymbolsParams,
+    request: &SymbolsRequest,
     source_bytes_max: usize,
 ) -> Result<SymbolsResult, RiftError> {
     canonical_symbol_response_with_bounds(value, request, source_bytes_max, SOURCE_BYTES_MAX).await
@@ -2271,7 +2271,7 @@ async fn canonical_symbol_response(
 
 async fn canonical_symbol_response_with_bounds(
     value: serde_json::Value,
-    request: &SymbolsParams,
+    request: &SymbolsRequest,
     configured_source_bytes_max: usize,
     advertised_source_bytes_max: usize,
 ) -> Result<SymbolsResult, RiftError> {
@@ -2959,7 +2959,7 @@ async fn candidate_transport_keeps_order_binding_context_and_publication() {
         json!({"fqdn":"rift://symbol/rust/demo#Missing","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}),
         json!({"fqdn":"rift://symbol/rust/demo#Unanswered","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}})
     ]);
-    let request:SymbolsParams=serde_json::from_value(json!({"fqdn":["rift://symbol/rust/demo","rift://symbol/rust/demo#Missing","rift://symbol/rust/demo#Unanswered"]})).expect("batch request");
+    let request:SymbolsRequest=serde_json::from_value(json!({"fqdn":["rift://symbol/rust/demo","rift://symbol/rust/demo#Missing","rift://symbol/rust/demo#Unanswered"]})).expect("batch request");
     let (server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
     let context:crate::ReadContext=serde_json::from_value(json!({"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("importer selection");
     let answer = client

@@ -191,6 +191,49 @@ pub fn mcp_context_namespace(value: serde_json::Value) -> Result<SymbolNamespace
     }))
 }
 
+/// The namespace and the commit a context selects for a `symbols` or `edges` read: the
+/// profile it names, or the served project, and its `revision`. Absent, the live files of
+/// the served project.
+///
+/// # Errors
+/// Returns `context_invalid` naming `staged` or `package` for a context that names one,
+/// which these reads do not take, and naming `revision` for a revision that is not one
+/// commit or Git reference.
+pub fn candidate_context(
+    context: Option<&crate::context::ReadContext>,
+) -> Result<(SymbolNamespace, Option<crate::revision::Revision>), RiftError> {
+    let Some(context) = context else {
+        return Ok((SymbolNamespace::Local, None));
+    };
+    let unread = [
+        ("staged", context.staged()),
+        ("package", context.package().is_some()),
+    ];
+    if let Some((key, _)) = unread.into_iter().find(|(_, named)| *named) {
+        return Err(errors::server::context_invalid()
+            .key(key)
+            .violation("this read takes the worktree, the revision and the profile of its context")
+            .error());
+    }
+    let revision = context
+        .revision()
+        .map(|spelling| {
+            crate::revision::Revision::git(spelling).map_err(|source| {
+                errors::server::context_invalid()
+                    .key("revision")
+                    .violation(source.message().to_owned())
+                    .error()
+            })
+        })
+        .transpose()?;
+    let namespace = context.profile().map_or(SymbolNamespace::Local, |name| {
+        SymbolNamespace::ProfileLocal {
+            name: name.to_owned(),
+        }
+    });
+    Ok((namespace, revision))
+}
+
 /// Namespace selected by a symbol address. Package registry selection travels separately.
 pub type SymbolAddressNamespace = SymbolNamespace<()>;
 

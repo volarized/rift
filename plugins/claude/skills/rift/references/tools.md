@@ -17,24 +17,20 @@ Parameters:
 
 ## edges
 
-Reads each candidate's edges at each public `fqdn`, in request order. `source` and
-`binding` select candidates, and `page` selects their page. `max_results` bounds
-candidates and edge entries; claims at one physical occurrence stay together.
-Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
-`max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
+Reads every edge of each `symbol`, in request order, in what `context` names.
+`source` and `binding` select candidates; `page` and `max_results` page them.
+`direction` reads `in` or `out` alone. Use `flows` for a path between two symbols.
 
 Parameters:
 
-- `context` - Source owner selected for this read.
-- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
-- `revision` - State of the selected workspace.
-- `source` - Selects contributions before candidate grouping.
+- `context` - What to read.
+- `symbol` (required) - One symbol address, or a list of up to 100.
+- `direction` - `in` or `out`.
+- `source` - One source of the symbol.
 - `binding` - Complete resolver binding of one candidate.
-- `direction` - `in` or `out` reads one direction.
-- `include` - Projections attached to each edge.
-- `page` - One-based candidate page after selection.
-- `edge_cursor` - Opaque continuation of one requested symbol's entries on the selected candidate page.
-- `max_results` - Candidates and edge entries per page, at most 10,000.
+- `include` - `providers` adds the tool that found each edge.
+- `page` - Page of the answer.
+- `max_results` - Entries per page.
 
 ## feedback
 
@@ -93,20 +89,18 @@ Parameters:
 
 ## symbols
 
-Reads independent candidates at each public `fqdn`, in request order. Full `binding`
-and `source` selection precedes grouping, result bounds and candidate paging.
+Reads the sources of each `symbol`, in request order, in what `context` names.
+Full `binding` and `source` selection precedes grouping, result bounds and paging.
 `include` requests source signatures or documentation, including fileless sources.
 Empty candidates establish absence; unavailable selections report a typed reason.
-Use source addresses with `resources/read` to read bytes.
 
 Parameters:
 
-- `context` - Source owner selected for this read.
-- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
-- `revision` - State of the selected workspace.
-- `source` - Selects contributions before candidate grouping and result bounds.
+- `context` - What to read.
+- `symbol` (required) - One symbol address, or a list of up to 100.
+- `source` - One source of the symbol.
 - `binding` - Complete resolver binding.
 - `include` - Metadata requested beside each source, including sources without bytes.
-- `page` - One-based source page after selection.
-- `max_results` - Sources per page, at most 10,000.
+- `page` - Page of the answer.
+- `max_results` - Entries per page.
 

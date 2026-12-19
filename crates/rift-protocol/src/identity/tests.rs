@@ -204,11 +204,11 @@ fn mcp_contexts_select_known_registries() {
         let context = serde_json::json!({"kind":"package","manager":"cargo","registry":registry,"name":"demo"});
         let symbol = serde_json::json!({"context":context,"fqdn":"rift://symbol/rust/demo#open"});
         assert_eq!(
-            serde_json::from_value::<crate::mcp_symbol::SymbolsParams>(symbol.clone()).is_ok(),
+            serde_json::from_value::<crate::mcp_symbol::SymbolsRequest>(symbol.clone()).is_ok(),
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<crate::mcp_edges::EdgesParams>(symbol).is_ok(),
+            serde_json::from_value::<crate::mcp_edges::EdgesRequest>(symbol).is_ok(),
             accepted
         );
         let flows = serde_json::json!({"context":context,"from":"rift://symbol/rust/demo#open","to":"rift://symbol/rust/demo#close"});

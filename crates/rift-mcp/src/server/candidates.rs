@@ -573,7 +573,7 @@ impl RiftMcp {
     }
 }
 
-fn read_failure(error: RiftError) -> ToolFailure {
+pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {
     error.mcp().tool_failure(wire::ErrorPhase::Read)
 }
 

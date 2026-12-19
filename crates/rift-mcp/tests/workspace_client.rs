@@ -31,7 +31,7 @@ pub(crate) type ServedWorkspace = (
 
 /// Reads a discovered symbol address.
 pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
-    Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(id)?}))
+    Ok(json!({"symbol": rift_protocol::identity::SymbolAddress::parse(id)?}))
 }
 
 /// Selects a captured source of `id` in the project or profile `context` names.
@@ -72,7 +72,7 @@ pub(crate) async fn follow_release_symbol(
     range: std::ops::Range<u64>,
     text: &str,
 ) -> TestResult<Value> {
-    let fqdn = symbol_request(id)?["fqdn"].clone();
+    let fqdn = symbol_request(id)?["symbol"].clone();
     let read = call_retrying_acceptance(
         client,
         tool_request("symbols", &json!({"fqdn": fqdn, "source": requested})),

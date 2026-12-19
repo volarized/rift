@@ -279,6 +279,13 @@ impl ReadContext {
         self
     }
 
+    /// The same context without its profile, as the backend serving that profile reads it.
+    #[must_use]
+    pub fn without_profile(mut self) -> Self {
+        self.profile = None;
+        self
+    }
+
     /// Whether the context names the main worktree, absent or `.`.
     #[must_use]
     pub fn reads_main_worktree(&self) -> bool {

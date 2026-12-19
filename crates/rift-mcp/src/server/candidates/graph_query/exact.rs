@@ -3,7 +3,7 @@ use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
-use rift_protocol::mcp_symbol::SymbolsParams;
+use rift_protocol::mcp_symbol::SymbolsRequest;
 use rift_protocol::read::Symbol;
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
@@ -151,9 +151,9 @@ pub(super) fn candidate_request(
     id: &SymbolAddress,
     revision: &Revision,
     _registry: Option<&rift_protocol::identity::Registry>,
-) -> SymbolsParams {
+) -> SymbolsRequest {
     let address = id.clone();
-    SymbolsParams {
+    SymbolsRequest {
         context: rift_protocol::identity::SymbolNamespace::Local,
         fqdn: SymbolFqdns::one(address),
         revision: Some(revision.clone()),
@@ -169,7 +169,7 @@ pub(super) fn candidate_request(
 /// span pages appears on each page with that page's sources; its pages merge into one.
 pub(super) async fn candidate_pages(
     client: &rift_cloud_client::GlobalClient,
-    request: &SymbolsParams,
+    request: &SymbolsRequest,
     publication: &mut rift_protocol::context::PublicationAgreement,
 ) -> Result<rift_protocol::mcp_symbol::SymbolsResult, RiftError> {
     let mut answer = client.symbols_with_evidence(request).await?;
@@ -182,7 +182,7 @@ pub(super) async fn candidate_pages(
     };
     for page in 2..=pages {
         let more = client
-            .symbols_with_evidence(&SymbolsParams {
+            .symbols_with_evidence(&SymbolsRequest {
                 page,
                 ..request.clone()
             })

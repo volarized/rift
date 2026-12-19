@@ -1,5 +1,6 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
+use rift_protocol::context::ReadContext;
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
@@ -39,7 +40,11 @@ impl RiftProxy {
             // method is entered.
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let backend = self.candidate_backend(request, params.context(), params.source())?;
+        // A context the backend refuses is answered by the backend's own refusal.
+        let Ok((owner, _)) = rift_protocol::identity::candidate_context(params.context()) else {
+            return Ok(Some(self.forward_read(request.clone()).await?));
+        };
+        let backend = self.candidate_backend(request, &owner, params.source())?;
         let name = self.backend_key(backend).unwrap_or("local");
         let dispatched = dispatch_source(&params, name)?;
         let response = backend
@@ -62,7 +67,7 @@ impl RiftProxy {
             })?)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         if !dispatched.answers(&answer) {
-            return Err(invalid("fqdn", "the project answered another symbol"));
+            return Err(invalid("symbol", "the project answered another symbol"));
         }
         P::qualify(&mut answer, name)?;
         let response = crate::output::Json(answer)
@@ -275,9 +280,9 @@ fn symbol_backend(
 
 fn dispatch_source<P: CandidateRead>(params: &P, backend: &str) -> Result<P, RiftError> {
     let mut dispatched = params.clone();
-    if dispatched.context().is_local() {
-        *dispatched.context_mut() = rift_protocol::identity::SymbolNamespace::Local;
-    }
+    // The backend serves the profile as its own files.
+    let context = dispatched.context_mut();
+    *context = context.take().map(ReadContext::without_profile);
     if let Some(source) = params.source() {
         *dispatched.source_mut() = Some(dispatch_local_source(source, backend)?);
     }
@@ -348,8 +353,8 @@ trait CandidateRead: serde::Serialize + serde::de::DeserializeOwned + Clone {
     /// The answer one project returns.
     type Answer: serde::de::DeserializeOwned + serde::Serialize + crate::output::Render;
 
-    fn context(&self) -> &rift_protocol::identity::SymbolNamespace;
-    fn context_mut(&mut self) -> &mut rift_protocol::identity::SymbolNamespace;
+    fn context(&self) -> Option<&ReadContext>;
+    fn context_mut(&mut self) -> &mut Option<ReadContext>;
     fn source(&self) -> Option<&rift_protocol::identity::SourceAddress>;
     fn source_mut(&mut self) -> &mut Option<rift_protocol::identity::SourceAddress>;
     /// Whether `answer` holds one valid entry per requested address, in request order.
@@ -360,10 +365,10 @@ trait CandidateRead: serde::Serialize + serde::de::DeserializeOwned + Clone {
 
 impl CandidateRead for SymbolsParams {
     type Answer = SymbolsResult;
-    fn context(&self) -> &rift_protocol::identity::SymbolNamespace {
-        &self.context
+    fn context(&self) -> Option<&ReadContext> {
+        self.context.as_ref()
     }
-    fn context_mut(&mut self) -> &mut rift_protocol::identity::SymbolNamespace {
+    fn context_mut(&mut self) -> &mut Option<ReadContext> {
         &mut self.context
     }
 
@@ -376,7 +381,8 @@ impl CandidateRead for SymbolsParams {
     }
 
     fn answers(&self, answer: &SymbolsResult) -> bool {
-        answer.is_valid_for_request(self)
+        self.request()
+            .is_ok_and(|request| answer.is_valid_for_request(&request))
     }
 
     fn qualify(answer: &mut SymbolsResult, backend: &str) -> Result<(), RiftError> {
@@ -389,10 +395,10 @@ impl CandidateRead for SymbolsParams {
 
 impl CandidateRead for EdgesParams {
     type Answer = EdgesResult;
-    fn context(&self) -> &rift_protocol::identity::SymbolNamespace {
-        &self.context
+    fn context(&self) -> Option<&ReadContext> {
+        self.context.as_ref()
     }
-    fn context_mut(&mut self) -> &mut rift_protocol::identity::SymbolNamespace {
+    fn context_mut(&mut self) -> &mut Option<ReadContext> {
         &mut self.context
     }
 
@@ -405,7 +411,8 @@ impl CandidateRead for EdgesParams {
     }
 
     fn answers(&self, answer: &EdgesResult) -> bool {
-        answer.is_valid_for_request(self)
+        self.request()
+            .is_ok_and(|request| answer.is_valid_for_request(&request))
     }
 
     fn qualify(answer: &mut EdgesResult, backend: &str) -> Result<(), RiftError> {

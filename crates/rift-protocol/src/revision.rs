@@ -176,6 +176,20 @@ impl Revision {
         Ok(Self(Point::Release(namespace, version.to_owned())))
     }
 
+    /// The commit or Git reference `spelling` names, such as `main`, `HEAD~1` or a commit id,
+    /// as the `revision` key of a context takes it.
+    ///
+    /// # Errors
+    /// Returns `read_invalid` naming `revision` for a spelling Git does not take as one commit.
+    pub fn git(spelling: &str) -> Result<Self, RiftError> {
+        if REVISION_URI_PREFIX.len() + GIT_FORM.len() + 1 + spelling.len() > REVISION_BYTES_MAX {
+            return Err(RevisionViolation::Length.error());
+        }
+        git_point(spelling)
+            .map(Self)
+            .map_err(RevisionViolation::error)
+    }
+
     /// Parses one revision IRI without resolving it.
     ///
     /// # Errors

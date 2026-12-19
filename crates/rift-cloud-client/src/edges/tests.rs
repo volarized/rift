@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 const SEED: &str = "rift://symbol/rust/demo#entry";
 const TARGET: &str = "rift://symbol/rust/demo#helper";
 const SOURCE: &str = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-100";
-pub(crate) fn request() -> rift_protocol::mcp_edges::EdgesParams {
+pub(crate) fn request() -> rift_protocol::mcp_edges::EdgesRequest {
     serde_json::from_value(
         json!({"fqdn":SEED,"direction":"out","revision":"rift://revision/cargo/demo@1.0.0"}),
     )

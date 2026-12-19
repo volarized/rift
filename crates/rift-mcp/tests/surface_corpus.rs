@@ -168,7 +168,7 @@ pub(crate) async fn prepared_corpus(
         }
         if matches!(*tool, "symbols" | "edges") {
             let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
-            request["fqdn"] = crate::workspace_client::symbol_request(id)?["fqdn"].clone();
+            request["fqdn"] = crate::workspace_client::symbol_request(id)?["symbol"].clone();
         }
         if *tool == "flows" {
             for (field, name, path) in [
@@ -176,7 +176,7 @@ pub(crate) async fn prepared_corpus(
                 ("to", "callee", "traversal_callee.py"),
             ] {
                 let id = crate::workspace_client::captured_seed(client, name, path).await?;
-                request[field] = crate::workspace_client::symbol_request(&id)?["fqdn"].clone();
+                request[field] = crate::workspace_client::symbol_request(&id)?["symbol"].clone();
             }
         }
         if *tool == "search" {

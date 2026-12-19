@@ -2290,7 +2290,7 @@ async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() ->
         let revision = "rift://revision/cargo/demo@2.0.0";
         let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
             "language":"sparql",
-            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{}>; :kind ?kind }}", workspace_client::symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?),
+            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{}>; :kind ?kind }}", workspace_client::symbol_request(&id)?["symbol"].as_str().ok_or("public address")?),
             "revision":revision,
         }))).await?;
         assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
@@ -2455,7 +2455,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     assert_eq!(answer["symbols"][0]["fqdn"], request["fqdn"][0]);
     assert_occurrence(
         &answer["symbols"][0],
-        &workspace_client::symbol_request(&target)?["fqdn"],
+        &workspace_client::symbol_request(&target)?["symbol"],
     )?;
     let requests = fixture.requests().await;
     let edges = requests
@@ -2598,7 +2598,7 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
     let absent = workspace_client::symbol_request(&global_api::collected_identity(
         SymbolFixture::Valid,
         "absent",
-    ))?["fqdn"]
+    ))?["symbol"]
         .clone();
     let missing = call_tool(
         &client,

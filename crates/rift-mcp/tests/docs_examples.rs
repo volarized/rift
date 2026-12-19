@@ -388,7 +388,7 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         SymbolFixture::Valid,
         "beacon",
     ))?;
-    let collected = collected["fqdn"]
+    let collected = collected["symbol"]
         .as_str()
         .ok_or("collected symbol address")?;
     let local = captured_seed(&client, "beacon", "lib.rs").await?;
@@ -425,20 +425,20 @@ async fn capture_paged_examples(
 ) -> TestResult<()> {
     let id = captured_seed(client, "data_dir", "lib.rs").await?;
     let request = symbol_request(&id)?;
-    let address = request["fqdn"].as_str().ok_or("public symbol address")?;
+    let address = request["symbol"].as_str().ok_or("public symbol address")?;
     let all = capture_tool(client, "symbols", request.clone(), false).await?;
     assert_eq!(all["json"]["symbols"][0]["pagination"]["total"], 2, "{all}");
     let first = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": address, "page": 1, "max_results": 1}),
+        json!({"symbol": address, "page": 1, "max_results": 1}),
         false,
     )
     .await?;
     let next = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": address, "page": 2, "max_results": 1}),
+        json!({"symbol": address, "page": 2, "max_results": 1}),
         false,
     )
     .await?;
@@ -485,7 +485,7 @@ async fn capture_missing_examples(
     let mut unavailable = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": symbol_request(anchor)?["fqdn"], "revision": "rift://revision/git/main"}),
+        json!({"symbol": symbol_request(anchor)?["symbol"], "context": "revision=main"}),
         true,
     )
     .await?;
@@ -544,7 +544,7 @@ async fn capture_local_symbol_examples(
         (
             "local-symbol",
             "symbols",
-            json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include":["signatures","documentation"]}),
+            json!({"symbol": symbol_request(&symbol)?["symbol"], "include":["signatures","documentation"]}),
             false,
         ),
         ("local-edges", "edges", local_edges_request(&symbol)?, false),
@@ -557,7 +557,7 @@ async fn capture_local_symbol_examples(
         (
             "malformed-symbol",
             "symbols",
-            json!({"fqdn": "load_config"}),
+            json!({"symbol": "load_config"}),
             true,
         ),
     ] {
@@ -597,7 +597,7 @@ async fn capture_flows_example(
         .strip_suffix("#load_config")
         .ok_or("load_config identity")?;
     let address = |name: &str| -> TestResult<Value> {
-        Ok(crate::workspace_client::symbol_request(&format!("{config}#{name}"))?["fqdn"].clone())
+        Ok(crate::workspace_client::symbol_request(&format!("{config}#{name}"))?["symbol"].clone())
     };
     let (from, through, to) = (
         address("load_default_config")?,
@@ -622,7 +622,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let local = &queries["local-symbol"];
     let local_text = local["text"].as_str().ok_or("local symbol text")?;
     let local_json = &local["json"]["symbols"][0];
-    let address = symbol_request(symbol)?["fqdn"]
+    let address = symbol_request(symbol)?["symbol"]
         .as_str()
         .ok_or("public address")?
         .to_owned();
@@ -689,7 +689,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
 
 /// The edges request of the docs example: both directions of `symbol`, with their providers.
 fn local_edges_request(symbol: &str) -> TestResult<Value> {
-    Ok(json!({"fqdn": symbol_request(symbol)?["fqdn"], "include": {"providers": true}}))
+    Ok(json!({"symbol": symbol_request(symbol)?["symbol"], "include": ["providers"]}))
 }
 
 /// Checks the edges of `load_config`: two incoming edges named by their source symbol and six
@@ -962,7 +962,7 @@ async fn docs_edges_example_answers_both_directions() -> TestResult {
     })
     .await?;
     let symbol = captured_seed(&client, "load_config", "src/config.rs").await?;
-    let address = symbol_request(&symbol)?["fqdn"]
+    let address = symbol_request(&symbol)?["symbol"]
         .as_str()
         .ok_or("public address")?
         .to_owned();
