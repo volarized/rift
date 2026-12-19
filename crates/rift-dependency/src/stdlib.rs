@@ -262,6 +262,23 @@ pub struct LanguageVersion {
     pub file: Option<ProjectPath>,
 }
 
+impl LanguageVersion {
+    /// The selector the context entry carries for this version: a release exact, a
+    /// minimum as `>=` that release, a range as stated, and a channel as the requirement
+    /// every release admits.
+    #[must_use]
+    pub fn selector(&self) -> PackageSelector {
+        match self.kind {
+            LanguageVersionKind::Version => PackageSelector::Version(self.value.clone()),
+            LanguageVersionKind::Minimum => {
+                PackageSelector::Requirement(format!(">={}", self.value))
+            }
+            LanguageVersionKind::Requirement => PackageSelector::Requirement(self.value.clone()),
+            LanguageVersionKind::Channel => any(),
+        }
+    }
+}
+
 /// One library's entries, the pin files it read, and why its version fell back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StandardLibraryAnswer {
@@ -393,18 +410,7 @@ struct VersionOutcome {
 
 impl VersionOutcome {
     fn from_version(version: Option<LanguageVersion>) -> Self {
-        let selector = version
-            .as_ref()
-            .map_or_else(any, |version| match version.kind {
-                LanguageVersionKind::Version => PackageSelector::Version(version.value.clone()),
-                LanguageVersionKind::Minimum => {
-                    PackageSelector::Requirement(format!(">={}", version.value))
-                }
-                LanguageVersionKind::Requirement => {
-                    PackageSelector::Requirement(version.value.clone())
-                }
-                LanguageVersionKind::Channel => any(),
-            });
+        let selector = version.as_ref().map_or_else(any, LanguageVersion::selector);
         Self {
             version,
             ..Self::read(selector)
@@ -901,18 +907,24 @@ fn python_version(
         [pyvenv_file.as_str(), PYTHON_VERSION_FILE, PYPROJECT_FILE]
             .map(|file| ProjectPath(file.to_owned())),
     );
-    let pin = pin_text(inputs, &root.join(&pyvenv_file))
+    let declared = pin_text(inputs, &root.join(&pyvenv_file))
         .and_then(|text| pyvenv_version(&text))
+        .map(|pin| (pin, pyvenv_file.as_str()))
         .or_else(|| {
             pin_text(inputs, &root.join(PYTHON_VERSION_FILE))
                 .and_then(|text| python_pin_line(&text))
+                .map(|pin| (pin, PYTHON_VERSION_FILE))
         })
         .or_else(|| {
             let maximum = inputs.collection().project_size.bytes();
             file_text(inputs, &root.join(PYPROJECT_FILE), maximum)
                 .and_then(|text| requires_python(&text))
+                .map(|pin| (pin, PYPROJECT_FILE))
         });
-    VersionOutcome::read(pin.map_or_else(any, Pin::selector))
+    declared.map_or_else(
+        || VersionOutcome::read(any()),
+        |(pin, file)| VersionOutcome::declared(pin, file),
+    )
 }
 
 /// The interpreter version `pyvenv.cfg` names: `version_info`, which uv writes, else
