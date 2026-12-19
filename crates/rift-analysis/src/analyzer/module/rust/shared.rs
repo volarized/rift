@@ -3,13 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolAddress;
-use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ByteRange, RustModulePath, RustSymbolKind};
 
-use super::{
-    ChildModulePath, file_anchors, file_prelude, macros, module_identity, shadowed_scopes,
-    source_is_valid,
-};
+use super::{ChildModulePath, file_prelude, macros, module_identity, source_is_valid};
 use crate::analyzer::module::SelectedFile;
 use crate::{EnclosingDefinitions, ModulePlacementInput};
 
@@ -127,12 +123,8 @@ impl Routes {
             &BTreeMap<String, rift_syntax::RustPreludeMacros>,
         ),
         admitted: &BTreeMap<String, Option<bool>>,
+        files: &mut super::FileProducts,
     ) -> Option<BTreeMap<String, Vec<SharedRustModule>>> {
-        if !self.alternatives.is_empty()
-            && !matches!(input.namespace(), SymbolNamespace::Package { manager, .. } if manager == "cargo")
-        {
-            return None;
-        }
         if self.alternatives.is_empty() {
             return Some(BTreeMap::new());
         }
@@ -146,9 +138,6 @@ impl Routes {
         }
         let mut projections = BTreeMap::new();
         for (path, alternatives) in self.alternatives {
-            if alternatives.len() != 2 {
-                return None;
-            }
             let file = inventory.get(path.as_str())?;
             if !originals
                 .get(path.as_str())
@@ -183,9 +172,10 @@ impl Routes {
                 }
                 placed.push(project(
                     input,
-                    (file, &path, &scope, textual.clone()),
+                    (file, &path, &scope, textual.clone(), false),
                     (inventory, originals),
                     (configurations, crate_preludes),
+                    files,
                 )?);
             }
             projections.insert(path, placed);
@@ -195,46 +185,52 @@ impl Routes {
 }
 
 /// The projection of `file` at module `scope` of one of its crates, with the textual macro
-/// scope its declaring parent gives it.
+/// scope its declaring parent gives it. The projection keeps what the module walk keeps
+/// for a file it assigns: ordinary declarations, and the items `thread_local!` and
+/// verified `macro_rules!` invocations generate, which join `files`.
 pub(super) fn project(
     input: &ModulePlacementInput<'_>,
-    (file, path, scope, textual): (&SelectedFile<'_>, &str, &[String], macros::Scope),
+    (file, path, scope, textual, library): (
+        &SelectedFile<'_>,
+        &str,
+        &[String],
+        macros::Scope,
+        bool,
+    ),
     (inventory, originals): (&Inventory<'_>, &super::Originals<'_>),
     (configurations, crate_preludes): (
         &super::configuration::Configurations<'_>,
         &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ),
+    files: &mut super::FileProducts,
 ) -> Option<SharedRustModule> {
+    let configuration = configurations.file(path);
+    let statics =
+        super::thread_locals::collect(file, &configuration, &textual, library, input.syntax());
     // Each declaration inherits its own textual scope. Reuse the primary walk for this
-    // leaf's definitions before forming the placement's union.
+    // file's definitions before forming the placement's union.
     let prelude_macros = textual.prelude_macros();
+    let mut admitted = BTreeSet::new();
     let (_, defined) = macros::children(
         file,
         macros::child_directory(path),
         inventory,
         originals,
-        (
-            textual,
-            &mut BTreeSet::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-        ),
+        (textual, &mut admitted, &mut Vec::new(), &mut Vec::new()),
         input.syntax(),
-        (false, &[], configurations),
+        (library, &[], configurations),
     );
     let prelude = file_prelude(crate_preludes, scope, prelude_macros, defined);
-    let replaced = shadowed_scopes(file.syntax, prelude);
-    let anchors = file_anchors(
-        input,
-        file.syntax,
-        scope,
-        (&BTreeSet::new(), replaced.all()),
-        configurations.file(path).global_paths_are_crate_rooted(),
+    let (anchors, _) = super::file_declarations(
+        (input, file, scope, (&admitted, prelude)),
+        statics,
+        &configuration,
+        files,
     );
     Some(SharedRustModule {
         module: module_identity(input, scope)?,
         provider_suffix: scope.join("::"),
-        anchors: crate::analyzer::module::retain_valid_declarations(input, file, anchors),
+        anchors,
     })
 }
 
