@@ -187,8 +187,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         let callee = self.call_at_depth(file, call, work, depth)?;
-        let name = callee.symbol.name_range?;
-        let returned = self.return_owners.get(&(callee.file.path.as_str(), name))?;
+        let returned = self.returned(callee)?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
         let callee_path = self.key_path(callee)?;
