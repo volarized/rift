@@ -2031,7 +2031,9 @@ mod status_terminal_tests {
                     },
                     ..Output::plain()
                 };
-                let line = command.start_line();
+                let line = command
+                    .start_line()
+                    .expect("the command prints a start line");
                 let message = line.render(output.stderr);
                 screen
                     .write_line(&output.start_text(&line))

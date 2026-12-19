@@ -33,11 +33,17 @@ pub(crate) enum Application {
 const APPLICATIONS: &[(&[&str], Application)] = &[
     (&["server"], Application::ServerStart),
     (&["logs"], Application::ServerStart),
-    // The search tier and the index database pool open once, with the workspace.
+    // The search tier opens once, with the workspace: its index database pool, and the ranking
+    // shares and pattern bounds every request reads from it.
     (&["search", "pool_slots"], Application::ServerStart),
     (&["search", "busy_timeout"], Application::ServerStart),
     (&["search", "journal_size_limit"], Application::ServerStart),
     (&["search", "lexical"], Application::ServerStart),
+    (&["search", "ranking"], Application::ServerStart),
+    (
+        &["search", "pattern_compiled_size"],
+        Application::ServerStart,
+    ),
     (&["search"], Application::Live),
     (&["source"], Application::Live),
     (&["languages"], Application::Live),
@@ -327,8 +333,16 @@ fn distance(left: &str, right: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// The class of `property`, a path the configuration schema holds.
     fn class(property: &str) -> Application {
         let keys: Vec<String> = property.split('.').map(str::to_owned).collect();
+        let schema = serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration))
+            .unwrap_or_else(|error| panic!("schema serializes: {error}"));
+        let mut node = &schema;
+        for key in &keys {
+            node = child(&schema, node, key)
+                .unwrap_or_else(|| panic!("{property} is not a property of rift.toml"));
+        }
         application(&keys, false)
     }
 
@@ -336,10 +350,13 @@ mod tests {
     fn test_server_and_logs_apply_at_server_start() {
         for property in [
             "server.workspaces",
-            "server.port",
-            "logs.retained",
+            "server.idle_timeout",
+            "logs.retention_records",
             "search.pool_slots",
             "search.lexical.mmap_size",
+            "search.ranking",
+            "search.ranking.lexical_weight",
+            "search.pattern_compiled_size",
             "search",
         ] {
             assert_eq!(class(property), Application::ServerStart, "{property}");
@@ -350,11 +367,11 @@ mod tests {
     fn test_indexing_tables_apply_live() {
         for property in [
             "source.exclude",
-            "languages.rust.lsp",
-            "search.text.max_lines",
-            "search.ranking.lexical",
-            "documentation.include",
-            "dependencies.probes",
+            "languages.rust.stdlib",
+            "search.text.max_chunk",
+            "search.default_scope",
+            "documentation.enabled",
+            "dependencies.command_timeout",
             "lsp.rust-analyzer.command",
         ] {
             assert_eq!(class(property), Application::Live, "{property}");
