@@ -606,19 +606,30 @@ impl RepositoryWorkspaceRegistry {
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
         let database = storage.database();
         let logs = storage.logs();
-        let Ok(server) = RiftMcp::build_with_storage_and_executor(
-            &root,
-            self.limits,
-            storage,
-            self.checkout,
-            (self.blocking.clone(), self.peers.clone()),
-        )
-        .await
-        else {
+        // A stop wins over a build in progress: the build ends at once and its storage
+        // closes inside the workspace stop bound.
+        let built = tokio::select! {
+            () = self.stop.cancelled() => None,
+            built = RiftMcp::build_with_storage_and_executor(
+                &root,
+                self.limits,
+                storage,
+                self.checkout,
+                (self.blocking.clone(), self.peers.clone()),
+            ) => Some(built),
+        };
+        let Some(Ok(server)) = built else {
             // The storage workers hold the store lease: the refusal answers once they
             // stopped, so a retry meets the same refusal instead of a held lease.
-            close_refused_storage(&database, &logs, Instant::now() + timeout).await;
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"));
+            let (deadline, refusal) = match built {
+                None => (Instant::now() + WORKSPACE_STOP_BOUND, Self::stopping()),
+                Some(_) => (
+                    Instant::now() + timeout,
+                    (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"),
+                ),
+            };
+            close_refused_storage(&database, &logs, deadline).await;
+            return Err(refusal);
         };
         if server.server_configuration().await != self.server_configuration {
             rift_tracing::warn!(
@@ -916,19 +927,24 @@ fn reserved_before(deadline: Instant, reserve: Duration) -> Instant {
 
 /// Stops one workspace's engines and index supervisor, then closes its index database,
 /// by `deadline`.
+///
+/// The supervisor's cancellation is requested before any engine is asked to leave, so an
+/// index build in progress ends at once instead of running while the language servers
+/// shut down.
 async fn stop_workspace_indexing(
     workspace: &RepositoryWorkspace,
     deadline: Instant,
 ) -> Result<(), RiftError> {
-    let engines = tokio::time::timeout_at(deadline, workspace.engines.shutdown())
-        .await
-        .map_err(|error| {
-            errors::mcp::http_serve_failed()
-                .operation("workspace engines shutdown")
-                .source(error)
-                .error()
-        });
-    let supervisor = workspace.supervisor.shutdown(deadline).await;
+    let (supervisor, engines) = tokio::join!(
+        workspace.supervisor.shutdown(deadline),
+        tokio::time::timeout_at(deadline, workspace.engines.shutdown()),
+    );
+    let engines = engines.map_err(|error| {
+        errors::mcp::http_serve_failed()
+            .operation("workspace engines shutdown")
+            .source(error)
+            .error()
+    });
     let index = workspace.database.shutdown(deadline).await;
     let database = index.map_err(|error| {
         errors::mcp::http_serve_failed()
