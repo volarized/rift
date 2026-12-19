@@ -451,6 +451,103 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     Ok(())
 }
 
+/// A page asked in another worktree with the revision of a retained answer never reads that
+/// answer: the proxy reads the projects again, and the page names the worktree it read.
+#[tokio::test]
+async fn test_a_retained_combined_answer_serves_only_the_context_it_read() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let main = primary.path().canonicalize()?;
+    rift_history::fixture::init(&main);
+    std::fs::write(
+        main.join("rift.toml"),
+        "[search]\ndefault_scope = \"all\"\n",
+    )?;
+    rift_history::fixture::commit_all(&main, "add configuration");
+    let linked_parent = tempfile::tempdir()?;
+    let agent = linked_parent.path().join("agent-a");
+    rift_history::fixture::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            agent.to_str().ok_or("temporary path is UTF-8")?,
+            "HEAD",
+        ],
+    );
+    let agent = agent.canonicalize()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(&main, registered.path())?;
+    let revised = |digit: &str| RecordingUpstream {
+        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
+        ..RecordingUpstream::default()
+    };
+    let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
+    let (api, _api_connection) = connect_upstream(&proxy.backends["api"], revised("b")).await?;
+    let paged = |page: u64,
+                 revision: Option<&str>,
+                 context: Option<&str>|
+     -> TestResult<CallToolRequestParams> {
+        let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
+        arguments.insert("page".to_owned(), json!(page));
+        arguments.insert("max_results".to_owned(), json!(1));
+        if let Some(revision) = revision {
+            arguments.insert("revision".to_owned(), json!(revision));
+        }
+        if let Some(context) = context {
+            arguments.insert("context".to_owned(), json!(context));
+        }
+        Ok(CallToolRequestParams::new("search").with_arguments(arguments))
+    };
+    let result = |response: CallToolResponse| -> TestResult<QueryResult> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        Ok(serde_json::from_value(
+            answer.structured_content.ok_or("typed query result")?,
+        )?)
+    };
+    let worktree = |answer: &QueryResult| {
+        answer
+            .context
+            .as_ref()
+            .map(|context| (context.value.to_string(), context.worktree.clone()))
+    };
+
+    let first = result(proxy.query_forward(&paged(1, None, None)?).await??)?;
+    assert_eq!(
+        worktree(&first),
+        Some((
+            "worktree=. (main worktree)".to_owned(),
+            main.display().to_string()
+        ))
+    );
+    let pinned = first
+        .revision
+        .as_ref()
+        .ok_or("a combined answer names its revision")?
+        .to_string();
+
+    let second = result(
+        proxy
+            .query_forward(&paged(2, Some(&pinned), Some("worktree=agent-a"))?)
+            .await??,
+    )?;
+    assert_eq!(
+        worktree(&second),
+        Some(("worktree=agent-a".to_owned(), agent.display().to_string()))
+    );
+    assert_eq!(
+        tools(&local),
+        ["search_retrieval"; 2],
+        "another context reads the projects again"
+    );
+    assert_eq!(tools(&api), ["search_retrieval"; 2]);
+    Ok(())
+}
+
 fn retained_answer(serial: u64, bytes: usize) -> super::RetainedAnswer {
     let mut key = [0; 32];
     key[..8].copy_from_slice(&serial.to_le_bytes());

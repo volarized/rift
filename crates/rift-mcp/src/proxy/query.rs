@@ -45,7 +45,8 @@ struct CombinedRevision {
     producers: BTreeSet<Revision>,
 }
 
-/// One evaluated combined answer, keyed by its statement, selections, and revision.
+/// One evaluated combined answer, keyed by its statement, selections, revision, and the
+/// context it read.
 #[derive(Debug)]
 struct RetainedAnswer {
     key: Vec<u8>,
@@ -287,7 +288,7 @@ impl RiftProxy {
         served_revision(params.revision.as_ref(), revision.as_ref())?;
         let key = revision
             .as_ref()
-            .map(|revision| answer_key(&query, params.language, revision))
+            .map(|revision| answer_key(&query, params.language, revision, &context))
             .transpose()?;
         let cancellation = QueryCancellation::new();
         let _guard = CancelQuery(cancellation.clone());
@@ -423,7 +424,8 @@ impl RiftProxy {
     }
 
     /// Pages the retained combined answer to `query` at the revision `params` names, which
-    /// it was evaluated at, in `context`; `None` when no answer is retained at that revision.
+    /// it was evaluated at, in `context`; `None` when no answer read in `context` is retained
+    /// at that revision.
     async fn retained_page(
         &self,
         query: &GraphQuery,
@@ -433,7 +435,7 @@ impl RiftProxy {
         let Some(revision) = &params.revision else {
             return Ok(None);
         };
-        let key = answer_key(query, params.language, revision)?;
+        let key = answer_key(query, params.language, revision, context)?;
         let Some((view, bytes)) = self.query_routes.retained(&key, SystemTime::now()) else {
             return Ok(None);
         };
@@ -668,18 +670,28 @@ impl QueryRoutes {
 
 /// Names one combined answer by its normalized statement, language, retrieval selections,
 /// and revision.
+/// The retention key of a combined answer: its statement, selections, and revision, and the
+/// context it read, so a page asked in another context never reads an answer evaluated in
+/// this one.
 fn answer_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
     revision: &Revision,
+    context: &rift_protocol::context::AnswerContext,
 ) -> Result<Vec<u8>, RiftError> {
     let selected = query
         .retrieval_requests()
         .iter()
         .map(|selection| &selection.request)
         .collect::<Vec<_>>();
-    serde_json::to_vec(&(query.normalized_text(), language, revision, selected))
-        .map_err(encoding_failure)
+    serde_json::to_vec(&(
+        query.normalized_text(),
+        language,
+        revision,
+        selected,
+        context,
+    ))
+    .map_err(encoding_failure)
 }
 
 fn proxy_view<'a>(
