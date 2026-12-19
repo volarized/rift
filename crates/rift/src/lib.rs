@@ -610,6 +610,7 @@ fn report_error(output: &Output, path: &str, error: &CliError) {
 fn cli_code(error: &rift_error::RiftError) -> String {
     match error.slug().as_str() {
         "rift.mcp.election_already_serving" => "election_already_serving",
+        "rift.cli.config_restart_failed" => "config_restart_failed",
         "rift.cli.index_compact_failed" => "index_compact_failed",
         "rift.cli.index_operation_incomplete" => "index_operation_incomplete",
         "rift.cli.index_sync_failed" => "index_sync_failed",
@@ -740,14 +741,8 @@ async fn run(
     match cli.command {
         None => Ok(Some(CliOutcome::Help(HelpOutcome::new()))),
         Some(CliCommand::Config { command }) => {
-            let home = std::env::home_dir();
-            let result = update::run_blocking(move || {
-                config::run(&command, Path::new("."), home.as_deref(), || {
-                    output.start_line(&config::writing_line());
-                })
-            })
-            .await;
-            result
+            config::run(command, PathBuf::from("."), std::env::home_dir(), output)
+                .await
                 .map(CliOutcome::Config)
                 .map(Some)
                 .map_err(CliError::Config)

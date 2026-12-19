@@ -24,7 +24,10 @@ use toml_edit::{Document, DocumentMut, Item, Value};
 
 use self::property::Application;
 
-use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, Verbosity};
+use crate::server::{self, ServerOutcome};
+use crate::style::{
+    Format, Glyph, Output, OutputStyle, Report, Role, StatusLine, Stream, Table, Verbosity,
+};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
@@ -42,6 +45,10 @@ pub(super) enum ConfigCommand {
         /// relative folder resolves against the current directory, `..` included.
         #[arg(long, value_name = "DIR", conflicts_with = "user")]
         path: Option<PathBuf>,
+        /// Write the file only: a running server keeps the value it started with until
+        /// `rift server restart`.
+        #[arg(long)]
+        no_restart: bool,
     },
     /// Print the commands that install and select a language server for each detected language.
     Recommend,
@@ -50,12 +57,11 @@ pub(super) enum ConfigCommand {
 /// What a completed `rift config` command prints.
 #[derive(Debug)]
 pub(super) enum ConfigOutcome {
-    /// `rift config set` wrote `property` to the file at `path`; `application` says how a
-    /// running server applies it.
+    /// `rift config set` wrote the file, and `server` says what became of the server that
+    /// reads it.
     Written {
-        path: PathBuf,
-        property: String,
-        application: Application,
+        written: Written,
+        server: ServerAction,
     },
     /// The file at `path` already holds `value` at `property`: nothing was written.
     Unchanged {
@@ -66,30 +72,51 @@ pub(super) enum ConfigOutcome {
     Recommendations(recommendations::Recommendations),
 }
 
+/// One property `rift config set` wrote.
+#[derive(Debug)]
+pub(super) struct Written {
+    /// The written file.
+    path: PathBuf,
+    /// The folder whose server reads the file.
+    folder: PathBuf,
+    /// The dotted property path.
+    property: String,
+    /// The new value, as TOML.
+    value: String,
+    /// The value the file gave the property before the write, defaults included, as TOML;
+    /// read for a property the server reads when it starts.
+    previous: Option<String>,
+    /// How a running server applies the property.
+    application: Application,
+}
+
+/// What `rift config set` did about the server of the folder it wrote.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum ServerAction {
+    /// The server read the property when it started: it stopped, and a new server started
+    /// with the new value.
+    Restarted {
+        stopped: Box<ServerOutcome>,
+        started: Box<ServerOutcome>,
+    },
+    /// No server serves the folder; its next start reads the new value.
+    NotRunning,
+    /// `--no-restart`: the running server keeps the value it started with until it restarts.
+    Skipped,
+    /// The running server applies the new value without a restart, or reads it before every
+    /// request.
+    AppliesLive,
+    /// `rift mcp` reads the property when it starts: each agent reconnects its MCP client.
+    ReconnectClients,
+    /// The file already held the value: nothing written, nothing restarted.
+    Unchanged,
+}
+
 impl Report for ConfigOutcome {
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
-            Self::Written {
-                path,
-                property,
-                application,
-            } => {
-                let mut lines = vec![
-                    StatusLine::new(Glyph::Write)
-                        .text("configuration written: ")
-                        .value(path.display().to_string()),
-                ];
-                if *application == Application::ClientReconnect {
-                    let table = property.split('.').next().unwrap_or(property);
-                    lines.push(
-                        StatusLine::new(Glyph::Hint)
-                            .text(format!("Agents read [{table}] when "))
-                            .command("rift mcp")
-                            .text(" starts. Reconnect the MCP client of each agent."),
-                    );
-                }
-                lines
-            }
+            Self::Written { written, server } => written_lines(written, server, style),
             Self::Unchanged {
                 property, value, ..
             } => vec![
@@ -109,7 +136,10 @@ impl Report for ConfigOutcome {
 
     fn json(&self) -> serde_json::Value {
         let document = match self {
-            Self::Written { path, .. } => ConfigDocument::Written { path: path.clone() },
+            Self::Written { written, server } => ConfigDocument::Written {
+                path: written.path.clone(),
+                server,
+            },
             Self::Unchanged {
                 path,
                 property,
@@ -118,6 +148,7 @@ impl Report for ConfigOutcome {
                 path: path.clone(),
                 property: property.clone(),
                 value: value.clone(),
+                server: &ServerAction::Unchanged,
             },
             Self::Recommendations(recommendations) => ConfigDocument::Recommendations {
                 root: recommendations.root.clone(),
@@ -132,17 +163,98 @@ impl Report for ConfigOutcome {
     }
 }
 
+/// The lines of a written property; a restart printed its first lines while it ran, so its
+/// outcome adds the started server alone.
+fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -> Vec<StatusLine> {
+    let Written {
+        path,
+        folder,
+        property,
+        value,
+        previous,
+        application,
+    } = written;
+    let mut lines = match server {
+        ServerAction::Restarted { started, .. } => return started.lines(style),
+        _ => vec![written_line(path)],
+    };
+    match server {
+        ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
+        ServerAction::NotRunning => lines.push(
+            StatusLine::new(Glyph::Idle)
+                .text("No rift server runs for ")
+                .value(server::folder_name(folder))
+                .text(". Its next start reads ")
+                .value(format!("{property} = {value}"))
+                .text("."),
+        ),
+        ServerAction::Skipped => {
+            let kept = previous.as_ref().map_or_else(
+                || {
+                    StatusLine::new(Glyph::Hint)
+                        .text("The running server keeps its value of ")
+                        .value(property.clone())
+                },
+                |previous| {
+                    StatusLine::new(Glyph::Hint)
+                        .text("The running server keeps ")
+                        .value(format!("{property} = {previous}"))
+                },
+            );
+            lines.extend([
+                kept.text(" until it restarts:"),
+                StatusLine::bare(),
+                StatusLine::bare()
+                    .plain("    ")
+                    .command("rift server restart"),
+            ]);
+        }
+        ServerAction::AppliesLive => {
+            if *application == Application::Live {
+                lines.push(
+                    StatusLine::new(Glyph::Hint)
+                        .text("The running server applies ")
+                        .value(property.clone())
+                        .text(" now and rebuilds the index. No restart is needed."),
+                );
+            }
+        }
+        ServerAction::ReconnectClients => {
+            let table = property.split('.').next().unwrap_or(property);
+            lines.push(
+                StatusLine::new(Glyph::Hint)
+                    .text(format!("Agents read [{table}] when "))
+                    .command("rift mcp")
+                    .text(" starts. Reconnect the MCP client of each agent."),
+            );
+        }
+    }
+    lines
+}
+
+/// The line that names the file `rift config set` wrote.
+fn written_line(path: &Path) -> StatusLine {
+    StatusLine::new(Glyph::Write)
+        .text("configuration written: ")
+        .value(path.display().to_string())
+}
+
 /// `rift config --json`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub(crate) enum ConfigDocument {
-    /// `rift config set` wrote the configuration file at `path`.
-    Written { path: PathBuf },
+pub(crate) enum ConfigDocument<'a> {
+    /// `rift config set` wrote the configuration file at `path`; `server` says what became of
+    /// the server that reads it.
+    Written {
+        path: PathBuf,
+        server: &'a ServerAction,
+    },
     /// `rift config set` found `value` at `property` in the file at `path` and wrote nothing.
     Unchanged {
         path: PathBuf,
         property: String,
         value: String,
+        server: &'a ServerAction,
     },
     /// `rift config recommend` found these language servers for the project at `root`.
     Recommendations {
@@ -507,20 +619,66 @@ fn recommendation_warning_lines(
 
 /// The line `rift config set` prints before it writes the file or reports a refusal; an equal
 /// value prints only its unchanged report.
-pub(crate) fn writing_line() -> StatusLine {
+fn writing_line() -> StatusLine {
     StatusLine::new(Glyph::Write).text("Writing the configuration")
 }
 
-/// Runs `command`; `writing` runs once, before a set writes the file or returns its refusal, and
-/// never when the file already holds the value.
-pub(super) fn run(
+/// Runs `command` in the folder `root`: a set writes the file, then restarts the server of the
+/// folder when the property needs it and `--no-restart` is absent.
+///
+/// # Errors
+///
+/// Returns the refusal of the write, or `config_restart_failed` once the file holds the new
+/// value and the restart did not complete.
+pub(super) async fn run(
+    command: ConfigCommand,
+    root: PathBuf,
+    home: Option<PathBuf>,
+    output: Output,
+) -> Result<ConfigOutcome, RiftError> {
+    let no_restart = matches!(
+        command,
+        ConfigCommand::Set {
+            no_restart: true,
+            ..
+        }
+    );
+    let change = crate::update::run_blocking(move || {
+        change(&command, &root, home.as_deref(), || {
+            output.start_line(&writing_line());
+        })
+    })
+    .await?;
+    match change {
+        Change::Written(written) => {
+            let server = server_action(&written, no_restart, &output).await?;
+            Ok(ConfigOutcome::Written { written, server })
+        }
+        Change::Done(outcome) => Ok(outcome),
+    }
+}
+
+/// What a `rift config` command did before any server step.
+#[derive(Debug)]
+enum Change {
+    /// A set wrote the file.
+    Written(Written),
+    /// The complete outcome: an unchanged value or the recommendations.
+    Done(ConfigOutcome),
+}
+
+/// Runs the file half of `command`; `writing` runs once, before a set writes the file or
+/// returns its refusal, and never when the file already holds the value.
+fn change(
     command: &ConfigCommand,
     root: &Path,
     home: Option<&Path>,
     writing: impl FnOnce(),
-) -> Result<ConfigOutcome, RiftError> {
+) -> Result<Change, RiftError> {
     if matches!(command, ConfigCommand::Recommend) {
-        return recommendations::recommend(root).map(ConfigOutcome::Recommendations);
+        return recommendations::recommend(root)
+            .map(ConfigOutcome::Recommendations)
+            .map(Change::Done);
     }
     let mut writing = Some(writing);
     let mut announce = || {
@@ -529,10 +687,60 @@ pub(super) fn run(
         }
     };
     let set = set_property(command, root, home, &mut announce);
-    if !matches!(set, Ok(ConfigOutcome::Unchanged { .. })) {
+    if !matches!(set, Ok(Change::Done(ConfigOutcome::Unchanged { .. }))) {
         announce();
     }
     set
+}
+
+/// What the write of `written` does to the server of its folder: a restart runs here, and
+/// prints its first lines as it goes.
+async fn server_action(
+    written: &Written,
+    no_restart: bool,
+    output: &Output,
+) -> Result<ServerAction, RiftError> {
+    let action = match written.application {
+        Application::ClientReconnect => ServerAction::ReconnectClients,
+        Application::Live | Application::ServerStart if !server::serves(&written.folder) => {
+            ServerAction::NotRunning
+        }
+        Application::EveryRequest | Application::Live => ServerAction::AppliesLive,
+        Application::ServerStart if no_restart => ServerAction::Skipped,
+        Application::ServerStart => return restart(written, output).await,
+    };
+    Ok(action)
+}
+
+/// Restarts the server of the written folder, printing the written file, the restart, and the
+/// stop as each completes.
+async fn restart(written: &Written, output: &Output) -> Result<ServerAction, RiftError> {
+    progress(
+        output,
+        &[
+            written_line(&written.path),
+            StatusLine::new(Glyph::Wait)
+                .text("Restarting the rift server, so that it uses ")
+                .value(format!("{} = {}", written.property, written.value)),
+        ],
+    );
+    let (stopped, started) = server::restart_then(&written.folder, output, |stopped| {
+        progress(output, &stopped.lines(output.stdout));
+    })
+    .await
+    .map_err(|cause| errors::cli::config_restart_failed().source(cause).error())?;
+    Ok(ServerAction::Restarted {
+        stopped: Box::new(stopped),
+        started: Box::new(started),
+    })
+}
+
+/// Writes `lines` on stdout while the command runs, where its outcome lines go; nothing under
+/// `--json` or `--quiet`.
+fn progress(output: &Output, lines: &[StatusLine]) {
+    if output.stdout.format == Format::Human && output.stdout.verbosity != Verbosity::Quiet {
+        output.write(Stream::Stdout, lines);
+    }
 }
 
 /// Writes the property a `rift config set` names; `writing` runs before the file changes.
@@ -541,12 +749,13 @@ fn set_property(
     root: &Path,
     home: Option<&Path>,
     writing: &mut dyn FnMut(),
-) -> Result<ConfigOutcome, RiftError> {
+) -> Result<Change, RiftError> {
     let ConfigCommand::Set {
         property,
         value,
         user,
         path: folder,
+        ..
     } = command
     else {
         unreachable!("recommendation commands return before configuration writes")
@@ -581,23 +790,73 @@ fn set_property(
         Target::Project { root, file: &file }
     };
     let property = keys.join(".");
-    let given = {
-        let mut given = value.clone();
-        given.decor_mut().clear();
-        given.to_string()
-    };
-    if set(&path, &keys, value, target, writing)? == Write::Unchanged {
-        return Ok(ConfigOutcome::Unchanged {
+    let given = toml_text(value.clone());
+    let application = property::application(&keys, *user);
+    let previous = (application == Application::ServerStart)
+        .then(|| previous_value(root, &keys))
+        .flatten();
+    let written = set(&path, &keys, value, target, writing)?;
+    // The outcome names the file from the file system root, as a pipe or another folder reads it.
+    let path = std::path::absolute(&path).unwrap_or(path);
+    if written == Write::Unchanged {
+        return Ok(Change::Done(ConfigOutcome::Unchanged {
             path,
             property,
             value: given,
-        });
+        }));
     }
-    let application = property::application(&keys, *user);
-    Ok(ConfigOutcome::Written {
+    Ok(Change::Written(Written {
         path,
+        folder: root.to_path_buf(),
         property,
+        value: given,
+        previous,
         application,
+    }))
+}
+
+/// `value` as TOML text, without the spacing around it.
+fn toml_text(mut value: Value) -> String {
+    value.decor_mut().clear();
+    value.to_string()
+}
+
+/// The value the project at `root` gives the property at `keys`, defaults included, as TOML;
+/// none when the project does not load or the value has no TOML form.
+fn previous_value(root: &Path, keys: &[String]) -> Option<String> {
+    let configuration = rift_server::load_configuration(root).ok()?;
+    let mut value = &serde_json::to_value(configuration).ok()?;
+    for key in keys {
+        value = value.get(key)?;
+    }
+    toml_value(value).map(toml_text)
+}
+
+/// A JSON value of the configuration as the TOML value it was read from.
+fn toml_value(value: &serde_json::Value) -> Option<Value> {
+    Some(match value {
+        serde_json::Value::Null => return None,
+        serde_json::Value::Bool(value) => Value::from(*value),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(integer) => Value::from(integer),
+            None => Value::from(number.as_f64()?),
+        },
+        serde_json::Value::String(text) => Value::from(text.as_str()),
+        serde_json::Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(toml_value)
+                .collect::<Option<toml_edit::Array>>()?,
+        ),
+        serde_json::Value::Object(fields) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (key, field) in fields {
+                if let Some(field) = toml_value(field) {
+                    table.insert(key, field);
+                }
+            }
+            Value::InlineTable(table)
+        }
     })
 }
 
@@ -798,6 +1057,7 @@ mod tests {
             value: "true".to_owned(),
             user,
             path: None,
+            no_restart: false,
         }
     }
 
@@ -842,7 +1102,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("rift.toml");
         fs::write(&path, "# retained\n[source]\nrespect_gitignore = false\n")?;
-        run(&disable(false), root.path(), None, || {})?;
+        change(&disable(false), root.path(), None, || {})?;
         assert!(
             fs::read_to_string(&path)?
                 .starts_with("# retained\n[source]\nrespect_gitignore = false\n")
@@ -851,7 +1111,7 @@ mod tests {
         assert!(set_disabled(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path)?, "[broken");
         for home in [None, Some(Path::new(""))] {
-            assert!(run(&disable(true), root.path(), home, || {}).is_err());
+            assert!(change(&disable(true), root.path(), home, || {}).is_err());
         }
         Ok(())
     }
@@ -872,7 +1132,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         fs::create_dir(home.path().join(".rift"))?;
         fs::write(home.path().join(".rift/config.toml"), UNKNOWN_TABLE)?;
-        let error = run(&disable(true), root.path(), Some(home.path()), || {})
+        let error = change(&disable(true), root.path(), Some(home.path()), || {})
             .expect_err("the unknown table is refused");
         assert_eq!(
             refused_location(&error).as_deref(),
@@ -893,9 +1153,10 @@ mod tests {
             value: "true".to_owned(),
             user: false,
             path: Some(PathBuf::from("sub")),
+            no_restart: false,
         };
         let error =
-            run(&command, root.path(), None, || {}).expect_err("the unknown table is refused");
+            change(&command, root.path(), None, || {}).expect_err("the unknown table is refused");
         assert_eq!(
             refused_location(&error).as_deref(),
             Some("sub/rift.toml:1:9")
@@ -919,8 +1180,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
         let command = disable(true);
-        let ConfigOutcome::Written { path, .. } =
-            run(&command, root.path(), Some(home.path()), || {})?
+        let Change::Written(Written { path, .. }) =
+            change(&command, root.path(), Some(home.path()), || {})?
         else {
             panic!("set must return the written path");
         };
