@@ -184,6 +184,101 @@ async fn every_result_on_stdout_carries_its_result_type() -> TestResult {
     Ok(())
 }
 
+/// Checks the full response against the method's definition, including its result.
+fn validate_answer(schema: &Value, definition: &str, answer: &Value) -> TestResult {
+    let mut schema = schema.clone();
+    schema["$ref"] = json!(format!("#/$defs/{definition}"));
+    let validator = jsonschema::options()
+        .should_validate_formats(true)
+        .build(&schema)?;
+    let errors: Vec<String> = validator
+        .iter_errors(answer)
+        .map(|error| format!("{}: {error}", error.instance_path()))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{definition}: {}\nanswer: {answer}",
+        errors.join("\n")
+    );
+
+    // Prove that the schema rejects the field loss this stdio test guards against.
+    if answer.get("result").is_some() {
+        let mut missing_result_type = answer.clone();
+        missing_result_type["result"]
+            .as_object_mut()
+            .ok_or("the response result must be an object")?
+            .remove("resultType");
+        assert!(
+            !validator.is_valid(&missing_result_type),
+            "{definition} must require resultType: {missing_result_type}"
+        );
+    }
+    Ok(())
+}
+
+/// Every core answer on stdout conforms to the revision's own JSON schema.
+#[tokio::test]
+async fn every_answer_on_stdout_validates_against_the_revision_schema() -> TestResult {
+    let schema: Value = serde_json::from_str(include_str!("fixtures/mcp-2026-07-28.schema.json"))?;
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = FailureWindow::begin(root);
+    let mut proxy = raw_proxy(root)?;
+
+    for (id, method, definition) in [
+        (1, "server/discover", "DiscoverResultResponse"),
+        (2, "tools/list", "ListToolsResultResponse"),
+    ] {
+        let answer = proxy.request(id, method, with_meta(json!({}))).await?;
+        validate_answer(&schema, definition, &answer)?;
+    }
+
+    search(
+        &mut proxy,
+        3,
+        || with_meta(search_arguments()),
+        |answer| {
+            validate_answer(&schema, "CallToolResultResponse", answer)?;
+            Ok(&answer["result"])
+        },
+    )
+    .await?;
+
+    let resources = proxy
+        .request(20, "resources/list", with_meta(json!({})))
+        .await?;
+    validate_answer(&schema, "ListResourcesResultResponse", &resources)?;
+    let uri = resources["result"]["resources"]
+        .as_array()
+        .and_then(|resources| resources.first())
+        .and_then(|resource| resource["uri"].as_str())
+        .ok_or("resources/list names no resource")?;
+    let read = proxy
+        .request(21, "resources/read", with_meta(json!({"uri": uri})))
+        .await?;
+    validate_answer(&schema, "ReadResourceResultResponse", &read)?;
+
+    let templates = proxy
+        .request(22, "resources/templates/list", with_meta(json!({})))
+        .await?;
+    validate_answer(&schema, "ListResourceTemplatesResultResponse", &templates)?;
+
+    let error = proxy
+        .request(
+            23,
+            "tools/call",
+            with_meta(json!({"name": "no_such_tool", "arguments": {}})),
+        )
+        .await?;
+    validate_answer(&schema, "JSONRPCErrorResponse", &error)?;
+    assert_eq!(error["error"]["code"], -32602, "{error}");
+
+    proxy.close().await?;
+    failure_window.passed();
+    Ok(())
+}
+
 /// A client that opens with the older `initialize` handshake still connects, and its
 /// tool calls reach the workspace server.
 #[tokio::test]
