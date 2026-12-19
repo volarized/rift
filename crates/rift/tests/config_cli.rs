@@ -307,3 +307,34 @@ fn test_config_cli_projects_ask_to_reconnect_the_mcp_clients() -> TestResult {
     );
     Ok(())
 }
+
+/// An equal value prints only its unchanged report: no writing line, and the file keeps its bytes.
+#[test]
+fn test_config_cli_equal_value_prints_only_the_unchanged_report() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let path = root.path().join("rift.toml");
+    let arguments = ["config", "set", "server.workspaces", "19"];
+    let output = run(root.path(), home.path(), &arguments)?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stderr)?.contains("Writing the configuration"),
+        "a changed value prints the writing line"
+    );
+    let written = fs::read(&path)?;
+    let output = run(root.path(), home.path(), &arguments)?;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    let lines: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        ["✨ server.workspaces is already 19. Nothing written, nothing restarted."]
+    );
+    assert_eq!(fs::read(&path)?, written);
+    Ok(())
+}

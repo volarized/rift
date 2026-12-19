@@ -505,14 +505,43 @@ fn recommendation_warning_lines(
     lines
 }
 
+/// The line `rift config set` prints before it writes the file or reports a refusal; an equal
+/// value prints only its unchanged report.
+pub(crate) fn writing_line() -> StatusLine {
+    StatusLine::new(Glyph::Write).text("Writing the configuration")
+}
+
+/// Runs `command`; `writing` runs once, before a set writes the file or returns its refusal, and
+/// never when the file already holds the value.
 pub(super) fn run(
     command: &ConfigCommand,
     root: &Path,
     home: Option<&Path>,
+    writing: impl FnOnce(),
 ) -> Result<ConfigOutcome, RiftError> {
     if matches!(command, ConfigCommand::Recommend) {
         return recommendations::recommend(root).map(ConfigOutcome::Recommendations);
     }
+    let mut writing = Some(writing);
+    let mut announce = || {
+        if let Some(writing) = writing.take() {
+            writing();
+        }
+    };
+    let set = set_property(command, root, home, &mut announce);
+    if !matches!(set, Ok(ConfigOutcome::Unchanged { .. })) {
+        announce();
+    }
+    set
+}
+
+/// Writes the property a `rift config set` names; `writing` runs before the file changes.
+fn set_property(
+    command: &ConfigCommand,
+    root: &Path,
+    home: Option<&Path>,
+    writing: &mut dyn FnMut(),
+) -> Result<ConfigOutcome, RiftError> {
     let ConfigCommand::Set {
         property,
         value,
@@ -557,7 +586,7 @@ pub(super) fn run(
         given.decor_mut().clear();
         given.to_string()
     };
-    if set(&path, &keys, value, target)? == Write::Unchanged {
+    if set(&path, &keys, value, target, writing)? == Write::Unchanged {
         return Ok(ConfigOutcome::Unchanged {
             path,
             property,
@@ -620,13 +649,20 @@ enum Write {
 }
 
 /// Writes `value` at `keys`, or nothing when the file already holds an equal value; `target`
-/// names the load the written file must pass.
-fn set(path: &Path, keys: &[String], value: Value, target: Target<'_>) -> Result<Write, RiftError> {
+/// names the load the written file must pass, and `writing` runs once the file is to change.
+fn set(
+    path: &Path,
+    keys: &[String],
+    value: Value,
+    target: Target<'_>,
+    writing: &mut dyn FnMut(),
+) -> Result<Write, RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
     let named: Vec<&str> = keys.iter().map(String::as_str).collect();
     if editing::holds(&raw, &named, &value) {
         return Ok(Write::Unchanged);
     }
+    writing();
     let rendered = edit(path, &raw, keys, value, target)?;
     persist(path, &rendered).map_err(|source| write_failure(path, source))?;
     Ok(Write::Written)
@@ -790,7 +826,14 @@ mod tests {
     }
 
     fn set_disabled(path: &Path, disabled: bool) -> Result<(), RiftError> {
-        set(path, &keys(), Value::from(disabled), Target::User).map(drop)
+        set(
+            path,
+            &keys(),
+            Value::from(disabled),
+            Target::User,
+            &mut || {},
+        )
+        .map(drop)
     }
 
     #[test]
@@ -799,7 +842,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("rift.toml");
         fs::write(&path, "# retained\n[source]\nrespect_gitignore = false\n")?;
-        run(&disable(false), root.path(), None)?;
+        run(&disable(false), root.path(), None, || {})?;
         assert!(
             fs::read_to_string(&path)?
                 .starts_with("# retained\n[source]\nrespect_gitignore = false\n")
@@ -808,7 +851,7 @@ mod tests {
         assert!(set_disabled(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path)?, "[broken");
         for home in [None, Some(Path::new(""))] {
-            assert!(run(&disable(true), root.path(), home).is_err());
+            assert!(run(&disable(true), root.path(), home, || {}).is_err());
         }
         Ok(())
     }
@@ -829,7 +872,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         fs::create_dir(home.path().join(".rift"))?;
         fs::write(home.path().join(".rift/config.toml"), UNKNOWN_TABLE)?;
-        let error = run(&disable(true), root.path(), Some(home.path()))
+        let error = run(&disable(true), root.path(), Some(home.path()), || {})
             .expect_err("the unknown table is refused");
         assert_eq!(
             refused_location(&error).as_deref(),
@@ -851,7 +894,8 @@ mod tests {
             user: false,
             path: Some(PathBuf::from("sub")),
         };
-        let error = run(&command, root.path(), None).expect_err("the unknown table is refused");
+        let error =
+            run(&command, root.path(), None, || {}).expect_err("the unknown table is refused");
         assert_eq!(
             refused_location(&error).as_deref(),
             Some("sub/rift.toml:1:9")
@@ -875,7 +919,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
         let command = disable(true);
-        let ConfigOutcome::Written { path, .. } = run(&command, root.path(), Some(home.path()))?
+        let ConfigOutcome::Written { path, .. } =
+            run(&command, root.path(), Some(home.path()), || {})?
         else {
             panic!("set must return the written path");
         };

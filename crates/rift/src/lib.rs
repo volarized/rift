@@ -94,12 +94,13 @@ enum CliCommand {
 }
 
 impl CliCommand {
-    /// The action printed before command dispatch, using the command tree's variants.
-    fn start_line(&self) -> StatusLine {
+    /// The action printed before command dispatch, using the command tree's variants; none for
+    /// `rift config set`, which prints its own once it knows the file changes.
+    fn start_line(&self) -> Option<StatusLine> {
         let (glyph, text) = match self {
             Self::Config {
                 command: config::ConfigCommand::Set { .. },
-            } => (Glyph::Write, "Writing the configuration"),
+            } => return None,
             Self::Config {
                 command: config::ConfigCommand::Recommend,
             } => (Glyph::Info, "Checking configuration recommendations"),
@@ -113,7 +114,7 @@ impl CliCommand {
                 index::IndexCommand::Info { .. } => (Glyph::Info, "Reading index information"),
             },
             Self::Server { command } => match command {
-                server::ServerCommand::Start { .. } => return server::starting_line(),
+                server::ServerCommand::Start { .. } => return Some(server::starting_line()),
                 server::ServerCommand::Stop => (
                     Glyph::Stop,
                     "Stopping the rift server for this workspace...",
@@ -126,7 +127,7 @@ impl CliCommand {
                 server::ServerCommand::Status => (Glyph::Info, "Reading the rift server status"),
                 server::ServerCommand::Logs { .. } => (Glyph::Info, "Reading the rift server logs"),
             },
-            Self::Update => return progress::checking_release(),
+            Self::Update => return Some(progress::checking_release()),
             Self::Configure { command } => match command {
                 configure::ConfigureCommand::Skill { remove: true, .. } => {
                     (Glyph::Clean, "Removing the Rift skill")
@@ -144,7 +145,7 @@ impl CliCommand {
             #[cfg(windows)]
             Self::__CleanupUpdate { .. } => (Glyph::Clean, "Removing the backup binary"),
         };
-        StatusLine::new(glyph).text(text)
+        Some(StatusLine::new(glyph).text(text))
     }
 }
 
@@ -303,8 +304,8 @@ const FAILED_EXIT_STATUS: i32 = 1;
 pub async fn run_process() -> ExitCode {
     let (cli, path) = parse();
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
-    if let Some(command) = &cli.command {
-        output.start_line(&command.start_line());
+    if let Some(line) = cli.command.as_ref().and_then(CliCommand::start_line) {
+        output.start_line(&line);
     }
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
@@ -741,7 +742,9 @@ async fn run(
         Some(CliCommand::Config { command }) => {
             let home = std::env::home_dir();
             let result = update::run_blocking(move || {
-                config::run(&command, Path::new("."), home.as_deref())
+                config::run(&command, Path::new("."), home.as_deref(), || {
+                    output.start_line(&config::writing_line());
+                })
             })
             .await;
             result
