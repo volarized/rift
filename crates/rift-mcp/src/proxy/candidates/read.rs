@@ -41,10 +41,10 @@ impl RiftProxy {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
         // A context the backend refuses is answered by the backend's own refusal.
-        let Ok((owner, _)) = rift_protocol::identity::candidate_context(params.context()) else {
+        let Ok(route) = candidate_route(params.context()) else {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let backend = self.candidate_backend(request, &owner, params.source())?;
+        let backend = self.candidate_backend(request, &route, params.source())?;
         let name = self.backend_key(backend).unwrap_or("local");
         let dispatched = dispatch_source(&params, name)?;
         let response = backend
@@ -275,6 +275,24 @@ fn symbol_backend(
             project, profile,
         )),
         (project, None) => Some(project.to_owned()),
+    })
+}
+
+/// The namespace whose backend serves a `symbols` or `edges` read: the profile its context
+/// names, also beside a package, whose release that backend reads with the profile's own
+/// configuration, and otherwise the owner the context selects.
+///
+/// # Errors
+/// Returns the refusal of [`rift_protocol::identity::candidate_context`].
+pub(in crate::proxy) fn candidate_route(
+    context: Option<&ReadContext>,
+) -> Result<rift_protocol::identity::SymbolNamespace, RiftError> {
+    let (owner, _) = rift_protocol::identity::candidate_context(context)?;
+    Ok(match context.and_then(ReadContext::profile) {
+        Some(name) => rift_protocol::identity::SymbolNamespace::ProfileLocal {
+            name: name.to_owned(),
+        },
+        None => owner,
     })
 }
 

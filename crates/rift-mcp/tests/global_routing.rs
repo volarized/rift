@@ -2510,7 +2510,7 @@ async fn a_refused_release_fails_the_whole_edge_list() -> TestResult {
     args.as_object_mut()
         .ok_or("request object")?
         .remove("source");
-    args["revision"] = json!("rift://revision/cargo/demo@1.0.0");
+    args["context"] = json!("package=pkg:cargo/demo@1.0.0");
     let failure = failed_call(client.call_tool(tool_request("edges", &args)).await)?;
     assert_eq!(
         failure.code,

@@ -7740,7 +7740,7 @@ done
             let response = client
                 .call_tool(
                     CallToolRequestParams::new("symbols")
-                        .with_arguments(arguments(&json!({"fqdn": id, field: true}))?),
+                        .with_arguments(arguments(&json!({"symbol": id, field: true}))?),
                 )
                 .await?;
             assert_eq!(response.is_error, Some(true), "{field}: {response:?}");
@@ -9040,7 +9040,7 @@ done
         };
         assert_eq!(
             fqdn.as_str(),
-            request["fqdn"].as_str().ok_or("public address")?
+            request["symbol"].as_str().ok_or("public address")?
         );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].sources.len(), 1);

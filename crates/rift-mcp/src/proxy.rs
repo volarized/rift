@@ -564,14 +564,10 @@ impl RiftProxy {
             return match serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
                 request.arguments.clone().unwrap_or_default().into(),
             ) {
-                Ok(params) => {
-                    match rift_protocol::identity::candidate_context(params.context.as_ref()) {
-                        Ok((owner, _)) => {
-                            self.candidate_backend(request, &owner, params.source.as_ref())
-                        }
-                        Err(_) => Ok(self),
-                    }
-                }
+                Ok(params) => match candidates::candidate_route(params.context.as_ref()) {
+                    Ok(route) => self.candidate_backend(request, &route, params.source.as_ref()),
+                    Err(_) => Ok(self),
+                },
                 Err(_) => Ok(self),
             };
         }
@@ -3994,7 +3990,7 @@ mod tests {
         for (tool, arguments) in [
             (
                 "symbols",
-                json!({"fqdn": identity, "context": {"kind": "named_local", "name": "sample"}}),
+                json!({"symbol": identity, "source": "rift://source?namespace=local&project=sample&path=lib.rs"}),
             ),
             (
                 "search",
@@ -4617,81 +4613,97 @@ mod tests {
         ))
     }
 
-    /// A package or runtime symbol's syntax elements go to the primary server, which reads them from the
-    /// global API: the proxy forwards the request as written, and a captured global view
-    /// dispatches it with its identity untouched.
+    /// A package symbol goes to the primary server, which reads it from the global API: the
+    /// proxy forwards the request as written, with its identity untouched.
     #[tokio::test]
-    async fn a_package_syntax_elements_symbol_reaches_the_primary_server_unchanged() -> TestResult {
+    async fn a_package_symbol_reaches_the_primary_server_unchanged() -> TestResult {
         let primary = tempfile::tempdir()?;
         let registered = tempfile::tempdir()?;
         let proxy = project_profile_proxy(primary.path(), registered.path())?;
-        for id in [
-            "rift://symbol/rust/demo#beacon",
-            "rift://symbol/python/builtins#len",
-        ] {
-            let context = if id.contains("/python/") {
-                serde_json::json!({"kind":"runtime","runtime":"cpython"})
-            } else {
-                serde_json::json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"})
-            };
-            let request =
-                CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
-                    json!({"fqdn": id, "context":context, "page": 1, "max_results": 10}),
-                )?);
-            assert!(std::ptr::eq(
-                proxy.call_backend(&request)?,
-                &raw const proxy
-            ));
-            let upstream = super::candidates::dispatch_symbols_request(&request)?;
-            assert_eq!(upstream.arguments, request.arguments);
-        }
+        let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
+            json!({"symbol": "rift://symbol/rust/demo#beacon", "context": "package=pkg:cargo/demo@1.0.0", "page": 1, "max_results": 10}),
+        )?);
+        assert!(std::ptr::eq(
+            proxy.call_backend(&request)?,
+            &raw const proxy
+        ));
+        let upstream = super::candidates::dispatch_symbols_request(&request)?;
+        let arguments = upstream.arguments.ok_or("dispatched arguments")?;
+        assert_eq!(
+            arguments.get("symbol"),
+            Some(&json!("rift://symbol/rust/demo#beacon"))
+        );
+        let context = arguments
+            .get("context")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("dispatched context")?;
+        assert_eq!(
+            rift_protocol::context::ReadContext::parse(context)?,
+            rift_protocol::context::ReadContext::parse("package=pkg:cargo/demo@1.0.0")?
+        );
         Ok(())
     }
 
+    /// A profile context reads at that profile's backend, also beside a package: the backend
+    /// reads the release with the profile's own configuration, so the proxy forwards the
+    /// package and drops the profile it has already routed.
     #[tokio::test]
-    async fn a_symbol_context_selects_its_backend_and_preserves_its_address() -> TestResult {
+    async fn a_symbol_context_selects_its_profile_backend_and_preserves_its_address() -> TestResult
+    {
         let primary = tempfile::tempdir()?;
-        let registered = tempfile::tempdir()?;
-        let proxy = project_profile_proxy(primary.path(), registered.path())?;
+        let proxy = profile_proxy(primary.path())?;
+        let docs = primary.path().join("docs").canonicalize()?;
         let id = "rift://symbol/rust/app#beacon";
+        for context in [
+            "profile=docs",
+            "package=pkg:cargo/serde@1.0.228&profile=docs",
+        ] {
+            for tool in ["symbols", "edges"] {
+                let request =
+                    CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(
+                        json!({"symbol": id, "context": context, "page": 2, "max_results": 10}),
+                    )?);
+                let params: rift_protocol::mcp_edges::EdgesParams =
+                    serde_json::from_value(json!({"symbol": id, "context": context}))?;
+                let route = super::candidates::candidate_route(params.context.as_ref())?;
+                let backend = proxy.candidate_backend(&request, &route, None)?;
+                assert_eq!(backend.root.as_ref(), docs.as_path(), "{tool} {context}");
+                if tool == "symbols" {
+                    assert!(std::ptr::eq(proxy.call_backend(&request)?, backend));
+                }
+            }
+        }
         let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
-            json!({"fqdn": id, "context":{"kind":"named_profile_local","project":"sample","name":"docs"}, "page": 2, "max_results": 10}),
+            json!({"symbol": id, "context": "package=pkg:cargo/serde@1.0.228&profile=docs", "page": 2, "max_results": 10}),
         )?);
-
-        let backend = proxy.call_backend(&request)?;
         let upstream = super::candidates::dispatch_symbols_request(&request)?;
-
-        assert_eq!(
-            backend.root.as_ref(),
-            registered.path().join("docs").canonicalize()?.as_path()
-        );
         let arguments = upstream.arguments.ok_or("dispatched arguments")?;
-        assert_eq!(
-            arguments.get("fqdn"),
-            Some(&json!("rift://symbol/rust/app#beacon"))
-        );
+        assert_eq!(arguments.get("symbol"), Some(&json!(id)));
         assert_eq!(arguments.get("page"), Some(&json!(2)));
         assert_eq!(arguments.get("max_results"), Some(&json!(10)));
-        let primary_request = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"fqdn": "rift://symbol/rust/app#beacon"}))?,
+        let context = arguments
+            .get("context")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("dispatched context")?;
+        assert_eq!(
+            rift_protocol::context::ReadContext::parse(context)?,
+            rift_protocol::context::ReadContext::parse("package=pkg:cargo/serde@1.0.228")?
         );
+        let primary_request = CallToolRequestParams::new("symbols")
+            .with_arguments(serde_json::from_value(json!({"symbol": id}))?);
         assert!(std::ptr::eq(
             proxy.call_backend(&primary_request)?,
             &raw const proxy
         ));
-        let position = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"path": "lib.rs", "position": 0}))?,
-        );
-        assert!(super::candidates::dispatch_symbols_request(&position).is_err());
         assert_eq!(
             super::candidates::dispatch_symbols_request(&primary_request)?.name,
             "symbols"
         );
         let malformed = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
+            serde_json::from_value(json!({"symbol": id, "position": "zero"}))?,
         );
         let error = super::candidates::dispatch_symbols_request(&malformed)
-            .expect_err("arguments outside the contributions form refuse");
+            .expect_err("arguments outside the symbols form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
         Ok(())
     }
@@ -4734,10 +4746,12 @@ mod tests {
         )?
         .as_str()
         .to_owned();
-        let by_identity = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"fqdn": id, "context": owner}))?,
-        );
-        assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
+        let by_source =
+            CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
+                "symbol": id,
+                "source": "rift://source?namespace=local&project=sample&profile=docs&path=lib.rs"
+            }))?);
+        assert!(std::ptr::eq(proxy.call_backend(&by_source)?, backend));
         for arguments in [
             json!({"scope":"local@sample:api"}),
             json!({"scope":"local@sample", "fqdn":id, "context":owner}),
