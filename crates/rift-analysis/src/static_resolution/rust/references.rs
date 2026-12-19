@@ -81,7 +81,8 @@ impl<'source> Index<'source> {
     }
 
     /// Resolves the calls of a module file several crates of one package declare in each
-    /// other crate's module tree, as Cargo compiles the file once per crate. A call whose
+    /// other crate's module tree, receiver calls included, as Cargo compiles the file once
+    /// per crate. A call whose
     /// declaration there differs from the one in the file's own crate adds that declaration.
     fn resolve_rust_crate_contexts(
         &self,
@@ -121,7 +122,12 @@ impl<'source> Index<'source> {
                 file.rust_crate_context = Some(context);
                 for call in file.facts.calls() {
                     work.charge();
-                    if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
+                    if !matches!(
+                        call.callee,
+                        StaticCallee::Direct
+                            | StaticCallee::Qualified
+                            | StaticCallee::Member { .. }
+                    ) {
                         continue;
                     }
                     let Some(occurrence) = self.call_occurrence(&file, call, work) else {
@@ -150,8 +156,10 @@ impl<'source> Index<'source> {
     ) {
         for call in file.facts.calls() {
             work.charge();
-            if matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified)
-                && let Some(mut occurrence) = self.call_occurrence(file, call, work)
+            if matches!(
+                call.callee,
+                StaticCallee::Direct | StaticCallee::Qualified | StaticCallee::Member { .. }
+            ) && let Some(mut occurrence) = self.call_occurrence(file, call, work)
                 && self.rust_shared_owner(file, call.range, &mut occurrence)
             {
                 resolution.record(Some(occurrence));

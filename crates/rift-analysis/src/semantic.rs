@@ -792,6 +792,11 @@ impl WorkspaceSemantics {
                     position = batch;
                 }
                 let owner = self.use_owner(&row);
+                // The target binding tells apart the declarations of one address in each
+                // crate that compiles a shared module, so each crate keeps its occurrence.
+                let evidence = row
+                    .target_source
+                    .map(|source| (source.unit(), source.range().start(), source.range().end()));
                 let key = (
                     owner,
                     target,
@@ -800,15 +805,12 @@ impl WorkspaceSemantics {
                     row.source.range().start(),
                     row.source.range().end(),
                     row.target_revision,
+                    evidence,
                 );
-                let evidence = row
-                    .target_source
-                    .map(|source| (source.unit(), source.range().start(), source.range().end()));
                 let equal = (
                     key.clone(),
                     row.callee.map(|range| (range.start, range.end)),
                     row.derivation,
-                    evidence,
                 );
                 let retain = !seen.contains(&key) && batch_seen.insert(equal);
                 current.insert(key);

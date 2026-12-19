@@ -3847,6 +3847,66 @@ fn a_module_two_targets_declare_under_two_paths_has_an_address_in_each() {
 }
 
 #[test]
+fn a_library_module_used_as_a_target_root_keeps_its_library_address() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n\
+         [[bin]]\nname='tool'\npath='src/tool.rs'\n",
+        &[
+            ("src/lib.rs", "pub mod tool;\n"),
+            ("src/tool.rs", "pub fn run() {}\nfn main() {}\n"),
+        ],
+    );
+    assert_addresses(&prepared, &[("src/tool.rs", "run", "engine/tool#run")]);
+    assert_projected(&prepared, "src/tool.rs", "run", &["tool#run"]);
+}
+
+#[test]
+fn a_module_two_library_routes_and_a_binary_reach_has_every_address() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            (
+                "src/lib.rs",
+                "#[path = \"common/mod.rs\"]\npub mod first;\n\
+                 #[path = \"common/mod.rs\"]\npub mod second;\n",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"common/mod.rs\"]\nmod common;\nfn main() {}\n",
+            ),
+            (
+                "src/common/mod.rs",
+                "pub mod child;\nthread_local! { static VALUE: u8 = 0; }\npub struct Sender;\n",
+            ),
+            ("src/common/child.rs", "pub struct Leaf;\n"),
+        ],
+    );
+    let mut senders = projected_addresses(&prepared, "src/common/mod.rs", "Sender");
+    senders.sort();
+    assert_eq!(
+        senders,
+        [
+            "rift://symbol/rust/app/common#Sender",
+            "rift://symbol/rust/engine/first#Sender",
+            "rift://symbol/rust/engine/second#Sender",
+        ]
+    );
+    let mut leaves = projected_addresses(&prepared, "src/common/child.rs", "Leaf");
+    leaves.sort();
+    assert_eq!(
+        leaves,
+        [
+            "rift://symbol/rust/app/common/child#Leaf",
+            "rift://symbol/rust/engine/second/child#Leaf",
+        ]
+    );
+    assert_addresses(
+        &prepared,
+        &[("src/common/child.rs", "Leaf", "engine/first/child#Leaf")],
+    );
+}
+
+#[test]
 fn targets_of_two_names_at_one_root_address_it_under_each_name() {
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n\

@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolAddress;
-use rift_syntax::{ByteRange, RustModulePath, RustSymbolKind};
+use rift_syntax::{ByteRange, RustModulePath};
 
 use super::{ChildModulePath, file_prelude, macros, module_identity, source_is_valid};
+use crate::ModulePlacementInput;
 use crate::analyzer::module::SelectedFile;
-use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 type RouteKey = (String, Vec<String>);
 type Route = (String, ByteRange, macros::Scope);
@@ -22,6 +22,11 @@ pub(crate) struct SharedRustModule {
 }
 
 impl SharedRustModule {
+    /// The module this placement gives its file.
+    pub(super) fn module(&self) -> &SymbolAddress {
+        &self.module
+    }
+
     #[cfg(test)]
     pub(super) fn anchors(&self) -> &BTreeMap<String, SymbolAddress> {
         &self.anchors
@@ -47,9 +52,23 @@ impl SharedRustModule {
 pub(super) struct Routes {
     literals: BTreeMap<RouteKey, Option<Route>>,
     alternatives: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// Files with the module paths a walk projects them at beside their assigned one.
+    projecting: BTreeSet<RouteKey>,
 }
 
 impl Routes {
+    /// Records that a walk projects `path` at module `namespace`.
+    pub(super) fn project(&mut self, path: &str, namespace: &[String]) {
+        self.projecting
+            .insert((path.to_owned(), namespace.to_vec()));
+    }
+
+    /// Whether a walk projects `path` at module `namespace`.
+    pub(super) fn projecting(&self, path: &str, namespace: &[String]) -> bool {
+        self.projecting
+            .contains(&(path.to_owned(), namespace.to_vec()))
+    }
+
     pub(super) fn record(
         &mut self,
         file: &SelectedFile<'_>,
@@ -142,7 +161,7 @@ impl Routes {
             if !originals
                 .get(path.as_str())
                 .is_some_and(|original| original.holds(file))
-                || !leaf(file, &configurations.file(&path))
+                || !complete(file)
             {
                 return None;
             }
@@ -234,30 +253,12 @@ pub(super) fn project(
     })
 }
 
-fn leaf(file: &SelectedFile<'_>, configuration: &super::configuration::Configuration<'_>) -> bool {
-    if !source_is_valid(file)
-        || file.syntax.has_errors()
-        || file.syntax.left_out_declaration_count() != 0
-        || file.syntax.static_facts().is_none()
-        || file.syntax.symbols().iter().any(|symbol| {
-            RustSymbolKind::Module.matches(symbol.kind)
-                && configuration.admitted(file.syntax, file.source, symbol.item_range)
-                    != Some(false)
-        })
-    {
-        return false;
-    }
-    let bodies = EnclosingDefinitions::new(
-        file.syntax
-            .symbols()
-            .iter()
-            .filter(|symbol| RustSymbolKind::Function.matches(symbol.kind))
-            .filter_map(|symbol| symbol.body_range)
-            .map(|range| (range.start, range.end, ())),
-    );
-    file.syntax.macro_invocations().is_some_and(|invocations| {
-        invocations
-            .iter()
-            .all(|(range, _, _)| bodies.resolve(range.start, range.end).is_some())
-    })
+/// Whether `file` parses whole, so each placement holds every declaration it writes.
+/// Child modules take their own placements through the walk below the second route, and
+/// generated module items join each placement through the module walk's collection.
+fn complete(file: &SelectedFile<'_>) -> bool {
+    source_is_valid(file)
+        && !file.syntax.has_errors()
+        && file.syntax.left_out_declaration_count() == 0
+        && file.syntax.static_facts().is_some()
 }
