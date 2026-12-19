@@ -5,8 +5,11 @@ The runner is `@modelcontextprotocol/conformance`, pinned in
 validates every message the server sent against the specification's own JSON
 schema for the negotiated revision.
 
-The runner validates revision 2025-11-25, the latest revision rmcp 3.11
-supports with `initialize` (`ProtocolVersion::LATEST_WITH_INITIALIZE`).
+The runner scores the scenarios revision 2026-07-28 requires and talks to the
+server at that revision's wire: `server/discover`, request `_meta`, and the
+`MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` request headers. The
+scenarios that drive the specification's own fixture server fail against
+Rift's surface; `expected-failures.yml` names each such check with its reason.
 
 The runner addresses a server by URL alone and sends no `Authorization`
 header, so the server this script starts runs under `--auth skip`, which the
@@ -46,7 +49,7 @@ TOOL_DIRECTORY = REPOSITORY / "tools" / "mcp-conformance"
 EXPECTED_FAILURES = TOOL_DIRECTORY / "expected-failures.yml"
 
 # The specification revision the served surface negotiates.
-REQUIREMENTS_REVISION = "2025-11-25"
+REQUIREMENTS_REVISION = "2026-07-28"
 
 # Longest wait for the started server to publish `.rift/server.json`. The
 # span covers a `cargo run` that still has to build the binary.
