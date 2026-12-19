@@ -21,8 +21,9 @@ use crate::symbol_read::{self, SYMBOL_MAX_RESULTS, SymbolFqdns};
     {"symbol": "rift://symbol/typescript/app/parser#parse", "context": "worktree=agent-a&revision=main"}
 ]))]
 pub struct SymbolsParams {
-    /// What to read. Absent, the live files of the main worktree.
+    /// The worktree, commit or package release to read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("description" = crate::context::CONTEXT_DESCRIPTION))]
     pub context: Option<ReadContext>,
     /// One symbol address, or a list of up to 100.
     pub symbol: SymbolFqdns,

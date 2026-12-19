@@ -8,6 +8,8 @@
     )
 )]
 mod context;
+#[cfg(test)]
+mod context_selection;
 mod election;
 mod failure;
 mod feedback;

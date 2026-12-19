@@ -98,8 +98,9 @@ impl From<FlowAddress> for FlowEndpoint {
     {"from": "rift://source?namespace=local&path=src/config.rs#412-515", "to": "rift://symbol/rust/example_project/config#parse_config", "context": "worktree=agent-a"}
 ]))]
 pub struct FlowsParams {
-    /// What to read. Absent, the live files of the main worktree.
+    /// The worktree, commit or package release to read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("description" = crate::context::CONTEXT_DESCRIPTION))]
     pub context: Option<ReadContext>,
     /// Address of a symbol or a source.
     pub from: FlowAddress,
@@ -230,6 +231,7 @@ pub struct CandidateFlow {
         "from": "rift://symbol/typescript/@acme/ui/src/Button#Button",
         "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
         "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "page": 1,
         "flows": [{"steps": [
             {"symbol": "rift://symbol/typescript/@acme/ui/src/Button#Button"},
             {"symbol": "rift://symbol/typescript/@acme/ui/src/label#formatLabel", "kind": "calls"}

@@ -23,7 +23,7 @@ Reads every edge of each `symbol`, in request order, in what `context` names.
 
 Parameters:
 
-- `context` - What to read.
+- `context` - What to read, as `key=value` pairs joined by `&`.
 - `symbol` (required) - One symbol address, or a list of up to 100.
 - `direction` - `in` or `out`.
 - `source` - One source of the symbol.
@@ -54,7 +54,7 @@ addresses; a source selects a contribution or a callable scope inside it. `page`
 
 Parameters:
 
-- `context` - What to read.
+- `context` - What to read, as `key=value` pairs joined by `&`.
 - `from` (required) - Address of a symbol or a source.
 - `to` (required) - Address of a symbol or a source.
 - `page` - Page of the answer.
@@ -92,7 +92,7 @@ Empty candidates establish absence; unavailable selections report a typed reason
 
 Parameters:
 
-- `context` - What to read.
+- `context` - What to read, as `key=value` pairs joined by `&`.
 - `symbol` (required) - One symbol address, or a list of up to 100.
 - `source` - One source of the symbol.
 - `binding` - Complete resolver binding.
