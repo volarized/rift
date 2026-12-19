@@ -1190,7 +1190,9 @@ pub async fn serve_elected_with_storage_for_owner(
 /// Serves every worktree of one repository under the repository's election.
 ///
 /// The election lives in the state directory under `serving.common_directory`. The
-/// process serves under the `[server]` table of `serving`.
+/// process serves under the `[server]` table of `serving`. A holder that has retired its
+/// document may still be exiting; the claim retries within [`crate::STOP_REQUEST_TIMEOUT`]
+/// while no document is published.
 ///
 /// # Errors
 ///
@@ -1205,7 +1207,7 @@ pub async fn serve_repository_elected(
     checkout: BuildCheckout,
 ) -> Result<ElectedServer, RiftError> {
     let state_directory = serving.common_directory.join(RIFT_STATE_DIRECTORY);
-    let guard = Arc::new(claim_state_directory(&state_directory)?);
+    let guard = Arc::new(claim_repository_election(&state_directory, &shutdown).await?);
     let serving_stop = shutdown.child_token();
     let server =
         serve_repository_http(serving, serving_stop.clone(), limits, check, checkout).await?;
@@ -1220,6 +1222,37 @@ pub async fn serve_repository_elected(
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
             .await
             .fail(),
+    }
+}
+
+/// Waits for an unpublished repository holder to release its election before claiming it.
+/// A stopped server can retire its document while a database thread still holds its guard;
+/// that guard releases only when the thread or process exits. Published holders and storage
+/// failures are refused at once, and a stop signal ends the wait.
+async fn claim_repository_election(
+    state_directory: &Path,
+    shutdown: &CancellationToken,
+) -> Result<ElectionGuard, RiftError> {
+    let deadline = Instant::now() + crate::http::STOP_REQUEST_TIMEOUT;
+    loop {
+        let error = match claim_state_directory(state_directory) {
+            Ok(guard) => return Ok(guard),
+            Err(error) => error,
+        };
+        let now = Instant::now();
+        if error.slug() != errors::mcp::election_already_serving::SLUG
+            || published_document_in(state_directory).is_ok()
+            || now >= deadline
+        {
+            return Err(error);
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(error),
+            () = tokio::time::sleep_until(
+                deadline.min(now + crate::spawn::PRESENCE_POLL_INTERVAL),
+            ) => {}
+        }
     }
 }
 
@@ -1736,6 +1769,87 @@ mod tests {
         assert_eq!(refused.slug(), errors::mcp::election_already_serving::SLUG);
         drop(first);
         let _reclaimed = claim(directory.path())?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_waits_for_a_retired_holders_last_guard() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().to_path_buf();
+        let holder = Arc::new(claim(&root)?);
+        holder.publish(&valid_document())?;
+        let database = Arc::clone(&holder);
+        holder.retire();
+        drop(holder);
+
+        let state_directory = root.join(RIFT_STATE_DIRECTORY);
+        let claiming = tokio::spawn(async move {
+            super::claim_repository_election(&state_directory, &CancellationToken::new()).await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !claiming.is_finished(),
+            "the database still holds the election"
+        );
+        drop(database);
+        let replacement = claiming.await??;
+        replacement.publish(&valid_document())?;
+        assert_eq!(
+            super::published_document_in(&replacement.state_directory)
+                .ok()
+                .map(|document| document.pid),
+            Some(valid_document().pid)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_refuses_a_published_holder_at_once() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let holder = claim(directory.path())?;
+        holder.publish(&valid_document())?;
+        let started = tokio::time::Instant::now();
+        let error =
+            super::claim_repository_election(&holder.state_directory, &CancellationToken::new())
+                .await
+                .expect_err("a published holder refuses the replacement");
+        assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_bounds_the_wait_for_an_unpublished_holder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let holder = claim(directory.path())?;
+        let started = tokio::time::Instant::now();
+        let error =
+            super::claim_repository_election(&holder.state_directory, &CancellationToken::new())
+                .await
+                .expect_err("an unpublished holder must release within the stop timeout");
+        assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
+        assert_eq!(started.elapsed(), crate::http::STOP_REQUEST_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_claim_stop_ends_the_wait_for_an_unpublished_holder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let holder = claim(directory.path())?;
+        let shutdown = CancellationToken::new();
+        let state_directory = holder.state_directory.clone();
+        let stop = shutdown.clone();
+        let started = tokio::time::Instant::now();
+        let claiming =
+            tokio::spawn(
+                async move { super::claim_repository_election(&state_directory, &stop).await },
+            );
+        tokio::task::yield_now().await;
+        assert!(!claiming.is_finished());
+        shutdown.cancel();
+        let error = claiming.await?.expect_err("the stop ends the claim wait");
+        assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
         Ok(())
     }
 
