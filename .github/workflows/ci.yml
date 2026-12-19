@@ -281,6 +281,8 @@ jobs:
       - run: >-
           rustup toolchain install 1.98 --profile minimal
           --component rustfmt
+      - name: Install Rust sources for MCP tests
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
@@ -421,6 +423,8 @@ jobs:
       - run: >-
           rustup toolchain install 1.98 --profile minimal
           --component llvm-tools-preview,rust-src,rust-analyzer
+      - name: Install Rust sources for MCP tests
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
@@ -530,6 +534,8 @@ jobs:
       - run: >-
           rustup toolchain install 1.98 --profile minimal
           --component rust-src,rust-analyzer
+      - name: Install Rust sources for MCP tests
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
@@ -644,6 +650,8 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           rustup component add rust-src
           rustc --print host-tuple | grep -Fx x86_64-pc-windows-msvc
+      - name: Install Rust sources for MCP tests
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
@@ -717,6 +725,8 @@ jobs:
       - uses: taiki-e/install-action@v2.90.6
         with:
           tool: sccache@0.18.0
+      - name: Install Rust sources for MCP tests
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
