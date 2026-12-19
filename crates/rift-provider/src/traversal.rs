@@ -637,6 +637,10 @@ fn competing_targets<'a>(targets: impl Iterator<Item = &'a (ExactKind, Occurrenc
     })
 }
 
+/// Most hops one flow page may try: a walk past it ends with
+/// [`SymbolUnavailableReason::ResultBound`], not a partial page.
+pub const FLOW_STEPS_MAX: usize = 1 << 20;
+
 /// A partial flow: the nodes it passed and the kinds of the hops between them.
 #[derive(Clone)]
 struct Partial {
@@ -657,6 +661,7 @@ fn list_flows(
     // The enumeration state: the flow length, the origin, then the hop chosen at each step.
     let mut state = vec![2, 0, 0];
     let mut skipped = 0;
+    let mut steps = 0_usize;
     let reaching = reaching_end(reach, end);
     let mut flows = Vec::new();
     if reaching.is_empty() {
@@ -693,6 +698,10 @@ fn list_flows(
             continue;
         };
         state[next] += 1;
+        steps += 1;
+        if steps > FLOW_STEPS_MAX {
+            return Err(SymbolUnavailableReason::ResultBound);
+        }
         let accepted = end.accepts(&reach.nodes[hop.to].visit);
         if accepted && partial.nodes.len() + 1 == state[0] {
             if flows.len() == limits.flows_max {

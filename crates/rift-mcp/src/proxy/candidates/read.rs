@@ -2,7 +2,7 @@ use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
 use rift_protocol::context::ReadContext;
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
-use rift_protocol::mcp_flows::{FlowsToolParams, FlowsToolResult};
+use rift_protocol::mcp_flows::{FlowAddress, FlowsParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
@@ -129,14 +129,21 @@ impl RiftProxy {
         let arguments = request.arguments.clone().unwrap_or_default();
         super::super::encode_bounded(&arguments, CANDIDATE_BYTES_MAX)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let Ok(params) = serde_json::from_value::<FlowsToolParams>(arguments.into()) else {
+        let Ok(params) = serde_json::from_value::<FlowsParams>(arguments.into()) else {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        // An endpoint source names the project; an endpoint without one reads there too.
-        let mut selected = super::super::identity::backend_key(&params.context)
+        // A context the backend refuses is answered by the backend's own refusal.
+        let (Ok(route), Ok(requested)) = (
+            candidate_route(params.context.as_ref()),
+            params.request(None),
+        ) else {
+            return Ok(Some(self.forward_read(request.clone()).await?));
+        };
+        // The context names the project or profile; an endpoint source names it too.
+        let mut selected = super::super::identity::backend_key(&route)
             .map(|key| self.project_backend(request, &key))
             .transpose()?;
-        for source in [params.from.source(), params.to.source()]
+        for source in [requested.from.source(), requested.to.source()]
             .into_iter()
             .flatten()
         {
@@ -150,21 +157,21 @@ impl RiftProxy {
             Some(backend) => backend,
             None => self.source_selected_backend(request, None)?,
         };
-        let key = match symbol_backend(params.from.source())? {
+        let key = match symbol_backend(requested.from.source())? {
             Some(key) => Some(key),
-            None => symbol_backend(params.to.source())?,
+            None => symbol_backend(requested.to.source())?,
         }
         .or_else(|| self.backend_key(from).map(str::to_owned));
         let name = key.as_deref().unwrap_or("local");
         let mut dispatched = params.clone();
-        if dispatched.context.is_local() {
-            dispatched.context = rift_protocol::identity::SymbolNamespace::Local;
-        }
+        // The backend serves the profile as its own files; revision and package stay.
+        dispatched.context = dispatched.context.take().map(ReadContext::without_profile);
         for endpoint in [&mut dispatched.from, &mut dispatched.to] {
-            if let Some(source) = endpoint.source_mut() {
+            if let FlowAddress::Source(source) = endpoint {
                 *source = dispatch_local_source(source, name)?;
             }
         }
+        let dispatched_request = dispatched.request(None)?;
         let response = from
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
@@ -184,11 +191,11 @@ impl RiftProxy {
         })?;
         let mut answer: FlowsToolResult = serde_json::from_value(value)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        if !answer.is_valid_for_request(&dispatched) {
+        if !answer.is_valid_for_request(&dispatched_request) {
             return Err(invalid("from", "the project answered another pair"));
         }
         super::super::identity::qualify_flows(&mut answer, name)?;
-        answer.echo(&params);
+        answer.echo(&requested);
         let response = crate::output::Json(answer)
             .into_call_tool_result()
             .map(|mut response| {
