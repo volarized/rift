@@ -3781,3 +3781,19 @@ fn a_change_answer_names_both_states_under_its_title() {
         "0 results\nfrom: worktree=.&revision=HEAD (main worktree)\nto: worktree=. (main worktree)\n\n"
     );
 }
+
+#[test]
+fn a_flow_in_a_linked_worktree_names_it_without_the_main_worktree_note() {
+    let mut answer = walked_flows(vec![rift_protocol::mcp_flows::CandidateFlow {
+        steps: vec![
+            config_step("load_default_config", None, Some(17)),
+            config_step("parse_config", Some("calls"), Some(21)),
+        ],
+    }]);
+    *answer.context_mut() = Some(answer_context("worktree=agent-a&revision=HEAD~1"));
+    let text = rendered(&answer);
+    assert!(
+        text.lines().nth(1) == Some("context: worktree=agent-a&revision=HEAD~1"),
+        "{text}"
+    );
+}
