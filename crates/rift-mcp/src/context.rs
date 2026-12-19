@@ -1,0 +1,263 @@
+//! Resolves a context argument to what a read takes: a worktree, its live or staged files
+//! or one commit, a release of a dependency, and a profile.
+
+use std::path::{Path, PathBuf};
+
+use rift_error::{RiftError, errors};
+use rift_history::{GitWorktree, NamedRevision, Repository};
+use rift_protocol::context::{PackageUrl, ReadContext, Worktree};
+
+/// Branch column of a worktree row whose `HEAD` is detached.
+const DETACHED: &str = "detached";
+
+/// Separator between the columns of a worktree row.
+const COLUMN_SEPARATOR: &str = "  | ";
+
+/// One checkout a context names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ContextWorktree {
+    worktree: Worktree,
+    root: PathBuf,
+    branch: Option<String>,
+    head: Option<String>,
+}
+
+impl ContextWorktree {
+    fn from_git(worktree: &GitWorktree) -> Self {
+        Self {
+            worktree: worktree
+                .name()
+                .map_or(Worktree::Main, |name| Worktree::Name(name.to_owned())),
+            root: worktree.root().to_path_buf(),
+            branch: worktree.branch().map(str::to_owned),
+            head: worktree
+                .head()
+                .map(rift_history::ResolvedRevision::commit_id),
+        }
+    }
+
+    /// An unversioned folder: the only checkout, with no branch and no commit.
+    fn unversioned(root: PathBuf) -> Self {
+        Self {
+            worktree: Worktree::Main,
+            root,
+            branch: None,
+            head: None,
+        }
+    }
+
+    /// The worktree as a context writes it: `.` or the Git worktree name.
+    pub(crate) const fn worktree(&self) -> &Worktree {
+        &self.worktree
+    }
+
+    /// The canonical root folder of the checkout.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The branch the checkout has, such as `main`; `None` when detached or unversioned.
+    pub(crate) fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// The full commit id `HEAD` names; `None` on an unborn branch or unversioned.
+    pub(crate) fn head(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+
+    fn context_value(&self) -> String {
+        ReadContext::default()
+            .with_worktree(self.worktree.clone())
+            .value()
+    }
+}
+
+/// The files a context reads in its worktree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ContextReads {
+    /// The files on disk, with changes that are not committed.
+    Live,
+    /// The staged files: the Git index of the worktree, at `index`.
+    Staged { index: PathBuf },
+    /// One commit, resolved inside the worktree, with the full reference name it names.
+    Commit(NamedRevision),
+}
+
+/// A profile from `rift.toml`, by its name and canonical root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ContextProfile {
+    pub(crate) name: String,
+    pub(crate) root: PathBuf,
+}
+
+/// A context argument resolved against the repository.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedContext {
+    context: ReadContext,
+    worktree: ContextWorktree,
+    reads: ContextReads,
+    profile: Option<ContextProfile>,
+}
+
+impl ResolvedContext {
+    /// The context as an answer writes it: the worktree by `.` or its Git worktree name,
+    /// never by a folder.
+    pub(crate) const fn context(&self) -> &ReadContext {
+        &self.context
+    }
+
+    /// The checkout the context names.
+    pub(crate) const fn worktree(&self) -> &ContextWorktree {
+        &self.worktree
+    }
+
+    /// The files the context reads.
+    pub(crate) const fn reads(&self) -> &ContextReads {
+        &self.reads
+    }
+
+    /// The release of a dependency the context names. Absent, the locked version.
+    pub(crate) fn package(&self) -> Option<&PackageUrl> {
+        self.context.package()
+    }
+
+    /// The profile the context names.
+    pub(crate) const fn profile(&self) -> Option<&ContextProfile> {
+        self.profile.as_ref()
+    }
+}
+
+/// Resolves `context` in the repository that holds `start`.
+///
+/// The worktree is found by its Git worktree name, by `.` for the main worktree, or by an
+/// absolute folder inside it, which names the deepest worktree root that holds it. A
+/// revision resolves inside that worktree as Git resolves it, so `HEAD` is the worktree's
+/// own and a tag wins over a branch of the same name. A folder outside Git has one
+/// checkout, `.`.
+///
+/// # Errors
+/// Returns `context_worktree_unknown` with one row per worktree for a worktree the
+/// repository does not have, `context_profile_unknown` for a profile `rift.toml` does not
+/// define, a history refusal for a revision that names no commit or for `revision` or
+/// `staged` outside Git, and a storage or configuration refusal when the repository or
+/// `rift.toml` cannot be read.
+pub(crate) fn resolve_context(
+    start: &Path,
+    context: &ReadContext,
+) -> Result<ResolvedContext, RiftError> {
+    let repository = Repository::open(start);
+    let worktrees = match &repository {
+        Ok(repository) => repository
+            .worktrees()?
+            .iter()
+            .map(ContextWorktree::from_git)
+            .collect(),
+        Err(_) => vec![ContextWorktree::unversioned(canonical(start)?)],
+    };
+    let worktree = select_worktree(&worktrees, context.worktree())?.clone();
+    let reads = match (context.revision(), context.staged()) {
+        (None, false) => ContextReads::Live,
+        (None, true) => ContextReads::Staged {
+            index: Repository::open(worktree.root())?.index_path(),
+        },
+        (Some(revision), _) => {
+            ContextReads::Commit(Repository::open(worktree.root())?.resolve_named(revision)?)
+        }
+    };
+    let profile = context
+        .profile()
+        .map(|name| resolve_profile(worktree.root(), name))
+        .transpose()?;
+    Ok(ResolvedContext {
+        context: context.clone().with_worktree(worktree.worktree.clone()),
+        worktree,
+        reads,
+        profile,
+    })
+}
+
+/// One row per worktree, as an error that lists them writes it:
+/// `context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | main`.
+pub(crate) fn worktree_rows(worktrees: &[ContextWorktree]) -> String {
+    let cells: Vec<(String, String, &str)> = worktrees
+        .iter()
+        .map(|worktree| {
+            (
+                format!("context: {}", worktree.context_value()),
+                worktree.root.display().to_string(),
+                worktree.branch().unwrap_or(DETACHED),
+            )
+        })
+        .collect();
+    let context_width = cells.iter().map(|cell| cell.0.len()).max().unwrap_or(0);
+    let root_width = cells.iter().map(|cell| cell.1.len()).max().unwrap_or(0);
+    cells
+        .iter()
+        .map(|(context, root, branch)| {
+            format!(
+                "{context:<context_width$}{COLUMN_SEPARATOR}{root:<root_width$}{COLUMN_SEPARATOR}{branch}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn select_worktree<'a>(
+    worktrees: &'a [ContextWorktree],
+    wanted: &Worktree,
+) -> Result<&'a ContextWorktree, RiftError> {
+    let found = match wanted {
+        Worktree::Main | Worktree::Name(_) => worktrees
+            .iter()
+            .find(|worktree| worktree.worktree == *wanted),
+        Worktree::Path(path) => std::fs::canonicalize(path).ok().and_then(|folder| {
+            worktrees
+                .iter()
+                .filter(|worktree| folder.starts_with(&worktree.root))
+                .max_by_key(|worktree| worktree.root.components().count())
+        }),
+    };
+    found.ok_or_else(|| {
+        let name = match wanted {
+            Worktree::Main => ".",
+            Worktree::Name(name) | Worktree::Path(name) => name,
+        };
+        errors::server::context_worktree_unknown()
+            .worktree(name)
+            .worktrees(worktree_rows(worktrees))
+            .error()
+    })
+}
+
+fn resolve_profile(root: &Path, name: &str) -> Result<ContextProfile, RiftError> {
+    let configuration = rift_server::load_configuration(root)?;
+    let roots = rift_server::profile_roots(root, &configuration)?;
+    let Some(profile_root) = roots.get(name) else {
+        let profiles = if roots.is_empty() {
+            "none".to_owned()
+        } else {
+            roots.keys().cloned().collect::<Vec<_>>().join(", ")
+        };
+        return Err(errors::server::context_profile_unknown()
+            .profile(name)
+            .profiles(profiles)
+            .error());
+    };
+    Ok(ContextProfile {
+        name: name.to_owned(),
+        root: profile_root.clone(),
+    })
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, RiftError> {
+    std::fs::canonicalize(path).map_err(|error| {
+        errors::history::storage()
+            .operation("canonicalize workspace root")
+            .detail(&error)
+            .error()
+    })
+}
+
+#[cfg(test)]
+mod tests;

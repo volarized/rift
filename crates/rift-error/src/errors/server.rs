@@ -33,6 +33,24 @@ error_namespace! {
         fields = {},
     }
 
+    context_profile_unknown {
+        message = "context names profile {profile}, which rift.toml does not define; the profiles are {profiles}",
+        action = "name a profile from the [profiles] table of rift.toml, or leave profile out, and resend the request",
+        fields = {
+            profile: required(string),
+            profiles: required(string),
+        },
+    }
+
+    context_worktree_unknown {
+        message = "There is no worktree {worktree} in this repository. Available worktrees are:\n\n{worktrees}",
+        action = "pass one of the listed context values and resend the request",
+        fields = {
+            worktree: required(string),
+            worktrees: required(string),
+        },
+    }
+
     read_cancelled {
         message = "workspace read was cancelled",
         action = "resend the request if the result is still needed",
