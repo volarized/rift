@@ -770,9 +770,12 @@ async fn server_action(
 /// # Errors
 ///
 /// `config_hold_failed` when the server cannot be named or the hold cannot be written.
-fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> {
+fn hold_server_settings(
+    folder: &Path,
+    document: &str,
+) -> Result<Option<rift_mcp::repository::ConfigurationHoldWrite>, RiftError> {
     if rift_mcp::repository::other_than_main_worktree(folder).is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let state_directory = rift_mcp::repository::serving_state_directory(folder);
     let server = match rift_mcp::probe(folder) {
@@ -780,7 +783,7 @@ fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> 
         ServerPresence::Starting => {
             rift_mcp::election_record(&state_directory).map(|record| record.pid)
         }
-        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(()),
+        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(None),
     };
     server
         .map_or_else(
@@ -791,12 +794,17 @@ fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> 
             },
             |server| rift_mcp::repository::hold_configuration(folder, server, document),
         )
-        .map_err(|source| {
-            errors::cli::config_hold_failed()
-                .path(state_directory.join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME))
-                .source(source)
-                .error()
-        })
+        .map_err(|source| hold_failure(folder, source))
+}
+
+fn hold_failure(folder: &Path, source: std::io::Error) -> RiftError {
+    errors::cli::config_hold_failed()
+        .path(
+            rift_mcp::repository::serving_state_directory(folder)
+                .join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME),
+        )
+        .source(source)
+        .error()
 }
 
 /// The value the server that published `lock` started with at `keys`, as TOML: the lock
@@ -924,12 +932,25 @@ fn set_property(
     let given = toml_text(value.clone());
     let application = property::application(&keys, *user);
     let hold = *no_restart && application == Application::ServerStart && !*user;
+    let mut hold_write = None;
     let written = set(&path, &keys, value, target, writing, &mut |document| {
         if hold {
-            hold_server_settings(root, document)?;
+            hold_write = hold_server_settings(root, document)?;
         }
         Ok(())
-    })?;
+    });
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => {
+            if let Some(write) = hold_write {
+                write
+                    .rollback()
+                    .map_err(|source| hold_failure(root, source))?;
+            }
+            return Err(error);
+        }
+    };
+    drop(hold_write);
     // The outcome names the file from the file system root, as a pipe or another folder reads it.
     let path = std::path::absolute(&path).unwrap_or(path);
     if written == Write::Unchanged {

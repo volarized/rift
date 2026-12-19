@@ -87,6 +87,9 @@ pub fn other_than_main_worktree(folder: &Path) -> Option<PathBuf> {
 /// moves a server-start value away from the held ones, ends the hold.
 pub const CONFIGURATION_HOLD_FILE_NAME: &str = "configuration-hold.json";
 
+/// The writer lock file stays in the state directory after the command ends.
+const CONFIGURATION_HOLD_LOCK_FILE_NAME: &str = "configuration-hold.lock";
+
 /// The server-start values a `rift config set --no-restart` asked one server process to keep
 /// its settings for.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -103,6 +106,106 @@ pub(crate) struct ConfigurationHold {
 /// nothing.
 const CONFIGURATION_HOLD_BYTES_MAX: u64 = 64 * 1024;
 
+/// A published hold and the file it replaced, with the writer lock held until the
+/// configuration write ends. Drop after a successful write, or roll back after a failure.
+#[derive(Debug)]
+pub struct ConfigurationHoldWrite {
+    state_directory: PathBuf,
+    written: Vec<u8>,
+    previous: Option<Vec<u8>>,
+    _lock: ConfigurationHoldLock,
+}
+
+impl ConfigurationHoldWrite {
+    /// Restores the previous hold after a configuration write fails. A newer hold stays.
+    ///
+    /// # Errors
+    /// Returns the failure to read, restore, or remove the hold file.
+    pub fn rollback(self) -> std::io::Result<()> {
+        let path = self.state_directory.join(CONFIGURATION_HOLD_FILE_NAME);
+        if read_configuration_hold(&path)?.as_ref() != Some(&self.written) {
+            return Ok(());
+        }
+        match self.previous {
+            Some(previous) => crate::election::stage_and_rename_in(
+                &self.state_directory,
+                &path,
+                &previous,
+                ("stage configuration hold", "restore configuration hold"),
+            )
+            .map_err(std::io::Error::other),
+            None => std::fs::remove_file(path),
+        }
+    }
+}
+
+/// Serializes hold publication through the configuration write or rollback.
+#[derive(Debug)]
+struct ConfigurationHoldLock(std::fs::File);
+
+impl ConfigurationHoldLock {
+    fn acquire(state_directory: &Path) -> std::io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let file = options.open(state_directory.join(CONFIGURATION_HOLD_LOCK_FILE_NAME))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ConfigurationHoldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn read_configuration_hold(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.is_file() => return Ok(None),
+        Ok(_) => {}
+    }
+    let file = crate::election::open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(CONFIGURATION_HOLD_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CONFIGURATION_HOLD_BYTES_MAX {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
+}
+
 /// Asks the server process `server` of the repository whose main worktree's root is
 /// `main_root` to keep its settings while that root's `rift.toml` holds the values of the
 /// [`SERVER_START_PROPERTIES`] that `document` sets: `rift config set --no-restart` calls it
@@ -113,17 +216,23 @@ const CONFIGURATION_HOLD_BYTES_MAX: u64 = 64 * 1024;
 /// The hold file is staged owner-only in the state directory and renamed into place, so a
 /// link planted at its path is replaced, never written through, and a reader never sees a
 /// partial file.
+/// The returned write keeps the writer lock until it is dropped or rolled back, so another
+/// command waits until writing `rift.toml` succeeds or the previous hold is restored.
 ///
 /// # Errors
 ///
 /// Returns `InvalidInput` when `main_root` is not the main worktree's root, `InvalidData`
 /// when `document` is no valid configuration, or the failure to write the hold file.
-pub fn hold_configuration(main_root: &Path, server: u32, document: &str) -> std::io::Result<()> {
+pub fn hold_configuration(
+    main_root: &Path,
+    server: u32,
+    document: &str,
+) -> std::io::Result<Option<ConfigurationHoldWrite>> {
     let Ok(repository) = Repository::open(main_root) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(common_directory) = readable_common_directory(&repository) else {
-        return Ok(());
+        return Ok(None);
     };
     let authority_root = repository
         .main_worktree_root()
@@ -145,13 +254,23 @@ pub fn hold_configuration(main_root: &Path, server: u32, document: &str) -> std:
     };
     let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
     std::fs::create_dir_all(&state_directory)?;
+    let lock = ConfigurationHoldLock::acquire(&state_directory)?;
+    let path = state_directory.join(CONFIGURATION_HOLD_FILE_NAME);
+    let previous = read_configuration_hold(&path)?;
+    let written = serde_json::to_vec(&hold).map_err(std::io::Error::other)?;
     crate::election::stage_and_rename_in(
         &state_directory,
-        &state_directory.join(CONFIGURATION_HOLD_FILE_NAME),
-        &serde_json::to_vec(&hold).map_err(std::io::Error::other)?,
+        &path,
+        &written,
         ("stage configuration hold", "publish configuration hold"),
     )
-    .map_err(std::io::Error::other)
+    .map_err(std::io::Error::other)?;
+    Ok(Some(ConfigurationHoldWrite {
+        state_directory,
+        written,
+        previous,
+        _lock: lock,
+    }))
 }
 
 /// The hold a `rift config set --no-restart` asked this process, the server of the
@@ -159,21 +278,12 @@ pub fn hold_configuration(main_root: &Path, server: u32, document: &str) -> std:
 /// process is none. Only a regular file of at most [`CONFIGURATION_HOLD_BYTES_MAX`] bytes
 /// holds: a link or a pipe in its place holds nothing, and the read never waits on one.
 pub(crate) fn held_configuration(common_directory: &Path) -> Option<ConfigurationHold> {
-    use std::io::Read as _;
-
-    let file = crate::election::open_regular_file(
+    let bytes = read_configuration_hold(
         &common_directory
             .join(RIFT_STATE_DIRECTORY)
             .join(CONFIGURATION_HOLD_FILE_NAME),
     )
-    .ok()?;
-    let mut bytes = Vec::new();
-    file.take(CONFIGURATION_HOLD_BYTES_MAX + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > CONFIGURATION_HOLD_BYTES_MAX {
-        return None;
-    }
+    .ok()??;
     serde_json::from_slice::<ConfigurationHold>(&bytes)
         .ok()
         .filter(|hold| hold.server == std::process::id())
@@ -334,6 +444,122 @@ mod tests {
         let error = hold_configuration(&main_root.join("web"), std::process::id(), document)
             .expect_err("a project folder holds nothing");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_failed_write_restores_the_previous_hold() {
+        let (_main, main_root) = repository_fixture();
+        let path = serving_state_directory(&main_root).join(CONFIGURATION_HOLD_FILE_NAME);
+        hold_configuration(
+            &main_root,
+            std::process::id(),
+            "[server]\nworkspaces = 19\n",
+        )
+        .expect("first hold written");
+        let previous = fs::read(&path).expect("first hold");
+        let write = hold_configuration(
+            &main_root,
+            std::process::id(),
+            "[server]\nworkspaces = 20\n",
+        )
+        .expect("second hold written")
+        .expect("repository hold");
+
+        write.rollback().expect("previous hold restored");
+
+        assert_eq!(fs::read(path).expect("restored hold"), previous);
+    }
+
+    #[test]
+    fn a_failed_first_write_removes_its_hold() {
+        let (_main, main_root) = repository_fixture();
+        let write = hold_configuration(&main_root, std::process::id(), "")
+            .expect("hold written")
+            .expect("repository hold");
+
+        write.rollback().expect("hold removed");
+
+        let error =
+            fs::read(serving_state_directory(&main_root).join(CONFIGURATION_HOLD_FILE_NAME))
+                .expect_err("failed write's hold removed");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_a_newer_hold_of_the_same_values() {
+        let (_main, main_root) = repository_fixture();
+        let write = hold_configuration(&main_root, std::process::id(), "")
+            .expect("hold written")
+            .expect("repository hold");
+        // A file replacement outside the writer lock still has its own identity.
+        let path = serving_state_directory(&main_root).join(CONFIGURATION_HOLD_FILE_NAME);
+        let mut replacement: super::ConfigurationHold =
+            serde_json::from_slice(&write.written).expect("published hold");
+        replacement.written += std::time::Duration::from_secs(1);
+        let newer = serde_json::to_vec(&replacement).expect("newer hold");
+        crate::election::stage_and_rename_in(
+            &serving_state_directory(&main_root),
+            &path,
+            &newer,
+            ("stage configuration hold", "publish configuration hold"),
+        )
+        .expect("newer hold written");
+        assert_ne!(newer, write.written);
+
+        write.rollback().expect("rollback checks identity");
+
+        assert_eq!(fs::read(path).expect("newer hold kept"), newer);
+    }
+
+    #[test]
+    fn overlapping_failed_writes_restore_the_previous_hold() {
+        let (_main, main_root) = repository_fixture();
+        hold_configuration(
+            &main_root,
+            std::process::id(),
+            "[server]\nworkspaces = 19\n",
+        )
+        .expect("first hold written");
+        let path = serving_state_directory(&main_root).join(CONFIGURATION_HOLD_FILE_NAME);
+        let previous = fs::read(&path).expect("first hold");
+        let write = hold_configuration(
+            &main_root,
+            std::process::id(),
+            "[server]\nworkspaces = 20\n",
+        )
+        .expect("hold written")
+        .expect("repository hold");
+        let published = fs::read(&path).expect("published hold");
+        let (started_sender, started) = std::sync::mpsc::channel();
+        let (acquired_sender, acquired) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            started_sender.send(()).expect("writer started");
+            let second = hold_configuration(
+                &main_root,
+                std::process::id(),
+                "[server]\nworkspaces = 21\n",
+            )
+            .expect("waiting writer publishes its hold")
+            .expect("repository hold");
+            acquired_sender.send(()).expect("writer acquired the lock");
+            second.rollback().expect("second failed write rolled back");
+        });
+
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second writer started");
+        assert_eq!(
+            acquired.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "second writer waits until the first write ends"
+        );
+        assert_eq!(fs::read(&path).expect("published hold kept"), published);
+        write.rollback().expect("first failed write rolled back");
+        acquired
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second writer proceeds after rollback");
+        writer.join().expect("second writer completed");
+        assert_eq!(fs::read(path).expect("first hold restored"), previous);
     }
 
     /// A folder at the hold file's path fails the hold, so the command can say so.
