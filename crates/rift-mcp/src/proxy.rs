@@ -72,7 +72,8 @@ mod http_client;
 mod projects;
 mod source;
 pub(crate) use candidates::captured_expiry;
-pub(crate) use http_client::{WorktreeRoute, encode_bounded};
+use http_client::WorktreeRoute;
+pub(crate) use http_client::encode_bounded;
 
 /// Bound on one upstream connect-and-initialize attempt.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -99,7 +100,7 @@ struct CallRoute {
 /// Returns the refusal of [`crate::context::resolve_context`], such as
 /// `context_worktree_unknown` with one row per worktree, or `forward_failed` for a root a
 /// header cannot carry.
-pub(crate) async fn context_route(
+async fn context_route(
     start: &Path,
     context: rift_protocol::context::ReadContext,
 ) -> Result<WorktreeRoute, RiftError> {
@@ -551,12 +552,11 @@ impl RiftProxy {
             return Ok(self);
         };
         let traversal = arguments.get("traversal");
-        // A context string names a worktree, which the call's route reads; only a
-        // namespace object names a backend.
+        // A context string names a worktree, which the call's route reads, and a profile,
+        // which names its backend.
         let identity_owner = arguments
             .get("context")
-            .filter(|value| !value.is_string())
-            .map(|value| serde_json::from_value::<SymbolNamespace>(value.clone()))
+            .map(|value| rift_protocol::identity::mcp_context_namespace(value.clone()))
             .transpose()
             .map_err(|_| Self::scope_refusal(request, "context"))?;
         let scope = arguments
@@ -1522,6 +1522,36 @@ pub(crate) async fn connect_recorded_for_root(
     root: &Path,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
     connect_recorded_with_root(lock, timeout, Some(root)).await
+}
+
+/// A client of a proxy for `root` that forwards over `upstream`, served on one in-memory
+/// connection by the returned task.
+#[cfg(test)]
+pub(crate) async fn proxied_client(
+    root: &Path,
+    identity: ProductIdentity,
+    upstream: RunningService<RoleClient, ()>,
+) -> Result<
+    (
+        RunningService<RoleClient, ()>,
+        tokio::task::JoinHandle<Result<(), RiftError>>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    use rmcp::ServiceExt as _;
+
+    let proxy = RiftProxy::new(root, identity, OutputPolicy::All);
+    {
+        let mut slot = proxy.upstream.lock().await;
+        slot.connected = Some(Upstream {
+            running: upstream,
+            generation: 0,
+        });
+        slot.generation_next = 1;
+    }
+    let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
+    let connection = tokio::spawn(serve_connection(proxy, proxy_half));
+    Ok((Box::pin(().serve(client_half)).await?, connection))
 }
 
 async fn connect_recorded_with_root(
