@@ -14,7 +14,7 @@ use rift_protocol::{
     read::ReadWarning,
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
-use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, StopCause, WalkStep};
+use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, WalkStep};
 
 use super::ReadService;
 
@@ -265,15 +265,15 @@ fn place(
 }
 
 /// The symbols whose calls stopped the walk with several possible targets, each with its
-/// count of such calls, in address order.
+/// count of such calls, in address order. Ambiguity of other relations is not a call.
 fn several_targets(walked: &FlowWalk) -> Vec<SeveralTargets> {
     let mut calls = std::collections::BTreeMap::<_, u64>::new();
-    for stopped in walked
+    for caller in walked
         .stopped
         .iter()
-        .filter(|stopped| stopped.cause == StopCause::SeveralTargets)
+        .filter_map(traversal::StoppedOccurrence::ambiguous_caller)
     {
-        *calls.entry(stopped.visit.symbol.clone()).or_default() += 1;
+        *calls.entry(caller.clone()).or_default() += 1;
     }
     calls
         .into_iter()

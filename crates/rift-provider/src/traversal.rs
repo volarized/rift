@@ -183,13 +183,30 @@ pub struct StoppedOccurrence {
     pub visit: OccurrenceTarget,
     /// The competing claims, in publication order.
     pub claims: Vec<StoredOccurrence>,
-    /// Why the branch stopped.
-    pub cause: StopCause,
 }
 
-/// Why a branch stopped at one physical occurrence.
+impl StoppedOccurrence {
+    /// The symbol whose call stopped here when the `calls` claims alone name several possible
+    /// targets. Claims of other relations at the same occurrence do not count.
+    #[must_use]
+    pub fn ambiguous_caller(&self) -> Option<&SymbolAddress> {
+        let calls = self
+            .claims
+            .iter()
+            .filter(|claim| claim.kinds.contains(&EdgeKind::Calls));
+        match established(calls.clone()) {
+            Err(StopCause::SeveralTargets) => calls
+                .filter_map(|claim| claim.owner.as_ref())
+                .map(|owner| &owner.symbol)
+                .next(),
+            Ok(_) | Err(StopCause::NoEstablishedTarget) => None,
+        }
+    }
+}
+
+/// Why a branch stops at one physical occurrence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StopCause {
+enum StopCause {
     /// No claim of the occurrence establishes a relation.
     NoEstablishedTarget,
     /// The claims name several possible targets: providers disagree, or one symbol address
@@ -283,12 +300,11 @@ impl Reach {
         index
     }
 
-    /// Keeps every claim of a stopped branch and why it stopped.
-    fn stop(&mut self, visit: &OccurrenceTarget, claims: Vec<StoredOccurrence>, cause: StopCause) {
+    /// Keeps every claim of a stopped branch.
+    fn stop(&mut self, visit: &OccurrenceTarget, claims: Vec<StoredOccurrence>) {
         self.stopped.push(StoppedOccurrence {
             visit: visit.clone(),
             claims,
-            cause,
         });
     }
 }
@@ -519,7 +535,7 @@ fn hops(
                     });
                 }
             }
-            Err(cause) => reach.stop(visit, claims, cause),
+            Err(_) => reach.stop(visit, claims),
         }
     }
     sorted(hops)
@@ -542,12 +558,9 @@ fn callers(
         if !claims.iter().any(|record| visit.entered_by(record)) {
             continue;
         }
-        let targets = match established(&claims) {
-            Ok(targets) => targets,
-            Err(cause) => {
-                reach.stop(visit, claims, cause);
-                continue;
-            }
+        let Ok(targets) = established(&claims) else {
+            reach.stop(visit, claims);
+            continue;
         };
         let key = visit.key();
         if !targets.iter().any(|(_, target)| target.key() == key) {
@@ -621,12 +634,12 @@ fn admitted(claim: &StoredOccurrence) -> bool {
 /// agreeing providers name is an established dispatch target. The branch stops when no claim
 /// is admitted, when providers name different targets, or when one symbol address has several
 /// targets that differ in candidate, contribution or callable scope.
-fn established(
-    claims: &[StoredOccurrence],
+fn established<'a>(
+    claims: impl IntoIterator<Item = &'a StoredOccurrence>,
 ) -> Result<Vec<(ExactKind, OccurrenceTarget)>, StopCause> {
     let mut providers = BTreeMap::<EdgeProvider, BTreeSet<VisitKey>>::new();
     let mut targets = BTreeMap::<TargetKey, (ExactKind, OccurrenceTarget)>::new();
-    for claim in claims.iter().filter(|claim| admitted(claim)) {
+    for claim in claims.into_iter().filter(|claim| admitted(claim)) {
         let visit = claim.target.clone();
         let key = (claim.kind.clone(), visit.key());
         providers
