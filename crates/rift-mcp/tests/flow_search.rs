@@ -210,6 +210,21 @@ async fn flows_tool_lists_every_path_through_a_branching_pair() -> TestResult {
             "{refused:?}"
         );
     }
+    for (page, largest) in [(0, 33), (34, 33)] {
+        let refused = client
+            .call_tool(workspace_client::tool_request(
+                "flows",
+                &serde_json::json!({ "from": entry, "to": finish, "max_results": 32, "page": page }),
+            ))
+            .await?;
+        assert_eq!(refused.is_error, Some(true), "{page}: {refused:?}");
+        assert!(
+            format!("{refused:?}").contains(&format!(
+                "expected a page from 1 to {largest} for max_results 32, received {page}"
+            )),
+            "{refused:?}"
+        );
+    }
     client.cancel().await?;
     task.await?;
     Ok(())

@@ -177,6 +177,7 @@ fn ranked_page(
     // The enumeration state: the score level, the origin, then the hop chosen at each step.
     let mut state = vec![0, 0, 0];
     let mut skipped = 0;
+    let mut steps = 0_usize;
     let mut paths = Vec::new();
     while state[0] < levels.len() {
         if state[1] >= origins.len() {
@@ -211,6 +212,10 @@ fn ranked_page(
             continue;
         };
         state[next] += 1;
+        steps += 1;
+        if steps > super::FLOW_STEPS_MAX {
+            return Err(SymbolUnavailableReason::ResultBound);
+        }
         if partial.nodes.contains(&hop.to) {
             continue;
         }

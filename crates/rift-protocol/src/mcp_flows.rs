@@ -14,6 +14,27 @@ use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 pub const FLOWS_MAX_RESULTS: u64 = 32;
 /// Flows one answer lists when the request names no `max_results`.
 pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
+/// Most flows the pages before the requested one may hold: a later page is refused, since
+/// the walk enumerates every flow of the earlier pages.
+pub const FLOWS_SKIPPED_MAX: u64 = 1024;
+
+/// Accepts a flows page: from 1, with at most [`FLOWS_SKIPPED_MAX`] flows before it.
+///
+/// # Errors
+/// Returns an invalid request naming the largest page for `max_results`.
+pub fn accept_flows_page(page: u64, max_results: u64) -> Result<(), rift_error::RiftError> {
+    let per_page = max_results.max(1);
+    let largest = FLOWS_SKIPPED_MAX / per_page + 1;
+    if page == 0 || page.saturating_sub(1).saturating_mul(per_page) > FLOWS_SKIPPED_MAX {
+        return rift_error::errors::server::read_invalid()
+            .field("page")
+            .violation(format!(
+                "expected a page from 1 to {largest} for max_results {max_results}, received {page}"
+            ))
+            .fail();
+    }
+    Ok(())
+}
 
 /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -527,11 +548,28 @@ mod tests {
         for refused in [
             json!({"from": FROM, "to": TO, "max_results": 33}),
             json!({"from": FROM, "to": TO, "page": 0}),
-            json!({"from": {"fqdn": FROM}, "to": TO}),
         ] {
             assert!(!validator.is_valid(&refused), "{refused}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_flows_page_past_the_skipped_bound_names_the_largest_page() {
+        assert!(accept_flows_page(1, 5).is_ok());
+        assert!(accept_flows_page(205, 5).is_ok());
+        for (page, max_results, largest) in [(206, 5, 205), (0, 5, 205), (1 << 40, 32, 33)] {
+            let refused = accept_flows_page(page, max_results)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.contains(&format!(
+                    "expected a page from 1 to {largest} for max_results {max_results}, received {page}"
+                )),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

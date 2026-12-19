@@ -2362,7 +2362,8 @@ impl DeclarationPositionResult {
         })
     }
 }
-/// Reads the paths of edges that lead from one endpoint to another in one read context.
+/// Reads the paths of edges that lead from one endpoint to another at one namespace and
+/// revision: the request of the global API and of a resolved `flows` call.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2388,12 +2389,14 @@ pub struct FlowsToolParams {
         regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
-    /// Flows to return, at most 32.
+    /// Page of the answer. Starts at 1.
+    #[validate(range(min = 1))]
+    #[default(Some(1u64))]
+    pub page: Option<u64>,
+    /// Flows per page, at most 32.
     #[validate(range(min = 1, max = 32))]
     #[default(Some(5u64))]
     pub max_results: Option<u64>,
-    /// Opaque continuation from the preceding page with the same endpoints and revision.
-    pub cursor: Option<String>,
 }
 /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
@@ -3511,7 +3514,7 @@ pub enum EdgesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `cursor` continues the same read. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.
+/// Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `page` selects one page of the flows. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct FlowsRequest {
     /// The pair of symbols and the release to read.
@@ -4000,7 +4003,7 @@ pub struct FlowsToolResultObject {
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct FlowsToolResultObject2 {
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub from: Box<FlowEndpoint>,
@@ -4010,8 +4013,11 @@ pub struct FlowsToolResultObject2 {
     pub revision: String,
     /// Distinct flows, shortest first.
     pub flows: Vec<CandidateFlow>,
-    /// Opaque continuation for the next page. Absence means enumeration ended.
-    pub next_cursor: Option<String>,
+    /// Page of the answer. Starts at 1.
+    #[default(Some(1u64))]
+    pub page: Option<u64>,
+    /// Whether a flow follows the last one of this page.
+    pub more: Option<bool>,
     /// Competing claims where a branch stopped, one edge per claim.
     pub unresolved: Option<Vec<CandidateEdge>>,
 }

@@ -743,6 +743,58 @@ fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
 }
 
 #[test]
+fn a_dense_graph_ends_the_walk_at_its_step_budget() -> TestResult {
+    // Seven layers of eight symbols, each calling every symbol of the next layer.
+    let width = 8_u64;
+    let start = visit("start", "src/start.ts", 0, 1000)?;
+    let finish = visit("finish", "src/finish.ts", 0, 1000)?;
+    let layers = (0..7_u64)
+        .map(|layer| {
+            (0..width)
+                .map(|index| {
+                    visit(
+                        &format!("n{layer}_{index}"),
+                        &format!("src/n{layer}_{index}.ts"),
+                        0,
+                        1000,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut records = Vec::new();
+    for target in &layers[0] {
+        let at = records.len() as u64 * 10;
+        records.push(call(&start, (at, at + 5), target)?);
+    }
+    for pair in layers.windows(2) {
+        for caller in &pair[0] {
+            for (index, target) in pair[1].iter().enumerate() {
+                let at = index as u64 * 10;
+                records.push(call(caller, (at, at + 5), target)?);
+            }
+        }
+    }
+    for caller in &layers[layers.len() - 1] {
+        records.push(call(caller, (0, 5), &finish)?);
+    }
+    let mut claims = Claims {
+        records,
+        ..Claims::default()
+    };
+    let every = FlowWalkLimits {
+        flows_max: 1,
+        skip: usize::MAX,
+    };
+    let walked = run(&mut claims, &start, &end(&[&finish]), every);
+    assert_eq!(
+        walked.err(),
+        Some(format!("{:?}", SymbolUnavailableReason::ResultBound))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_parameter_call_follows_only_its_established_argument_binding() -> TestResult {
     let caller = visit("main", "src/main.ts", 0, 90)?;
     let apply = visit("apply", "src/apply.ts", 0, 40)?;

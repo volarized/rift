@@ -74,6 +74,7 @@ impl ReadService {
         context: &LocalContext,
         claims: &ProviderClaims,
     ) -> Result<FlowsToolResult, RiftError> {
+        rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
         let served = self.served_revision()?;
         self.accept_revision(request.revision.as_ref())?;
         if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()

@@ -128,6 +128,7 @@ fn flow_page(
     page: u64,
     revision: &rift_protocol::revision::Revision,
 ) -> Result<QueryFlows, RiftError> {
+    rift_protocol::mcp_flows::accept_flows_page(page, u64::try_from(limit).unwrap_or(u64::MAX))?;
     let skip = usize::try_from(page.saturating_sub(1))
         .unwrap_or(usize::MAX)
         .saturating_mul(limit);
