@@ -145,6 +145,14 @@ error_namespace! {
         },
     }
 
+    server_holder_unknown {
+        message = "a rift server holds this workspace's election and names no process to stop: waited {waited}",
+        action = "retry `rift server stop`; if the refusal repeats, end this workspace's rift server process manually",
+        fields = {
+            waited: required(duration),
+        },
+    }
+
     server_logs_unavailable {
         message = "the workspace's recorded server logs could not be read",
         action = "ensure no other process holds `.rift/metrics` exclusively and retry",
