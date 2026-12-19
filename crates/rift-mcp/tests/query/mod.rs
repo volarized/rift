@@ -60,7 +60,13 @@ pub(crate) fn projected_retrieval(
         {
             continue;
         }
-        let key = if key == "revision" { "rev" } else { key };
+        if key == "revision" {
+            let revision: rift_protocol::revision::Revision =
+                serde_json::from_value(value.clone())?;
+            let context = revision_context(&revision)?;
+            write!(group, "?hit :context {} . ", Literal::from(context.value()))?;
+            continue;
+        }
         let predicate = NamedNode::new(format!(
             "{}{key}",
             rift_search::sparql::VOCABULARY_NAMESPACE
@@ -99,19 +105,52 @@ pub(crate) fn projected_retrieval(
     })
 }
 
-/// Selects another page of the same query and revision.
-pub(crate) fn result_page(
+fn revision_context(
+    revision: &rift_protocol::revision::Revision,
+) -> TestResult<rift_protocol::context::ReadContext> {
+    use rift_protocol::identity::SymbolNamespace;
+    use rift_protocol::revision::RevisionPoint;
+    let value = match revision.point() {
+        RevisionPoint::Commit(id) | RevisionPoint::Reference(id) => format!("revision={id}"),
+        RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) => {
+            format!("package=pkg:{manager}/{name}@{version}")
+        }
+        RevisionPoint::Tree(_) => {
+            return Err("a query context reads live files or one commit".into());
+        }
+        RevisionPoint::Release(_, _) => return Err("runtime context requires a package URL".into()),
+    };
+    Ok(rift_protocol::context::ReadContext::parse(&value)?)
+}
+
+/// Writes an internal query selection as the public tool's context argument.
+pub(crate) fn tool_params(
     parameters: &QueryParams,
-    answer: &Value,
-    page: u64,
-) -> TestResult<QueryParams> {
+) -> TestResult<rift_protocol::query::QueryToolParams> {
+    let context = parameters
+        .revision
+        .as_ref()
+        .map(revision_context)
+        .transpose()?
+        .unwrap_or_default();
+    let profile = match &parameters.context {
+        rift_protocol::identity::SymbolNamespace::ProfileLocal { name } => Some(name.as_str()),
+        _ => None,
+    };
+    Ok(rift_protocol::query::QueryToolParams {
+        context: Some(context.with_profile(profile)),
+        query: parameters.query.clone(),
+        include: parameters.include.clone(),
+        page: parameters.page,
+        max_results: parameters.max_results,
+    })
+}
+
+/// Selects another page of the same query and context.
+pub(crate) fn result_page(parameters: &QueryParams, page: u64) -> QueryParams {
     let mut parameters = parameters.clone();
     parameters.page = page;
-    parameters.revision = answer
-        .get("revision")
-        .map(|revision| serde_json::from_value(revision.clone()))
-        .transpose()?;
-    Ok(parameters)
+    parameters
 }
 
 /// Projects endpoints of a path from one canonical symbol.

@@ -98,10 +98,22 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
         ("search", json!({"language":"sparql", "query":"SELECT (BNODE() AS ?blank) (<urn:fixture:term> AS ?iri) (1 AS ?number) ('hello'@en AS ?language) WHERE {}"})),
         ("search", json!({"language":"sparql", "query":format!("SELECT ?index {{ VALUES ?index {{ {} }} }} ORDER BY ?index", (0..=rift_protocol::read::MAX_RESULTS_DEFAULT).map(|index| index.to_string()).collect::<Vec<_>>().join(" "))})),
     ]);
+    query_requests(requests)
+}
+
+fn query_requests(requests: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
     requests
         .into_iter()
         .map(|(name, request)| {
-            if name != "search" || request["language"] == "sparql" {
+            if name != "search" {
+                return (name, request);
+            }
+            if request["language"] == "sparql" {
+                let mut request = request;
+                request
+                    .as_object_mut()
+                    .expect("query object")
+                    .remove("language");
                 return (name, request);
             }
             let producer =
@@ -110,7 +122,10 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
                 .expect("static retrieval query");
             (
                 name,
-                serde_json::to_value(request).expect("query parameters serialize"),
+                serde_json::to_value(
+                    crate::workspace_client::query::tool_params(&request).expect("query context"),
+                )
+                .expect("query parameters serialize"),
             )
         })
         .collect()
@@ -221,7 +236,7 @@ async fn discovered_id(
     }
     let producer = serde_json::from_value(request.clone())?;
     let request = crate::workspace_client::query::retrieval(&producer)?;
-    let request = serde_json::to_value(request)?;
+    let request = serde_json::to_value(crate::workspace_client::query::tool_params(&request)?)?;
     let result = client
         .call_tool(
             rmcp::model::CallToolRequestParams::new("search")

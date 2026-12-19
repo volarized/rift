@@ -81,7 +81,7 @@ before SPARQL evaluates filters, joins, and aggregates.
 Search also reads the retained revisions. Run `rift index sync` to collect them. A declaration that a retained revision holds and the
 current files do not comes after every current hit. Its row shows `last revision` with the
 newest retained revision that held it. The path, line, and source come from that revision.
-These hits answer the `local` scope only and follow `:paths`. A request with `:rev` gets none.
+These hits answer the `local` scope only and follow `:paths`. A context that selects a commit gets none.
 To leave them out, set `history_weight = 0.0` under `[search.ranking]`.
 
 ### Regex search [#search-pattern]
@@ -100,8 +100,8 @@ A service can select `:scope "global"` for collected dependency facts, or `:scop
 for the accepted project and dependency contexts. `:paths "src/**"` selects one include
 glob, equivalent to `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts
 `include` and `exclude` lists for several globs. `:packages` and `:change` carry their
-structured values as `rdf:JSON` literals. `:rev` selects a supported
-committed revision. Accepted `local@name` and `local@name:profile` contexts select a
+structured values as `rdf:JSON` literals. `:context "worktree=agent-a&revision=HEAD~1"` selects one worktree and commit.
+The `context` argument of `search` supplies the default for every service. Accepted `local@name` and `local@name:profile` contexts select a
 registered project or one of its profiles. `SERVICE :flows` reads `local`.
 
 `:packages` names releases beside the ones the workspace depends on. Each entry names its

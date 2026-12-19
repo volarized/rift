@@ -319,6 +319,17 @@ pub(crate) struct PublishedWorkspace {
 }
 
 impl PublishedWorkspace {
+    /// The accepted configuration with the snapshot a committed read selected.
+    pub(crate) fn at_reads(&self, reads: Arc<ReadService>) -> Self {
+        let mut selected = self.under(self.configuration.clone(), self.epoch);
+        selected.reads = reads;
+        selected.engine_inventory = Arc::default();
+        selected.map = Arc::default();
+        selected.preparation = None;
+        selected.source_policy = None;
+        selected
+    }
+
     pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
         self.map.get_or_init(|| {
             publication_map(&self.reads, self.preparation.as_ref(), &self.configuration)

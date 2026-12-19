@@ -228,7 +228,6 @@ async def declaration_contribution(client: Client, name: str) -> str:
             "query": f"SELECT (<{identity}> AS ?symbol) ?index ?unit ?start ?end ?source {{ "
             f"?element a :SyntaxElement; :of <{identity}>; :index ?index; :source ?source; "
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?index",
-            "revision": revision,
         },
     )
     require(

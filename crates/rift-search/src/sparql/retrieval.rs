@@ -5,6 +5,7 @@ use oxrdf::{
     vocab::{rdf, xsd},
 };
 use rift_error::{RiftError, errors};
+use rift_protocol::context::ReadContext;
 use rift_protocol::query::RetrievalInclude;
 use rift_protocol::read::{
     PAGE_LIMIT_MAX, SearchInclude, SearchParams, SearchParamsTarget, SearchScope,
@@ -37,7 +38,7 @@ const INPUT_FIELDS: &[&str] = &[
     "include",
     "max_results",
     "page",
-    "rev",
+    "context",
     "change",
 ];
 
@@ -47,6 +48,8 @@ pub struct RetrievalSelection {
     pub(super) graph: NamedNode,
     /// Producer parameters selected by the service's constant input triples.
     pub request: SearchParams,
+    /// What this service reads; absent, the search argument supplies it.
+    pub context: Option<ReadContext>,
     /// Maximum complete flow records, when the service selects call paths.
     pub flow_limit: Option<usize>,
     /// Displayed flow page; seed retrieval always starts at its first page.
@@ -94,7 +97,7 @@ pub(super) fn rewrite(
         return super::query::refused(&format!("SERVICE {name}"));
     }
     let flows = service == FLOWS_SERVICE;
-    let (mut request, scope_choice) = request(inner, flows)?;
+    let (mut request, scope_choice, context) = request(inner, flows)?;
     let flow_page = request.page;
     let flow_limit = flows
         .then(|| prepare_flow_request(&mut request))
@@ -113,6 +116,7 @@ pub(super) fn rewrite(
     Ok(RetrievalSelection {
         graph,
         request,
+        context,
         flow_limit,
         flow_page,
         scope_choice,
@@ -147,7 +151,7 @@ fn prepare_flow_request(request: &mut SearchParams) -> Result<usize, RiftError> 
 fn request(
     inner: &mut QueryExpression,
     flows: bool,
-) -> Result<(SearchParams, ScopeChoice), RiftError> {
+) -> Result<(SearchParams, ScopeChoice, Option<ReadContext>), RiftError> {
     let mut fields = Map::new();
     let mut inferred = SearchInclude::default();
     let mut pending = vec![(inner, true)];
@@ -163,6 +167,9 @@ fn request(
                     };
                     inferred.source |= key == "source";
                     inferred.score |= key == "score";
+                    if key == "context" && matches!(&triple.object, TermPattern::Variable(_)) {
+                        return Err(invalid("context must be a string literal"));
+                    }
                     if flows
                         && INPUT_FIELDS.contains(&key)
                         && matches!(&triple.object, TermPattern::Variable(_))
@@ -174,9 +181,9 @@ fn request(
                     {
                         continue;
                     }
-                    if flows && !matches!(key, "query" | "max_results" | "page") {
+                    if flows && !matches!(key, "query" | "max_results" | "page" | "context") {
                         return Err(invalid(
-                            "flow search accepts constant query, limit and page inputs",
+                            "flow search accepts constant query, context, limit and page inputs",
                         ));
                     }
                     if flows
@@ -191,9 +198,8 @@ fn request(
                         ));
                     }
                     let value = input(key, &triple.object)?;
-                    let field = if key == "rev" { "revision" } else { key };
                     if fields
-                        .insert(field.to_owned(), value.clone())
+                        .insert(key.to_owned(), value.clone())
                         .is_some_and(|previous| previous != value)
                     {
                         return Err(invalid("retrieval input carries conflicting values"));
@@ -238,7 +244,16 @@ fn decode_request(
     mut fields: Map<String, Value>,
     inferred: SearchInclude,
     flows: bool,
-) -> Result<(SearchParams, ScopeChoice), RiftError> {
+) -> Result<(SearchParams, ScopeChoice, Option<ReadContext>), RiftError> {
+    let context = fields
+        .remove("context")
+        .map(|value| {
+            let value = value
+                .as_str()
+                .ok_or_else(|| invalid("context must be a string literal"))?;
+            ReadContext::parse(value)
+        })
+        .transpose()?;
     let include = fields
         .remove("include")
         .map(serde_json::from_value::<RetrievalInclude>)
@@ -262,7 +277,7 @@ fn decode_request(
         scope_choice = ScopeChoice::Service;
     }
     request.include = include.map_or(inferred, SearchInclude::from);
-    Ok((request, scope_choice))
+    Ok((request, scope_choice, context))
 }
 
 /// Refuses the caller's `max_results` and `page` outside their schema ranges before the
@@ -314,11 +329,11 @@ fn input(key: &str, object: &TermPattern) -> Result<Value, RiftError> {
             }
         }
     }
-    if matches!(key, "query" | "pattern")
+    if matches!(key, "query" | "pattern" | "context")
         && !matches!(object, TermPattern::Literal(value) if *value.datatype() == xsd::STRING)
     {
         return Err(invalid(
-            "retrieval query and pattern must be string literals",
+            "retrieval query, pattern and context must be string literals",
         ));
     }
     if key == "registry"

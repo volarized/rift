@@ -2460,6 +2460,8 @@ impl RiftMcp {
     /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
+    /// The `context` argument supplies the default for every service. A service's
+    /// `:context "worktree=agent-a&revision=HEAD~1"` selects its own worktree and commit.
     ///
     /// A query answers from the facts the selected analyses established, and `page` and
     /// `max_results` page every row of the answer. A read that finds no answer reports
@@ -2468,46 +2470,20 @@ impl RiftMcp {
     #[tool(name = "search", title = "Search", annotations(read_only_hint = true))]
     async fn search_query(
         &self,
-        Parameters(params): Parameters<rift_protocol::query::QueryParams>,
+        Parameters(params): Parameters<rift_protocol::query::QueryToolParams>,
     ) -> Result<Json<crate::output::QueryOutput>, ToolFailure> {
-        let context = self.search_context(&params).await;
-        let Json(mut output) = Box::pin(self.graph_query(params)).await?;
+        params.request(None).map_err(candidates::read_failure)?;
+        let (commit, context) = self
+            .call_context(params.context.as_ref())
+            .await
+            .map_err(candidates::read_failure)?;
+        let request = params.request(commit).map_err(candidates::read_failure)?;
+        let Json(mut output) =
+            Box::pin(self.graph_query_in_context(request, params.context)).await?;
         if let rift_protocol::query::QueryReadResult::Results(result) = &mut output.result {
-            result.context = context;
+            result.context = Some(context);
         }
         Ok(Json(output))
-    }
-
-    /// The context a search of this server's own files reads, as its answer names it: the
-    /// live files of the worktree that holds this server's root, which is the worktree a
-    /// call's context routed it to, or the commit or branch its `revision` names in that
-    /// worktree. A search another owner answers, or one at a release or a served tree,
-    /// names none.
-    async fn search_context(
-        &self,
-        params: &rift_protocol::query::QueryParams,
-    ) -> Option<rift_protocol::context::AnswerContext> {
-        use rift_protocol::revision::RevisionPoint;
-
-        if params.context != rift_protocol::identity::SymbolNamespace::Local {
-            return None;
-        }
-        let served = crate::context::served_context(&self.root);
-        let context = match params
-            .revision
-            .as_ref()
-            .map(rift_protocol::revision::Revision::point)
-        {
-            None => served,
-            Some(RevisionPoint::Commit(revision) | RevisionPoint::Reference(revision)) => {
-                rift_protocol::context::ReadContext::parse(&format!("revision={revision}"))
-                    .ok()?
-                    .with_worktree(served.worktree().clone())
-            }
-            Some(RevisionPoint::Release(..) | RevisionPoint::Tree(_)) => return None,
-        };
-        let (_, answer) = self.call_context(Some(&context)).await.ok()?;
-        Some(answer)
     }
 
     async fn graph_search(
@@ -3586,6 +3562,19 @@ impl RiftMcp {
     where
         Answer: ReadAnswer + Send + 'static,
     {
+        let reads = self.source_state_snapshot(resolved, selection).await?;
+        self.blocking
+            .run("revision workspace read", move || operation(&reads))
+            .await
+            .map(Json)
+            .map_err(candidates::read_failure)
+    }
+
+    async fn source_state_snapshot(
+        &self,
+        resolved: &ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+    ) -> Result<Arc<ReadService>, ToolFailure> {
         let RevisionRead {
             root,
             limits,
@@ -3610,10 +3599,9 @@ impl RiftMcp {
                 if let Some(stored) = &stored {
                     reads.attach_history_store(stored);
                 }
-                operation(&reads)
+                Ok(Arc::new(reads))
             })
             .await
-            .map(Json)
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
@@ -12955,7 +12943,7 @@ done
         search_after_population(&server, "beacon").await?;
 
         let query = |terms: &str, selector: &str, page, revision| {
-            server.search_query(Parameters(QueryParams {
+            server.graph_query(QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local,
                 include: rift_protocol::query::QueryInclude::default(),
                 language: QueryLanguage::Sparql,
@@ -12964,7 +12952,7 @@ done
                     "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
                      SELECT ?hit ?path {{ SERVICE :search {{ ?hit :query '{terms}'; :target 'symbol'; {selector} :path ?path }} }} ORDER BY ?hit"
                 ),
-            }))
+            })
         };
         for (selector, path) in [
             (
@@ -13057,7 +13045,7 @@ done
     #[tokio::test]
     async fn a_linked_worktree_search_prints_a_context_that_reads_it_again() -> TestResult {
         use rift_protocol::context::ReadContext;
-        use rift_protocol::query::{QueryLanguage, QueryParams, QueryReadResult};
+        use rift_protocol::query::{QueryReadResult, QueryToolParams};
 
         let directory = tempfile::tempdir()?;
         let main = directory.path().canonicalize()?;
@@ -13083,13 +13071,11 @@ done
         search_after_population(&server, "amber").await?;
 
         let output = server
-            .search_query(Parameters(QueryParams {
-                context: rift_protocol::identity::SymbolNamespace::Local,
+            .search_query(Parameters(QueryToolParams {
+                context: None,
                 include: rift_protocol::query::QueryInclude::default(),
-                language: QueryLanguage::Sparql,
                 page: 1,
                 max_results: 10,
-                revision: None,
                 query: "SELECT ?symbol { SERVICE :search { ?hit :query 'amber'; :target 'symbol'; :symbol ?symbol } }".to_owned(),
             }))
             .await?

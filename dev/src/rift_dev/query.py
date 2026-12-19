@@ -28,8 +28,7 @@ _INPUT_FIELDS = frozenset(
         "include",
         "max_results",
         "page",
-        "rev",
-        "revision",
+        "context",
         "change",
     }
 )
@@ -137,7 +136,7 @@ def _retrieval_service(parameters: Mapping[str, Json], columns: Sequence[str]) -
     if unknown:
         raise ValueError(f"unknown query columns: {sorted(unknown)}")
     clauses = [
-        f"?hit :{'rev' if key == 'revision' else key} {_input(value)} ."
+        f"?hit :{key} {_input(value)} ."
         for key, value in parameters.items()
         if value is not None
     ]

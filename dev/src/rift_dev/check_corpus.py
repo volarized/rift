@@ -1267,7 +1267,6 @@ class Corpus:
             )
         selected_revision = string_value(exact.get("revision"), "symbol revision")
         arguments: JsonObject = {
-            "revision": selected_revision,
             "query": f"SELECT ?index ?unit ?start ?end ?source {{ ?element a :SyntaxElement; "
             f":of <{identity}>; :index ?index; :source ?source; "
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index",
@@ -1306,7 +1305,6 @@ class Corpus:
                 )
                 return
             arguments["page"] = page + 1
-            arguments["revision"] = answer["revision"]
         require(
             False,
             f"sampled syntax exceeds page bound: {identity} ending at {path}:{end}",

@@ -351,7 +351,7 @@ async fn test_edge_readiness_deadline_fails_with_engine_progress_for_calls_and_s
             client
                 .call_tool(workspace_client::tool_request(
                     "search",
-                    &serde_json::to_value(&params)?,
+                    &serde_json::to_value(workspace_client::query::tool_params(&params)?)?,
                 ))
                 .await,
         )?;
@@ -446,9 +446,12 @@ async fn test_edge_inventory_reads_cut_at_their_deadline_keep_the_engine() -> Te
     }
     let mut settled = None;
     for _read in 0..20 {
-        let (answer, warnings) =
-            workspace_client::populated_answer(&client, "search", &serde_json::to_value(&params)?)
-                .await?;
+        let (answer, warnings) = workspace_client::populated_answer(
+            &client,
+            "search",
+            &serde_json::to_value(workspace_client::query::tool_params(&params)?)?,
+        )
+        .await?;
         assert!(answer.get("warnings").is_none());
         let unavailable = warnings
             .iter()
@@ -544,9 +547,12 @@ async fn test_edge_inventory_reads_dropped_mid_write_do_not_spend_the_restart_bu
     }
     let mut settled = None;
     for _read in 0..10 {
-        let (answer, warnings) =
-            workspace_client::populated_answer(&client, "search", &serde_json::to_value(&params)?)
-                .await?;
+        let (answer, warnings) = workspace_client::populated_answer(
+            &client,
+            "search",
+            &serde_json::to_value(workspace_client::query::tool_params(&params)?)?,
+        )
+        .await?;
         assert!(answer.get("warnings").is_none());
         let unavailable = warnings
             .iter()
@@ -649,9 +655,12 @@ async fn test_edge_reference_locations_in_unopened_documents_are_resolved() -> T
         revision: None,
         include: rift_protocol::query::QueryInclude::default(),
     };
-    let (answer, warnings) =
-        workspace_client::populated_answer(&client, "search", &serde_json::to_value(&params)?)
-            .await?;
+    let (answer, warnings) = workspace_client::populated_answer(
+        &client,
+        "search",
+        &serde_json::to_value(workspace_client::query::tool_params(&params)?)?,
+    )
+    .await?;
     assert!(answer.get("warnings").is_none());
     assert!(
         !warnings
@@ -931,7 +940,6 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
         "{first}"
     );
     let revision = first["revision"].clone();
-    params.revision = Some(serde_json::from_value(revision.clone())?);
     params.page = 2;
     let second = query_after_population(&client, &params).await?;
     assert_eq!(second["revision"], revision);

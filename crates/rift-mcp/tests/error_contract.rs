@@ -278,9 +278,11 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
         ("search", json!({ "query": "" })),
         (
             "search",
-            serde_json::to_value(query::retrieval(&serde_json::from_value(json!({
-                "query": "beacon", "paths": { "include": ["[unclosed"] }
-            }))?)?)?,
+            serde_json::to_value(query::tool_params(&query::retrieval(
+                &serde_json::from_value(json!({
+                    "query": "beacon", "paths": { "include": ["[unclosed"] }
+                }))?,
+            )?)?)?,
         ),
         ("symbols", json!({ "name": "beacon", "max_results": 0 })),
         ("symbols", json!({ "path": "missing.rs", "position": 0 })),
@@ -294,9 +296,11 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
         ),
         (
             "search",
-            serde_json::to_value(query::retrieval(&serde_json::from_value(json!({
-                "query": "beacon", "revision": "rift://revision/git/main"
-            }))?)?)?,
+            serde_json::to_value(query::tool_params(&query::retrieval(
+                &serde_json::from_value(json!({
+                    "query": "beacon", "revision": "rift://revision/git/main"
+                }))?,
+            )?)?)?,
         ),
         (
             "symbols",

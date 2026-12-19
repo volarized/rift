@@ -68,6 +68,8 @@ and flows between them. Search supports queries in SPARQL language, and follows 
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
+The `context` argument supplies the default for every service. A service's
+`:context "worktree=agent-a&revision=HEAD~1"` selects its own worktree and commit.
 A query answers from the facts the selected analyses established, and `page` and
 `max_results` page every row of the answer. A read that finds no answer reports
 `no_results_found`. A query that outlasts its deadline fails and returns no rows. The
@@ -75,13 +77,11 @@ server records missing source evidence in its operator logs.
 
 Parameters:
 
-- `context` - Source owner selected independently of the query's symbol addresses.
-- `include` - Optional sections to attach to the query result.
-- `query` (required) - Query text in `language`.
-- `language` - The language of `query`.
-- `page` - The 1-based page to read.
-- `max_results` - Answer rows per page, at most 1000.
-- `revision` - The indexed revision to read.
+- `context` - What to read, as `key=value` pairs joined by `&`.
+- `query` (required) - The SPARQL query.
+- `include` - `providers` adds the tools that found the edges.
+- `page` - Page of the answer.
+- `max_results` - Entries per page.
 
 ## symbols
 

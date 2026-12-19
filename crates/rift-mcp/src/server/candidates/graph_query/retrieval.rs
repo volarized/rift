@@ -15,11 +15,24 @@ impl RiftMcp {
         selection: &RetrievalSelection,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
     {
-        Box::pin(collect_retrieval(
-            selection.request.clone(),
-            read_failure,
-            |request| self.graph_search(request),
-        ))
+        let mut request = selection.request.clone();
+        if let Some(context) = &selection.context {
+            let (_, release) =
+                rift_protocol::identity::candidate_context(Some(context)).map_err(read_failure)?;
+            let (commit, _) = self
+                .call_context(Some(context))
+                .await
+                .map_err(read_failure)?;
+            request.revision = release.or(commit);
+            if let Some(profile) = context.profile() {
+                request.scope = rift_protocol::read::SearchScope::ProfileLocal {
+                    name: profile.to_owned(),
+                };
+            }
+        }
+        Box::pin(collect_retrieval(request, read_failure, |request| {
+            self.graph_search(request)
+        }))
         .await
     }
 }

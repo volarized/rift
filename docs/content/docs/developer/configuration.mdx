@@ -1229,7 +1229,7 @@ default_scope = "global"
   `:scope` keeps it, and [`SERVICE :flows`](/docs/mcp#tool-flows) reads
   `local` under every value
 - a scope that selects one project or profile, such as `local@api`, is refused
-- the server refuses `global` and `all` beside `:rev`, `:change`, and a
+- the server refuses `global` and `all` beside a commit in `:context`, `:change`, and a
   [commit search](/docs/mcp#search-commits), so under either value such a
   service selects `:scope "local"` itself
 - under `global`, `tools/list` serves `search`, `symbols`, `edges`, and `flows`

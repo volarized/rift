@@ -68,7 +68,7 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
             Some(1),
             "{symbol}"
         );
-        let elements = workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str())
+        let elements = workspace_client::syntax_rows(&client, &id, None)
             .await
             .map_err(|error| format!("{path} syntax: {error}"))?;
         assert!(
@@ -107,7 +107,10 @@ async fn malformed_python_source_fails_the_whole_declaration_read() -> TestResul
         let request = workspace_client::query::declaration(name, path);
         let failure = workspace_client::failed_call(
             client
-                .call_tool(tool_request("search", &serde_json::to_value(request)?))
+                .call_tool(tool_request(
+                    "search",
+                    &serde_json::to_value(workspace_client::query::tool_params(&request)?)?,
+                ))
                 .await,
         )?;
         assert_eq!(
