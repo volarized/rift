@@ -117,9 +117,11 @@ pub(super) fn crate_modules<'source>(
         }
         let mut admitted = BTreeMap::<&'source str, BTreeSet<String>>::new();
         if let [path] = paths.as_slice() {
-            let reached = admitted.entry(path).or_default();
-            reached.extend(selections.into_keys());
-            reached.insert(library.clone());
+            // Only the crates whose module trees declare the file compile it.
+            admitted
+                .entry(path)
+                .or_default()
+                .extend(selections.into_keys());
         } else {
             for (key, selection) in selections {
                 let chosen = selection

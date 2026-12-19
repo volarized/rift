@@ -145,8 +145,9 @@ pub(super) fn prepare(
         &mut files,
     );
     let covered = covered(&assigned, &projected);
-    let kept = kept_placements(&assigned, &projected);
-    shared_rust_modules.extend(projected);
+    let projected_files = projected.keys().cloned().collect::<Vec<_>>();
+    merge_placements(&mut shared_rust_modules, projected);
+    let kept = kept_placements(input, &assigned, &shared_rust_modules, &projected_files);
     let rust_modules = place_implementations(
         input,
         selected,
@@ -215,7 +216,9 @@ impl ModuleWalk {
             if self.assigned.get(&target.0) == Some(&target.1) {
                 continue;
             }
-            if !self.contested.contains_key(&target.0) {
+            // A root a library reaches keeps its library namespace; the target walk
+            // projects it under the target's own name.
+            if !self.contested.contains_key(&target.0) && !self.assigned.contains_key(&target.0) {
                 self.assigned.insert(target.0.clone(), target.1.clone());
             }
             self.in_targets = true;
@@ -224,10 +227,11 @@ impl ModuleWalk {
         None
     }
 
-    /// Whether a target walk reaches `path` at `namespace` beside the namespace it holds:
-    /// a contested file, or one another walk assigned to a different module path.
+    /// Whether a walk reaches `path` at `namespace` beside the namespace it holds: a
+    /// target walk, or a walk below a second literal route, reaching a contested file or
+    /// one another walk assigned to a different module path.
     fn projects(&self, path: &str, namespace: &[String]) -> bool {
-        self.in_targets
+        (self.in_targets || self.routes.projecting(path, namespace))
             && (self.contested.contains_key(path)
                 || self
                     .assigned
@@ -291,7 +295,14 @@ impl ModuleWalk {
                 continue;
             };
             if self.projects(&path, &namespace) {
-                if !self.project(&path, &namespace, &scope, library) {
+                // A module cycle through `#[path]` grows the module path on each round;
+                // the syntax depth bounds it.
+                let depth_max = file
+                    .syntax
+                    .syntax_limits()
+                    .map_or(0, rift_syntax::SyntaxLimits::syntax_depth_max);
+                if namespace.len() > depth_max || !self.project(&path, &namespace, &scope, library)
+                {
                     continue;
                 }
                 let configuration = configurations.file(path.as_str());
@@ -734,20 +745,19 @@ fn queue_module_children(
             if previous == &child_namespace {
                 continue;
             }
-            if contested.is_some() {
-                let child_directory = macros::child_directory(&child).to_owned();
-                pending.push_back((
-                    child,
-                    child_namespace,
-                    child_directory,
-                    child_scope,
-                    library,
-                ));
-                continue;
-            }
-            if !routes.record_shared(&child, previous, &child_namespace) {
+            if contested.is_none() && !routes.record_shared(&child, previous, &child_namespace) {
                 return false;
             }
+            // The walk projects the file at this module path too, and its children below.
+            routes.project(&child, &child_namespace);
+            let child_directory = macros::child_directory(&child).to_owned();
+            pending.push_back((
+                child,
+                child_namespace,
+                child_directory,
+                child_scope,
+                library,
+            ));
             continue;
         }
         assigned.insert(child.clone(), child_namespace.clone());
@@ -1239,15 +1249,45 @@ fn covered<'a>(
     std::borrow::Cow::Owned(covered)
 }
 
-/// The projected files a walk assigned: each keeps that placement, and its target
-/// projections add the others.
+/// Adds the target projections of each file to the placements its library routes give
+/// it: a module path both reach is placed once, every other one once each.
+fn merge_placements(
+    shared: &mut BTreeMap<String, Vec<SharedRustModule>>,
+    projected: BTreeMap<String, Vec<SharedRustModule>>,
+) {
+    for (path, placements) in projected {
+        let held = shared.entry(path).or_default();
+        for placement in placements {
+            if !held
+                .iter()
+                .any(|existing| existing.module() == placement.module())
+            {
+                held.push(placement);
+            }
+        }
+    }
+}
+
+/// The projected files a walk assigned whose placements leave out the assigned module:
+/// each keeps that placement, and its projections add the others.
 fn kept_placements(
+    input: &ModulePlacementInput<'_>,
     assigned: &BTreeMap<String, Vec<String>>,
-    projected: &BTreeMap<String, Vec<SharedRustModule>>,
+    shared: &BTreeMap<String, Vec<SharedRustModule>>,
+    projected: &[String],
 ) -> std::collections::BTreeSet<String> {
     projected
-        .keys()
-        .filter(|path| assigned.contains_key(*path))
+        .iter()
+        .filter(|path| {
+            assigned.get(*path).is_some_and(|namespace| {
+                let module = module_identity(input, namespace);
+                !shared.get(*path).is_some_and(|placements| {
+                    placements
+                        .iter()
+                        .any(|placement| Some(placement.module()) == module.as_ref())
+                })
+            })
+        })
         .cloned()
         .collect()
 }

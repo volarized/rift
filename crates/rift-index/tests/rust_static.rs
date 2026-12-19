@@ -3564,3 +3564,49 @@ fn test_rust_binary_calls_reach_its_own_items_and_the_package_library() {
         );
     }
 }
+
+/// The files that declare the targets of `from`'s calls to a symbol ending in `to`.
+fn call_target_files(index: &WorkspaceIndex, from: &str, to: &str) -> Vec<String> {
+    let mut files = owned_occurrences(index)
+        .into_iter()
+        .filter(|edge| {
+            edge.kinds[0] == EdgeKind::Calls
+                && occurrence_owner(edge).as_str().ends_with(from)
+                && edge.target.candidate.owner.as_str().ends_with(to)
+        })
+        .filter_map(|edge| {
+            edge.target
+                .source
+                .as_ref()
+                .map(|source| occurrence_support::path(source).to_owned())
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    files
+}
+
+#[test]
+fn test_rust_a_module_only_the_binary_declares_calls_into_the_binary() {
+    // Cargo compiles `src/util.rs` in the binary alone, so `crate::helper()` there names the
+    // binary's own `helper`, not the one of the library.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='example-project'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", "pub fn helper() {}\n"),
+            (
+                "src/main.rs",
+                "mod util;\nfn helper() {}\nfn main() { util::run(); }\n",
+            ),
+            ("src/util.rs", "pub fn run() { crate::helper(); }\n"),
+        ],
+    );
+    assert_eq!(
+        call_target_files(
+            &index,
+            "/example_project/util#run",
+            "/example_project#helper"
+        ),
+        ["src/main.rs"]
+    );
+}
