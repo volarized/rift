@@ -1553,6 +1553,17 @@ fn mirrored_info(peer_info: &ServerPeerInfo) -> ServerConfig {
 }
 
 impl ServerHandler for RiftProxy {
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::DiscoverResult, ErrorData> {
+        Ok(rmcp::model::DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        )
+        .with_ttl_ms(crate::output::LISTING_TTL_MS))
+    }
+
     async fn list_skills(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -1917,7 +1928,7 @@ mod tests {
     #[test]
     fn classified_refusals_forward_unchanged() {
         let refusal = ErrorData::new(
-            rmcp::model::ErrorCode(-32000),
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
             "the workspace configuration failed validation",
             Some(json!({"code": "configuration_invalid", "retry": "operator_action"})),
         );
@@ -3220,7 +3231,7 @@ mod tests {
                     ResourceContents::text("{}", uri).with_mime_type("application/json"),
                 ])
                 .into()),
-                other => Err(ErrorData::resource_not_found(
+                other => Err(ErrorData::invalid_params(
                     format!("no resource is published at {other:?}"),
                     None,
                 )),
@@ -5329,7 +5340,7 @@ mod tests {
     }
 
     /// A task the upstream answers a tool call with reaches a client that declared tasks
-    /// unchanged.
+    /// with the proxy's server metadata and its other fields unchanged.
     #[tokio::test]
     async fn a_task_answer_passes_through_the_proxy_to_a_client_that_declared_tasks() -> TestResult
     {
@@ -5349,8 +5360,14 @@ mod tests {
             .call_tool_once(CallToolRequestParams::new("symbols"))
             .await?;
 
+        let mut expected = working_task();
+        expected.meta = Some(serde_json::from_value(json!({
+            "io.modelcontextprotocol/serverInfo": {
+                "name": "rift", "version": env!("CARGO_PKG_VERSION")
+            }
+        }))?);
         assert!(
-            matches!(&response, CallToolResponse::Task(task) if *task == working_task()),
+            matches!(&response, CallToolResponse::Task(task) if *task == expected),
             "{response:?}"
         );
         Ok(())

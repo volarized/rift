@@ -37,7 +37,7 @@ A protocol failure stays a JSON-RPC error. An MCP error forwarded from upstream 
 code, message, and data.
 
 A failure the proxy raises itself carries the same typed `ErrorData` as the JSON-RPC `data` under
-code `-32000`: a `tools/call` whose `arguments` is not an object, a forwarded request that the
+code `-32603`: a `tools/call` whose `arguments` is not an object, a forwarded request that the
 server did not answer within the proxy's budget, and a server that is still building or failed to
 start. A resource read refusal, such as an unknown resource URI, carries a code and a message and
 no `data`.
