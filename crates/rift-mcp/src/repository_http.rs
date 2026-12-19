@@ -32,7 +32,9 @@ use crate::http::{
     mint_token, watch_idle,
 };
 use crate::identity::BuildCheckout;
-use crate::repository::{RepositoryServing, discover_common_directory, held_configuration};
+use crate::repository::{
+    ConfigurationHold, RepositoryServing, discover_common_directory, held_configuration,
+};
 use crate::server::{BlockingExecutor, EngineHold};
 use crate::storage::WorkspaceStorage;
 use crate::validation::IndexSupervisor;
@@ -1053,9 +1055,10 @@ fn started_settings(
 /// [`CONFIGURATION_RESTART_SETTLE`] marks the restart and stops the process; a stop that
 /// arrives first ends the watch without one. An invalid file restarts nothing: the process
 /// keeps its settings until the file is valid again. Server-start values a
-/// `rift config set --no-restart` held keep the settings too, as long as the file holds them:
-/// a later edit of a live table leaves the hold in place. A `rift.toml` in a linked worktree
-/// is never read here.
+/// `rift config set --no-restart` held for this process keep the settings too, as long as
+/// the file holds them: a later edit of a live table leaves the hold in place, and an edit
+/// that moves a server-start value away from them ends it. A `rift.toml` in a linked
+/// worktree is never read here.
 async fn watch_main_configuration(
     registry: Arc<RepositoryWorkspaceRegistry>,
     started: (ConfigurationFingerprint, Option<Vec<serde_json::Value>>),
@@ -1064,22 +1067,32 @@ async fn watch_main_configuration(
     let (mut seen, kept) = started;
     let root = registry.authority_root.clone();
     let common_directory = registry.common_directory.clone();
-    // The file state and the server-start settings that would restart the process: `None`
-    // while the file is invalid, runs with the settings the process kept, or holds the
-    // values a `rift config set --no-restart` held.
-    let read = |root: PathBuf, common_directory: PathBuf, kept: Option<Vec<serde_json::Value>>| async move {
+    // The holds that ended: a file that moved away from held values restarts on its way back.
+    let mut ended: Option<ConfigurationHold> = None;
+    let read = |root: PathBuf, common_directory: PathBuf| async move {
         tokio::task::spawn_blocking(move || {
             let fingerprint = configuration_fingerprint(&root);
-            let settings = ConfigurationState::accept(&root)
-                .server_start_settings()
-                .filter(|settings| Some(settings) != kept.as_ref())
-                .filter(|settings| {
-                    Some(settings) != held_configuration(&common_directory).as_ref()
-                });
-            (fingerprint, settings)
+            let settings = ConfigurationState::accept(&root).server_start_settings();
+            (fingerprint, settings, held_configuration(&common_directory))
         })
         .await
         .ok()
+    };
+    // Whether the file's server-start settings differ from the ones the process kept and
+    // from a hold still in place; ends a hold the settings moved away from.
+    let mut restarts = |settings: Option<Vec<serde_json::Value>>,
+                        hold: Option<ConfigurationHold>| {
+        let Some(settings) = settings else {
+            return false;
+        };
+        let hold = hold.filter(|hold| Some(hold) != ended.as_ref());
+        if let Some(hold) = hold {
+            if hold.settings == settings {
+                return false;
+            }
+            ended = Some(hold);
+        }
+        Some(&settings) != kept.as_ref()
     };
     let mut tick = tokio::time::interval(CONFIGURATION_WATCH_TICK);
     loop {
@@ -1090,13 +1103,13 @@ async fn watch_main_configuration(
         if configuration_fingerprint(&root) == seen {
             continue;
         }
-        let Some((fingerprint, changed)) =
-            read(root.clone(), common_directory.clone(), kept.clone()).await
+        let Some((fingerprint, settings, hold)) =
+            read(root.clone(), common_directory.clone()).await
         else {
             continue;
         };
         seen = fingerprint;
-        if changed.is_none() {
+        if !restarts(settings, hold) {
             continue;
         }
         tokio::select! {
@@ -1105,13 +1118,13 @@ async fn watch_main_configuration(
         }
         // A `rift config set --no-restart` that wrote the file holds its values once the
         // settle ends.
-        let Some((fingerprint, changed)) =
-            read(root.clone(), common_directory.clone(), kept.clone()).await
+        let Some((fingerprint, settings, hold)) =
+            read(root.clone(), common_directory.clone()).await
         else {
             continue;
         };
         seen = fingerprint;
-        if changed.is_none() || stop.is_cancelled() {
+        if !restarts(settings, hold) || stop.is_cancelled() {
             continue;
         }
         rift_tracing::info!(
@@ -2175,7 +2188,7 @@ mod tests {
             "an invalid file restarts nothing"
         );
         std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
-        crate::repository::hold_configuration(&main)?;
+        crate::repository::hold_configuration(&main, std::process::id())?;
         // A live edit that follows before the watch reads the file keeps the hold.
         std::fs::write(
             main.join("rift.toml"),
@@ -2188,6 +2201,53 @@ mod tests {
         assert!(!server.restart().requested());
 
         server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A hold ends with the process it was written for and with an edit that moves a
+    /// server-start value away from it: a hold written for another process restarts, and a
+    /// main worktree edit back to values held earlier restarts.
+    #[tokio::test]
+    async fn a_hold_ends_with_its_process_and_with_an_edit_away_from_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+
+        // A replaced server: the hold names the process before it.
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        crate::repository::hold_configuration(&main, std::process::id().wrapping_add(1))?;
+        assert!(
+            stops_within(&server, Duration::from_secs(10)).await,
+            "a hold written for another process keeps nothing"
+        );
+        assert!(server.restart().requested(), "the stop is a restart");
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+
+        // The same server: held values, an edit back to the started ones, then the held
+        // values again.
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        crate::repository::hold_configuration(&main, std::process::id())?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "a held edit restarts nothing"
+        );
+        std::fs::write(main.join("rift.toml"), "")?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "an edit back to the started values restarts nothing"
+        );
+        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        assert!(
+            stops_within(&server, Duration::from_secs(10)).await,
+            "an edit back to values held earlier restarts"
+        );
+        assert!(server.restart().requested(), "the stop is a restart");
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
         Ok(())
