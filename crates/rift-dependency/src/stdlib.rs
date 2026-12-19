@@ -9,6 +9,7 @@
 //! a degradation naming the entry. A Rust version the probe read also records the
 //! standard library's install folder below `rustc --print sysroot`, and one folder for
 //! each registry package the standard library source vendors.
+//! Java and Kotlin versions come from Gradle, Maven, and pin files read as text.
 
 use rift_protocol::language::ShippedLanguage;
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::ProjectPath;
 
 use crate::context::{InstallFolder, InstallLocation, is_whole_version};
+use crate::jvm::{VERSION_FILES as JVM_VERSION_FILES, declared_versions};
 use crate::manifest::{WorkspacePaths, read_static_file};
 use crate::node::{
     NPM_MANAGER, PACKAGE_MANIFEST_FILE_NAME, npm_selector, parse_package_manifest,
@@ -77,6 +79,7 @@ pub(crate) fn is_pin_file(path: &ProjectPath) -> bool {
     RUST_TOOLCHAIN_FILES
         .iter()
         .chain(NODE_PIN_FILES.iter())
+        .chain(JVM_VERSION_FILES.iter())
         .chain([PYTHON_VERSION_FILE, PYPROJECT_FILE, pyvenv_file.as_str()].iter())
         .any(|file| path.0 == *file)
 }
@@ -93,6 +96,10 @@ pub enum StandardLibrary {
     Node,
     /// `stdlib/python`, for Python.
     Python,
+    /// `stdlib/java`, for the JDK.
+    Java,
+    /// `stdlib/kotlin`, for Kotlin.
+    Kotlin,
 }
 
 impl StandardLibrary {
@@ -104,6 +111,8 @@ impl StandardLibrary {
             Some(ShippedLanguage::Rust) => Some(Self::Rust),
             Some(language) if language.is_ecmascript() => Some(Self::Node),
             Some(ShippedLanguage::Python) => Some(Self::Python),
+            Some(ShippedLanguage::Java) => Some(Self::Java),
+            Some(ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript) => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -115,6 +124,8 @@ impl StandardLibrary {
             Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node => "node",
             Self::Python => ShippedLanguage::Python.name(),
+            Self::Java => ShippedLanguage::Java.name(),
+            Self::Kotlin => ShippedLanguage::Kotlin.name(),
         }
     }
 
@@ -125,6 +136,8 @@ impl StandardLibrary {
             (Some(ShippedLanguage::Rust), _) => Some(Self::Rust),
             (_, "node") => Some(Self::Node),
             (Some(ShippedLanguage::Python), _) => Some(Self::Python),
+            (Some(ShippedLanguage::Java), _) => Some(Self::Java),
+            (Some(ShippedLanguage::Kotlin), _) => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -136,23 +149,37 @@ impl StandardLibrary {
             Self::Rust => "rustc",
             Self::Node => "node",
             Self::Python => "cpython",
+            Self::Java => "java",
+            Self::Kotlin => "kotlin",
         }
     }
 
     /// Recognizes the runtime owner of an exact published release, such as `rustc`.
     #[must_use]
     pub fn from_runtime(runtime: &str) -> Option<Self> {
-        [Self::Rust, Self::Node, Self::Python]
-            .into_iter()
-            .find(|library| library.runtime() == runtime)
+        [
+            Self::Rust,
+            Self::Node,
+            Self::Python,
+            Self::Java,
+            Self::Kotlin,
+        ]
+        .into_iter()
+        .find(|library| library.runtime() == runtime)
     }
 
     /// Recognizes the runtime that owns symbol identities, such as `rust`.
     #[must_use]
     pub fn from_symbol_runtime(runtime: &str) -> Option<Self> {
-        [Self::Rust, Self::Node, Self::Python]
-            .into_iter()
-            .find(|library| library.symbol_runtime() == runtime)
+        [
+            Self::Rust,
+            Self::Node,
+            Self::Python,
+            Self::Java,
+            Self::Kotlin,
+        ]
+        .into_iter()
+        .find(|library| library.symbol_runtime() == runtime)
     }
 
     /// The runtime symbol identities name as this library's owner.
@@ -163,7 +190,7 @@ impl StandardLibrary {
     pub const fn symbol_runtime(self) -> &'static str {
         match self {
             Self::Rust => ShippedLanguage::Rust.name(),
-            Self::Node | Self::Python => self.runtime(),
+            Self::Node | Self::Python | Self::Java | Self::Kotlin => self.runtime(),
         }
     }
 
@@ -182,6 +209,8 @@ impl StandardLibrary {
             Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node => ShippedLanguage::JavaScript.name(),
             Self::Python => ShippedLanguage::Python.name(),
+            Self::Java => ShippedLanguage::Java.name(),
+            Self::Kotlin => ShippedLanguage::Kotlin.name(),
         }
     }
 
@@ -191,6 +220,8 @@ impl StandardLibrary {
             Self::Rust => ResolverName::StdlibRust,
             Self::Node => ResolverName::StdlibNode,
             Self::Python => ResolverName::StdlibPython,
+            Self::Java => ResolverName::StdlibJava,
+            Self::Kotlin => ResolverName::StdlibKotlin,
         }
     }
 }
@@ -245,7 +276,7 @@ pub struct StandardLibraryAnswer {
     pub inputs: Vec<ProjectPath>,
     /// Each fallback, by the entry it names.
     pub degradations: Vec<(ResolverName, String)>,
-    /// The libraries the request named, each once.
+    /// The libraries named by the entries, including the JDK for Kotlin.
     pub libraries: Vec<StandardLibrary>,
     /// The language versions read, with their kind and origin file.
     pub versions: BTreeMap<StandardLibrary, LanguageVersion>,
@@ -262,7 +293,19 @@ pub fn standard_library_answer(
         libraries: request.libraries.to_vec(),
         ..StandardLibraryAnswer::default()
     };
-    for library in request.libraries {
+    let jvm = request
+        .libraries
+        .iter()
+        .any(|library| matches!(library, StandardLibrary::Java | StandardLibrary::Kotlin))
+        .then(|| declared_versions(request.root, inputs, &mut answer.inputs));
+    // Kotlin uses the JDK as well as its own library.
+    if request.libraries.contains(&StandardLibrary::Kotlin)
+        && !answer.libraries.contains(&StandardLibrary::Java)
+    {
+        answer.libraries.push(StandardLibrary::Java);
+    }
+    let libraries = answer.libraries.clone();
+    for library in &libraries {
         let node_packages = if *library == StandardLibrary::Node {
             locked_node_packages(request.root, inputs, &mut answer.inputs)
         } else {
@@ -277,6 +320,18 @@ pub fn standard_library_answer(
                 node_packages.get(NODE_TYPES_PACKAGE),
             ),
             StandardLibrary::Python => python_version(request.root, inputs, &mut answer.inputs),
+            StandardLibrary::Java => {
+                VersionOutcome::from_version(jvm.as_ref().and_then(|versions| {
+                    if request.libraries.contains(&StandardLibrary::Kotlin) {
+                        versions.kotlin_jdk.clone()
+                    } else {
+                        versions.java.clone()
+                    }
+                }))
+            }
+            StandardLibrary::Kotlin => VersionOutcome::from_version(
+                jvm.as_ref().and_then(|versions| versions.kotlin.clone()),
+            ),
         };
         if let Some(version) = outcome.version {
             answer.versions.insert(*library, version);
@@ -337,6 +392,25 @@ struct VersionOutcome {
 }
 
 impl VersionOutcome {
+    fn from_version(version: Option<LanguageVersion>) -> Self {
+        let selector = version
+            .as_ref()
+            .map_or_else(any, |version| match version.kind {
+                LanguageVersionKind::Version => PackageSelector::Version(version.value.clone()),
+                LanguageVersionKind::Minimum => {
+                    PackageSelector::Requirement(format!(">={}", version.value))
+                }
+                LanguageVersionKind::Requirement => {
+                    PackageSelector::Requirement(version.value.clone())
+                }
+                LanguageVersionKind::Channel => any(),
+            });
+        Self {
+            version,
+            ..Self::read(selector)
+        }
+    }
+
     fn declared(pin: Pin, file: &str) -> Self {
         let (kind, value) = match &pin {
             Pin::Exact(value) => (LanguageVersionKind::Version, value),
@@ -2231,6 +2305,83 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             Some(StandardLibrary::Node)
         );
         assert_eq!(StandardLibrary::for_language("markdown"), None);
+        assert_eq!(
+            StandardLibrary::for_language("java"),
+            Some(StandardLibrary::Java)
+        );
+        assert_eq!(
+            StandardLibrary::for_language("kotlin"),
+            Some(StandardLibrary::Kotlin)
+        );
+        assert_eq!(
+            StandardLibrary::for_language("kotlin:kts"),
+            Some(StandardLibrary::Kotlin)
+        );
+    }
+
+    #[test]
+    fn test_java_context_keeps_declared_version_and_minimum() {
+        for (text, expected, kind) in [
+            (
+                "java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }",
+                version("21"),
+                LanguageVersionKind::Version,
+            ),
+            (
+                "sourceCompatibility = JavaVersion.VERSION_17",
+                range(">=17"),
+                LanguageVersionKind::Minimum,
+            ),
+        ] {
+            let mut inputs =
+                RecordedInspector::default().with_file(format!("{ROOT}/build.gradle.kts"), text);
+            let answer = answer(&[StandardLibrary::Java], true, &mut inputs);
+            assert_eq!(selector_of(&answer, "java"), expected);
+            assert_eq!(answer.versions[&StandardLibrary::Java].kind, kind);
+            assert_eq!(
+                answer.versions[&StandardLibrary::Java].file,
+                Some(ProjectPath("build.gradle.kts".to_owned()))
+            );
+            for file in JVM_VERSION_FILES {
+                assert!(answer.inputs.contains(&ProjectPath(file.to_owned())));
+                assert!(is_pin_file(&ProjectPath(file.to_owned())));
+            }
+        }
+    }
+
+    #[test]
+    fn test_kotlin_context_records_library_and_jdk() {
+        let mut inputs = RecordedInspector::default().with_file(
+            format!("{ROOT}/build.gradle.kts"),
+            "plugins { kotlin(\"jvm\") version \"2.1.0\" }; kotlin { jvmToolchain(21) }",
+        );
+        let answer = answer(
+            &[StandardLibrary::Kotlin, StandardLibrary::Java],
+            true,
+            &mut inputs,
+        );
+        assert_eq!(selector_of(&answer, "kotlin"), version("2.1.0"));
+        assert_eq!(selector_of(&answer, "java"), version("21"));
+        for library in [StandardLibrary::Java, StandardLibrary::Kotlin] {
+            assert_eq!(
+                answer.versions[&library].file,
+                Some(ProjectPath("build.gradle.kts".to_owned()))
+            );
+        }
+        assert_eq!(answer.entries.len(), 2);
+    }
+
+    #[test]
+    fn test_kotlin_alone_adds_jdk_to_context() {
+        let mut inputs =
+            RecordedInspector::default().with_file(format!("{ROOT}/.java-version"), "21");
+        let answer = answer(&[StandardLibrary::Kotlin], false, &mut inputs);
+        assert_eq!(selector_of(&answer, "java"), version("21"));
+        assert_eq!(selector_of(&answer, "kotlin"), range(">=0"));
+        assert_eq!(
+            answer.libraries,
+            [StandardLibrary::Kotlin, StandardLibrary::Java]
+        );
     }
 
     /// Each library's degradations carry `stdlib/<name>`, the entry name its entries go
@@ -2241,6 +2392,8 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             StandardLibrary::Rust,
             StandardLibrary::Node,
             StandardLibrary::Python,
+            StandardLibrary::Java,
+            StandardLibrary::Kotlin,
         ] {
             assert_eq!(
                 library.resolver().as_str(),
