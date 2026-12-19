@@ -162,6 +162,14 @@ ORDER BY ?caller"#,
 ORDER BY ?callee"#,
     ),
     (
+        "binary-calls",
+        r#"SELECT ?caller ?callee {
+  ?caller a :Symbol; :name "main"; :calls ?callee .
+  ?callee :name "load_default_config" .
+}
+ORDER BY ?caller ?callee"#,
+    ),
+    (
         "transitive-references",
         r#"SELECT DISTINCT ?caller {
   ?symbol a :Symbol; :name "parse_config" .
@@ -299,6 +307,8 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     assert_eq!(direct.len(), 1, "{direct:?}");
     assert!(transitive.len() > direct.len(), "{transitive:?}");
 
+    check_binary_call_example(&examples["binary-calls"])?;
+
     let changes = &examples["changes"];
     let change_text = changes["text"].as_str().ok_or("changes text")?;
     assert!(
@@ -317,6 +327,22 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
         .map(|row| workspace_client::query::literal(row, "name"))
         .collect::<TestResult<Vec<_>>>()?;
     assert_eq!(names, ["load_config", "load_default_config"], "{prefixed}");
+    Ok(())
+}
+
+fn check_binary_call_example(example: &Value) -> TestResult {
+    let rows = workspace_client::query::rows(&example["json"])?;
+    assert_eq!(rows.len(), 1, "{example}");
+    assert_eq!(
+        workspace_client::query::iri(&rows[0], "caller")?,
+        "rift://symbol/rust/example_project#main",
+        "{example}"
+    );
+    assert_eq!(
+        workspace_client::query::iri(&rows[0], "callee")?,
+        "rift://symbol/rust/example_project/config#load_default_config",
+        "{example}"
+    );
     Ok(())
 }
 
