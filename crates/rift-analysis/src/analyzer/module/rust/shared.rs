@@ -47,20 +47,16 @@ impl SharedRustModule {
     }
 }
 
-/// What the walk of one target root holds of each file: the module paths it reaches the
-/// file at, and the declarations that reach it. Cargo compiles each target as its own
-/// crate, so module cycles and the placement budget are judged inside one walk; a library
-/// and the binary named after its package walk apart.
+/// The module paths the walk of one target root holds each file at. Cargo compiles each
+/// target as its own crate, so module cycles and the placement budget are judged inside
+/// one walk; a library and the binary named after its package walk apart.
 #[derive(Default)]
 pub(super) struct Reach {
     held: BTreeMap<String, BTreeSet<Vec<String>>>,
-    /// The declaring file and the module name it gives, for plain `mod` items, `#[path]`
-    /// items and modules a macro declares.
-    declared: BTreeMap<String, BTreeSet<(String, Vec<String>)>>,
 }
 
-/// Module paths one walk may reach one file at per declaration on a chain to the file.
-const PLACEMENTS_PER_ROUTE: usize = 4;
+/// Module paths one walk may reach one file at.
+const PLACEMENTS_PER_FILE_MAX: usize = 256;
 
 impl Reach {
     /// Records that the walk holds `path` at module `namespace`, as it holds its root.
@@ -93,43 +89,14 @@ impl Reach {
         self.held
     }
 
-    /// Records the declaration in `parent` that gives `child` the module name `local`.
-    pub(super) fn declare(&mut self, parent: &str, child: &str, local: &[String]) {
-        self.declared
-            .entry(child.to_owned())
-            .or_default()
-            .insert((parent.to_owned(), local.to_vec()));
-    }
-
     /// Records that the walk reaches `path` at module `namespace`. Answers `false` once
-    /// the walk reaches the file at more module paths than its budget allows: four for
-    /// each declaration on a chain of declarations from the root to the file. A file
-    /// several parents include keeps every module path of the modules it declares, and
-    /// diamonds of includes, which double the module paths at each level, cannot grow
-    /// the placements without end.
+    /// the walk reaches the file at more module paths than its budget. A file takes one
+    /// module path for each one of each file that declares it, so includes repeated at
+    /// several levels multiply, and diamonds of includes double the module paths at each
+    /// level; the budget ends that growth.
     pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
         self.hold(path, namespace);
-        let held = self.held.get(path).map_or(0, BTreeSet::len);
-        let direct = self.declared.get(path).map_or(0, BTreeSet::len);
-        held <= direct.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
-            || held <= self.routes(path).saturating_mul(PLACEMENTS_PER_ROUTE)
-    }
-
-    /// The declarations on every chain of declarations that reaches `path`: its own, and
-    /// those that reach each declaring file.
-    fn routes(&self, path: &str) -> usize {
-        let mut routes = 0_usize;
-        let mut seen = BTreeSet::from([path]);
-        let mut pending = vec![path];
-        while let Some(file) = pending.pop() {
-            for (parent, _) in self.declared.get(file).into_iter().flatten() {
-                routes += 1;
-                if seen.insert(parent.as_str()) {
-                    pending.push(parent.as_str());
-                }
-            }
-        }
-        routes
+        self.held.get(path).map_or(0, BTreeSet::len) <= PLACEMENTS_PER_FILE_MAX
     }
 }
 
@@ -165,19 +132,6 @@ impl Routes {
         self.walks
             .get(&walk)
             .is_some_and(|reach| reach.holds(path, namespace))
-    }
-
-    /// Records the declarations of `parent` that reach each of `children` in `walk`.
-    pub(super) fn declare(
-        &mut self,
-        walk: usize,
-        parent: &str,
-        children: &[(String, Vec<String>, macros::Scope)],
-    ) {
-        let reach = self.walks.entry(walk).or_default();
-        for (child, local, _) in children {
-            reach.declare(parent, child, local);
-        }
     }
 
     /// Records that `walk` reaches `path` at module `namespace`, and answers whether that

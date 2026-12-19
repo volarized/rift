@@ -4489,3 +4489,144 @@ fn test_rust_an_edition_2015_binary_calls_the_library_its_root_declares() {
         );
     }
 }
+
+#[test]
+fn test_rust_a_test_named_after_a_library_keeps_the_calls_below_its_inline_modules() {
+    // Both crates named `two` declare `suite::cases` in an inline module; each reads the
+    // file from its own folder.
+    let one = member_manifest("one", "[dependencies]\ntwo={path='../two'}\n");
+    let two = member_manifest("two", "");
+    let (_directory, index) = fixture_index(
+        "[workspace]\nmembers=['one','two']\n",
+        &[
+            ("one/Cargo.toml", one.as_str()),
+            ("one/src/lib.rs", "pub fn run() { two::api(); }\n"),
+            (
+                "one/tests/two.rs",
+                "mod suite { pub mod cases; }\n#[test]\nfn t() { suite::cases::case(); }\n",
+            ),
+            (
+                "one/tests/suite/cases.rs",
+                "pub fn case() { two::api(); }\n",
+            ),
+            ("two/Cargo.toml", two.as_str()),
+            (
+                "two/src/lib.rs",
+                "mod suite { pub mod cases; }\npub fn api() { suite::cases::case(); }\n",
+            ),
+            (
+                "two/src/suite/cases.rs",
+                "pub fn case() { inner(); }\nfn inner() {}\n",
+            ),
+        ],
+    );
+    for (from, to, file) in [
+        (
+            "/two#api",
+            "/two/suite/cases#case",
+            "two/src/suite/cases.rs",
+        ),
+        (
+            "/two/suite/cases#case",
+            "/two/suite/cases#inner",
+            "two/src/suite/cases.rs",
+        ),
+        ("/one#run", "/two#api", "two/src/lib.rs"),
+        (
+            "/two#t",
+            "/two/suite/cases#case",
+            "one/tests/suite/cases.rs",
+        ),
+        ("/two/suite/cases#case", "/two#api", "two/src/lib.rs"),
+    ] {
+        assert!(
+            call_target_files(&index, from, to).contains(&file.to_owned()),
+            "missing call {from} -> {to} in {file}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_tests_of_one_name_in_two_packages_keep_the_calls_below_their_inline_modules() {
+    let root = "mod suite { pub mod cases; }\nfn setup() {}\n#[test]\n\
+                fn t() { setup(); suite::cases::case(); NAME::api(); }\n";
+    let sources = ["one", "two"].map(|name| {
+        (
+            member_manifest(name, ""),
+            root.replace("NAME", name),
+            format!("pub fn case() {{ {name}::api(); }}\n"),
+        )
+    });
+    let mut files = Vec::new();
+    for (name, (manifest, root, cases)) in ["one", "two"].into_iter().zip(&sources) {
+        files.push((format!("{name}/Cargo.toml"), manifest.as_str()));
+        files.push((format!("{name}/src/lib.rs"), "pub fn api() {}\n"));
+        files.push((format!("{name}/tests/it.rs"), root.as_str()));
+        files.push((format!("{name}/tests/suite/cases.rs"), cases.as_str()));
+    }
+    let files = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), *source))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index("[workspace]\nmembers=['one','two']\n", &files);
+    for name in ["one", "two"] {
+        let root = format!("{name}/tests/it.rs");
+        let cases = format!("{name}/tests/suite/cases.rs");
+        let library = format!("{name}/src/lib.rs");
+        for (from, to, file) in [
+            ("/it#t", "/it#setup", &root),
+            ("/it#t", "/it/suite/cases#case", &cases),
+            ("/it#t", "#api", &library),
+            ("/it/suite/cases#case", "#api", &library),
+        ] {
+            assert!(
+                call_target_files(&index, from, to).contains(file),
+                "missing call {from} -> {to} in {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rust_three_levels_of_five_includes_keep_every_address_and_call() {
+    // Each level declares the next file five times, so the leaf has 125 module paths.
+    let include = |file: &str| {
+        (0..5)
+            .map(|index| format!("#[path = \"{file}\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let root = format!(
+        "{}pub fn root() {{ leaf(); }}\nfn leaf() {{}}\n",
+        include("a.rs")
+    );
+    let first = include("b.rs");
+    let second = include("c.rs");
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", root.as_str()),
+            ("src/a.rs", first.as_str()),
+            ("src/b.rs", second.as_str()),
+            ("src/c.rs", "pub fn end() { inner(); }\nfn inner() {}\n"),
+        ],
+    );
+    for address in [
+        "/fixture#root",
+        "/fixture/m0/m0/m0#end",
+        "/fixture/m4/m4/m4#end",
+        "/fixture/m2/m3/m1#inner",
+    ] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    for (from, to) in [
+        ("/fixture#root", "/fixture#leaf"),
+        ("/fixture/m0/m0/m0#end", "/fixture/m0/m0/m0#inner"),
+        ("/fixture/m4/m4/m4#end", "/fixture/m4/m4/m4#inner"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}

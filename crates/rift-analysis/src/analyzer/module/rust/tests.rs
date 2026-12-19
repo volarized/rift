@@ -4090,9 +4090,8 @@ fn path_diamond_with(
 
 #[test]
 fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
-    // Three levels give the leaf eight module paths per crate, the whole budget of the two
-    // declarations that reach it. The binary named after the package walks the diamond
-    // again below its own module names.
+    // Three levels give the leaf eight module paths per crate. The binary named after the
+    // package walks the diamond again below its own module names.
     let prepared = path_diamond_with(
         "[package]\nname='app'\nversion='0.1.0'\n",
         3,
@@ -4115,18 +4114,23 @@ fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
 
 #[test]
 fn declarations_of_another_target_leave_the_budget_of_a_walk_alone() {
-    // Seven levels give the leaf 128 module paths in the library, past the 120 the
-    // thirty declarations on its chains there allow. The two declarations of the tool
-    // belong to its own walk.
+    // Eight levels give the leaf 256 module paths in the library, its whole budget there.
+    // The two declarations of the tool belong to its own walk.
     let prepared = path_diamond_with(
         "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='tool'\npath='src/tool.rs'\n",
-        7,
+        8,
         &[(
             "src/tool.rs",
-            "#[path = \"l7.rs\"]\nmod first;\n#[path = \"l7.rs\"]\nmod second;\nfn main() {}\n",
+            "#[path = \"l8.rs\"]\nmod first;\n#[path = \"l8.rs\"]\nmod second;\nfn main() {}\n",
         )],
     );
-    assert!(prepared.anchors.is_empty());
+    let leaves = projected_addresses(&prepared, "src/l8.rs", "Leaf");
+    assert_eq!(leaves.len(), 258, "{}", leaves.len());
+    assert!(
+        leaves
+            .iter()
+            .any(|leaf| leaf == "rift://symbol/rust/tool/second#Leaf")
+    );
 }
 
 #[test]
@@ -4202,9 +4206,24 @@ fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
             "rift://symbol/rust/app/right/left#Leaf",
         ]
     );
-    // Past four module paths per declaration on the chains to a file, the walk refuses the
-    // inventory instead of placing every path.
-    assert!(path_diamond(7).anchors.is_empty());
+    // Six levels that each include the next file three times give the leaf 729 module
+    // paths, past the 256 one walk holds of a file: the walk refuses the inventory instead
+    // of placing every path.
+    let include = |level: usize| {
+        (0..3)
+            .map(|index| format!("#[path = \"t{level}.rs\"]\npub mod m{index};\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let mut files = vec![("src/lib.rs".to_owned(), include(0))];
+    files.extend((0..5).map(|level| (format!("src/t{level}.rs"), include(level + 1))));
+    files.push(("src/t5.rs".to_owned(), "pub struct Leaf;\n".to_owned()));
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let tripled = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert!(tripled.anchors.is_empty());
 }
 
 #[test]
