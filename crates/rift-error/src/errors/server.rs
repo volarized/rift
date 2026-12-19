@@ -16,9 +16,45 @@ error_namespace! {
         },
     }
 
+    read_corrupt_publication {
+        message = "publication failed validation during {operation}: {detail}",
+        action = "report this failure through feedback",
+        fields = {
+            detail: required(string),
+            operation: required(string),
+        },
+    }
+
     read_engine_answer {
         message = "the addressed content exists but its bytes cannot be served: operation {operation}, detail {detail}",
         action = "read the request again once the engine has read the served revision",
+        fields = {
+            detail: required(string),
+            operation: required(string),
+        },
+    }
+
+    read_exact_release {
+        message = "release {release} is not indexed during {operation}",
+        action = "index this release or select an indexed release",
+        fields = {
+            operation: required(string),
+            release: required(string),
+        },
+    }
+
+    read_incomplete_analysis {
+        message = "{fqdn} has no candidate, but some declarations of its language could not be analyzed, so its absence is not established during {operation}",
+        action = "fix the source files the language analysis could not read, then resend the request",
+        fields = {
+            fqdn: required(string),
+            operation: required(string),
+        },
+    }
+
+    read_internal_bound {
+        message = "result exceeds a bound no request argument controls during {operation}: {detail}",
+        action = "report this failure through feedback",
         fields = {
             detail: required(string),
             operation: required(string),
@@ -35,11 +71,29 @@ error_namespace! {
         },
     }
 
+    read_no_results {
+        message = "no result exists during {operation}: {detail}",
+        action = "use one of the closest names, or search for a symbol or source",
+        fields = {
+            detail: required(string),
+            operation: required(string),
+        },
+    }
+
     read_not_found {
         message = "requested source path does not exist: {path}",
         action = "search or list first, then retry with a path that answer returned",
         fields = {
             path: required(string),
+        },
+    }
+
+    read_result_bound {
+        message = "result exceeds its bound during {operation}",
+        action = "lower `{argument}` and resend the request",
+        fields = {
+            argument: required(string),
+            operation: required(string),
         },
     }
 
@@ -49,6 +103,15 @@ error_namespace! {
         fields = {
             revision: required(string),
             served: required(string),
+        },
+    }
+
+    read_selection {
+        message = "selection does not match during {operation}: {detail}",
+        action = "use a source returned for that symbol",
+        fields = {
+            detail: required(string),
+            operation: required(string),
         },
     }
 
@@ -69,7 +132,6 @@ error_namespace! {
             path: required(string),
         },
     }
-
 
     read_symbol_not_found {
         message = "requested symbol has no declaration in the index: {fqdn}",

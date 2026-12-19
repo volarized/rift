@@ -1,6 +1,6 @@
 //! Symbol candidate and presence reads at the revision a service serves.
 
-use rift_error::{RiftError, errors};
+use rift_error::RiftError;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
@@ -28,7 +28,7 @@ impl ReadService {
     /// its dependency context.
     ///
     /// # Errors
-    /// Returns the revision failure, or `read_unavailable` when the context cannot be captured.
+    /// Returns the revision failure, or `read_corrupt_publication` when the context cannot be captured.
     pub fn local_context(&self) -> Result<rift_protocol::context::LocalContext, RiftError> {
         use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
         let mut address = SourceAddress::builder(
@@ -53,11 +53,13 @@ impl ReadService {
             .resolver_inputs()
             .cloned()
             .unwrap_or_default();
-        rift_protocol::context::LocalContext::capture(address.build()?, inputs).or_else(|_| {
-            errors::server::read_unavailable()
-                .operation("symbols")
-                .detail("the served tree has no local source context")
-                .fail()
+        rift_protocol::context::LocalContext::capture(address.build()?, inputs).map_err(|_| {
+            SymbolUnavailableReason::CorruptPublication.read_error(
+                "symbols",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                    "the served tree has no local source context",
+                ),
+            )
         })
     }
 
@@ -86,29 +88,36 @@ impl ReadService {
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
+        request.check_page("symbols")?;
         self.accept_revision(request.revision.as_ref())?;
         let catalog = self.index.symbol_candidates(request)?;
         if request.source.as_ref().is_some_and(|source| {
             source.namespace() == rift_protocol::identity::SourceNamespace::Local
                 && context.accept_source(source).is_err()
         }) {
-            return Err(SymbolUnavailableReason::Selection.read_error("symbols"));
+            return Err(symbol_read_error(
+                SymbolUnavailableReason::Selection,
+                request,
+            ));
         }
         let catalog = catalog
             .in_local_context(context)
-            .map_err(|reason| reason.reason().read_error("symbols"))?;
+            .map_err(|reason| symbol_read_error(reason.reason(), request))?;
+        let answer = catalog
+            .read(request)
+            .map_err(|reason| symbol_read_error(reason, request))?;
         if !catalog.is_complete() {
+            if answer.pagination.total == 0 {
+                return Err(incomplete_analysis("symbols", &request.fqdn));
+            }
             rift_tracing::warn!(
                 component = "server",
                 operation = "symbols",
                 fqdn = request.fqdn.as_str(),
                 "declarations of this language lack identity, so other candidates may exist"
             );
-            return Err(SymbolUnavailableReason::NoResultsFound.read_error("symbols"));
         }
-        catalog
-            .read(request)
-            .map_err(|reason| reason.read_error("symbols"))
+        Ok(answer)
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.
@@ -248,5 +257,24 @@ impl ReadService {
     }
 }
 
+fn symbol_read_error(
+    reason: SymbolUnavailableReason,
+    request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+) -> RiftError {
+    reason.read_error(
+        "symbols",
+        &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
+    )
+}
+
 #[cfg(test)]
 mod tests;
+
+/// The refusal of a read that found no candidate while its language's analysis is incomplete,
+/// so the symbol's absence is not established.
+pub(crate) fn incomplete_analysis(operation: &str, fqdn: &SymbolAddress) -> RiftError {
+    rift_error::errors::server::read_incomplete_analysis()
+        .operation(operation)
+        .fqdn(fqdn.as_str())
+        .error()
+}

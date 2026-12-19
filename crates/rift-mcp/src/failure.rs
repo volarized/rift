@@ -278,7 +278,10 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
         (
             Code::ContentUnavailable,
             Retry::OperatorAction,
-            &["rift.server.search_coverage_unavailable"],
+            &[
+                "rift.server.read_incomplete_analysis",
+                "rift.server.search_coverage_unavailable",
+            ],
         ),
         (
             Code::InternalError,
@@ -301,6 +304,8 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.server_identity_mismatch",
                 "rift.mcp.start_unreachable",
                 "rift.search.graph_identity_invalid",
+                "rift.server.read_corrupt_publication",
+                "rift.server.read_internal_bound",
             ],
         ),
         (
@@ -440,6 +445,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.search.query_feature_refused",
                 "rift.search.query_syntax_invalid",
                 "rift.server.read_invalid",
+                "rift.server.read_selection",
                 "rift.server.search_view_expired",
                 "rift.server.search_view_context",
             ],
@@ -449,6 +455,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::Never,
             &[
                 "rift.client.body_limit",
+                "rift.server.read_result_bound",
                 "rift.analysis.documentation_limit_exceeded",
                 "rift.analysis.package_input_too_many_bytes",
                 "rift.analysis.package_input_too_many_files",
@@ -502,6 +509,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::Never,
             &[
                 "rift.server.read_not_found",
+                "rift.server.read_no_results",
                 "rift.server.read_revision_unserved",
                 "rift.server.read_symbol_not_found",
             ],
@@ -514,6 +522,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.history.revision_not_commit",
                 "rift.history.revision_unknown",
                 "rift.server.search_exact_release_unavailable",
+                "rift.server.read_exact_release",
             ],
         ),
         (
@@ -1159,5 +1168,83 @@ mod tests {
 
         assert!(!format!("{failure:?}").contains("private-token"));
         assert!(!failure.to_string().contains("private-token"));
+    }
+}
+
+#[cfg(test)]
+mod symbol_read_tests {
+    use super::{McpFailure, WireFailure as _};
+    use rift_protocol::{
+        error::{ErrorCode as Code, ErrorPhase, RetryDirective as Retry},
+        symbol_read::SymbolUnavailableReason as Reason,
+    };
+
+    #[test]
+    fn each_symbol_read_reason_has_its_wire_code_and_retry() {
+        for (reason, code, retry) in [
+            (Reason::NoResultsFound, Code::ResourceNotFound, Retry::Never),
+            (Reason::Selection, Code::InvalidRequest, Retry::Never),
+            (Reason::ResultBound, Code::LimitExceeded, Retry::Never),
+            (
+                Reason::ExactRelease,
+                Code::ResourceNotFound,
+                Retry::OperatorAction,
+            ),
+            (
+                Reason::CorruptPublication,
+                Code::InternalError,
+                Retry::OperatorAction,
+            ),
+            (
+                Reason::ReadFailed,
+                Code::TemporarilyUnavailable,
+                Retry::SameRequest,
+            ),
+            (Reason::ViewExpired, Code::InvalidRequest, Retry::Never),
+            (Reason::ViewContext, Code::InvalidRequest, Retry::Never),
+        ] {
+            let error = reason.read_error(
+                "flows",
+                &rift_protocol::symbol_read::SymbolReadErrorContext {
+                    release: "rust 1.98.0".to_owned(),
+                    ..rift_protocol::symbol_read::SymbolReadErrorContext::new("max_results")
+                        .bounded_by("max_results")
+                },
+            );
+            let message = error.to_string();
+            let wire = McpFailure::new(error).wire_error(ErrorPhase::Read);
+            assert_eq!(wire.code, code, "{reason:?}");
+            assert_eq!(wire.retry, retry, "{reason:?}");
+            assert_eq!(wire.message, message, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_stale_publication_selection_asks_to_resend_the_request() {
+        use rift_protocol::context::SelectionUnavailable as Selection;
+        for (selection, code, retry) in [
+            (
+                Selection::NoResultsFound,
+                Code::ResourceNotFound,
+                Retry::Never,
+            ),
+            (Selection::Conflicting, Code::InvalidRequest, Retry::Never),
+            (
+                Selection::Unavailable,
+                Code::ResourceNotFound,
+                Retry::OperatorAction,
+            ),
+            (
+                Selection::Stale,
+                Code::TemporarilyUnavailable,
+                Retry::SameRequest,
+            ),
+            (Selection::Bound, Code::InternalError, Retry::OperatorAction),
+        ] {
+            let wire = McpFailure::new(crate::global::publication_failure(selection))
+                .wire_error(ErrorPhase::Read);
+            assert_eq!(wire.code, code, "{selection:?}");
+            assert_eq!(wire.retry, retry, "{selection:?}");
+        }
     }
 }

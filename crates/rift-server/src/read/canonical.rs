@@ -420,9 +420,14 @@ impl LocalSymbolViewInput {
         for id in &symbols {
             let catalog = symbol_contributions(reads, id)?;
             if !catalog.is_complete() {
-                return Err(
-                    rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound
-                        .read_error("source syntax"),
+                if catalog.contributions().next().is_none() {
+                    return Err(super::symbol::incomplete_analysis("source syntax", id));
+                }
+                rift_tracing::warn!(
+                    component = "server",
+                    operation = "source syntax",
+                    fqdn = id.as_str(),
+                    "declarations of this language lack identity, so other candidates may exist"
                 );
             }
             for contribution in catalog.contributions() {

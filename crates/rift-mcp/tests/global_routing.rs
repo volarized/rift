@@ -2331,7 +2331,7 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
             )
             .await?;
             if changed {
-                assert_eq!(answer["reason"], "view_context", "{answer:#}");
+                assert_eq!(answer["reason"], "read_failed", "{answer:#}");
             } else {
                 assert!(answer.get("answer").is_some(), "{answer:#}");
                 assert_eq!(
@@ -2357,7 +2357,7 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
             )
             .await?;
             if changed {
-                assert_eq!(answer["reason"], "view_context", "{answer:#}");
+                assert_eq!(answer["reason"], "read_failed", "{answer:#}");
             } else {
                 assert!(answer.get("answer").is_some(), "{answer:#}");
                 assert_eq!(

@@ -10,7 +10,7 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
-use rift_protocol::symbol_read::SymbolUnavailableReason;
+use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
 mod release;
 
@@ -20,6 +20,8 @@ impl RiftMcp {
         &self,
         mut params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
+            .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             let owner = release::selected_owner(&params.context, params.source.as_ref())
                 .map_err(read_failure)?;
@@ -98,7 +100,14 @@ impl RiftMcp {
             &mut revision,
         )
         .map_err(read_failure)?;
-        params.revision = Some(revision.ok_or_else(unavailable_release)?);
+        params.revision = Some(match revision {
+            Some(revision) => revision,
+            None => {
+                return Err(unavailable_release(
+                    &owner.namespace_iri().map_err(read_failure)?,
+                ));
+            }
+        });
         let Json(mut answer) = self.symbols_in_publication(&resolved, params).await?;
         answer.warnings.extend(resolved.context_pending.clone());
         Ok(Json(answer))
@@ -178,6 +187,8 @@ impl RiftMcp {
         &self,
         mut params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
+            .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
@@ -244,7 +255,16 @@ impl RiftMcp {
     ) -> Result<Json<FlowsToolResult>, super::ToolFailure> {
         params.context.validate().map_err(read_failure)?;
         release::validate_flow_registries(&params).map_err(read_failure)?;
-        if !(1..=FLOWS_MAX_RESULTS).contains(&params.max_results) {
+        if params.max_results > FLOWS_MAX_RESULTS {
+            return Err(read_failure(
+                SymbolUnavailableReason::ResultBound.read_error(
+                    "flows",
+                    &rift_protocol::symbol_read::SymbolReadErrorContext::new("flows")
+                        .bounded_by("max_results"),
+                ),
+            ));
+        }
+        if params.max_results == 0 {
             return Err(read_failure(
                 errors::server::read_invalid()
                     .field("max_results")
@@ -289,7 +309,7 @@ impl RiftMcp {
                     .warnings_mut()
                     .extend(resolved.context_pending.clone());
                 answer.echo(&params);
-                return Ok(Json(answer));
+                return finish_flow(answer).map(Json).map_err(read_failure);
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -352,13 +372,20 @@ fn select_package_release(
                     .violation("the requested selection conflicts with the dependency context")
                     .error();
             }
-            errors::server::read_unavailable()
-                .operation("select release")
-                .detail(format!(
-                    "context selection unavailable: {:?}",
-                    reason.reason()
-                ))
-                .error()
+            let release = match revision.as_ref() {
+                Some(revision) => revision.to_string(),
+                None => match owner.namespace_iri() {
+                    Ok(release) => release,
+                    Err(error) => return error,
+                },
+            };
+            reason.reason().read_error(
+                "select release",
+                &SymbolReadErrorContext {
+                    release,
+                    ..SymbolReadErrorContext::new("dependency context release selection")
+                },
+            )
         })?;
     if let Some((selected, origin)) = selected {
         *revision = Some(selected);
@@ -515,7 +542,9 @@ fn candidate_read(
             let request = params.candidate(fqdn);
             match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
                 Ok(request) => reads.symbol_candidates(&request, &context),
-                Err(reason) => Err(reason.read_error("symbols")),
+                Err(reason) => {
+                    Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(&request)))
+                }
             }
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
@@ -546,7 +575,9 @@ fn edge_read(
                 &context,
                 claims,
             )?,
-            Err(reason) => return Err(reason.read_error("edges")),
+            Err(reason) => {
+                return Err(reason.read_error("edges", &SymbolReadErrorContext::symbol(&request)));
+            }
         };
         symbols.push(answer);
     }
@@ -570,22 +601,61 @@ fn flow_read(
         };
         match select_local_source(reads, &served, params.revision.as_ref(), source)? {
             Ok(selected) => *source = selected,
-            Err(reason) => return Ok(FlowsToolResult::unavailable(params, served, reason)),
+            Err(reason) => {
+                return Err(reads.flow_endpoint_error(endpoint, reason));
+            }
         }
     }
     let mut answer = reads.flows_in_context(&request, &context, claims)?;
     answer.echo(params);
-    Ok(answer)
+    finish_flow(answer)
+}
+
+fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
+    let FlowsToolResult::Unavailable {
+        from,
+        to,
+        reason,
+        revision,
+        ..
+    } = &answer
+    else {
+        return Ok(answer);
+    };
+    if *reason == SymbolUnavailableReason::NoResultsFound {
+        return Ok(answer);
+    }
+    let detail = format!(
+        "from {}, to {}",
+        SymbolReadErrorContext::endpoint(from).detail,
+        SymbolReadErrorContext::endpoint(to).detail
+    );
+    Err(reason.read_error(
+        "flows",
+        &SymbolReadErrorContext {
+            release: if revision.release_version().is_some() {
+                revision.to_string()
+            } else {
+                SymbolReadErrorContext::endpoint(if from.source().is_some() { from } else { to })
+                    .release
+            },
+            selection: SymbolReadErrorContext::endpoint(from)
+                .selection
+                .or_else(|| SymbolReadErrorContext::endpoint(to).selection),
+            ..SymbolReadErrorContext::new(&detail)
+        },
+    ))
 }
 
 /// The refusal of a release read that established no release.
-fn unavailable_release() -> super::ToolFailure {
-    read_failure(
-        errors::server::read_unavailable()
-            .operation("select release")
-            .detail("the read established no release")
-            .error(),
-    )
+fn unavailable_release(release: &str) -> super::ToolFailure {
+    read_failure(SymbolUnavailableReason::ExactRelease.read_error(
+        "select release",
+        &SymbolReadErrorContext {
+            release: release.to_owned(),
+            ..SymbolReadErrorContext::new("release selection")
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -667,6 +737,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flow_source_revision_failure_names_the_source() -> TestResult {
+        let (_directory, server) =
+            edge_server("export function known(x: number) { return x; }\n").await?;
+        let resolved = server
+            .published_workspace(
+                crate::server::wire::ErrorPhase::Read,
+                server.request_deadline().await,
+                crate::server::HistoryRead::Skipped,
+            )
+            .await?;
+        let source = format!(
+            "rift://source?namespace=local&revision={}&path=index.ts",
+            "1f2080e4".repeat(5)
+        );
+        let params = serde_json::from_value(json!({
+            "from": source,
+            "to": "rift://symbol/typescript/index#known"
+        }))?;
+        let error = flow_read(
+            &resolved.published.reads,
+            &params,
+            &ProviderClaims::default(),
+        )
+        .expect_err("source belongs to another revision");
+        assert_eq!(error.slug(), errors::server::read_selection::SLUG);
+        assert!(error.to_string().contains(&format!("source {source}")));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn one_failed_selection_fails_the_whole_symbol_and_edge_list() -> TestResult {
         let (_directory, server) = fixture().await?;
         let request = json!({
@@ -684,7 +784,7 @@ mod tests {
         for failure in [symbols, edges] {
             assert_eq!(
                 failure.registered().slug(),
-                errors::server::read_unavailable::SLUG
+                errors::server::read_selection::SLUG
             );
         }
         Ok(())
@@ -1154,9 +1254,51 @@ mod tests {
         Ok((steps, warnings.is_empty()))
     }
 
-    /// Whether `answer` reports `reason`.
-    fn unavailable(answer: &FlowsToolResult, reason: SymbolUnavailableReason) -> bool {
-        matches!(answer, FlowsToolResult::Unavailable { reason: answered, .. } if *answered == reason)
+    #[tokio::test]
+    async fn missing_flow_symbol_names_closest_symbols() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )
+        .await?;
+        let params = serde_json::from_value(json!({
+            "from": "rift://symbol/typescript/index#mainn",
+            "to": "rift://symbol/typescript/index#leaf"
+        }))?;
+        let ToolFailure::Registered(error, _) = server
+            .read_flows(params)
+            .await
+            .err()
+            .ok_or("missing symbol fails")?
+        else {
+            return Err("registered read failure".into());
+        };
+        assert_eq!(error.wire_code(), "resource_not_found");
+        assert!(error.registered().message().contains("rift://symbol/typescript/index#mainn does not exist. Closest:\n  rift://symbol/typescript/index#main"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flow_bound_names_the_argument_to_lower() -> TestResult {
+        let (_directory, server) = edge_server("export function main() {}\n").await?;
+        let params = serde_json::from_value(json!({
+            "from": "rift://symbol/typescript/index#main",
+            "to": "rift://symbol/typescript/index#main",
+            "max_results": 33
+        }))?;
+        let ToolFailure::Registered(error, _) = server
+            .read_flows(params)
+            .await
+            .err()
+            .ok_or("flow bound fails")?
+        else {
+            return Err("registered bound failure".into());
+        };
+        assert_eq!(error.wire_code(), "limit_exceeded");
+        assert_eq!(
+            error.registered().action(),
+            "lower `max_results` and resend the request"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1224,10 +1366,13 @@ mod tests {
         let reversed: FlowsToolParams =
             serde_json::from_value(json!({"from": id("parse"), "to": id("main")}))?;
         let Json(answer) = server.read_flows(reversed).await?;
-        assert!(
-            unavailable(&answer, SymbolUnavailableReason::NoResultsFound),
-            "{answer:#?}"
-        );
+        assert!(matches!(
+            answer,
+            FlowsToolResult::Unavailable {
+                reason: SymbolUnavailableReason::NoResultsFound,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -1282,8 +1427,14 @@ mod tests {
         }
         params.cursor = Some(first_cursor.ok_or("first page has a continuation")?);
         std::mem::swap(&mut params.from, &mut params.to);
-        let Json(refused) = server.read_flows(params).await?;
-        assert!(unavailable(&refused, SymbolUnavailableReason::Selection));
+        let failure = server
+            .read_flows(params)
+            .await
+            .err()
+            .ok_or("cursor selects another flow")?;
+        assert!(
+            matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "invalid_request")
+        );
         Ok(())
     }
 
@@ -1319,10 +1470,15 @@ mod tests {
         );
         let statement: FlowsToolParams =
             serde_json::from_value(json!({"from": scope, "to": leaf}))?;
-        let Json(answer) = server.read_flows(statement).await?;
+        let failure = server
+            .read_flows(statement)
+            .await
+            .err()
+            .ok_or("flow selection fails")?;
         assert!(
-            unavailable(&answer, SymbolUnavailableReason::NoResultsFound),
-            "a statement range records no callable scope: {answer:#?}"
+            matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "resource_not_found"
+                && error.registered().message().contains("does not exist. Closest:")
+                && error.registered().message().contains("path=index.ts"))
         );
         let leaf_source = only_candidate(&read_edges_of(&server, "leaf").await?, "leaf")?
             .sources
@@ -1333,28 +1489,37 @@ mod tests {
             "from": {"fqdn": "rift://symbol/typescript/index#main", "source": leaf_source},
             "to": leaf
         }))?;
-        let Json(answer) = server.read_flows(conflicting).await?;
+        let failure = server
+            .read_flows(conflicting)
+            .await
+            .err()
+            .ok_or("flow selection fails")?;
         assert!(
-            unavailable(&answer, SymbolUnavailableReason::Selection),
-            "a source of another symbol conflicts: {answer:#?}"
+            matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "invalid_request" && error.registered().message().contains(leaf_source.as_str()))
         );
         let unknown: FlowsToolParams = serde_json::from_value(json!({
             "from": "rift://source?namespace=local&path=missing.ts#0-4",
             "to": "rift://symbol/typescript/index#leaf"
         }))?;
-        let Json(answer) = server.read_flows(unknown).await?;
+        let failure = server
+            .read_flows(unknown)
+            .await
+            .err()
+            .ok_or("flow selection fails")?;
         assert!(
-            unavailable(&answer, SymbolUnavailableReason::NoResultsFound),
-            "{answer:#?}"
+            matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "resource_not_found")
         );
         let absent: FlowsToolParams = serde_json::from_value(json!({
             "from": "rift://symbol/typescript/index#main",
             "to": "rift://symbol/typescript/index#absent"
         }))?;
-        let Json(answer) = server.read_flows(absent).await?;
+        let failure = server
+            .read_flows(absent)
+            .await
+            .err()
+            .ok_or("flow selection fails")?;
         assert!(
-            unavailable(&answer, SymbolUnavailableReason::NoResultsFound),
-            "{answer:#?}"
+            matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "resource_not_found")
         );
         Ok(())
     }

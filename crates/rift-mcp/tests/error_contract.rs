@@ -19,6 +19,150 @@ use workspace_client::{ToolFailure, failed_call, query};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+const FLOW_ENTRY: &str = "rift://symbol/javascript/flow#entry";
+const FLOW_FINISH: &str = "rift://symbol/javascript/flow#finish";
+
+async fn served_flow_workspace() -> TestResult<workspace_client::ServedWorkspace> {
+    workspace_client::served_workspace(
+        &[
+            (
+                "flow.mjs",
+                "export function entry() { finish(); }\nfunction finish() {}\n",
+            ),
+            ("other.mjs", "export function other() {}\n"),
+        ],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_unknown_flow_endpoint_is_resource_not_found() -> TestResult {
+    let (_directory, client, task) = served_flow_workspace().await?;
+    workspace_client::captured_seed(&client, "entry", "flow.mjs").await?;
+    let missing = "rift://symbol/javascript/flow#entr";
+    for (from, to) in [(missing, FLOW_FINISH), (FLOW_ENTRY, missing)] {
+        let failure = failed_call(
+            client
+                .call_tool(workspace_client::tool_request(
+                    "flows",
+                    &json!({"from": from, "to": to}),
+                ))
+                .await,
+        )?;
+        assert_eq!(failure.code, ErrorCode::ResourceNotFound, "{failure:?}");
+        assert_eq!(failure.retry, RetryDirective::Never, "{failure:?}");
+        assert!(failure.text.contains(missing), "{failure:?}");
+        assert!(failure.text.contains("Closest:"), "{failure:?}");
+        assert!(failure.text.contains(FLOW_ENTRY), "{failure:?}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_source_outside_the_symbol_is_invalid_request() -> TestResult {
+    let (_directory, client, task) = served_flow_workspace().await?;
+    workspace_client::captured_seed(&client, "entry", "flow.mjs").await?;
+    workspace_client::captured_seed(&client, "other", "other.mjs").await?;
+    let source = "rift://source?namespace=local&path=other.mjs";
+    for tool in ["symbols", "edges"] {
+        let failure = failed_call(
+            client
+                .call_tool(workspace_client::tool_request(
+                    tool,
+                    &json!({"fqdn": FLOW_ENTRY, "source": source}),
+                ))
+                .await,
+        )?;
+        assert_eq!(failure.code, ErrorCode::InvalidRequest, "{failure:?}");
+        assert_eq!(failure.retry, RetryDirective::Never, "{failure:?}");
+        assert!(failure.text.contains("other.mjs"), "{failure:?}");
+        assert!(failure.text.contains(FLOW_ENTRY), "{failure:?}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_flow_max_results_is_limit_exceeded() -> TestResult {
+    let (_directory, client, task) = served_flow_workspace().await?;
+    let failure = failed_call(
+        client
+            .call_tool(workspace_client::tool_request(
+                "flows",
+                &json!({
+                    "from": FLOW_ENTRY,
+                    "to": FLOW_FINISH,
+                    "max_results": rift_protocol::mcp_flows::FLOWS_MAX_RESULTS + 1,
+                }),
+            ))
+            .await,
+    )?;
+    assert_eq!(failure.code, ErrorCode::LimitExceeded, "{failure:?}");
+    assert_eq!(failure.retry, RetryDirective::Never, "{failure:?}");
+    assert!(failure.text.contains("lower `max_results`"), "{failure:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_flow_read_is_temporarily_unavailable() -> TestResult {
+    use crate::global_api::{FixtureOptions, GlobalFixture};
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        flows_unavailable: Some(SymbolUnavailableReason::ReadFailed),
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = '{}'\nattempts = 1\n",
+        fixture.endpoint,
+    );
+    let (_directory, client, task) =
+        workspace_client::served_workspace(&[], Some(configuration)).await?;
+    let failure = failed_call(
+        client
+            .call_tool(workspace_client::tool_request(
+                "flows",
+                &json!({
+                    "from": "rift://symbol/rust/demo#helper_beacon",
+                    "to": "rift://symbol/rust/demo#beacon",
+                    "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
+                    "revision": "rift://revision/cargo/demo@1.0.0",
+                }),
+            ))
+            .await,
+    )?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{failure:?}"
+    );
+    assert_eq!(failure.retry, RetryDirective::SameRequest, "{failure:?}");
+    assert!(
+        failure
+            .text
+            .contains("resend the same request after a short delay"),
+        "{failure:?}"
+    );
+    assert!(
+        fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.uri.ends_with("/v1/flows")),
+        "the read reaches the flows endpoint"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn served_tool_failures_are_completed_error_results() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -318,5 +462,102 @@ async fn a_non_string_query_refuses_the_search_with_registered_identity() -> Tes
         "the refusal text keeps internal identity in client metadata: {}",
         failure.text
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_and_runtime_pages_are_checked_before_release_selection() -> TestResult {
+    use crate::global_api::{FixtureOptions, GlobalFixture};
+    use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
+
+    let fixture = GlobalFixture::start_with(FixtureOptions::default()).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = '{}'\nattempts = 1\n",
+        fixture.endpoint,
+    );
+    let (_directory, client, task) =
+        workspace_client::served_workspace(&[], Some(configuration)).await?;
+    let selections = [
+        json!({
+            "fqdn": "rift://symbol/rust/demo#beacon",
+            "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
+            "revision": "rift://revision/cargo/demo@1.0.0",
+        }),
+        json!({
+            "fqdn": "rift://symbol/python/os#getcwd",
+            "context": {"kind": "runtime", "runtime": "cpython"},
+            "revision": "rift://revision/stdlib/cpython@3.12.9",
+        }),
+    ];
+    for tool in ["symbols", "edges"] {
+        for selection in &selections {
+            for (field, value, code, text) in [
+                ("page", 0, ErrorCode::InvalidRequest, "pages start at 1"),
+                (
+                    "max_results",
+                    0,
+                    ErrorCode::InvalidRequest,
+                    "a page lists 1 to",
+                ),
+                (
+                    "max_results",
+                    SYMBOL_MAX_RESULTS + 1,
+                    ErrorCode::LimitExceeded,
+                    "lower `max_results`",
+                ),
+            ] {
+                let mut request = selection.clone();
+                request[field] = json!(value);
+                let failure = failed_call(
+                    client
+                        .call_tool(workspace_client::tool_request(tool, &request))
+                        .await,
+                )?;
+                assert_eq!(failure.code, code, "{tool} {field} {value}: {failure:?}");
+                assert!(failure.text.contains(text), "{tool} {field}: {failure:?}");
+            }
+        }
+    }
+    assert!(
+        !fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.uri.contains("symbols") || request.uri.contains("edges")),
+        "a refused page reads no release"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_endpoint_with_nothing_close_lists_no_closest_names() -> TestResult {
+    let (_directory, client, task) = served_flow_workspace().await?;
+    workspace_client::captured_seed(&client, "entry", "flow.mjs").await?;
+    for (from, missing) in [
+        (
+            "rift://source?namespace=local&path=zzz.mjs",
+            "rift://source?namespace=local&path=zzz.mjs",
+        ),
+        (
+            "rift://symbol/javascript/absent#entry",
+            "rift://symbol/javascript/absent#entry",
+        ),
+    ] {
+        let failure = failed_call(
+            client
+                .call_tool(workspace_client::tool_request(
+                    "flows",
+                    &json!({"from": from, "to": FLOW_FINISH}),
+                ))
+                .await,
+        )?;
+        assert_eq!(failure.code, ErrorCode::ResourceNotFound, "{failure:?}");
+        assert!(failure.text.contains(missing), "{failure:?}");
+        assert!(!failure.text.contains("Closest"), "{failure:?}");
+    }
+    client.cancel().await?;
+    task.await?;
     Ok(())
 }

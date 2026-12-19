@@ -547,12 +547,7 @@ async fn capture_local_symbol_examples(
             json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include":["signatures","documentation"]}),
             false,
         ),
-        (
-            "local-edges",
-            "edges",
-            json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include": {"providers": true}}),
-            true,
-        ),
+        ("local-edges", "edges", local_edges_request(&symbol)?, false),
         (
             "local-symbol-selection",
             "symbols",
@@ -651,13 +646,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         source["documentation"][0]["text"], "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
-    let edges_example = &queries["local-edges"];
-    let listing = edges_example["text"].as_str().ok_or("local edges text")?;
-    assert_eq!(
-        listing.lines().next(),
-        Some("error - temporarily unavailable"),
-        "{edges_example}"
-    );
+    check_local_edges(&address, &queries["local-edges"])?;
     let projected = &queries["local-symbol-selection"];
     let projected_json = &projected["json"]["symbols"][0];
     let projected_source = &projected_json["candidates"][0]["sources"][0];
@@ -695,6 +684,86 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         invalid_text.lines().all(|line| !line.starts_with('\t')),
         "{invalid}"
     );
+    Ok(())
+}
+
+/// The edges request of the docs example: both directions of `symbol`, with their providers.
+fn local_edges_request(symbol: &str) -> TestResult<Value> {
+    Ok(json!({"fqdn": symbol_request(symbol)?["fqdn"], "include": {"providers": true}}))
+}
+
+/// Checks the edges of `load_config`: two incoming edges named by their source symbol and six
+/// outgoing edges from its one source, each a static claim with evidence, listed in the text.
+fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
+    let listing = example["text"].as_str().ok_or("local edges text")?;
+    assert_eq!(listing.lines().next(), Some(address), "{example}");
+    let candidate = &example["json"]["symbols"][0]["candidates"][0];
+    let edges = candidate["edges"].as_array().ok_or("local edges")?;
+    let source = &candidate["sources"][0];
+    assert!(source.is_string(), "{example}");
+    let incoming = [
+        (
+            "calls",
+            "rift://symbol/rust/example_project/config#load_default_config",
+        ),
+        ("contains", "rift://symbol/rust/example_project/config"),
+    ];
+    let outgoing = [
+        (
+            "calls",
+            "rift://symbol/rust/example_project/config#parse_config",
+        ),
+        ("calls", "rift://symbol/rust/std/fs#read_to_string"),
+        (
+            "has_type",
+            "rift://symbol/rust/example_project/config#Config",
+        ),
+        (
+            "has_type",
+            "rift://symbol/rust/example_project/error#ConfigError",
+        ),
+        ("has_type", "rift://symbol/rust/core/result#Result"),
+        ("has_type", "rift://symbol/rust/std/path#Path"),
+    ];
+    assert_eq!(edges.len(), incoming.len() + outgoing.len(), "{example}");
+    let claimed = |edge: &Value, kind: &str| {
+        edge["kind"] == kind
+            && edge["kinds"] == json!([kind])
+            && edge["providers"] == json!(["static"])
+            && edge["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+    };
+    for (kind, from) in incoming {
+        assert!(
+            edges.iter().any(|edge| claimed(edge, kind)
+                && edge["from_symbol"] == from
+                && edge["to"] == address),
+            "incoming {kind} from {from}: {example}"
+        );
+        assert!(
+            listing
+                .lines()
+                .any(|line| line == format!("\t{kind} | {from} | {address} | static")),
+            "incoming {kind} from {from}: {listing}"
+        );
+    }
+    for (kind, to) in outgoing {
+        assert!(
+            edges.iter().any(|edge| claimed(edge, kind)
+                && edge["from"] == *source
+                && edge.get("from_symbol").is_none()
+                && edge["to"] == to),
+            "outgoing {kind} to {to}: {example}"
+        );
+        let from = source.as_str().ok_or("candidate source")?;
+        assert!(
+            listing
+                .lines()
+                .any(|line| line == format!("\t{kind} | {from} | {to} | static")),
+            "outgoing {kind} to {to}: {listing}"
+        );
+    }
     Ok(())
 }
 
@@ -874,6 +943,34 @@ fn capture_check_requires_the_generated_file_and_exact_content() -> TestResult {
     fs::write(&artifact, "captured content\n")?;
     check_generated_capture(&artifact, "captured content\n")?;
     assert!(check_generated_capture(&artifact, "changed content\n").is_err());
+    Ok(())
+}
+
+/// Serves the docs fixture and checks the edges example outside the ignored capture, so the
+/// fast test tier fails when the edges answer of the docs example changes.
+#[tokio::test]
+async fn docs_edges_example_answers_both_directions() -> TestResult {
+    let files: Vec<_> = FIXTURE
+        .iter()
+        .map(|&(path, _, source)| (path, source))
+        .collect();
+    let (directory, client, server) = served_prepared_workspace(&files, None, |workspace| {
+        fs::write(workspace.join("rift.toml"), FIXTURE_CONFIGURATION)
+            .expect("write the canonical fixture configuration");
+        init(workspace);
+        commit_all_at(workspace, "Add the docs example", "2024-01-01T00:00:00Z");
+    })
+    .await?;
+    let symbol = captured_seed(&client, "load_config", "src/config.rs").await?;
+    let address = symbol_request(&symbol)?["fqdn"]
+        .as_str()
+        .ok_or("public address")?
+        .to_owned();
+    let example = capture_tool(&client, "edges", local_edges_request(&symbol)?, false).await?;
+    check_local_edges(&address, &example)?;
+    client.cancel().await?;
+    server.await?;
+    drop(directory);
     Ok(())
 }
 

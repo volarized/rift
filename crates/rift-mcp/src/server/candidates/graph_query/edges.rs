@@ -1428,10 +1428,10 @@ fn captured_records(reads: &rift_server::ReadService) -> Result<Vec<StoredOccurr
 }
 
 fn records_unavailable(reason: SymbolUnavailableReason) -> RiftError {
-    errors::server::read_unavailable()
-        .operation("search")
-        .detail(format!("{reason:?}"))
-        .error()
+    reason.read_error(
+        "search",
+        &rift_protocol::symbol_read::SymbolReadErrorContext::new("captured occurrence records"),
+    )
 }
 
 /// The physical use of `record` by its owner; `None` without an owner or a project location.

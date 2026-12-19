@@ -353,3 +353,208 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
         Err(SymbolFqdnsViolation::Empty)
     );
 }
+
+#[test]
+fn unavailable_reasons_name_the_failure_and_next_step() {
+    use super::SymbolUnavailableReason as Reason;
+    use rift_error::errors::server;
+
+    for (reason, detail, slug, action) in [
+        (
+            Reason::NoResultsFound,
+            "rift://symbol/rust/example_project#beacn does not exist. Closest: rift://symbol/rust/example_project#beacon",
+            server::read_no_results::SLUG,
+            "use one of the closest names, or search for a symbol or source",
+        ),
+        (
+            Reason::Selection,
+            "source rift://source?namespace=local&path=src/lib.rs#0-12, symbol rift://symbol/rust/example_project#beacon",
+            server::read_selection::SLUG,
+            "use a source returned for that symbol",
+        ),
+        (
+            Reason::ResultBound,
+            "max_results",
+            server::read_result_bound::SLUG,
+            "lower `max_results` and resend the request",
+        ),
+        (
+            Reason::ExactRelease,
+            "rust 1.98.0",
+            server::read_exact_release::SLUG,
+            "index this release or select an indexed release",
+        ),
+        (
+            Reason::CorruptPublication,
+            "invalid source range",
+            server::read_corrupt_publication::SLUG,
+            "report this failure through feedback",
+        ),
+        (
+            Reason::ReadFailed,
+            "index is publishing",
+            server::read_unavailable::SLUG,
+            "resend the same request after a short delay",
+        ),
+        (
+            Reason::ViewExpired,
+            VIEW,
+            server::search_view_expired::SLUG,
+            "capture a new view and resend the request with its key",
+        ),
+        (
+            Reason::ViewContext,
+            VIEW,
+            server::search_view_context::SLUG,
+            "use the matching workspace, scope mapping, and captured view",
+        ),
+    ] {
+        let request: SymbolCandidatesParams = serde_json::from_value(json!({
+            "fqdn": "rift://symbol/rust/example_project#beacon",
+            "source": "rift://source?namespace=local&path=src/lib.rs#0-12"
+        }))
+        .expect("symbol request");
+        let context = super::SymbolReadErrorContext {
+            release: detail.to_owned(),
+            view: Some(detail),
+            ..super::SymbolReadErrorContext::symbol(&request)
+        };
+        let context = super::SymbolReadErrorContext { detail, ..context };
+        let error = reason.read_error("flows", &context);
+        assert_eq!(error.slug(), slug, "{reason:?}");
+        assert_eq!(error.action(), action, "{reason:?}");
+        assert!(error.to_string().contains(detail), "{reason:?}: {error}");
+    }
+}
+
+#[test]
+fn read_error_keeps_each_failure_fact_separate() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    let context = SymbolReadErrorContext {
+        release: "rust 1.98.0".to_owned(),
+        ..SymbolReadErrorContext::new("invalid source range").bounded_by("max_results")
+    };
+    assert!(
+        Reason::CorruptPublication
+            .read_error("edges", &context)
+            .to_string()
+            .contains("invalid source range")
+    );
+    assert!(
+        Reason::ExactRelease
+            .read_error("edges", &context)
+            .to_string()
+            .contains("rust 1.98.0")
+    );
+    assert_eq!(
+        Reason::ResultBound.read_error("edges", &context).action(),
+        "lower `max_results` and resend the request"
+    );
+}
+
+#[test]
+fn flow_selection_names_a_source_without_a_symbol() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason};
+    let endpoint: crate::mcp_flows::FlowEndpoint = serde_json::from_value(json!(
+        "rift://source?namespace=local&revision=1f2080e49da12fee4431e6872630509355cd62d1&path=src/lib.rs"
+    ))
+    .expect("source endpoint");
+    let error = SymbolUnavailableReason::Selection
+        .read_error("flows", &SymbolReadErrorContext::endpoint(&endpoint));
+    assert!(error.to_string().contains(&format!(
+        "source {}",
+        endpoint.source().expect("source endpoint")
+    )));
+    assert_eq!(error.action(), "use a source returned for that symbol");
+}
+
+#[test]
+fn a_failure_without_its_fact_names_what_the_caller_can_do() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use rift_error::errors::server;
+    let context = SymbolReadErrorContext::new("publication evidence label");
+    for (reason, slug) in [
+        (Reason::ResultBound, server::read_internal_bound::SLUG),
+        (Reason::ViewContext, server::read_selection::SLUG),
+        (Reason::ViewExpired, server::read_selection::SLUG),
+    ] {
+        let error = reason.read_error("edges", &context);
+        assert_eq!(error.slug(), slug, "{reason:?}");
+        assert!(!error.action().contains("lower"), "{reason:?}");
+    }
+}
+
+#[test]
+fn a_page_or_page_size_of_zero_names_its_field() {
+    use rift_error::errors::server;
+    for (field, value, slug) in [
+        ("page", 0, server::read_invalid::SLUG),
+        ("max_results", 0, server::read_invalid::SLUG),
+        (
+            "max_results",
+            super::SYMBOL_MAX_RESULTS + 1,
+            server::read_result_bound::SLUG,
+        ),
+    ] {
+        let mut request: SymbolCandidatesParams =
+            serde_json::from_value(json!({ "fqdn": ID })).expect("symbol request");
+        request.check_page("symbols").expect("default page");
+        match field {
+            "page" => request.page = value,
+            _ => request.max_results = value,
+        }
+        let error = request.check_page("symbols").expect_err("refused page");
+        assert_eq!(error.slug(), slug, "{field} {value}");
+        assert!(error.to_string().contains(field) || error.action().contains(field));
+    }
+}
+
+#[test]
+fn an_unindexed_release_without_a_selector_names_the_served_workspace() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use rift_error::errors::server;
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(json!({ "fqdn": ID })).expect("request");
+    for context in [
+        SymbolReadErrorContext::symbol(&request),
+        SymbolReadErrorContext::new("publication evidence label"),
+    ] {
+        let error = Reason::ExactRelease.read_error("symbols", &context);
+        assert_eq!(error.slug(), server::read_exact_release::SLUG, "{error}");
+        assert!(
+            error.to_string().contains("release local is not indexed"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn an_unindexed_release_names_the_package_its_source_selects() {
+    use super::{SymbolReadErrorContext, SymbolUnavailableReason as Reason};
+    use rift_error::errors::server;
+    for (source, release) in [
+        (
+            "rift://source?namespace=cargo&package=app&path=src/parser.rs",
+            "release cargo app ",
+        ),
+        (
+            "rift://source?namespace=cargo&package=app&revision=1.0.0&path=src/parser.rs",
+            "release cargo app@1.0.0 ",
+        ),
+        (
+            "rift://source?namespace=stdlib&runtime=cpython&path=os.py",
+            "release stdlib cpython ",
+        ),
+        (
+            "rift://source?namespace=local&revision=1f2080e49da12fee4431e6872630509355cd62d1&path=src/lib.rs",
+            "release local@1f2080e49da12fee4431e6872630509355cd62d1 ",
+        ),
+    ] {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(json!({ "fqdn": ID, "source": source })).expect("request");
+        let error =
+            Reason::ExactRelease.read_error("symbols", &SymbolReadErrorContext::symbol(&request));
+        assert_eq!(error.slug(), server::read_exact_release::SLUG, "{source}");
+        assert!(error.to_string().contains(release), "{error}");
+    }
+}

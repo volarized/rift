@@ -114,7 +114,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
         ),
         (
             SelectionUnavailable::Conflicting,
-            SymbolUnavailableReason::ViewContext,
+            SymbolUnavailableReason::Selection,
         ),
         (
             SelectionUnavailable::Unavailable,
@@ -122,7 +122,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
         ),
         (
             SelectionUnavailable::Stale,
-            SymbolUnavailableReason::ViewContext,
+            SymbolUnavailableReason::ReadFailed,
         ),
         (
             SelectionUnavailable::NoResultsFound,
@@ -130,7 +130,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
         ),
         (
             SelectionUnavailable::Bound,
-            SymbolUnavailableReason::NoResultsFound,
+            SymbolUnavailableReason::ResultBound,
         ),
     ] {
         assert_eq!(failure.reason(), reason);

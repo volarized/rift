@@ -113,7 +113,48 @@ pub struct SymbolCandidatesParams {
     pub page: u64,
 }
 
+/// Accepts a one-based `page` and a `max_results` from 1 to [`SYMBOL_MAX_RESULTS`] before a
+/// symbol or edge read selects anything.
+///
+/// # Errors
+/// Returns `read_invalid` naming `page` or `max_results` when either is 0, and
+/// `read_result_bound` when `max_results` exceeds [`SYMBOL_MAX_RESULTS`].
+pub fn check_page(
+    operation: &str,
+    page: u64,
+    max_results: u64,
+) -> Result<(), rift_error::RiftError> {
+    use rift_error::errors::server;
+    if page == 0 {
+        return server::read_invalid()
+            .field("page")
+            .violation("pages start at 1")
+            .fail();
+    }
+    if max_results == 0 {
+        return server::read_invalid()
+            .field("max_results")
+            .violation(format!("a page lists 1 to {SYMBOL_MAX_RESULTS} sources"))
+            .fail();
+    }
+    if max_results > SYMBOL_MAX_RESULTS {
+        return server::read_result_bound()
+            .operation(operation)
+            .argument("max_results")
+            .fail();
+    }
+    Ok(())
+}
+
 impl SymbolCandidatesParams {
+    /// Accepts `page` from 1 and `max_results` from 1 to [`SYMBOL_MAX_RESULTS`].
+    ///
+    /// # Errors
+    /// Refuses a page outside these bounds as [`check_page`] does.
+    pub fn check_page(&self, operation: &str) -> Result<(), rift_error::RiftError> {
+        check_page(operation, self.page, self.max_results)
+    }
+
     /// Whether this source agrees with every explicit source selector and optional range.
     #[must_use]
     pub fn accepts_source(&self, source: &SourceAddress) -> bool {
