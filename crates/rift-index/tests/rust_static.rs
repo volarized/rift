@@ -3998,48 +3998,40 @@ fn test_rust_a_factory_named_through_the_library_returns_the_library_type() {
     );
 }
 
-/// A package whose binary module tree returns to a file it already holds leaves the
-/// declarations of the binary root without an address.
-fn assert_circular_binary_keeps_its_root_unaddressed(files: &[(&str, &str)]) {
+/// A package whose binary module tree returns to a file it already holds: rustc refuses
+/// the binary alone as circular modules, and the library keeps the address `library`.
+fn assert_circular_binary_leaves_the_library(files: &[(&str, &str)], library: &str) {
     let (_directory, index) = fixture_index("[package]\nname='app'\nversion='0.1.0'\n", files);
-    let view = index.symbol_view().expect("symbols");
-    let root = view
-        .files()
-        .find(|file| file.path().as_str() == "src/main.rs")
-        .expect("binary root");
-    assert!(!root.syntax().symbols().is_empty());
-    assert!(
-        (0..root.syntax().symbols().len())
-            .all(|position| view.symbol_fqdn_at(root.path(), position).is_none())
-    );
-    assert!(
-        !index
-            .identity_coverage_complete(root.syntax().language())
-            .expect("coverage")
-    );
+    assert!(has_address(&index, library), "missing {library}");
 }
 
 #[test]
-fn test_rust_a_binary_root_that_declares_itself_keeps_no_address() {
+fn test_rust_a_binary_root_that_declares_itself_leaves_the_library_its_addresses() {
     // The library holds `src/main.rs` at `app::main`; the binary root declares
     // `mod main;` as well, which names the root itself: circular modules.
-    assert_circular_binary_keeps_its_root_unaddressed(&[
-        ("src/lib.rs", "mod main;\n"),
-        ("src/main.rs", "pub struct Root;\nmod main;\nfn main() {}\n"),
-        ("src/main/main.rs", "pub struct Leaf;\n"),
-    ]);
+    assert_circular_binary_leaves_the_library(
+        &[
+            ("src/lib.rs", "mod main;\npub fn kept() {}\n"),
+            ("src/main.rs", "pub struct Root;\nmod main;\nfn main() {}\n"),
+            ("src/main/main.rs", "pub struct Leaf;\n"),
+        ],
+        "/app#kept",
+    );
 }
 
 #[test]
-fn test_rust_a_binary_root_a_shared_module_declares_keeps_no_address() {
+fn test_rust_a_binary_root_a_shared_module_declares_leaves_the_library_its_addresses() {
     // `src/c.rs` is a module of the library and of the binary, and declares the binary
     // root again through `#[path]`: circular modules below a file both crates hold.
-    assert_circular_binary_keeps_its_root_unaddressed(&[
-        ("src/lib.rs", "mod c;\n"),
-        ("src/main.rs", "pub struct Root;\nmod c;\nfn main() {}\n"),
-        ("src/c.rs", "#[path = \"main.rs\"]\nmod b;\n"),
-        ("src/main/c.rs", "pub struct Leaf;\n"),
-    ]);
+    assert_circular_binary_leaves_the_library(
+        &[
+            ("src/lib.rs", "mod c;\npub fn kept() {}\n"),
+            ("src/main.rs", "pub struct Root;\nmod c;\nfn main() {}\n"),
+            ("src/c.rs", "#[path = \"main.rs\"]\nmod b;\n"),
+            ("src/main/c.rs", "pub struct Leaf;\n"),
+        ],
+        "/app#kept",
+    );
 }
 
 const ROOT_LIBRARY: &str =
@@ -4302,4 +4294,198 @@ fn test_rust_a_method_factory_of_a_nested_library_value_returns_the_library_type
             ("/app/shared#invoke", "/app#Library/run"),
         ])
     );
+}
+
+/// A member manifest of edition 2021 with the given dependency tables.
+fn member_manifest(name: &str, tables: &str) -> String {
+    format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{tables}")
+}
+
+#[test]
+fn test_rust_a_test_named_after_another_library_keeps_the_calls_of_that_library() {
+    // The integration test `two` of package `one` and the library of package `two` are
+    // separate crates that share a name.
+    let one = member_manifest("one", "[dependencies]\ntwo={path='../two'}\n");
+    let two = member_manifest("two", "");
+    let (_directory, index) = fixture_index(
+        "[workspace]\nmembers=['one','two']\n",
+        &[
+            ("one/Cargo.toml", one.as_str()),
+            ("one/src/lib.rs", "pub fn run() { two::api(); }\n"),
+            (
+                "one/tests/two.rs",
+                "#[test]\nfn t() { two::api(); one::run(); }\n",
+            ),
+            ("two/Cargo.toml", two.as_str()),
+            (
+                "two/src/lib.rs",
+                "pub fn api() { inner(); }\nfn inner() {}\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        ("/two#api", "/two#inner"),
+        ("/one#run", "/two#api"),
+        ("/two#t", "/two#api"),
+        ("/two#t", "/one#run"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_tests_of_one_name_in_two_packages_keep_their_calls() {
+    let root =
+        "mod cases;\nfn setup() {}\n#[test]\nfn t() { setup(); cases::case(); NAME::api(); }\n";
+    let sources = ["one", "two"].map(|name| {
+        (
+            member_manifest(name, ""),
+            root.replace("NAME", name),
+            format!("pub fn case() {{ {name}::api(); }}\n"),
+        )
+    });
+    let mut files = Vec::new();
+    for (name, (manifest, root, cases)) in ["one", "two"].into_iter().zip(&sources) {
+        files.push((format!("{name}/Cargo.toml"), manifest.as_str()));
+        files.push((format!("{name}/src/lib.rs"), "pub fn api() {}\n"));
+        files.push((format!("{name}/tests/it/main.rs"), root.as_str()));
+        files.push((format!("{name}/tests/it/cases.rs"), cases.as_str()));
+    }
+    let files = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), *source))
+        .collect::<Vec<_>>();
+    let (_directory, index) = fixture_index("[workspace]\nmembers=['one','two']\n", &files);
+    for name in ["one", "two"] {
+        let root = format!("{name}/tests/it/main.rs");
+        let cases = format!("{name}/tests/it/cases.rs");
+        let library = format!("{name}/src/lib.rs");
+        for (from, to, file) in [
+            ("/it#t", "/it#setup", &root),
+            ("/it#t", "/it/cases#case", &cases),
+            ("/it#t", "#api", &library),
+            ("/it/cases#case", "#api", &library),
+        ] {
+            assert!(
+                call_target_files(&index, from, to).contains(file),
+                "missing call {from} -> {to} in {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rust_a_module_five_files_of_a_test_include_keeps_every_address() {
+    let includer = "#[path = \"util/mod.rs\"]\nmod util;\n#[test]\nfn t() { util::top(); }\n";
+    let names = ["a", "b", "c", "d", "e"];
+    let paths = names.map(|name| format!("tests/suite/{name}.rs"));
+    let mut files = vec![
+        ("src/lib.rs", "pub fn root() { leaf(); }\nfn leaf() {}\n"),
+        (
+            "tests/suite/main.rs",
+            "mod a;\nmod b;\nmod c;\nmod d;\nmod e;\n",
+        ),
+        (
+            "tests/suite/util/mod.rs",
+            "pub mod inner;\npub fn top() { inner::leaf(); }\n",
+        ),
+        ("tests/suite/util/inner.rs", "pub fn leaf() {}\n"),
+    ];
+    files.extend(paths.iter().map(|path| (path.as_str(), includer)));
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &files,
+    );
+    assert!(has_address(&index, "/fixture#root"));
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "/fixture#root",
+        "/fixture#leaf"
+    ));
+    for name in names {
+        for address in [
+            format!("/suite/{name}#t"),
+            format!("/suite/{name}/util#top"),
+            format!("/suite/{name}/util/inner#leaf"),
+        ] {
+            assert!(has_address(&index, &address), "missing {address}");
+        }
+    }
+}
+
+#[test]
+fn test_rust_a_circular_example_leaves_the_library_its_addresses_and_calls() {
+    // rustc refuses the example alone as circular modules; the library still builds.
+    let (_directory, index) = fixture_index(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        &[
+            ("src/lib.rs", "pub fn root() { leaf(); }\nfn leaf() {}\n"),
+            (
+                "examples/demo.rs",
+                "#[path = \"demo.rs\"]\nmod again;\nfn main() {}\n",
+            ),
+            ("tests/sound.rs", "#[test]\nfn t() { fixture::root(); }\n"),
+        ],
+    );
+    for address in ["/fixture#root", "/fixture#leaf", "/sound#t"] {
+        assert!(has_address(&index, address), "missing {address}");
+    }
+    for (from, to) in [
+        ("/fixture#root", "/fixture#leaf"),
+        ("/sound#t", "/fixture#root"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "missing call {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_tests_call_into_the_dev_dependencies_of_their_package() {
+    let two = member_manifest("two", "[dev-dependencies]\nthree={path='../three'}\n");
+    let three = member_manifest("three", "");
+    let (_directory, index) = fixture_index(
+        "[workspace]\nmembers=['two','three']\n",
+        &[
+            ("two/Cargo.toml", two.as_str()),
+            ("two/src/lib.rs", "pub fn api() {}\n"),
+            (
+                "two/tests/solo.rs",
+                "#[test]\nfn t() { two::api(); three::dev(); }\n",
+            ),
+            ("three/Cargo.toml", three.as_str()),
+            ("three/src/lib.rs", "pub fn dev() {}\n"),
+        ],
+    );
+    for to in ["/two#api", "/three#dev"] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/solo#t", to),
+            "missing call to {to}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_an_edition_2015_binary_calls_the_library_its_root_declares() {
+    let (_directory, index) = fixture_index(
+        "[package]\nname='old'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "pub fn run() {}\n"),
+            (
+                "src/main.rs",
+                "extern crate old;\nfn main() { old::run(); helper(); }\nfn helper() {}\n",
+            ),
+        ],
+    );
+    for to in ["/old#run", "/old#helper"] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, "/old#main", to),
+            "missing call to {to}"
+        );
+    }
 }

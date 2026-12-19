@@ -59,7 +59,7 @@ pub(super) struct Reach {
     declared: BTreeMap<String, BTreeSet<(String, Vec<String>)>>,
 }
 
-/// Module paths one walk may reach one file at per declaration that reaches the file.
+/// Module paths one walk may reach one file at per declaration on a chain to the file.
 const PLACEMENTS_PER_ROUTE: usize = 4;
 
 impl Reach {
@@ -103,13 +103,33 @@ impl Reach {
 
     /// Records that the walk reaches `path` at module `namespace`. Answers `false` once
     /// the walk reaches the file at more module paths than its budget allows: four for
-    /// each of its declarations that reach the file, so diamonds of includes cannot grow
+    /// each declaration on a chain of declarations from the root to the file. A file
+    /// several parents include keeps every module path of the modules it declares, and
+    /// diamonds of includes, which double the module paths at each level, cannot grow
     /// the placements without end.
     pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
         self.hold(path, namespace);
         let held = self.held.get(path).map_or(0, BTreeSet::len);
-        let routes = self.declared.get(path).map_or(0, BTreeSet::len);
-        held <= routes.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
+        let direct = self.declared.get(path).map_or(0, BTreeSet::len);
+        held <= direct.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
+            || held <= self.routes(path).saturating_mul(PLACEMENTS_PER_ROUTE)
+    }
+
+    /// The declarations on every chain of declarations that reaches `path`: its own, and
+    /// those that reach each declaring file.
+    fn routes(&self, path: &str) -> usize {
+        let mut routes = 0_usize;
+        let mut seen = BTreeSet::from([path]);
+        let mut pending = vec![path];
+        while let Some(file) = pending.pop() {
+            for (parent, _) in self.declared.get(file).into_iter().flatten() {
+                routes += 1;
+                if seen.insert(parent.as_str()) {
+                    pending.push(parent.as_str());
+                }
+            }
+        }
+        routes
     }
 }
 
