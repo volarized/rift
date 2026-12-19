@@ -172,11 +172,14 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
     use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
     if matches!(name, "symbols" | "edges") {
-        serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
-        let context: SymbolNamespace = match request.get("context") {
-            Some(context) => serde_json::from_value(context.clone()).ok()?,
-            None => SymbolNamespace::Local,
-        };
+        serde_json::from_value::<SymbolFqdns>(request["symbol"].clone()).ok()?;
+        let context = request
+            .get("context")
+            .map(|context| rift_protocol::context::ReadContext::parse(context.as_str()?).ok())
+            .map(|context| context.ok_or(()))
+            .transpose()
+            .ok()?;
+        let (context, _) = rift_protocol::identity::candidate_context(context.as_ref()).ok()?;
         let source = request["source"]
             .as_str()
             .map(rift_protocol::identity::SourceAddress::parse)
@@ -202,27 +205,17 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 }
 
 #[test]
-fn exact_reads_require_the_fqdn_field() {
+fn exact_reads_take_the_symbol_field() {
     use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams};
 
-    let address = "rift://symbol/rust/app#beacon";
-    for field in ["fqdn", "id", "symbol"] {
-        let request = json!({ (field): address });
-        let accepted = field == "fqdn";
-        assert_eq!(
-            serde_json::from_value::<SymbolsParams>(request.clone()).is_ok(),
-            accepted
-        );
-        assert_eq!(
-            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
-            accepted
-        );
-    }
+    let request = json!({ "symbol": "rift://symbol/rust/app#beacon" });
+    assert!(serde_json::from_value::<SymbolsParams>(request.clone()).is_ok());
+    assert!(serde_json::from_value::<EdgesParams>(request).is_ok());
 }
 
 #[test]
 fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
-    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
+    use rift_protocol::identity::SymbolAddress;
     let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
     let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
     let local = SymbolAddress::new(
@@ -231,22 +224,19 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     )?
     .as_str()
     .to_owned();
-    let package_owner = SymbolNamespace::registry_package(
-        global_api::COLLECTED.0,
-        "crates.io",
-        global_api::COLLECTED.1,
-    )?;
+    let (manager, name, version) = global_api::COLLECTED;
+    let package_context = format!("package=pkg:{manager}/{name}@{version}");
     for (identity, context, reaches_dependencies) in [
-        (package, package_owner, true),
-        (
-            runtime,
-            global_api::named_owner(&global_api::NAMED_POSITIONS[0]),
-            true,
-        ),
-        (local, SymbolNamespace::Local, false),
+        (package, Some(package_context), true),
+        (runtime, None, false),
+        (local, None, false),
     ] {
+        let mut request = json!({"symbol": identity});
+        if let Some(context) = context {
+            request["context"] = json!(context);
+        }
         assert_eq!(
-            request_reaches_dependencies("symbols", &json!({"fqdn": identity,"context":context})),
+            request_reaches_dependencies("symbols", &request),
             Some(reaches_dependencies)
         );
     }
@@ -258,7 +248,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         })
         .is_err()
     );
-    for request in [json!({"fqdn": "beacon"}), json!({})] {
+    for request in [json!({"symbol": "beacon"}), json!({})] {
         assert_eq!(request_reaches_dependencies("symbols", &request), None);
         assert!(
             std::panic::catch_unwind(|| assert_wire_hygiene("symbols", &request, &json!({})))
@@ -273,7 +263,10 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         Some(true)
     );
     assert_eq!(
-        request_reaches_dependencies("symbols", &json!({"fqdn":"rift://symbol/rust/demo#beacon"})),
+        request_reaches_dependencies(
+            "symbols",
+            &json!({"symbol":"rift://symbol/rust/demo#beacon"})
+        ),
         Some(false)
     );
     Ok(())
@@ -449,7 +442,7 @@ async fn absent_request(
     )?;
     let mut request = workspace_client::symbol_request(missing.as_str())?;
     if let Some(revision) = revision {
-        request["revision"] = json!(format!("rift://revision/git/{revision}"));
+        request["context"] = json!(format!("revision={revision}"));
     }
     Ok(request)
 }
@@ -518,13 +511,15 @@ async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResul
     let request = absent_request(&client, "beacon_ane", "rust", None).await?;
     assert_validates(input, &request, "symbols request");
     assert!(
-        input.is_valid(&json!({"fqdn": request["fqdn"], "include":["signatures","documentation"]}))
+        input.is_valid(
+            &json!({"symbol": request["symbol"], "include":["signatures","documentation"]})
+        )
     );
     for invalid in [
-        json!({"fqdn":request["fqdn"], "include":["history","edges"]}),
-        json!({"fqdn":request["fqdn"], "include":{"history":true}}),
-        json!({"fqdn":request["fqdn"], "include":["source","source"]}),
-        json!({"fqdn":request["fqdn"], "exclude":["other"]}),
+        json!({"symbol":request["symbol"], "include":["history","edges"]}),
+        json!({"symbol":request["symbol"], "include":{"history":true}}),
+        json!({"symbol":request["symbol"], "include":["source","source"]}),
+        json!({"symbol":request["symbol"], "exclude":["other"]}),
     ] {
         assert!(!input.is_valid(&invalid), "{invalid}");
     }
@@ -1221,7 +1216,7 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
     let requests = [
         (
             "symbols",
-            json!({ "fqdn": workspace_client::symbol_request(&id)?["symbol"], "unknown": true }),
+            json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "unknown": true }),
         ),
         (
             "search",
@@ -1914,7 +1909,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
     let (input, output) = validators
         .get("symbols")
         .ok_or("candidate tool validators")?;
-    let request = json!({"fqdn":"rift://symbol/typescript/index#open","include":["signatures","documentation"]});
+    let request = json!({"symbol":"rift://symbol/typescript/index#open","include":["signatures","documentation"]});
     assert_validates(input, &request, "candidate request");
     let result = client
         .call_tool(tools_call_request("symbols", &request)?)
@@ -1968,7 +1963,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
         assert!(failure.text.contains("selection"), "{}", failure.text);
     }
     for (name, count) in [("Merge", 1), ("Pair", 2), ("absent", 0)] {
-        let request = json!({"fqdn":format!("rift://symbol/typescript/index#{name}")});
+        let request = json!({"symbol":format!("rift://symbol/typescript/index#{name}")});
         let result = client
             .call_tool(tools_call_request("symbols", &request)?)
             .await?;

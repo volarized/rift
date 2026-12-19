@@ -75,7 +75,7 @@ pub(crate) async fn follow_release_symbol(
     let fqdn = symbol_request(id)?["symbol"].clone();
     let read = call_retrying_acceptance(
         client,
-        tool_request("symbols", &json!({"fqdn": fqdn, "source": requested})),
+        tool_request("symbols", &json!({"symbol": fqdn, "source": requested})),
     )
     .await?;
     let answer = &read["symbols"][0];

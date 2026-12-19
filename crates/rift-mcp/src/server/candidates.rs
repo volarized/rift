@@ -573,6 +573,41 @@ impl RiftMcp {
     }
 }
 
+impl RiftMcp {
+    /// The commit the `revision` of `context` names, resolved inside the worktree the context
+    /// names as Git resolves it, so `HEAD` is that worktree's own. Absent without a revision.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::context::resolve_context`], such as a history refusal
+    /// for a revision that names no commit.
+    pub(in crate::server) async fn context_commit(
+        &self,
+        context: Option<&rift_protocol::context::ReadContext>,
+    ) -> Result<Option<rift_protocol::revision::Revision>, RiftError> {
+        let Some(context) = context.filter(|context| context.revision().is_some()) else {
+            return Ok(None);
+        };
+        let (root, context) = (self.root.clone(), context.clone());
+        let resolved =
+            tokio::task::spawn_blocking(move || crate::context::resolve_context(&root, &context))
+                .await
+                .map_err(|error| {
+                    errors::server::read_task()
+                        .operation("context revision resolution")
+                        .detail(error.to_string())
+                        .error()
+                })??;
+        match resolved.reads() {
+            crate::context::ContextReads::Commit(named) => {
+                rift_protocol::revision::Revision::commit(&named.revision().commit_id()).map(Some)
+            }
+            crate::context::ContextReads::Live | crate::context::ContextReads::Staged { .. } => {
+                Ok(None)
+            }
+        }
+    }
+}
+
 pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {
     error.mcp().tool_failure(wire::ErrorPhase::Read)
 }

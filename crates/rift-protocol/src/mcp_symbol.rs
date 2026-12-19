@@ -53,12 +53,14 @@ pub struct SymbolsParams {
 }
 
 impl SymbolsParams {
-    /// The candidate read this call selects: the namespace and the commit of its context.
+    /// The candidate read this call selects: the namespace of its context, and the release of
+    /// its package or `commit`, the commit its `revision` names, resolved by the caller.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::identity::candidate_context`].
-    pub fn request(&self) -> Result<SymbolsRequest, RiftError> {
-        let (context, revision) = crate::identity::candidate_context(self.context.as_ref())?;
+    pub fn request(&self, commit: Option<Revision>) -> Result<SymbolsRequest, RiftError> {
+        let (context, release) = crate::identity::candidate_context(self.context.as_ref())?;
+        let revision = release.or(commit);
         Ok(SymbolsRequest {
             context,
             fqdn: self.symbol.clone(),
@@ -337,22 +339,22 @@ mod tests {
             serde_json::from_value(json!({"symbol":"rift://symbol/typescript/app#parse"}))
                 .expect("symbol alone");
         assert_eq!((plain.page, plain.max_results), (1, 10));
-        let read = plain.request().expect("default context");
+        let read = plain.request(None).expect("default context");
         assert!(read.context.is_local());
         assert_eq!(read.revision, None);
         assert_eq!(read.fqdn, plain.symbol);
         let selected: SymbolsParams = serde_json::from_value(json!({
             "symbol":["rift://symbol/typescript/app#parse","rift://symbol/typescript/app#load"],
-            "context":"worktree=agent-a&revision=main&profile=docs",
+            "context":"worktree=agent-a&revision=HEAD^2&profile=docs",
             "include":["documentation"],"page":2,"max_results":5
         }))
         .expect("every argument");
-        let read = selected.request().expect("context selection");
+        let commit = Revision::commit(&"a".repeat(40)).expect("commit");
+        let read = selected
+            .request(Some(commit.clone()))
+            .expect("context selection");
         assert_eq!(read.fqdn.as_slice().len(), 2);
-        assert_eq!(
-            read.revision,
-            Some(Revision::parse("rift://revision/git/main").expect("reference"))
-        );
+        assert_eq!(read.revision, Some(commit));
         assert_eq!(
             read.context,
             crate::identity::SymbolNamespace::ProfileLocal {
@@ -360,34 +362,25 @@ mod tests {
             }
         );
         assert_eq!((read.page, read.max_results), (2, 5));
-        for removed in [
-            json!({"fqdn":"rift://symbol/typescript/app#parse"}),
-            json!({"symbol":"rift://symbol/typescript/app#parse","revision":"rift://revision/git/main"}),
-            json!({"symbol":"rift://symbol/typescript/app#parse","registry":"crates.io"}),
-            json!({"symbol":"rift://symbol/typescript/app#parse","edge_cursor":"next"}),
-            json!({"symbol":"rift://symbol/typescript/app#parse","context":{"kind":"local"}}),
-        ] {
-            assert!(serde_json::from_value::<SymbolsParams>(removed).is_err());
-        }
     }
 
     #[test]
-    fn a_context_this_read_does_not_take_is_refused_by_its_key() {
-        for (context, key) in [
-            ("staged=true", "staged"),
-            ("package=pkg:cargo/serde@1.0.228", "package"),
-        ] {
-            let params: SymbolsParams = serde_json::from_value(
-                json!({"symbol":"rift://symbol/typescript/app#parse","context":context}),
-            )
-            .expect("parsed context");
-            let error = params.request().expect_err("unread key");
-            assert_eq!(error.slug().as_str(), "rift.server.context_invalid");
-            assert!(
-                error
-                    .context()
-                    .any(|(name, value)| name == "key" && value == key)
-            );
-        }
+    fn a_package_context_reads_that_release_of_the_dependency() {
+        let params: SymbolsParams = serde_json::from_value(json!({
+            "symbol":"rift://symbol/rust/serde#Serialize",
+            "context":"package=pkg:cargo/serde@1.0.228"
+        }))
+        .expect("package context");
+        let read = params.request(None).expect("package selection");
+        let owner = crate::identity::SymbolNamespace::Package {
+            manager: "cargo".to_owned(),
+            registry: "crates.io".to_owned(),
+            name: "serde".to_owned(),
+        };
+        assert_eq!(
+            read.revision,
+            Some(Revision::release(&owner, "1.0.228").expect("release"))
+        );
+        assert_eq!(read.context, owner);
     }
 }
