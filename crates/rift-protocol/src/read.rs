@@ -1051,7 +1051,8 @@ pub enum ReadWarning {
     /// reaches packages, ahead of the other package warnings, in resolver order.
     PackageContextDegraded {
         /// What degraded: a resolver by its manager name, `cargo`, `uv`, `npm`, or `bun`, a
-        /// standard library entry, `stdlib/rust`, `stdlib/node`, or `stdlib/python`, or the
+        /// standard library entry, `stdlib/rust`, `stdlib/node`, `stdlib/python`,
+        /// `stdlib/java`, or `stdlib/kotlin`, or the
         /// package manager whose held or requested entries left past the entry bound, such
         /// as `pypi`, or `context` when the whole dependency context read failed and the
         /// context holds no entry.
@@ -1633,8 +1634,8 @@ pub enum SourceLocationKind {
     /// Owned by one resolved dependency. The ECMAScript built-ins, such as `Array`, belong
     /// to the npm `typescript` package, whose `lib.*.d.ts` files declare them.
     Dependency,
-    /// Installed with the language toolchain: `stdlib/rust`, `stdlib/node`, or
-    /// `stdlib/python`.
+    /// Installed with the language toolchain: `stdlib/rust`, `stdlib/node`,
+    /// `stdlib/python`, `stdlib/java`, or `stdlib/kotlin`.
     Stdlib,
     /// Outside the project, dependency graph, and standard library.
     External,
