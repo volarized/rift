@@ -22,6 +22,8 @@ use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfig
 use rift_server::{LspRecommendation, LspRecommendationStatus};
 use toml_edit::{Document, DocumentMut, Item, Value};
 
+use self::property::Application;
+
 use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, Verbosity};
 
 #[derive(Debug, Subcommand)]
@@ -48,17 +50,54 @@ pub(super) enum ConfigCommand {
 /// What a completed `rift config` command prints.
 #[derive(Debug)]
 pub(super) enum ConfigOutcome {
-    Written(PathBuf),
+    /// `rift config set` wrote `property` to the file at `path`; `application` says how a
+    /// running server applies it.
+    Written {
+        path: PathBuf,
+        property: String,
+        application: Application,
+    },
+    /// The file at `path` already holds `value` at `property`: nothing was written.
+    Unchanged {
+        path: PathBuf,
+        property: String,
+        value: String,
+    },
     Recommendations(recommendations::Recommendations),
 }
 
 impl Report for ConfigOutcome {
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
-            Self::Written(path) => vec![
+            Self::Written {
+                path,
+                property,
+                application,
+            } => {
+                let mut lines = vec![
+                    StatusLine::new(Glyph::Write)
+                        .text("configuration written: ")
+                        .value(path.display().to_string()),
+                ];
+                if *application == Application::ClientReconnect {
+                    let table = property.split('.').next().unwrap_or(property);
+                    lines.push(
+                        StatusLine::new(Glyph::Hint)
+                            .text(format!("Agents read [{table}] when "))
+                            .command("rift mcp")
+                            .text(" starts. Reconnect the MCP client of each agent."),
+                    );
+                }
+                lines
+            }
+            Self::Unchanged {
+                property, value, ..
+            } => vec![
                 StatusLine::new(Glyph::Write)
-                    .text("configuration written: ")
-                    .value(path.display().to_string()),
+                    .value(property.clone())
+                    .text(" is already ")
+                    .value(value.clone())
+                    .text(". Nothing written, nothing restarted."),
             ],
             Self::Recommendations(recommendations) => recommendation_lines(recommendations, style),
         }
@@ -70,7 +109,16 @@ impl Report for ConfigOutcome {
 
     fn json(&self) -> serde_json::Value {
         let document = match self {
-            Self::Written(path) => ConfigDocument::Written { path: path.clone() },
+            Self::Written { path, .. } => ConfigDocument::Written { path: path.clone() },
+            Self::Unchanged {
+                path,
+                property,
+                value,
+            } => ConfigDocument::Unchanged {
+                path: path.clone(),
+                property: property.clone(),
+                value: value.clone(),
+            },
             Self::Recommendations(recommendations) => ConfigDocument::Recommendations {
                 root: recommendations.root.clone(),
                 recommendations: recommendations
@@ -90,6 +138,12 @@ impl Report for ConfigOutcome {
 pub(crate) enum ConfigDocument {
     /// `rift config set` wrote the configuration file at `path`.
     Written { path: PathBuf },
+    /// `rift config set` found `value` at `property` in the file at `path` and wrote nothing.
+    Unchanged {
+        path: PathBuf,
+        property: String,
+        value: String,
+    },
     /// `rift config recommend` found these language servers for the project at `root`.
     Recommendations {
         root: PathBuf,
@@ -497,8 +551,25 @@ pub(super) fn run(
     } else {
         Target::Project { root, file: &file }
     };
-    set(&path, &keys, value, target)?;
-    Ok(ConfigOutcome::Written(path))
+    let property = keys.join(".");
+    let given = {
+        let mut given = value.clone();
+        given.decor_mut().clear();
+        given.to_string()
+    };
+    if set(&path, &keys, value, target)? == Write::Unchanged {
+        return Ok(ConfigOutcome::Unchanged {
+            path,
+            property,
+            value: given,
+        });
+    }
+    let application = property::application(&keys, *user);
+    Ok(ConfigOutcome::Written {
+        path,
+        property,
+        application,
+    })
 }
 
 /// The `--path` folder below `root`, without the `.` parts the two paths carry inside.
@@ -539,11 +610,26 @@ pub(super) fn invalid(path: &Path, field: &str, detail: &str) -> RiftError {
         .error()
 }
 
-/// Writes `value` at `keys`; `target` names the load the written file must pass.
-fn set(path: &Path, keys: &[String], value: Value, target: Target<'_>) -> Result<(), RiftError> {
+/// What one `set` did to the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    /// The file now holds the new value.
+    Written,
+    /// The file already held an equal value; its bytes stay as they were.
+    Unchanged,
+}
+
+/// Writes `value` at `keys`, or nothing when the file already holds an equal value; `target`
+/// names the load the written file must pass.
+fn set(path: &Path, keys: &[String], value: Value, target: Target<'_>) -> Result<Write, RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
+    let named: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if editing::holds(&raw, &named, &value) {
+        return Ok(Write::Unchanged);
+    }
     let rendered = edit(path, &raw, keys, value, target)?;
-    persist(path, &rendered).map_err(|source| write_failure(path, source))
+    persist(path, &rendered).map_err(|source| write_failure(path, source))?;
+    Ok(Write::Written)
 }
 
 fn write_failure(path: &Path, source: std::io::Error) -> RiftError {
@@ -704,7 +790,7 @@ mod tests {
     }
 
     fn set_disabled(path: &Path, disabled: bool) -> Result<(), RiftError> {
-        set(path, &keys(), Value::from(disabled), Target::User)
+        set(path, &keys(), Value::from(disabled), Target::User).map(drop)
     }
 
     #[test]
@@ -789,7 +875,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
         let command = disable(true);
-        let ConfigOutcome::Written(path) = run(&command, root.path(), Some(home.path()))? else {
+        let ConfigOutcome::Written { path, .. } = run(&command, root.path(), Some(home.path()))?
+        else {
             panic!("set must return the written path");
         };
         assert_eq!(path, home.path().join(".rift/config.toml"));

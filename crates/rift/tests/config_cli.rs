@@ -173,7 +173,6 @@ fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {
         ["languages.rust.include", "['src/**/*.rs']"],
         ["languages.rust.lsp", "{ command = ['rust-analyzer'] }"],
         ["languages.rust.lsp", "{ package_manager = 'cargo' }"],
-        ["languages.rust.lsp.package_manager", "cargo"],
     ] {
         let output = run(
             root.path(),
@@ -182,13 +181,33 @@ fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {
         )?;
         assert!(output.status.success(), "{arguments:?}: {output:?}");
     }
+    let written = fs::read_to_string(&path)?;
+    let output = run(
+        root.path(),
+        home.path(),
+        &[
+            "config",
+            "set",
+            "languages.rust.lsp.package_manager",
+            "cargo",
+        ],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains(
+            "languages.rust.lsp.package_manager is already \"cargo\". Nothing written, nothing restarted."
+        ),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&path)?, written);
     let changed = fs::read_to_string(&path)?;
     assert!(changed.starts_with(kept), "{changed}");
     assert!(!changed.contains("old-server"), "{changed}");
     let configuration = rift_server::load_configuration(root.path())?;
     assert!(configuration.telemetry.disabled);
     assert_eq!(configuration.server.num_workers, 3);
-    assert!(changed.contains("package_manager = \"cargo\""), "{changed}");
+    assert!(changed.contains("package_manager = 'cargo'"), "{changed}");
     assert!(!changed.contains("rust-analyzer"), "{changed}");
     assert!(changed.contains("src/**/*.rs"), "{changed}");
     Ok(())
@@ -263,6 +282,28 @@ fn test_config_cli_preserves_inline_comments_crlf_and_table_order() -> TestResul
         rift_server::load_configuration(root.path())?
             .telemetry
             .disabled
+    );
+    Ok(())
+}
+
+/// `[projects]` and `[profiles]` apply when `rift mcp` starts, so the write says to reconnect.
+#[test]
+fn test_config_cli_projects_ask_to_reconnect_the_mcp_clients() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    fs::create_dir(root.path().join("web"))?;
+    let output = run(
+        root.path(),
+        home.path(),
+        &["config", "set", "projects.web", "web"],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains(
+            "Agents read [projects] when rift mcp starts. Reconnect the MCP client of each agent."
+        ),
+        "{said}"
     );
     Ok(())
 }
