@@ -54,9 +54,50 @@ pub(super) struct Routes {
     alternatives: BTreeMap<String, BTreeSet<Vec<String>>>,
     /// Files with the module paths a walk projects them at beside their assigned one.
     projecting: BTreeSet<RouteKey>,
+    /// Every module path each file is reached at by any walk.
+    reached: BTreeMap<String, BTreeSet<Vec<String>>>,
 }
 
+/// Module paths one file may be reached at per distinct literal route that declares it.
+const PLACEMENTS_PER_ROUTE: usize = 4;
+
 impl Routes {
+    /// Whether `namespace` lies below a module path `path` is already reached at: a module
+    /// cycle through `#[path]` or `mod` declarations, which Cargo refuses as circular.
+    pub(super) fn cycles(&self, path: &str, namespace: &[String]) -> bool {
+        self.reached.get(path).is_some_and(|held| {
+            held.iter()
+                .any(|module| module.len() < namespace.len() && namespace.starts_with(module))
+        })
+    }
+
+    /// Records that a walk reaches `path` at module `namespace`. Answers `false` once the
+    /// file is reached at more module paths than its budget allows: four for each distinct
+    /// literal route that declares it, so diamonds of `#[path]` includes cannot grow the
+    /// placements without end.
+    pub(super) fn reach(&mut self, path: &str, namespace: &[String]) -> bool {
+        self.reached
+            .entry(path.to_owned())
+            .or_default()
+            .insert(namespace.to_vec());
+        let held = self.reached.get(path).map_or(0, BTreeSet::len);
+        let routes = self
+            .literals
+            .range((path.to_owned(), Vec::new())..)
+            .take_while(|((child, _), _)| child == path)
+            .filter_map(|(_, route)| route.as_ref().map(|(parent, item, _)| (parent, *item)))
+            .collect::<BTreeSet<_>>()
+            .len();
+        held <= routes.max(1).saturating_mul(PLACEMENTS_PER_ROUTE)
+    }
+
+    /// Whether a walk already reached `path` at module `namespace`.
+    pub(super) fn reached(&self, path: &str, namespace: &[String]) -> bool {
+        self.reached
+            .get(path)
+            .is_some_and(|held| held.contains(namespace))
+    }
+
     /// Records that a walk projects `path` at module `namespace`.
     pub(super) fn project(&mut self, path: &str, namespace: &[String]) {
         self.projecting

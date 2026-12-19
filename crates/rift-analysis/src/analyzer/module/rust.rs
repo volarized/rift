@@ -295,8 +295,8 @@ impl ModuleWalk {
                 continue;
             };
             if self.projects(&path, &namespace) {
-                // A module cycle through `#[path]` grows the module path on each round;
-                // the syntax depth bounds it.
+                // The queue stops module cycles and bounds the module paths of each file;
+                // the syntax depth bounds how deep one projection reaches.
                 let depth_max = file
                     .syntax
                     .syntax_limits()
@@ -329,7 +329,7 @@ impl ModuleWalk {
                         .or_default()
                         .insert(child.clone());
                 }
-                queue_module_children(
+                if !queue_module_children(
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
@@ -337,7 +337,9 @@ impl ModuleWalk {
                     children,
                     (&mut self.assigned, &mut self.routes),
                     &mut self.pending,
-                );
+                ) {
+                    return false;
+                }
                 continue;
             }
             let mut admitted = std::collections::BTreeSet::new();
@@ -728,6 +730,27 @@ fn queue_module_children(
         {
             continue;
         }
+        let previous = assigned.get(&child);
+        if previous == Some(&child_namespace) || routes.reached(&child, &child_namespace) {
+            continue;
+        }
+        // A module path below one the file already holds is a module cycle; Cargo refuses
+        // it as circular modules.
+        if previous.is_some_and(|module| {
+            module.len() < child_namespace.len() && child_namespace.starts_with(module)
+        }) || routes.cycles(&child, &child_namespace)
+        {
+            continue;
+        }
+        if !routes.reach(&child, &child_namespace) {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Refused a Rust module tree that reaches one file under more module paths than its routes allow"
+            );
+            return false;
+        }
         if contested.is_some_and(|contested| contested.contains_key(&child))
             && !assigned.contains_key(&child)
         {
@@ -742,9 +765,6 @@ fn queue_module_children(
             continue;
         }
         if let Some(previous) = assigned.get(&child) {
-            if previous == &child_namespace {
-                continue;
-            }
             if contested.is_none() && !routes.record_shared(&child, previous, &child_namespace) {
                 return false;
             }

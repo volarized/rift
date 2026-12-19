@@ -3907,6 +3907,80 @@ fn a_module_two_library_routes_and_a_binary_reach_has_every_address() {
 }
 
 #[test]
+fn files_that_include_each_other_through_path_attributes_have_bounded_addresses() {
+    // Cargo refuses the cycle as circular modules; each walk stops where a file would
+    // reach itself again.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "#[path = \"a.rs\"]\npub mod a;\n"),
+            ("src/main.rs", "#[path = \"a.rs\"]\nmod a;\nfn main() {}\n"),
+            (
+                "src/a.rs",
+                "#[path = \"b.rs\"]\npub mod b;\npub struct A;\n",
+            ),
+            (
+                "src/b.rs",
+                "#[path = \"a.rs\"]\npub mod a;\npub struct B;\n",
+            ),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/a.rs", "A", "engine/a#A"),
+            ("src/b.rs", "B", "engine/a/b#B"),
+        ],
+    );
+    assert_projected(&prepared, "src/a.rs", "A", &["app/a#A"]);
+    assert_projected(&prepared, "src/b.rs", "B", &["app/a/b#B"]);
+}
+
+/// A library whose module tree is a diamond of `#[path]` includes `depth` levels deep: two
+/// files at each level both include the two files of the next, which declare `Leaf`.
+fn path_diamond(depth: usize) -> super::super::PreparedModule {
+    let include = |level: usize| {
+        format!(
+            "#[path = \"l{level}.rs\"]\npub mod left;\n#[path = \"r{level}.rs\"]\npub mod right;\n"
+        )
+    };
+    let mut files = vec![("src/lib.rs".to_owned(), include(0))];
+    for level in 0..depth {
+        files.push((format!("src/l{level}.rs"), include(level + 1)));
+        files.push((format!("src/r{level}.rs"), include(level + 1)));
+    }
+    for side in ["l", "r"] {
+        files.push((
+            format!("src/{side}{depth}.rs"),
+            "pub struct Leaf;\n".to_owned(),
+        ));
+    }
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected)
+}
+
+#[test]
+fn a_diamond_of_path_includes_past_its_budget_refuses_the_inventory() {
+    // Each level doubles the module paths of the files below it.
+    let shallow = path_diamond(1);
+    let mut leaves = projected_addresses(&shallow, "src/l1.rs", "Leaf");
+    leaves.sort();
+    assert_eq!(
+        leaves,
+        [
+            "rift://symbol/rust/app/left/left#Leaf",
+            "rift://symbol/rust/app/right/left#Leaf",
+        ]
+    );
+    // Past four module paths per route, the walk refuses the inventory instead of placing
+    // every path.
+    assert!(path_diamond(5).anchors.is_empty());
+}
+
+#[test]
 fn targets_of_two_names_at_one_root_address_it_under_each_name() {
     let prepared = prepared_project(
         "[package]\nname='app'\nversion='0.1.0'\n\
