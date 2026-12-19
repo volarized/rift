@@ -40,8 +40,9 @@ pub use resolver::{
 };
 pub use resolvers::{is_claimed_manifest, is_context_input, resolvers};
 pub use stdlib::{
-    STANDARD_LIBRARY_MANAGER, StandardLibrary, StandardLibraryAnswer, StandardLibraryRequest,
-    python_environment_runtime, rust_toolchain_channel, standard_library_answer,
+    LanguageVersion, LanguageVersionKind, STANDARD_LIBRARY_MANAGER, StandardLibrary,
+    StandardLibraryAnswer, StandardLibraryRequest, python_environment_runtime,
+    rust_toolchain_channel, standard_library_answer,
 };
 pub use uv::{
     PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER, SitePackages, UvResolver,

@@ -11,6 +11,7 @@
 //! each registry package the standard library source vendors.
 
 use rift_protocol::language::ShippedLanguage;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rift_core::line::{lines_inclusive, without_ending};
@@ -201,6 +202,30 @@ pub struct StandardLibraryRequest<'a> {
     pub execution: bool,
 }
 
+/// What a language version read establishes about the standard library.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LanguageVersionKind {
+    /// One exact release.
+    Version,
+    /// A range of releases.
+    Requirement,
+    /// The oldest supported release.
+    Minimum,
+    /// A named toolchain channel, such as `stable`.
+    Channel,
+}
+
+/// A language version and the file that declares it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LanguageVersion {
+    /// Whether the value names a release, a range, a minimum, or a channel.
+    pub kind: LanguageVersionKind,
+    /// The version value, with requirement operators only for a requirement.
+    pub value: String,
+    /// The declaring path relative to the workspace root. Absent for a version probe.
+    pub file: Option<ProjectPath>,
+}
+
 /// One library's entries, the pin files it read, and why its version fell back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StandardLibraryAnswer {
@@ -217,6 +242,8 @@ pub struct StandardLibraryAnswer {
     pub degradations: Vec<(ResolverName, String)>,
     /// The libraries the request named, each once.
     pub libraries: Vec<StandardLibrary>,
+    /// The language versions read, with their kind and origin file.
+    pub versions: BTreeMap<StandardLibrary, LanguageVersion>,
 }
 
 /// Names every requested library's entries.
@@ -234,6 +261,9 @@ pub fn standard_library_answer(
             StandardLibrary::Node => node_version(request, inputs, &mut answer.inputs),
             StandardLibrary::Python => python_version(request.root, inputs, &mut answer.inputs),
         };
+        if let Some(version) = outcome.version {
+            answer.versions.insert(*library, version);
+        }
         answer.degradations.extend(
             outcome
                 .degradations
@@ -276,6 +306,7 @@ pub fn standard_library_answer(
 /// it vendors, and why the probe fell short when it did.
 struct VersionOutcome {
     selector: PackageSelector,
+    version: Option<LanguageVersion>,
     install_folder: Option<PathBuf>,
     vendored_folders: Vec<InstallFolder>,
     degradations: Vec<String>,
@@ -285,6 +316,7 @@ impl VersionOutcome {
     const fn read(selector: PackageSelector) -> Self {
         Self {
             selector,
+            version: None,
             install_folder: None,
             vendored_folders: Vec::new(),
             degradations: Vec::new(),
@@ -294,6 +326,7 @@ impl VersionOutcome {
     fn degraded(selector: PackageSelector, reason: String) -> Self {
         Self {
             selector,
+            version: None,
             install_folder: None,
             vendored_folders: Vec::new(),
             degradations: vec![reason],
@@ -342,26 +375,70 @@ fn any() -> PackageSelector {
 
 // Rust
 
-/// The Rust version: `rustc --version` under the rustup gate, else the toolchain file.
+/// The Rust version: `rustc --version` under the rustup gate, else the toolchain file,
+/// then the manifest's minimum.
 fn rust_version(
     request: &StandardLibraryRequest<'_>,
     inputs: &mut dyn ContextInputs,
     read: &mut Vec<ProjectPath>,
 ) -> VersionOutcome {
-    let pinned = RUST_TOOLCHAIN_FILES.iter().find_map(|file| {
-        read.push(ProjectPath((*file).to_owned()));
-        let text = pin_text(inputs, &request.root.join(file))?;
-        rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])
-    });
-    let static_selector = pinned.clone().map_or_else(any, Pin::selector);
+    let pinned = RUST_TOOLCHAIN_FILES
+        .iter()
+        .find_map(|file| {
+            read.push(ProjectPath((*file).to_owned()));
+            let text = pin_text(inputs, &request.root.join(file))?;
+            let pin = rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])?;
+            let (kind, value) = match &pin {
+                Pin::Exact(value) => (LanguageVersionKind::Version, value),
+                Pin::Requirement(value) => (LanguageVersionKind::Requirement, value),
+                Pin::Named(value) => (LanguageVersionKind::Channel, value),
+            };
+            let version = LanguageVersion {
+                kind,
+                value: value.clone(),
+                file: Some(ProjectPath((*file).to_owned())),
+            };
+            Some((pin.selector(), version))
+        })
+        .or_else(|| {
+            let file = crate::cargo::CARGO_MANIFEST_FILE_NAME;
+            read.push(ProjectPath(file.to_owned()));
+            let maximum = inputs.collection().project_size.bytes();
+            let text = file_text(inputs, &request.root.join(file), maximum)?;
+            let value = crate::cargo::rust_version_minimum(&text)?;
+            Some((
+                PackageSelector::Requirement(format!(">={value}")),
+                LanguageVersion {
+                    kind: LanguageVersionKind::Minimum,
+                    value,
+                    file: Some(ProjectPath(file.to_owned())),
+                },
+            ))
+        });
+    let mut fallback = match pinned {
+        Some((selector, version)) => {
+            let mut outcome = VersionOutcome::read(selector);
+            outcome.version = Some(version);
+            outcome
+        }
+        None => VersionOutcome::read(any()),
+    };
     if !request.execution {
-        return VersionOutcome::read(static_selector);
+        return fallback;
     }
     let version = match probe_rustc(request.root, inputs) {
         Ok(version) => version,
-        Err(reason) => return VersionOutcome::degraded(static_selector, reason),
+        Err(reason) => {
+            fallback.degradations.push(reason);
+            return fallback;
+        }
     };
-    let mut outcome = VersionOutcome::read(PackageSelector::Version(version));
+    let mut outcome = VersionOutcome::read(PackageSelector::Version(version.clone()));
+    outcome.version = Some(LanguageVersion {
+        kind: LanguageVersionKind::Version,
+        value: version,
+        file: None,
+    });
     match probe_sysroot(request.root, inputs) {
         Ok(sysroot) => outcome.locate_rust_library(
             SYSROOT_LIBRARY_SEGMENTS
@@ -460,7 +537,7 @@ pub fn rust_toolchain_channel(text: &str, legacy: bool) -> Option<String> {
         Err(_) if legacy => first_line(text).trim().to_owned(),
         Err(_) => return None,
     };
-    Some(channel)
+    (!channel.is_empty()).then_some(channel)
 }
 
 /// A rustup channel sorted, its host suffix dropped: `1.98-aarch64-apple-darwin` is `1.98`.
@@ -843,6 +920,153 @@ mod tests {
         (None, Some(text.to_owned()))
     }
 
+    #[test]
+    fn test_rust_toolchain_files_record_kind_and_origin() {
+        for (file, text, kind, value, selector) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = '1.98.1'\n",
+                LanguageVersionKind::Version,
+                "1.98.1",
+                version("1.98.1"),
+            ),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = '1.98'\n",
+                LanguageVersionKind::Requirement,
+                "~1.98",
+                range("~1.98"),
+            ),
+            (
+                "rust-toolchain",
+                "1.98.1\n",
+                LanguageVersionKind::Version,
+                "1.98.1",
+                version("1.98.1"),
+            ),
+            (
+                "rust-toolchain",
+                "[toolchain]\nchannel = '1.98'\n",
+                LanguageVersionKind::Requirement,
+                "~1.98",
+                range("~1.98"),
+            ),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = 'stable'\n",
+                LanguageVersionKind::Channel,
+                "stable",
+                range(REQUIREMENT_ANY),
+            ),
+            (
+                "rust-toolchain",
+                "nightly-2026-09-01\n",
+                LanguageVersionKind::Channel,
+                "nightly-2026-09-01",
+                range(REQUIREMENT_ANY),
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_file(
+                    format!("{ROOT}/Cargo.toml"),
+                    "[package]\nrust-version = '1.90'\n",
+                );
+            let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), selector, "{file}: {text}");
+            assert_eq!(
+                answer.versions.get(&StandardLibrary::Rust),
+                Some(&LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath(file.to_owned())),
+                }),
+                "{file}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_toolchain_toml_precedes_the_bare_file() {
+        let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/rust-toolchain.toml"),
+                "[toolchain]\nchannel = 'stable'\n",
+            )
+            .with_file(format!("{ROOT}/rust-toolchain"), "1.98.1\n");
+        let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+        assert_eq!(
+            answer.versions[&StandardLibrary::Rust],
+            LanguageVersion {
+                kind: LanguageVersionKind::Channel,
+                value: "stable".to_owned(),
+                file: Some(ProjectPath("rust-toolchain.toml".to_owned())),
+            }
+        );
+    }
+
+    #[test]
+    fn test_rust_manifest_minimum_records_kind_origin_and_input() {
+        for text in [
+            "[package]\nrust-version = '1.90'\n",
+            "[workspace.package]\nrust-version = '1.90'\n",
+            "[package]\nrust-version.workspace = true\n[workspace.package]\nrust-version = '1.90'\n",
+        ] {
+            let mut inputs =
+                RecordedInspector::default().with_file(format!("{ROOT}/Cargo.toml"), text);
+            let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), range(">=1.90"));
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind: LanguageVersionKind::Minimum,
+                    value: "1.90".to_owned(),
+                    file: Some(ProjectPath("Cargo.toml".to_owned())),
+                }
+            );
+            assert!(
+                answer
+                    .inputs
+                    .contains(&ProjectPath("Cargo.toml".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_probe_failure_keeps_the_declared_version() {
+        for (file, text, kind, value) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = 'stable'\n",
+                LanguageVersionKind::Channel,
+                "stable",
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nrust-version = '1.90'\n",
+                LanguageVersionKind::Minimum,
+                "1.90",
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_command(
+                    "rustc --version",
+                    RecordedInspector::failed("toolchain not installed\n"),
+                );
+            let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath(file.to_owned()))
+                }
+            );
+            assert_eq!(answer.degradations.len(), 1);
+        }
+    }
+
     // Spellings from real toolchain files under ~/projects and ~/sources, and from
     // rustup's documented forms.
     #[test]
@@ -953,6 +1177,10 @@ mod tests {
     #[test]
     fn test_rust_probe_carries_both_install_guards_and_reads_rustc() {
         let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/rust-toolchain.toml"),
+                "[toolchain]\nchannel = 'stable'\n",
+            )
             .with_command(
                 "rustup --version",
                 RecordedInspector::succeeded("rustup 1.29.1 (d95a37b6a 2026-08-13)\n"),
@@ -969,6 +1197,14 @@ mod tests {
         let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
 
         assert_eq!(selector_of(&answer, "rust"), version("1.98.1"));
+        assert_eq!(
+            answer.versions[&StandardLibrary::Rust],
+            LanguageVersion {
+                kind: LanguageVersionKind::Version,
+                value: "1.98.1".to_owned(),
+                file: None,
+            }
+        );
         assert!(answer.degradations.is_empty());
         for probe in ["rustc --version", "rustc --print sysroot"] {
             assert!(inputs.asked.contains(&format!(

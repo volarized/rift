@@ -23,7 +23,7 @@ use crate::manifest::claimed_manifests;
 use crate::resolver::{
     ContextRequest, DependencyResolver, PACKAGES_MAX, ResolverName, StaticInputs,
 };
-use crate::stdlib::{StandardLibrary, StandardLibraryAnswer};
+use crate::stdlib::{LanguageVersion, StandardLibrary, StandardLibraryAnswer};
 use crate::uv::SitePackages;
 
 /// One thing a resolver or a standard library probe could not read, or the entries of
@@ -196,6 +196,7 @@ pub struct DependencyContext {
     inputs: BTreeSet<ProjectPath>,
     degradations: Vec<Degradation>,
     libraries: BTreeSet<StandardLibrary>,
+    versions: BTreeMap<StandardLibrary, LanguageVersion>,
     environments: Vec<EnvironmentObservation>,
 }
 
@@ -273,6 +274,7 @@ impl DependencyContext {
             || self.package_namespaces != next.package_namespaces
             || self.install_folders != next.install_folders
             || self.libraries != next.libraries
+            || self.versions != next.versions
             || self.degradations != next.degradations;
         if bindings_changed {
             return true;
@@ -325,6 +327,12 @@ impl DependencyContext {
     #[must_use]
     pub const fn standard_libraries(&self) -> &BTreeSet<StandardLibrary> {
         &self.libraries
+    }
+
+    /// The language versions read for the standard libraries, with kind and origin file.
+    #[must_use]
+    pub const fn standard_library_versions(&self) -> &BTreeMap<StandardLibrary, LanguageVersion> {
+        &self.versions
     }
 
     /// Everything the resolvers and probes could not read, in resolver order.
@@ -409,6 +417,7 @@ impl DependencyContext {
             inputs: self.inputs.clone(),
             degradations,
             libraries: self.libraries.clone(),
+            versions: self.versions.clone(),
             environments: self.environments.clone(),
         }
     }
@@ -435,6 +444,7 @@ impl DependencyContext {
         self.locate(answer.install_folders);
         self.inputs.extend(answer.inputs);
         self.libraries.extend(answer.libraries);
+        self.versions.extend(answer.versions);
         self.degradations
             .extend(
                 answer
@@ -702,6 +712,7 @@ impl ContextMerge {
             inputs: self.inputs,
             degradations: self.degradations,
             libraries: BTreeSet::new(),
+            versions: BTreeMap::new(),
             environments: self.environments,
         };
         context.locate(self.install_folders);
@@ -1231,6 +1242,34 @@ mod tests {
         );
         assert!(context.depends_on(&project("rust-toolchain.toml")));
         assert!(context.depends_on(&project(".nvmrc")));
+    }
+
+    #[test]
+    fn test_standard_library_version_keeps_kind_and_file_in_the_context() {
+        let mut inputs = RecordedInspector::default().with_file(
+            format!("{ROOT}/Cargo.toml"),
+            "[package]\nrust-version = '1.90'\n",
+        );
+        let answer = crate::stdlib::standard_library_answer(
+            &crate::StandardLibraryRequest {
+                root: Path::new(ROOT),
+                libraries: &[StandardLibrary::Rust],
+                execution: false,
+            },
+            &mut inputs,
+        );
+        let expected = answer.versions.clone();
+        let mut context = DependencyContext::default();
+        context.add_standard_libraries(answer);
+
+        assert_eq!(context.standard_library_versions(), &expected);
+        assert!(context.depends_on(&project("Cargo.toml")));
+        assert_eq!(
+            context
+                .with_requested(&[], PACKAGES_MAX)
+                .standard_library_versions(),
+            &expected
+        );
     }
 
     fn requested(name: &str, version: Option<&str>) -> RequestedPackage {
