@@ -103,12 +103,18 @@ pub(crate) enum ServerAction {
     },
     /// No server serves the folder; its next start reads the new value.
     NotRunning,
-    /// `--no-restart`: the running server keeps the value it started with until it restarts.
+    /// Nothing restarted: `--no-restart` kept the running server, which keeps the value it
+    /// started with until it restarts, or the folder is not the root of the main worktree.
     Skipped {
         /// The value the running server started with, as TOML; none when its lock document
         /// does not record the property or the server has not published it yet.
         #[serde(skip)]
         running: Option<String>,
+        /// The root of the main worktree when the written folder is another folder of its
+        /// repository, a linked worktree or a folder below a worktree's root: the server
+        /// reads `rift.toml` of the main worktree only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        main: Option<PathBuf>,
     },
     /// The running server applies the new value without a restart, or reads it before every
     /// request.
@@ -117,11 +123,6 @@ pub(crate) enum ServerAction {
     ReconnectClients,
     /// The file already held the value: nothing written, nothing restarted.
     Unchanged,
-    /// The folder is not the root of the main worktree at `main`: a linked worktree or a
-    /// folder below a worktree's root. The server reads `rift.toml` of the main worktree only,
-    /// so nothing restarted.
-    #[serde(rename = "skipped")]
-    MainWorktreeOnly { main: PathBuf },
 }
 
 impl Report for ConfigOutcome {
@@ -191,7 +192,9 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
     };
     match server {
         ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
-        ServerAction::MainWorktreeOnly { main } => lines.extend([
+        ServerAction::Skipped {
+            main: Some(main), ..
+        } => lines.extend([
             StatusLine::new(Glyph::Hint)
                 .text("Nothing restarted. The server reads rift.toml of the main worktree only:"),
             StatusLine::bare(),
@@ -208,7 +211,10 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
                 .value(format!("{property} = {value}"))
                 .text("."),
         ),
-        ServerAction::Skipped { running } => {
+        ServerAction::Skipped {
+            running,
+            main: None,
+        } => {
             let kept = running.as_ref().map_or_else(
                 || {
                     StatusLine::new(Glyph::Hint)
@@ -730,7 +736,10 @@ async fn server_action(
     if written.application == Application::ServerStart
         && let Some(main) = rift_mcp::repository::other_than_main_worktree(&written.folder)
     {
-        return Ok(ServerAction::MainWorktreeOnly { main });
+        return Ok(ServerAction::Skipped {
+            running: None,
+            main: Some(main),
+        });
     }
     let lock = match rift_mcp::probe(&written.folder) {
         ServerPresence::Serving(lock) => Some(lock),
@@ -739,37 +748,55 @@ async fn server_action(
     };
     let action = match written.application {
         Application::ServerStart if no_restart => {
-            // The server of a repository restarts on a change of the main worktree's
-            // rift.toml unless the change is held for that server's process; a hold that
-            // fails leaves that restart.
-            let server = lock.as_deref().map(|lock| lock.pid).or_else(|| {
-                rift_mcp::election_record(&rift_mcp::repository::serving_state_directory(
-                    &written.folder,
-                ))
-                .map(|record| record.pid)
-            });
-            let held = server.map_or_else(
-                || Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-                |server| rift_mcp::repository::hold_configuration(&written.folder, server),
-            );
-            if let Err(error) = held {
-                rift_tracing::warn!(
-                    component = "cli",
-                    operation = "config.set",
-                    error = %error,
-                    "the running server could not be asked to keep its settings"
-                );
-            }
+            // The hold the write published keeps the server of a repository from restarting.
             ServerAction::Skipped {
                 running: lock
                     .as_deref()
                     .and_then(|lock| running_value(lock, &written.keys)),
+                main: None,
             }
         }
         Application::ServerStart => return restart(written, lock.as_deref(), output).await,
         _ => ServerAction::AppliesLive,
     };
     Ok(action)
+}
+
+/// Asks the running server of the repository whose main worktree's root is `folder` to keep
+/// its settings while that root's `rift.toml` holds `document`, before the file holds it: the
+/// server restarts on a server-start change of that file unless the change is held for its
+/// process. Another folder, or a folder no server runs for, holds nothing.
+///
+/// # Errors
+///
+/// `config_hold_failed` when the server cannot be named or the hold cannot be written.
+fn hold_server_settings(folder: &Path, document: &str) -> Result<(), RiftError> {
+    if rift_mcp::repository::other_than_main_worktree(folder).is_some() {
+        return Ok(());
+    }
+    let state_directory = rift_mcp::repository::serving_state_directory(folder);
+    let server = match rift_mcp::probe(folder) {
+        ServerPresence::Serving(lock) => Some(lock.pid),
+        ServerPresence::Starting => {
+            rift_mcp::election_record(&state_directory).map(|record| record.pid)
+        }
+        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(()),
+    };
+    server
+        .map_or_else(
+            || {
+                Err(std::io::Error::other(
+                    "the starting server has not recorded its process yet",
+                ))
+            },
+            |server| rift_mcp::repository::hold_configuration(folder, server, document),
+        )
+        .map_err(|source| {
+            errors::cli::config_hold_failed()
+                .path(state_directory.join(rift_mcp::repository::CONFIGURATION_HOLD_FILE_NAME))
+                .source(source)
+                .error()
+        })
 }
 
 /// The value the server that published `lock` started with at `keys`, as TOML: the lock
@@ -859,7 +886,7 @@ fn set_property(
         value,
         user,
         path: folder,
-        ..
+        no_restart,
     } = command
     else {
         unreachable!("recommendation commands return before configuration writes")
@@ -896,7 +923,13 @@ fn set_property(
     let property = keys.join(".");
     let given = toml_text(value.clone());
     let application = property::application(&keys, *user);
-    let written = set(&path, &keys, value, target, writing)?;
+    let hold = *no_restart && application == Application::ServerStart && !*user;
+    let written = set(&path, &keys, value, target, writing, &mut |document| {
+        if hold {
+            hold_server_settings(root, document)?;
+        }
+        Ok(())
+    })?;
     // The outcome names the file from the file system root, as a pipe or another folder reads it.
     let path = std::path::absolute(&path).unwrap_or(path);
     if written == Write::Unchanged {
@@ -998,13 +1031,16 @@ enum Write {
 }
 
 /// Writes `value` at `keys`, or nothing when the file already holds an equal value; `target`
-/// names the load the written file must pass, and `writing` runs once the file is to change.
+/// names the load the written file must pass, `writing` runs once the file is to change, and
+/// `before_write` receives the accepted document before the file holds it: its refusal
+/// writes nothing.
 fn set(
     path: &Path,
     keys: &[String],
     value: Value,
     target: Target<'_>,
     writing: &mut dyn FnMut(),
+    before_write: &mut dyn FnMut(&str) -> Result<(), RiftError>,
 ) -> Result<Write, RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
     let named: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -1013,6 +1049,7 @@ fn set(
     }
     writing();
     let rendered = edit(path, &raw, keys, value, target)?;
+    before_write(&rendered)?;
     persist(path, &rendered).map_err(|source| write_failure(path, source))?;
     Ok(Write::Written)
 }
@@ -1196,8 +1233,53 @@ mod tests {
             Value::from(disabled),
             Target::User,
             &mut || {},
+            &mut |_| Ok(()),
         )
         .map(drop)
+    }
+
+    /// The step before the write receives the new document while the file still holds the
+    /// old one, and its refusal writes nothing.
+    #[test]
+    fn test_config_before_write_runs_before_the_file_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rift.toml");
+        fs::write(&path, "[telemetry]\ndisabled = false\n")?;
+        let mut seen = None;
+        set(
+            &path,
+            &keys(),
+            Value::from(true),
+            Target::User,
+            &mut || {},
+            &mut |document| {
+                seen = Some((document.to_owned(), fs::read_to_string(&path).ok()));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            seen,
+            Some((
+                "[telemetry]\ndisabled = true\n".to_owned(),
+                Some("[telemetry]\ndisabled = false\n".to_owned())
+            ))
+        );
+        let refused = set(
+            &path,
+            &keys(),
+            Value::from(false),
+            Target::User,
+            &mut || {},
+            &mut |_| {
+                Err(errors::cli::config_home_unresolved()
+                    .checked("test")
+                    .error())
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(fs::read_to_string(&path)?, "[telemetry]\ndisabled = true\n");
+        Ok(())
     }
 
     #[test]

@@ -610,6 +610,7 @@ fn report_error(output: &Output, path: &str, error: &CliError) {
 fn cli_code(error: &rift_error::RiftError) -> String {
     match error.slug().as_str() {
         "rift.mcp.election_already_serving" => "election_already_serving",
+        "rift.cli.config_hold_failed" => "config_hold_failed",
         "rift.cli.config_restart_failed" => "config_restart_failed",
         "rift.cli.index_compact_failed" => "index_compact_failed",
         "rift.cli.index_operation_incomplete" => "index_operation_incomplete",

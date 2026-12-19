@@ -21,7 +21,8 @@ pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
 pub use change::{local_change, search_change};
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
-    home_relative, load_configuration, load_configuration_within, local_source_root, profile_roots,
+    home_relative, load_configuration, load_configuration_document, load_configuration_within,
+    local_source_root, profile_roots,
 };
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{

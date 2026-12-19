@@ -26,6 +26,9 @@ with `rift server restart`:
 rift config set server.workspaces 19 --no-restart
 ```
 
+When the running server cannot be asked to keep its settings, `--no-restart` writes nothing
+and exits with code 1 and `config_hold_failed`.
+
 Without a running server, the command writes the value for the next start. An equal value
 leaves the file untouched. A failed restart exits with code 1 and `config_restart_failed`;
 the new value stays in the file and no server runs. Fix the value, then run `rift server start`.
