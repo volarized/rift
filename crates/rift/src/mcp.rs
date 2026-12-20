@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Subcommand)]
 pub(super) enum McpCommand {
     /// Fill a missing `context` of a Rift call from the Claude Code hook input on stdin.
+    #[command(hide = true)]
     Hook,
 }
 

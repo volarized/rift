@@ -430,7 +430,12 @@ async fn repository_workspace_facts(
     let client = proxy_client(root)
         .await
         .map_err(|error| format!("{workspace} proxy startup: {error:?}"))?;
-    let revision = match repository_workspace_reads(&client, name, names).await {
+    let revision = match Box::pin(harness::in_worktree(
+        root,
+        repository_workspace_reads(&client, name, names),
+    ))
+    .await
+    {
         Ok(revision) => revision,
         Err(error) if windows_indigo_first_index_failure(cfg!(windows), name, error.as_ref()) => {
             // XFAIL: https://github.com/volarized/rift/issues/530
@@ -600,7 +605,9 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
     let mut clients: Vec<rmcp::service::RunningService<rmcp::service::RoleClient, ()>> = Vec::new();
     let mut revisions = std::collections::BTreeSet::new();
     for (root, name) in roots.iter().zip(names) {
-        let Some((client, revision)) = repository_workspace_facts(root, name, &names).await? else {
+        let Some((client, revision)) =
+            Box::pin(repository_workspace_facts(root, name, &names)).await?
+        else {
             return stop_repository_clients(&roots[3], &mut child, clients).await;
         };
         revisions.insert(revision);
@@ -619,9 +626,12 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
     let changed = fs::read_to_string(main.path().join("rift.toml"))?
         .replace("[server]\n", "[server]\nnum_workers = 2\n");
     fs::write(main.path().join("rift.toml"), &changed)?;
-    let pinned = proxied_call(&clients[3], "search", &ranked_symbol("quartz")?)
-        .await
-        .map_err(|error| format!("workspace quartz after settings change search: {error:?}"))?;
+    let pinned = harness::in_worktree(
+        &roots[3],
+        proxied_call(&clients[3], "search", &ranked_symbol("quartz")?),
+    )
+    .await
+    .map_err(|error| format!("workspace quartz after settings change search: {error:?}"))?;
     assert_eq!(
         pinned["answer"]["bindings"][0]["name"]["value"], "quartz",
         "{pinned}"
