@@ -332,10 +332,7 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
         .flat_map(|flow| flow["steps"].as_array().into_iter().flatten())
     {
         let path = step["path"].as_str().ok_or("a step names its path")?;
-        assert_eq!(
-            std::fs::read_to_string(root.join(path))?,
-            JAVASCRIPT_SOURCE
-        );
+        assert_eq!(std::fs::read_to_string(root.join(path))?, JAVASCRIPT_SOURCE);
     }
     client.cancel().await?;
     task.await?;
