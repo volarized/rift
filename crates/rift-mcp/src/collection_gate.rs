@@ -182,6 +182,33 @@ impl CollectionGate {
         self.state().asked.insert(root.to_path_buf());
     }
 
+    /// Raises every live build of `root` below [`CollectionPriority::Asked`] to it: a read
+    /// that names a worktree whose build already runs in the background goes before the
+    /// builds nobody asked for.
+    pub(crate) fn raise(&self, root: &Path) {
+        let mut raised = false;
+        for entry in self.state().builds.values_mut() {
+            if entry.root == root && entry.priority < CollectionPriority::Asked {
+                entry.priority = CollectionPriority::Asked;
+                raised = true;
+            }
+        }
+        if raised {
+            self.changed();
+        }
+    }
+
+    /// The priorities of the live builds of `root`.
+    #[cfg(test)]
+    pub(crate) fn priorities(&self, root: &Path) -> Vec<CollectionPriority> {
+        self.state()
+            .builds
+            .values()
+            .filter(|entry| entry.root == root)
+            .map(|entry| entry.priority)
+            .collect()
+    }
+
     /// The priority the next whole build of `root` registers at: asked once, when a read
     /// or a sync asked for it, and the root's own priority otherwise.
     pub(crate) fn whole_build_priority(&self, root: &Path) -> CollectionPriority {
@@ -554,6 +581,38 @@ mod tests {
         drop(held);
         tokio::time::timeout(STEP_MAX, read).await???;
         let _turn = granted(turn).await?;
+        Ok(())
+    }
+
+    /// A raised build goes before a main build that waits.
+    #[tokio::test]
+    async fn raise_moves_a_background_build_ahead() -> TestResult {
+        let gate = CollectionGate::new(Some("/work/example-project".into()));
+        let cancellation = CancellationToken::new();
+        let busy = gate
+            .turn(
+                Path::new("/work/busy"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("an idle gate grants a turn")?;
+        let background = gate.build(Path::new("/work/agent-a"), CollectionPriority::Background);
+        let main = gate.build(Path::new("/work/example-project"), CollectionPriority::Main);
+        let background_turn = background.turn(&cancellation);
+        let main_turn = main.turn(&cancellation);
+        tokio::pin!(background_turn, main_turn);
+        assert!(pending(&mut background_turn).await);
+        assert!(pending(&mut main_turn).await);
+        gate.raise(Path::new("/work/agent-a"));
+        assert_eq!(
+            gate.priorities(Path::new("/work/agent-a")),
+            [CollectionPriority::Asked]
+        );
+        drop(busy);
+        let first = granted(background_turn).await?;
+        assert!(pending(&mut main_turn).await, "one turn at a time");
+        drop(first);
         Ok(())
     }
 
