@@ -409,7 +409,7 @@ async fn global_handler(
         && let Some(reason) = options.flows_unavailable
     {
         let request = serde_json::from_value(body).expect("flow request");
-        let revision = rift_protocol::revision::Revision::parse("rift://revision/cargo/demo@1.0.0")
+        let revision = rift_protocol::revision::Revision::parse("pkg:cargo/demo@1.0.0")
             .expect("fixture release");
         return state.response(
             serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
@@ -563,7 +563,7 @@ fn symbol_edges(request: &Value) -> Value {
             let range:rift_protocol::read::TextRange=serde_json::from_value(hit["range"].clone()).expect("range");
             let selected=syntax_fixture(SymbolFixture::Valid,&json!({"fqdn":collected_identity(SymbolFixture::Valid,name)})).expect("selected source");
             let span=serde_json::from_value(selected["declarations"][0]["span"].clone()).expect("contribution");
-            let state=rift_protocol::revision::Revision::parse("rift://revision/cargo/demo@1.0.0").expect("revision");
+            let state=rift_protocol::revision::Revision::parse("pkg:cargo/demo@1.0.0").expect("revision");
             let origin=serde_json::from_value(selected["origin"].clone()).expect("origin");
             let at=rift_protocol::source_bytes::selected_source_address(&span,&state,Some(&origin)).expect("source").to_string();
             let mut edge=json!({"from":at,"to":target,"kind":"contains","kinds":["contains"],"entries":[{"range":range,"derivation":"resolution"}]});
@@ -574,7 +574,7 @@ fn symbol_edges(request: &Value) -> Value {
         let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);
         json!({"fqdn":seed,"candidates":candidates,"pagination":pagination})
     }).collect::<Vec<_>>();
-    json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":symbols,"analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1"})
+    json!({"revision":"pkg:cargo/demo@1.0.0","symbols":symbols,"analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1"})
 }
 
 fn package_value((manager, name, version): (&str, &str, &str)) -> Value {
@@ -752,7 +752,7 @@ fn symbols_response(
         let page=body["page"].as_u64().unwrap_or(1);let max=body["max_results"].as_u64().unwrap_or(10);let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);let candidates=candidates.into_iter().skip(pagination.offset()).take(usize::try_from(max).expect("fixture page size fits usize")).collect::<Vec<_>>();
         json!({"fqdn":logical,"candidates":candidates,"pagination":pagination})
     }).collect::<Vec<_>>();
-    state.response(json!({"revision":revision.unwrap_or_else(||"rift://revision/cargo/demo@1.0.0".into()),"symbols":entries}))
+    state.response(json!({"revision":revision.unwrap_or_else(||"pkg:cargo/demo@1.0.0".into()),"symbols":entries}))
 }
 
 /// Metadata of an established package or runtime declaration.
@@ -1414,7 +1414,7 @@ fn empty_response(
             .get("revision")
             .filter(|revision| !revision.is_null())
             .cloned()
-            .unwrap_or_else(|| json!("rift://revision/cargo/demo@1.0.0"));
+            .unwrap_or_else(|| json!("pkg:cargo/demo@1.0.0"));
         return state.response(json!({"revision":revision,"symbols":symbols}));
     }
     if path.ends_with("/search") {

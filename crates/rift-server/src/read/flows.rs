@@ -450,9 +450,8 @@ mod tests {
             "from": "rift://symbol/javascript/flow#entry",
             "to": "rift://symbol/javascript/flow#finish",
         }))?;
-        let served = rift_protocol::revision::Revision::parse(
-            "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
-        )?;
+        let served =
+            rift_protocol::revision::Revision::parse("1f2080e49da12fee4431e6872630509355cd62d1")?;
         let answer = unwalked(
             &request,
             served.clone(),

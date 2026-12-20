@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn selected_artifacts_retain_distinct_replayable_addresses() {
-        let revision = Revision::parse("rift://revision/pypi/demo@1.0.0").expect("release");
+        let revision = Revision::parse("pkg:pypi/demo@1.0.0").expect("release");
         let origin = Registry::parse("pypi.org").expect("registry").into();
         let mut selected = Vec::new();
         for artifact in ["demo-py3-none-any.whl", "demo-cp313-manylinux.whl"] {
@@ -318,8 +318,7 @@ mod tests {
             unit: selected.remove(0),
             range: TextRange { start: 3, end: 8 },
         };
-        let other_revision =
-            Revision::parse("rift://revision/pypi/demo@2.0.0").expect("other release");
+        let other_revision = Revision::parse("pkg:pypi/demo@2.0.0").expect("other release");
         assert!(selected_source_address(&span, &other_revision, Some(&origin)).is_err());
         let other_origin = Registry::parse("mirror.example.com")
             .expect("mirror")
@@ -334,8 +333,7 @@ mod tests {
             range: TextRange { start: 2, end: 9 },
         };
         let local = span("rift://source?namespace=local&path=src/lib.rs");
-        let commit =
-            Revision::parse(&format!("rift://revision/git/{}", "a".repeat(40))).expect("commit");
+        let commit = Revision::parse(&"a".repeat(40)).expect("commit");
         assert_eq!(
             selected_source_address(&local, &commit, None)
                 .expect("local commit")
@@ -345,7 +343,7 @@ mod tests {
                 "a".repeat(40)
             )
         );
-        let release = Revision::parse("rift://revision/cargo/demo@1.0.0").expect("release");
+        let release = Revision::parse("pkg:cargo/demo@1.0.0").expect("release");
         let package = span("rift://source?namespace=cargo&package=demo&path=src/lib.rs");
         let origin = Registry::parse("crates.io").expect("registry").into();
         let uri =
@@ -358,11 +356,10 @@ mod tests {
         assert!(selected_source_address(&package, &release, None).is_err());
         assert!(selected_source_address(&local, &release, Some(&origin)).is_err());
         assert!(selected_source_address(&package, &commit, Some(&origin)).is_err());
-        let other = Revision::parse("rift://revision/cargo/other@1.0.0").expect("other owner");
+        let other = Revision::parse("pkg:cargo/other@1.0.0").expect("other owner");
         assert!(selected_source_address(&package, &other, Some(&origin)).is_err());
         let runtime = span("rift://source?namespace=stdlib&runtime=rust&path=core/src/lib.rs");
-        let release =
-            Revision::parse("rift://revision/stdlib/rust@1.98.0").expect("runtime release");
+        let release = Revision::parse("pkg:stdlib/rust@1.98.0").expect("runtime release");
         assert_eq!(
             selected_source_address(&runtime, &release, None)
                 .expect("runtime bytes")

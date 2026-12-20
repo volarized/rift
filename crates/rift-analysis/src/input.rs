@@ -1184,7 +1184,7 @@ mod tests {
         assert_eq!(input.files()[0].path(), &path);
         assert_eq!(
             input.release().expect("release").to_string(),
-            "rift://revision/stdlib/cpython@3.14.3"
+            "pkg:stdlib/cpython@3.14.3"
         );
         let wrong_owner = SymbolNamespace::Runtime {
             runtime: "pypy".to_owned(),

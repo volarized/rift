@@ -473,7 +473,7 @@ mod tests {
                 direction: TraversalDirection::Out,
                 kind: rift_protocol::read::EdgeKind::Calls,
             },
-            &Revision::parse("rift://revision/cargo/demo@1.0.0")?,
+            &Revision::parse("pkg:cargo/demo@1.0.0")?,
             false,
             &mut agreement,
         )

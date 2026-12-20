@@ -389,10 +389,7 @@ fn a_commit_search_refuses_every_field_beside_query() -> TestResult {
             json!({"change": {"from": {"revision": "HEAD~1"}}}),
             "change",
         ),
-        (
-            json!({"revision": "rift://revision/git/HEAD~1"}),
-            "revision",
-        ),
+        (json!({"revision": "HEAD~1"}), "revision"),
         (
             json!({"packages": [{"manager": "cargo", "name": "tokio", "version": "1.47.1"}]}),
             "packages",

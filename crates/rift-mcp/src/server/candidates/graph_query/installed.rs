@@ -209,7 +209,7 @@ impl InstalledTarget {
         include_syntax_element: Option<bool>,
     ) -> Result<(), RiftError> {
         let id = self.id()?;
-        let revision = RevisionIri::parse(&self.revision.to_string())?;
+        let revision = RevisionIri::of(&self.revision)?;
         dataset.insert(GraphFact::SymbolDetails {
             address: SymbolNode::Established(id),
             name: &self.symbol.name,

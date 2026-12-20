@@ -344,19 +344,15 @@ async def _read_sample_query(
         0 <= count <= len(paths) * PATH_HIT_LIMIT, "sample page count exceeds hit bound"
     )
     grouped: list[list[JsonObject]] = [[] for _ in paths]
+    revision = answer.get("revision")
     previous = -1
     for page in range(max(count, 1)):
         if page:
             request["page"] = page + 1
-            if answer.get("revision") is not None:
-                request["revision"] = answer["revision"]
             answer = await client.call("search", request)
             warnings(answer)
             rows = bindings(answer)
-            require(
-                answer.get("revision") == request.get("revision"),
-                "sample revision changed",
-            )
+            require(answer.get("revision") == revision, "sample revision changed")
             pagination = object_value(answer.get("pagination"), "sample pagination")
         require(
             pagination.get("page") == page + 1 and pagination.get("pages") == count,
@@ -393,7 +389,7 @@ CHURN_REQUESTS: dict[str, JsonObject] = {
         f"{{ ?element :of <{CHURN_PROBE_ID}>; :index 0; :source ?source; "
         ":range [ :unit ?unit; :start ?start; :end ?end ] }"
     },
-    "symbols": {"fqdn": symbol_address(CHURN_PROBE_ID)},
+    "symbols": {"symbol": symbol_address(CHURN_PROBE_ID)},
 }
 CHURN_TOOLS: dict[str, str] = {}
 # The convergence loop resends every churn tool until the newest source lands, so it
@@ -723,7 +719,7 @@ class Corpus:
         ...     return {"type": "literal", "value": str(value), "datatype": "http://www.w3.org/2001/XMLSchema#" + datatype}
         >>> rows = [{**{key: term(value) for key, value in {"name": f"entry{index}", "kind": "function", "language": "typescript", "path": "src/test.ts"}.items()}, "start": term(index * 2, "integer"), "end": term(index * 2 + 1, "integer"), "symbol": {"type": "iri", "value": f"urn:fixture:sample:{index}"}} for index in range(SYMBOL_COUNT)]
         >>> def answer(bindings, page):
-        ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "rift://revision/tree/" + "0" * 64, "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
+        ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "0" * 16 + ".1", "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
         >>> languages = [{"language": language, "enabled": True, "syntax": True, "include": ["**"]} for language in ("rust", "typescript", "typescript:tsx", "markdown")]
         >>> orientation = {"languages": languages}
         >>> client = SimpleNamespace(resource=AsyncMock(return_value=orientation), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))
@@ -785,7 +781,7 @@ class Corpus:
             else None
         )
         if anchor is not None:
-            detail = await client.call("symbols", {"fqdn": symbol_address(anchor)})
+            detail = await client.call("symbols", {"symbol": symbol_address(anchor)})
             sources = candidate_sources(detail, symbol_address(anchor))
             require(bool(sources), "canonical sample anchor was not found")
             paths = {
@@ -1251,7 +1247,7 @@ class Corpus:
             + quote(unit, safe="/._-!$&'()*+,;=:@")
             + f"#{start}-{end}"
         )
-        exact = await client.call("symbols", {"fqdn": address, "source": uri})
+        exact = await client.call("symbols", {"symbol": address, "source": uri})
         warnings(exact)
         sources = candidate_sources(exact, address)
         require(bool(sources), "symbols omitted sampled declaration")
@@ -1646,7 +1642,7 @@ class Corpus:
         }
         if self.pin.name in anchors:
             anchor, path = anchors[self.pin.name]
-            exact = await client.call("symbols", {"fqdn": symbol_address(anchor)})
+            exact = await client.call("symbols", {"symbol": symbol_address(anchor)})
             sources = candidate_sources(exact, symbol_address(anchor))
             declared = [
                 source_range(source)
@@ -1717,7 +1713,7 @@ class Corpus:
                         client,
                         "symbols",
                         {
-                            "fqdn": identity,
+                            "symbol": identity,
                             "include": ["history"],
                             "exclude": ["documentation", "source"],
                         },

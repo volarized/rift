@@ -275,7 +275,7 @@ mod tests {
         let expected = rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
             .expect("publication");
         let answer = symbols(published(
-            json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":[]}),
+            json!({"revision":"pkg:cargo/demo@1.0.0","symbols":[]}),
         ))
         .expect("locator miss");
         assert!(answer.value.symbols.is_empty());

@@ -2490,7 +2490,7 @@ mod tests {
         };
         assert_eq!(
             release(&pinned(&[("demo", Some("1.0.0"))]), &owner).as_deref(),
-            Some("rift://revision/cargo/demo@1.0.0")
+            Some("pkg:cargo/demo@1.0.0")
         );
         let several = pinned(&[("demo", Some("1.0.0")), ("demo", Some("2.0.0"))]);
         assert_eq!(several.entries().len(), 2, "{:?}", several.entries());
@@ -2519,7 +2519,7 @@ mod tests {
                 .expect("explicit registry")
                 .map(|release| release.to_string())
                 .as_deref(),
-            Some("rift://revision/cargo/demo@1.0.0")
+            Some("pkg:cargo/demo@1.0.0")
         );
         let runtime = SymbolNamespace::Runtime {
             runtime: "cpython".to_owned(),

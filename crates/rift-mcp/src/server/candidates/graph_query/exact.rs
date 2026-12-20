@@ -112,7 +112,7 @@ impl RiftMcp {
         let mut publication = rift_protocol::context::PublicationAgreement::default();
         let answer = candidate_pages(&client, &request, &mut publication).await?;
         let mut facts = ExactFacts {
-            revision: RevisionIri::parse(&revision.to_string())?,
+            revision: RevisionIri::of(&revision)?,
             symbol: None,
             sources: Vec::new(),
             source: query
@@ -270,7 +270,7 @@ mod tests {
             &rift_protocol::identity::SymbolPath::file("src/Panel.tsx", vec!["Panel".into()]),
         )
         .expect("identity");
-        let revision = Revision::parse("rift://revision/npm/@acme/ui@1.2.0").expect("release");
+        let revision = Revision::parse("pkg:npm/@acme/ui@1.2.0").expect("release");
         let registry =
             rift_protocol::identity::Registry::parse("registry.npmjs.org").expect("registry");
         let request = candidate_request(&id, &revision, Some(&registry));
@@ -308,7 +308,7 @@ mod tests {
             .select_release(&runtime, None)
             .expect("runtime selection")
             .expect("exact CPython pin");
-        assert_eq!(release.to_string(), "rift://revision/stdlib/cpython@3.12.9");
+        assert_eq!(release.to_string(), "pkg:stdlib/cpython@3.12.9");
         let rust = SymbolNamespace::Runtime {
             runtime: "rust".to_owned(),
         };
@@ -318,7 +318,7 @@ mod tests {
                 .expect("runtime selection")
                 .expect("Rust source owner")
                 .to_string(),
-            "rift://revision/stdlib/rust@1.98.1"
+            "pkg:stdlib/rust@1.98.1"
         );
         assert!(
             context

@@ -9,8 +9,11 @@ const OTHER_PATH: &str = "rift://source?namespace=stdlib&runtime=cpython&path=ty
 
 #[tokio::test]
 async fn runtime_candidates_keep_the_selected_release_and_source() {
-    let request:SymbolsRequest=serde_json::from_value(json!({"fqdn":"rift://symbol/python/json#dumps","revision":"rift://revision/stdlib/cpython@3.13.0"})).expect("request");
-    let value = json!({"revision":"rift://revision/stdlib/cpython@3.13.0","symbols":[{"fqdn":"rift://symbol/python/json#dumps","candidates":[{"symbol":{"fqdn":"rift://symbol/python/json#dumps","name":"dumps","kind":"function"},"sources":[{"uri":"rift://source?namespace=stdlib&runtime=cpython&revision=3.13.0&path=json/__init__.py#0-5","language":"python","origin":{"location":"stdlib","source_kind":"authored","runtime":{"runtime":"cpython","version":"3.13.0"}}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]});
+    let request: SymbolsRequest = serde_json::from_value(
+        json!({"fqdn":"rift://symbol/python/json#dumps","revision":"pkg:stdlib/cpython@3.13.0"}),
+    )
+    .expect("request");
+    let value = json!({"revision":"pkg:stdlib/cpython@3.13.0","symbols":[{"fqdn":"rift://symbol/python/json#dumps","candidates":[{"symbol":{"fqdn":"rift://symbol/python/json#dumps","name":"dumps","kind":"function"},"sources":[{"uri":"rift://source?namespace=stdlib&runtime=cpython&revision=3.13.0&path=json/__init__.py#0-5","language":"python","origin":{"location":"stdlib","source_kind":"authored","runtime":{"runtime":"cpython","version":"3.13.0"}}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]});
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(value.clone())).await;
     let answer = client
         .symbols_with_evidence(&request)
@@ -19,7 +22,7 @@ async fn runtime_candidates_keep_the_selected_release_and_source() {
         .value;
     assert_eq!(serde_json::to_value(answer).expect("answer"), value);
     let mut wrong = value;
-    wrong["revision"] = json!("rift://revision/stdlib/cpython@3.12.0");
+    wrong["revision"] = json!("pkg:stdlib/cpython@3.12.0");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(wrong)).await;
     assert_registered_field(
         &client

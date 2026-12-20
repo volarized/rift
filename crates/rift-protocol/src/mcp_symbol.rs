@@ -153,8 +153,8 @@ impl SymbolsRequest {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
+    {"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
+    {"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
 ]))]
 pub struct SymbolsResult {
     /// What the answer read, as its context line names it.
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn candidate_results_keep_full_binding_source_language_and_fileless_metadata() {
-        let value = json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app#parse",
+        let value = json!({"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app#parse",
             "candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app#parse","name":"parse","kind":"function"},
                 "binding":{"module":"reader","graph":"complete"},"sources":[{
                     "uri":"rift://source?namespace=stdlib&runtime=typescript&revision=5.9&key=parse",
@@ -298,7 +298,7 @@ mod tests {
     fn empty_candidates_keep_the_requested_address() {
         let request = request();
         {
-            let value = json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]});
+            let value = json!({"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]});
             let result: SymbolsResult =
                 serde_json::from_value(value.clone()).expect("typed result");
             assert!(result.is_valid_for_request(&request));
@@ -310,29 +310,25 @@ mod tests {
     fn absence_keeps_publication_selection_and_resolves_git_references() {
         let mut request = request();
         let mut answer: SymbolsResult = serde_json::from_value(json!({
-            "revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "revision":"aaaaaaaaaaaaaaaa.1",
             "symbols":[{"fqdn":request.fqdn,"candidates":[],
                 "pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]
         }))
         .expect("absence at one publication");
         request.revision = Some(answer.revision.clone());
         assert!(answer.is_valid_for_request(&request));
-        request.revision = Some(
-            Revision::parse("rift://revision/tree/aaaaaaaaaaaaaaaa.2")
-                .expect("another publication"),
-        );
+        request.revision =
+            Some(Revision::parse("aaaaaaaaaaaaaaaa.2").expect("another publication"));
         assert!(!answer.is_valid_for_request(&request));
-        request.revision = Some(Revision::parse("rift://revision/git/HEAD").expect("reference"));
+        request.revision = Some(Revision::parse("HEAD").expect("reference"));
         assert!(!answer.is_valid_for_request(&request));
         answer.revision =
-            Revision::parse("rift://revision/git/0123456789abcdef0123456789abcdef01234567")
-                .expect("resolved commit");
+            Revision::parse("0123456789abcdef0123456789abcdef01234567").expect("resolved commit");
         assert!(answer.is_valid_for_request(&request));
         request.revision = Some(answer.revision.clone());
         assert!(answer.is_valid_for_request(&request));
         request.revision = Some(
-            Revision::parse("rift://revision/git/1123456789abcdef0123456789abcdef01234567")
-                .expect("another commit"),
+            Revision::parse("1123456789abcdef0123456789abcdef01234567").expect("another commit"),
         );
         assert!(!answer.is_valid_for_request(&request));
     }

@@ -202,7 +202,7 @@ async def declaration_contribution(client: Client, name: str) -> str:
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
     address = symbol_address(identity)
-    answer = await client.call("symbols", {"fqdn": address})
+    answer = await client.call("symbols", {"symbol": address})
     sources = candidate_sources(answer, address)
     require(len(sources) == 1, f"expected one candidate source: {answer}")
     source = sources[0]

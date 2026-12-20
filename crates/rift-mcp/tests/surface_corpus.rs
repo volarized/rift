@@ -183,10 +183,7 @@ pub(crate) async fn prepared_corpus(
             // A symbol read takes the commit as its context: `revision=main`.
             let object = request.as_object_mut().ok_or("corpus request object")?;
             if let Some(revision) = object.remove("revision") {
-                let reference = revision
-                    .as_str()
-                    .and_then(|revision| revision.strip_prefix("rift://revision/git/"))
-                    .ok_or("corpus revision reference")?;
+                let reference = revision.as_str().ok_or("corpus revision reference")?;
                 object.insert("context".to_owned(), json!(format!("revision={reference}")));
             }
         }
@@ -440,27 +437,24 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
     vec![
         (
             "symbols",
-            json!({ "name": "beacon_one", "revision": "rift://revision/git/main" }),
+            json!({ "name": "beacon_one", "revision": "main" }),
         ),
         // An ancestry suffix names the fixture's baseline, one commit below `HEAD`.
         (
             "symbols",
-            json!({ "name": "beacon_one", "revision": "rift://revision/git/HEAD~1" }),
+            json!({ "name": "beacon_one", "revision": "HEAD~1" }),
         ),
-        (
-            "search",
-            json!({ "query": "beacon", "revision": "rift://revision/git/main" }),
-        ),
+        ("search", json!({ "query": "beacon", "revision": "main" })),
         (
             "symbols",
-            json!({ "symbol_name": "beacon_one", "revision": "rift://revision/git/main" }),
+            json!({ "symbol_name": "beacon_one", "revision": "main" }),
         ),
         (
             "flows",
             json!({
                 "from": TRAVERSAL_CALLER,
                 "to": TRAVERSAL_CALLEE,
-                "revision": "rift://revision/git/main"
+                "revision": "main"
             }),
         ),
     ]

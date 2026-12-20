@@ -433,9 +433,7 @@ fn source_revision(
     source
         .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local)
         .and_then(|source| source.selector("revision"))
-        .map(|revision| {
-            rift_protocol::revision::Revision::parse(&format!("rift://revision/git/{revision}"))
-        })
+        .map(rift_protocol::revision::Revision::parse)
         .transpose()
 }
 
@@ -1360,7 +1358,7 @@ mod tests {
             "from": "rift://symbol/python/caller#caller",
             "to": "rift://symbol/python/callee#callee"
         });
-        for revision in [None, Some("rift://revision/git/main")] {
+        for revision in [None, Some("main")] {
             if let Some(revision) = revision {
                 request["revision"] = json!(revision);
             }
@@ -1580,7 +1578,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let params = serde_json::from_value(json!({
-            "fqdn": request()?.fqdn, "revision": "rift://revision/git/HEAD"
+            "fqdn": request()?.fqdn, "revision": "HEAD"
         }))?;
         let SymbolCandidatesResult { candidates, .. } = read_one(&server, params).await?;
         let source = &candidates[0].sources[0].uri;

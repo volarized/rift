@@ -841,22 +841,14 @@ fn normalize_tree_revisions(value: &mut Value) {
                 .find(|(_, (known, _))| known == origin)
                 .expect("collected store");
             let rank = serials.binary_search(&serial).expect("collected serial");
-            let prefix = if revision.starts_with("rift://revision/tree/") {
-                "rift://revision/tree/"
-            } else {
-                ""
-            };
-            *revision = format!("{prefix}{:016x}.{rank}", store + 1);
+            *revision = format!("{:016x}.{rank}", store + 1);
         }
     });
 }
 
 fn tree_revision_parts(revision: &str) -> Option<(&str, u64)> {
-    let tree = revision
-        .strip_prefix("rift://revision/tree/")
-        .unwrap_or(revision);
-    Revision::tree(tree).ok()?;
-    let (origin, serial) = tree.split_once('.')?;
+    Revision::tree(revision).ok()?;
+    let (origin, serial) = revision.split_once('.')?;
     Some((origin, serial.parse().ok()?))
 }
 
@@ -898,11 +890,11 @@ fn tree_revision_normalization_preserves_content() {
         let mut value = json!({
             "map": {"revision": first},
             "queries": [
-                {"revision": format!("rift://revision/tree/{first}"), "source": "pub fn example() {}"},
-                {"arguments": {"revision": format!("rift://revision/tree/{second}")},
-                 "json": {"revision": format!("rift://revision/tree/{second}")}},
-                {"revision": "rift://revision/git/HEAD"},
-                {"revision": "rift://revision/cargo/demo@1.0.0"},
+                {"revision": first, "source": "pub fn example() {}"},
+                {"arguments": {"revision": second},
+                 "json": {"revision": second}},
+                {"revision": "HEAD"},
+                {"revision": "pkg:cargo/demo@1.0.0"},
                 {"revision": "invalid"},
                 {"revision": {"type": "literal", "value": first}}
             ]
@@ -917,23 +909,17 @@ fn tree_revision_normalization_preserves_content() {
     second["queries"][5] = first["queries"][5].clone();
     assert_eq!(first, second);
     assert_eq!(first["map"]["revision"], "0000000000000001.0");
-    assert_eq!(
-        first["queries"][0]["revision"],
-        "rift://revision/tree/0000000000000001.0"
-    );
+    assert_eq!(first["queries"][0]["revision"], "0000000000000001.0");
     assert_eq!(
         first["queries"][1]["arguments"]["revision"],
-        "rift://revision/tree/0000000000000002.0"
+        "0000000000000002.0"
     );
     assert_eq!(
         first["queries"][1]["arguments"],
         first["queries"][1]["json"]
     );
-    assert_eq!(first["queries"][2]["revision"], "rift://revision/git/HEAD");
-    assert_eq!(
-        first["queries"][3]["revision"],
-        "rift://revision/cargo/demo@1.0.0"
-    );
+    assert_eq!(first["queries"][2]["revision"], "HEAD");
+    assert_eq!(first["queries"][3]["revision"], "pkg:cargo/demo@1.0.0");
     assert_eq!(first["queries"][4]["revision"], "invalid");
     second["queries"][0]["source"] = json!("pub fn changed() {}");
     assert_ne!(first, second);
@@ -944,9 +930,9 @@ fn tree_revision_normalization_preserves_commit_and_release_revisions() {
     for revision in [
         "0123456789abcdef0123456789abcdef01234567",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "rift://revision/git/0123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef01234567",
         "cargo/demo@1.0.0",
-        "rift://revision/cargo/demo@1.0.0",
+        "pkg:cargo/demo@1.0.0",
     ] {
         assert!(Revision::tree(revision).is_err());
         let mut value = json!({"revision": revision});
@@ -959,8 +945,8 @@ fn tree_revision_normalization_preserves_commit_and_release_revisions() {
 fn capture_check_rejects_swapped_tree_publication_order() -> TestResult {
     let capture = |newer: u64, older: u64| {
         let mut value = json!([
-            {"revision": format!("rift://revision/tree/0123456789abcdef.{newer}")},
-            {"revision": format!("rift://revision/tree/0123456789abcdef.{older}")},
+            {"revision": format!("0123456789abcdef.{newer}")},
+            {"revision": format!("0123456789abcdef.{older}")},
         ]);
         normalize_tree_revisions(&mut value);
         serde_json::to_string_pretty(&value).expect("serialize revisions")

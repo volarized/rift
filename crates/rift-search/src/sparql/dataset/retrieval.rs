@@ -124,11 +124,8 @@ impl GraphDatasetBuilder {
                     project_fields(symbol_fqdn, fields, &mut triples)?;
                 }
                 SearchHitTarget::Commit { commit } => {
-                    let commit_id = named(&format!(
-                        "{}git/{}",
-                        rift_protocol::revision::REVISION_URI_PREFIX,
-                        commit.revision.0
-                    ))?;
+                    let commit_id =
+                        named(&format!("{}{}", super::COMMIT_PREFIX, commit.revision.0))?;
                     triples.push(Triple::new(id, vocabulary("commit"), commit_id.clone()));
                     let fields = serde_json::to_value(commit).map_err(|_| projection_failure())?;
                     project_fields(commit_id.into(), fields, &mut triples)?;

@@ -4,13 +4,11 @@ const SEED: &str = "rift://symbol/rust/demo#entry";
 const TARGET: &str = "rift://symbol/rust/demo#helper";
 const SOURCE: &str = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-100";
 pub(crate) fn request() -> rift_protocol::mcp_edges::EdgesRequest {
-    serde_json::from_value(
-        json!({"fqdn":SEED,"direction":"out","revision":"rift://revision/cargo/demo@1.0.0"}),
-    )
-    .expect("occurrence request")
+    serde_json::from_value(json!({"fqdn":SEED,"direction":"out","revision":"pkg:cargo/demo@1.0.0"}))
+        .expect("occurrence request")
 }
 fn page() -> Value {
-    json!({"revision":"rift://revision/cargo/demo@1.0.0","analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1","symbols":[{"fqdn":SEED,"candidates":[{"sources":[SOURCE],"edges":[{"from":SOURCE,"to":TARGET,"kind":"call","kinds":["calls"],"entries":[{"range":{"start":10,"end":16},"derivation":"resolution"},{"range":{"start":20,"end":26},"derivation":"resolution"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
+    json!({"revision":"pkg:cargo/demo@1.0.0","analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1","symbols":[{"fqdn":SEED,"candidates":[{"sources":[SOURCE],"edges":[{"from":SOURCE,"to":TARGET,"kind":"call","kinds":["calls"],"entries":[{"range":{"start":10,"end":16},"derivation":"resolution"},{"range":{"start":20,"end":26},"derivation":"resolution"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
 }
 async fn read(
     value: Value,
@@ -94,7 +92,7 @@ async fn occurrence_pages_preserve_parallel_records_and_original_selection() {
     let body: Value = serde_json::from_slice(body).expect("body");
     assert_eq!(body["fqdn"], SEED);
     assert_eq!(body["direction"], "out");
-    assert_eq!(body["revision"], "rift://revision/cargo/demo@1.0.0");
+    assert_eq!(body["revision"], "pkg:cargo/demo@1.0.0");
 }
 #[tokio::test]
 async fn occurrence_pages_require_selected_sources_and_independent_entries() {
@@ -234,7 +232,7 @@ async fn occurrence_candidates_require_the_entire_selected_binding() {
 async fn repository_edge_references_answer_with_the_selected_commit() {
     let mut value = page();
     let commit = "0123456789abcdef0123456789abcdef01234567";
-    value["revision"] = json!(format!("rift://revision/git/{commit}"));
+    value["revision"] = json!(commit);
     let source = format!(
         "rift://source?namespace=git&host=example.com&repository=acme/demo&revision={commit}&path=src/lib.rs#0-100"
     );
@@ -247,15 +245,11 @@ async fn repository_edge_references_answer_with_the_selected_commit() {
     .await;
     let client=client.with_read_context(serde_json::from_value(json!({"repositories":[{"host":"example.com","repository":"acme/demo","revision":"HEAD"}]})).expect("repository context")).expect("context");
     let mut selected = request();
-    selected.revision = Some(
-        rift_protocol::revision::Revision::parse("rift://revision/git/HEAD").expect("reference"),
-    );
+    selected.revision = Some(rift_protocol::revision::Revision::parse("HEAD").expect("reference"));
     assert!(client.edges_with_evidence(&selected).await.is_ok());
     selected.revision = Some(
-        rift_protocol::revision::Revision::parse(
-            "rift://revision/git/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        )
-        .expect("other commit"),
+        rift_protocol::revision::Revision::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .expect("other commit"),
     );
     assert!(client.edges_with_evidence(&selected).await.is_err());
 }
