@@ -53,7 +53,7 @@ struct GateInner {
 #[derive(Default)]
 struct GateState {
     next_build: u64,
-    /// Orders the roots by their first build: a larger value is newer activity.
+    /// Orders the roots by their latest build: a larger value is newer activity.
     clock: u64,
     activity: BTreeMap<PathBuf, u64>,
     /// The live builds, by id.
@@ -178,11 +178,10 @@ impl CollectionGate {
         let mut state = self.state();
         let id = state.next_build;
         state.next_build = state.next_build.wrapping_add(1);
-        if !state.activity.contains_key(root) {
-            state.clock = state.clock.wrapping_add(1);
-            let clock = state.clock;
-            state.activity.insert(root.to_path_buf(), clock);
-        }
+        // A new build is new activity of its root; its batches keep it.
+        state.clock = state.clock.wrapping_add(1);
+        let clock = state.clock;
+        state.activity.insert(root.to_path_buf(), clock);
         state.builds.insert(
             id,
             BuildEntry {
@@ -579,6 +578,45 @@ mod tests {
         );
         drop(newer);
         let _second = granted(older_turn).await?;
+        Ok(())
+    }
+
+    /// A new build of a root seen before is new activity: it goes before a build of a
+    /// root first seen later but registered earlier.
+    #[tokio::test]
+    async fn a_new_build_of_a_seen_root_is_newest_activity() -> TestResult {
+        let gate = CollectionGate::new(Some("/work/example-project".into()));
+        let cancellation = CancellationToken::new();
+        let older = Path::new("/work/agent-a");
+        let newer = Path::new("/work/codex-1");
+        for root in [older, newer] {
+            drop(
+                gate.turn(root, CollectionPriority::Background, &cancellation)
+                    .await
+                    .ok_or("an idle gate grants a turn")?,
+            );
+        }
+        let busy = gate
+            .turn(
+                Path::new("/work/example-project"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("an idle gate grants a turn")?;
+        let second = gate.build(newer, CollectionPriority::Background);
+        let first = gate.build(older, CollectionPriority::Background);
+        let second_turn = second.turn(&cancellation);
+        let first_turn = first.turn(&cancellation);
+        tokio::pin!(second_turn, first_turn);
+        assert!(pending(&mut second_turn).await);
+        assert!(pending(&mut first_turn).await);
+        drop(busy);
+        let _turn = granted(first_turn).await?;
+        assert!(
+            pending(&mut second_turn).await,
+            "the root built last goes first"
+        );
         Ok(())
     }
 

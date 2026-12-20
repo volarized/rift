@@ -166,6 +166,9 @@ impl BackgroundValidation {
                 "background workspace validation",
                 context.validation.cancellation.clone(),
                 move |cancellation| {
+                    // The turn ends with the capture, not with a caller that stops
+                    // waiting on it.
+                    let _turn = turn;
                     if configuration_fingerprint(&root) != current.configuration.fingerprint {
                         return Ok((std::collections::BTreeSet::new(), true, None));
                     }
@@ -230,7 +233,6 @@ impl BackgroundValidation {
                 },
             )
             .await;
-        drop(turn);
         self.deadline = Instant::now() + self.interval;
         let (paths, full, input) = observation?;
         let unchanged = input.is_some() && self.observed_input.as_ref() == input.as_ref();

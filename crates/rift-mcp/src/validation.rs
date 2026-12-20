@@ -4864,8 +4864,8 @@ async fn prepare_initial_workspace_steps(
             return Ok(());
         };
         let (next_initial, outcome) =
-            prepare_initial_workspace_batch(context, initial, target, cancellation.clone()).await?;
-        drop(turn);
+            prepare_initial_workspace_batch(context, initial, target, cancellation.clone(), turn)
+                .await?;
         initial = next_initial;
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
@@ -4945,6 +4945,7 @@ async fn prepare_initial_workspace_batch(
     mut initial: InitialWorkspacePreparation,
     target: usize,
     cancellation: CancellationToken,
+    turn: CollectionTurn,
 ) -> Result<(InitialWorkspacePreparation, RebuildOutcome), RiftError> {
     let root = context.root.clone();
     let state = Arc::clone(&context.published);
@@ -4973,6 +4974,8 @@ async fn prepare_initial_workspace_batch(
         .lanes
         .collection
         .run_with_cancellation("initial index preparation", cancellation, move |token| {
+            // The turn ends with the batch, not with a caller that stops waiting on it.
+            let _turn = turn;
             prepare_initial_batch(token, batch)
         })
         .await?;
@@ -5891,13 +5894,18 @@ async fn rebuild_captured(
     let limits = context.limits;
     let captured_state = Arc::clone(&context.published);
     let captured_validation = Arc::clone(&context.validation);
-    // One turn covers the capture and its publication.
-    let Some(_turn) = context.collection_turn().await else {
+    // One turn covers the capture and its publication. Each blocking closure keeps its
+    // own share, so a cancelled caller that stops waiting leaves the turn with the
+    // closure that still runs.
+    let Some(turn) = context.collection_turn().await else {
         return Ok(RebuildOutcome::Cancelled);
     };
+    let turn = Arc::new(turn);
+    let capture_turn = Arc::clone(&turn);
     let captured = tokio::select! {
         () = context.validation.cancellation.cancelled() => return Ok(RebuildOutcome::Cancelled),
         captured = context.lanes.collection.run("filesystem index rebuild", move || {
+            let _turn = capture_turn;
             capture_rebuild_with(
                 &root,
                 limits,
@@ -5919,7 +5927,8 @@ async fn rebuild_captured(
                 .lexical
                 .clone()
                 .map(|lane| LexicalHandoff::new(lane, write));
-            let outcome = publish_captured(context, published, change_set, work, lexical).await?;
+            let outcome =
+                publish_captured(context, published, change_set, work, lexical, turn).await?;
             if outcome == RebuildOutcome::Published {
                 ensure_dependency_context_read(context).await;
                 context.lanes.content_cache().schedule_repository_flush();
@@ -5929,7 +5938,7 @@ async fn rebuild_captured(
         }
         CapturedRebuild::Unchanged { published, work } => {
             let unchanged = ChangeSet::Incremental(PathChanges::default());
-            let outcome = publish_captured(context, published, unchanged, work, None).await?;
+            let outcome = publish_captured(context, published, unchanged, work, None, turn).await?;
             if outcome == RebuildOutcome::Published {
                 ensure_dependency_context_read(context).await;
             }
@@ -5959,6 +5968,7 @@ async fn publish_captured(
     change_set: ChangeSet,
     work: PendingWork,
     lexical: Option<LexicalHandoff>,
+    turn: Arc<CollectionTurn>,
 ) -> Result<RebuildOutcome, RiftError> {
     let root = context.root.clone();
     let published = Arc::clone(&context.published);
@@ -5967,6 +5977,7 @@ async fn publish_captured(
         .lanes
         .collection
         .run("filesystem index publication", move || {
+            let _turn = turn;
             Ok(finish_rebuild(
                 &root,
                 &published,
@@ -14668,6 +14679,56 @@ pub(crate) mod tests {
             validation.locked_pending().covers_whole_workspace(),
             "the cancelled capture returns its work"
         );
+        Ok(())
+    }
+
+    /// A cancelled rebuild answers at once, yet its capture keeps the collection turn
+    /// until it ends: with a free collection permit a second build still waits.
+    #[tokio::test]
+    async fn a_cancelled_rebuild_keeps_its_turn_until_its_capture_ends() -> TestResult {
+        let directory = pinned_workspace()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (validation, _invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(directory.path(), 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(2, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
+        let (capture, mut started, release) = held_capture();
+        validation.observe_whole_workspace()?;
+        let request = validation.take_pending();
+
+        let cancel_once_started = async {
+            started.recv().await;
+            validation.cancellation.cancel();
+        };
+        let rebuild = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::rebuild_workspace(&context, request, capture),
+        );
+        let (outcome, ()) = tokio::join!(rebuild, cancel_once_started);
+        assert_eq!(outcome??, RebuildOutcome::Cancelled);
+
+        let other = CancellationToken::new();
+        let waiting = lanes.gate.turn(
+            std::path::Path::new("/work/agent-a"),
+            crate::collection_gate::CollectionPriority::Asked,
+            &other,
+        );
+        tokio::pin!(waiting);
+        let still_waiting = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(still_waiting, "the running capture keeps the turn");
+        release
+            .send(())
+            .map_err(|_| "the capture must still block when the rebuild answers")?;
+        let _turn = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await?
+            .ok_or("the turn passes on once the capture ends")?;
         Ok(())
     }
 
