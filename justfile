@@ -1,5 +1,9 @@
 set dotenv-load := false
 
+# One dev-profile debug setting for manual recipes and the pre-commit hook, so both reuse the
+# same build artifacts. A value set in the shell wins; CI keeps Cargo's own default.
+export CARGO_PROFILE_DEV_DEBUG := env("CARGO_PROFILE_DEV_DEBUG", if env("CI", "") == "" { "0" } else { "2" })
+
 rift_dev := "uv run --locked --project dev rift-dev"
 
 # Rust formatting, then ruff on the development tooling. Ruff runs from `dev/`, the
