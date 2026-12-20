@@ -22,6 +22,7 @@ impl RiftProxy {
             "edges" => self.candidate_read::<EdgesParams>(request).await,
             "flows" => self.flow_read(request).await,
             "search" => self.query_forward(request).await.map(Some),
+            "change" => self.change_read(request).await,
             _ => Ok(None),
         }
     }

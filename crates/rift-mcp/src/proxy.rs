@@ -64,6 +64,7 @@ use crate::spawn::{
 use crate::validation::ConfigurationState;
 
 mod candidates;
+mod change;
 mod identity;
 pub(crate) use identity::backend_owner;
 mod query;
@@ -576,9 +577,19 @@ impl RiftProxy {
         &self,
         context: &rift_protocol::context::ReadContext,
     ) -> Result<Arc<Path>, RiftError> {
-        let Some(project) = context.project() else {
-            return Ok(Arc::clone(&self.root));
-        };
+        match context.project() {
+            Some(project) => self.project_start(project),
+            None => Ok(Arc::clone(&self.root)),
+        }
+    }
+
+    /// The root of the registered project `project`, whose repository resolves a context
+    /// that names it.
+    ///
+    /// # Errors
+    /// Returns `context_project_unknown` with one row per registered project for a project
+    /// no registration names.
+    fn project_start(&self, project: &str) -> Result<Arc<Path>, RiftError> {
         self.registrations
             .project_root(project)
             .map(Arc::from)

@@ -170,7 +170,7 @@ impl RiftProxy {
             parameters.max_results,
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
-        let context = parameters.request(None)?.context;
+        parameters.request(None)?;
         let default_context = parameters.context.clone();
         let limits = GraphLimits::default();
         let deadline = tokio::time::Instant::now() + self.forward_budget;
@@ -187,9 +187,7 @@ impl RiftProxy {
         let Ok(query) = parsed else {
             return self.forward_read(request.clone()).await;
         };
-        let mut response = self
-            .query_plan(request, query, limits, deadline, &context)
-            .await?;
+        let mut response = self.query_plan(request, query, limits, deadline).await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
             QueryOutput::take_display(&mut result.meta);
         }
@@ -202,12 +200,14 @@ impl RiftProxy {
         query: GraphQuery,
         limits: GraphLimits,
         deadline: tokio::time::Instant,
-        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Response, RiftError> {
         let parameters: rift_protocol::query::QueryToolParams =
             serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
                 .map_err(|error| query_failure(&error.to_string()))?;
-        if let Some(backend) = identity::backend_key(context) {
+        // The project or profile the context names owns the read, also beside a package,
+        // whose release that backend reads.
+        let route = super::candidates::candidate_route(parameters.context.as_ref())?;
+        if let Some(backend) = identity::backend_key(&route) {
             let mut dispatched = request.clone();
             dispatched.arguments.get_or_insert_default().insert(
                 "context".into(),
@@ -431,14 +431,8 @@ impl RiftProxy {
                     .as_deref()
                     .map(Revision::commit)
                     .transpose()?;
-                if let Some(profile) = service
-                    .context
-                    .as_ref()
-                    .and_then(rift_protocol::context::ReadContext::profile)
-                {
-                    request.scope = SearchScope::ProfileLocal {
-                        name: profile.to_owned(),
-                    };
+                if let Some(scope) = service.context.as_ref().and_then(owner_scope) {
+                    request.scope = scope;
                 }
                 route
             } else {
@@ -616,6 +610,20 @@ impl RiftProxy {
             .forward_read(producer_request("search_retrieval", &request)?)
             .await?;
         producer_result(response)
+    }
+}
+
+/// The scope of the registered project and the profile `context` names, whose backend a
+/// producer reads; `None` for the served project, which keeps the scope its service names.
+fn owner_scope(context: &rift_protocol::context::ReadContext) -> Option<SearchScope> {
+    use rift_protocol::identity::SymbolNamespace;
+    match rift_protocol::identity::context_owner(context) {
+        SymbolNamespace::NamedLocal { name } => Some(SearchScope::NamedLocal { name }),
+        SymbolNamespace::ProfileLocal { name } => Some(SearchScope::ProfileLocal { name }),
+        SymbolNamespace::NamedProfileLocal { project, name } => {
+            Some(SearchScope::NamedProfileLocal { project, name })
+        }
+        _ => None,
     }
 }
 

@@ -88,6 +88,9 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     )?;
     let registered_root = registered.path().canonicalize()?;
     let docs = registered_root.join("docs");
+    // A change compares states of a repository.
+    rift_history::fixture::init(&registered_root);
+    rift_history::fixture::commit_all(&registered_root, "add the project");
     let registration = format!(
         "[projects]\nother = '{}'\n",
         registered_root.to_string_lossy()
@@ -326,6 +329,38 @@ async fn assert_project_context_reads(
             .ok_or("project syntax root")?;
         assert_eq!(query::literal(item, "source")?, source, "{context}");
     }
+
+    // A service names its own context, beside a call that names none.
+    for (context, source) in [
+        (PROFILE_CONTEXT, PROFILE_SOURCE),
+        ("project=other", PROJECT_SOURCE),
+    ] {
+        let answer = proxied_call(client, "search", &json!({"query": format!(
+            "SELECT ?source {{ SERVICE :search {{ ?hit :pattern 'beacon'; :context '{context}'; :target 'symbol'; :source ?source }} }}"
+        )}))
+        .await?;
+        let sources = query::rows(&answer)?
+            .iter()
+            .map(|row| query::literal(row, "source").map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(sources, [source], "{context}: {answer}");
+    }
+
+    // A change names the project in both contexts of its answer.
+    let change = proxied_call(
+        client,
+        "change",
+        &json!({"from": "project=other&revision=HEAD"}),
+    )
+    .await?;
+    assert_eq!(
+        change["from"]["value"], "worktree=.&revision=HEAD&project=other",
+        "{change}"
+    );
+    assert_eq!(
+        change["to"]["value"], "worktree=.&project=other",
+        "{change}"
+    );
 
     let arguments = json!({"symbol": profile_id, "context": "project=missing&profile=docs"});
     let response = within(
