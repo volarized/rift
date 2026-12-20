@@ -862,7 +862,7 @@ impl RepositoryWorkspaceRegistry {
             let idle = root != self.authority_root
                 && workspace
                     .activity
-                    .idle_deadline(self.idle_timeout)
+                    .unread_deadline(self.idle_timeout)
                     .is_some_and(|deadline| deadline <= Instant::now());
             if !idle && !removed {
                 continue;
@@ -3136,14 +3136,108 @@ mod tests {
         Ok(())
     }
 
-    /// A worktree built without a read leaves memory after the idle timeout and keeps its
+    /// The rows every table of the SQLite database at `path` holds, read without a write.
+    fn stored_rows(path: &Path) -> Result<i64, Box<dyn std::error::Error>> {
+        let connection = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let tables = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = 0_i64;
+        for table in tables {
+            rows += connection.query_row::<i64, _, _>(
+                &format!("SELECT count(*) FROM \"{table}\""),
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+        Ok(rows)
+    }
+
+    /// Syncs `unread` and waits for the sync to end, while `held` are read: nothing reads
+    /// `unread`, since the request that starts the sync ends at once and its polls go to
+    /// the sync directly. Answers the instant that request ended, the stored index file
+    /// of the repository, and the rows it holds once the sync succeeded.
+    async fn sync_without_reads(
+        server: &HttpServer,
+        registry: &super::RepositoryWorkspaceRegistry,
+        held: [&Path; 2],
+        unread: &Path,
+    ) -> Result<(tokio::time::Instant, std::path::PathBuf, i64), Box<dyn std::error::Error>> {
+        use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
+
+        let [main, linked] = held;
+        let lock = recorded_lock(server);
+        let mut sync = crate::request_index_sync(
+            &lock,
+            unread,
+            IndexSyncRequest {
+                mode: IndexSyncMode::Initial,
+                max_revisions: Some(1),
+            },
+        )
+        .await
+        .map_err(|failure| failure.to_string())?;
+        // The last request on the worktree has ended: its idle time runs from here.
+        let started = tokio::time::Instant::now();
+        let syncs = {
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(unread)
+                .cloned()
+                .ok_or("the sync admitted its worktree")?;
+            cell.get()
+                .ok_or("the sync built its worktree")?
+                .syncs
+                .clone()
+        };
+        let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !sync.state.ended() {
+            if tokio::time::Instant::now() >= sync_deadline {
+                return Err("the sync of the unread worktree did not end".into());
+            }
+            // Reads of the others keep the process serving while the sync runs.
+            let (main_read, linked_read) = tokio::join!(
+                repository_symbol(server, main, "amber"),
+                repository_symbol(server, linked, "cedar")
+            );
+            let _ = (main_read?, linked_read?);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sync = syncs
+                .status(sync.id)
+                .ok_or("the server retains the sync it ran")?;
+        }
+        assert_eq!(
+            (sync.state, &sync.failure),
+            (IndexJobState::Succeeded, &None),
+            "the sync ends as asked before the release: {sync:?}"
+        );
+        assert!(
+            sync.files > 0 && sync.symbols > 0,
+            "the sync indexed the worktree: {sync:?}"
+        );
+        let stored = rift_index::WorkspaceContentCache::repository_database_path(unread)?
+            .ok_or("the worktree belongs to a repository")?;
+        let rows_before = stored_rows(&stored)?;
+        assert!(rows_before > 0, "the sync stored its index rows");
+        Ok((started, stored, rows_before))
+    }
+
+    /// A worktree synced without a read leaves memory after the idle timeout and keeps its
     /// index on disk; the main worktree and a worktree read every 200 ms stay held.
     #[tokio::test]
     async fn a_worktree_nobody_reads_is_released_and_the_read_ones_stay_held()
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
         let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
-        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"1s\"\n")?;
+        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"3s\"\n")?;
         let unread_parent = tempfile::tempdir()?;
         let unread = unread_parent.path().join("unread");
         rift_history::fixture::git(
@@ -3165,37 +3259,19 @@ mod tests {
                 .as_ref()
                 .ok_or("repository server must retain its workspace registry")?,
         );
-        assert_eq!(registry.idle_timeout, Duration::from_secs(1));
+        assert_eq!(registry.idle_timeout, Duration::from_secs(3));
         let (main_read, linked_read) = tokio::join!(
             repository_symbol(&server, &main, "amber"),
             repository_symbol(&server, &linked, "cedar")
         );
         let _ = (main_read?, linked_read?);
-        // A build no request reads: the workspace a sync builds in the background.
-        let cell = registry
-            .workspace_cell(&unread)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        // Reads of the others keep the process serving while the build runs.
-        let mut building =
-            std::pin::pin!(cell.get_or_try_init(|| registry.build_workspace(unread.clone())));
-        loop {
-            tokio::select! {
-                built = &mut building => {
-                    built.map_err(|error| format!("{error:?}"))?;
-                    break;
-                }
-                reads = async {
-                    tokio::join!(
-                        repository_symbol(&server, &main, "amber"),
-                        repository_symbol(&server, &linked, "cedar")
-                    )
-                } => {
-                    let _ = (reads.0?, reads.1?);
-                }
-            }
-        }
-        let started = tokio::time::Instant::now();
+        let (started, stored, rows_before) = Box::pin(sync_without_reads(
+            &server,
+            &registry,
+            [&main, &linked],
+            &unread,
+        ))
+        .await?;
         let bound = registry.idle_timeout + super::IDLE_EVICTION_TICK * 3;
         loop {
             // Together, so neither waits idle behind the other under load.
@@ -3223,8 +3299,14 @@ mod tests {
             "the release waits out the idle timeout"
         );
         assert!(
-            unread.join(".rift").exists(),
+            stored_rows(&stored)? >= rows_before,
             "the released worktree keeps its index on disk"
+        );
+        // Reopened, the worktree answers from the stored index.
+        repository_symbol(&server, &unread, "amber").await?;
+        assert!(
+            retained_workspaces(&registry).await.0.contains(&unread),
+            "a read admits the released worktree again"
         );
         drop(linked_parent);
         server.stop.cancel();
