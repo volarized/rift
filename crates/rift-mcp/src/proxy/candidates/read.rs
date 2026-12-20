@@ -1,6 +1,6 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
-use rift_protocol::context::ReadContext;
+use rift_protocol::context::{ReadContext, Worktree};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FlowAddress, FlowsParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
@@ -59,17 +59,19 @@ impl RiftProxy {
         }
         super::super::encode_bounded(&result, CANDIDATE_BYTES_MAX)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let mut answer: P::Answer =
-            serde_json::from_value(result.structured_content.clone().ok_or_else(|| {
-                invalid(
-                    "structuredContent",
-                    "project response has no structured result",
-                )
-            })?)
-            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        if !dispatched.answers(&answer) {
+        let value = result.structured_content.clone().ok_or_else(|| {
+            invalid(
+                "structuredContent",
+                "project response has no structured result",
+            )
+        })?;
+        let served = backend.served_worktree().await?;
+        let selected: P::Answer = selected_answer(value.clone(), served.as_ref())?;
+        if !dispatched.answers(&selected) {
             return Err(invalid("symbol", "the project answered another symbol"));
         }
+        let mut answer: P::Answer = serde_json::from_value(value)
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         P::qualify(&mut answer, name)?;
         restore_owner(P::answer_context(&mut answer), name);
         let response = crate::output::Json(answer)
@@ -192,11 +194,13 @@ impl RiftProxy {
                 "project response has no structured result",
             )
         })?;
-        let mut answer: FlowsToolResult = serde_json::from_value(value)
-            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        if !answer.is_valid_for_request(&dispatched_request) {
+        let served = from.served_worktree().await?;
+        let selected: FlowsToolResult = selected_answer(value.clone(), served.as_ref())?;
+        if !selected.is_valid_for_request(&dispatched_request) {
             return Err(invalid("from", "the project answered another pair"));
         }
+        let mut answer: FlowsToolResult = serde_json::from_value(value)
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         super::super::identity::qualify_flows(&mut answer, name)?;
         restore_owner(answer.context_mut(), name);
         answer.echo(&requested);
@@ -209,6 +213,18 @@ impl RiftProxy {
                 response
             });
         Ok(Some(bounded_response(response)?))
+    }
+
+    /// The worktree this connection serves, as an answer of its project names it in the
+    /// address of a live file; `None` with one checkout or outside Git, where an answer
+    /// names no worktree.
+    async fn served_worktree(&self) -> Result<Option<Worktree>, RiftError> {
+        let root = std::sync::Arc::clone(self.accepted_root.as_ref().unwrap_or(&self.root));
+        tokio::task::spawn_blocking(move || {
+            crate::context::AddressWorktrees::of(&root).map(|worktrees| worktrees.served().clone())
+        })
+        .await
+        .map_err(|source| errors::mcp::forward_failed().source(source).error())
     }
 
     fn project_backend(
@@ -369,6 +385,52 @@ fn dispatch_local_source(
     uri.build()
 }
 
+/// The answer `value` holds as the dispatched request selects it: every address of a live
+/// file that names `served`, the worktree the answering connection serves, selects it with
+/// `local`, which is what the dispatched source writes. An address that names another
+/// worktree keeps it, so the answer of another checkout is not the one requested.
+fn selected_answer<A: serde::de::DeserializeOwned>(
+    mut value: serde_json::Value,
+    served: Option<&Worktree>,
+) -> Result<A, RiftError> {
+    if let Some(served) = served {
+        select_served(&mut value, served);
+    }
+    serde_json::from_value(value)
+        .map_err(|source| errors::mcp::forward_failed().source(source).error())
+}
+
+fn select_served(value: &mut serde_json::Value, served: &Worktree) {
+    use rift_protocol::identity::{SOURCE_ADDRESS_PREFIX, SourceAddress, SourceNamespace};
+    match value {
+        serde_json::Value::String(text) if text.starts_with(SOURCE_ADDRESS_PREFIX) => {
+            let selected = SourceAddress::parse(text).ok().and_then(|address| {
+                (address.namespace() == SourceNamespace::Local
+                    && address
+                        .selector("project")
+                        .is_none_or(|project| project == "local")
+                    && address.selector("worktree") == Some(served.as_str()))
+                .then(|| address.with_selector("worktree", "local").ok())
+                .flatten()
+            });
+            if let Some(selected) = selected {
+                selected.as_str().clone_into(text);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                select_served(value, served);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for value in fields.values_mut() {
+                select_served(value, served);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn bounded_response(
     response: Result<CallToolResponse, rmcp::ErrorData>,
 ) -> Result<Result<CallToolResponse, rmcp::ErrorData>, RiftError> {
@@ -482,6 +544,72 @@ impl CandidateRead for EdgesParams {
         for entry in &mut answer.symbols {
             super::super::identity::qualify_edges_result(entry, backend)?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn source(worktree: &str, path: &str) -> String {
+        format!("rift://source?namespace=local&project=local&worktree={worktree}&path={path}#0-24")
+    }
+
+    fn symbols_answer(worktree: &str) -> serde_json::Value {
+        json!({"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{
+            "fqdn":"rift://symbol/typescript/app/parser#parse",
+            "candidates":[{
+                "symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},
+                "sources":[{"uri":source(worktree, "parser.ts"),"language":"typescript",
+                    "origin":{"location":"project","source_kind":"authored"}}]}],
+            "pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
+    }
+
+    /// A read that selects the served worktree takes the answer of that worktree, by the
+    /// name the answering connection serves, and refuses the answer of another checkout.
+    #[test]
+    fn a_symbols_answer_of_another_checkout_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let params: SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/app/parser#parse",
+            "source": "rift://source?namespace=local&project=local&worktree=agent-a&path=parser.ts",
+        }))?;
+        let dispatched = dispatch_source(&params, "local")?;
+        let agent = Worktree::Name("agent-a".to_owned());
+        let other = Worktree::Name("codex-1".to_owned());
+        let answers = |worktree: &str, served: Option<&Worktree>| {
+            selected_answer::<SymbolsResult>(symbols_answer(worktree), served)
+                .map(|answer| dispatched.answers(&answer))
+        };
+        assert!(answers("agent-a", Some(&agent))?);
+        assert!(answers("local", Some(&agent))?);
+        assert!(answers("local", None)?);
+        assert!(answers(".", Some(&Worktree::Main))?);
+        assert!(!answers("agent-a", Some(&other))?);
+        assert!(!answers("agent-a", None)?);
+        assert!(!answers(".", Some(&agent))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_flows_answer_of_another_checkout_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        const TO: &str = "rift://symbol/typescript/app/lexer#next";
+        let request: rift_protocol::mcp_flows::FlowsToolParams =
+            serde_json::from_value(json!({"from": source("local", "parser.ts"), "to": TO}))?;
+        let agent = Worktree::Name("agent-a".to_owned());
+        let other = Worktree::Name("codex-1".to_owned());
+        let answers = |worktree: &str, served: Option<&Worktree>| {
+            selected_answer::<FlowsToolResult>(
+                json!({"from": source(worktree, "parser.ts"), "to": TO,
+                    "revision": "aaaaaaaaaaaaaaaa.1", "flows": []}),
+                served,
+            )
+            .map(|answer| answer.is_valid_for_request(&request))
+        };
+        assert!(answers("agent-a", Some(&agent))?);
+        assert!(!answers("agent-a", Some(&other))?);
+        assert!(!answers("agent-a", None)?);
         Ok(())
     }
 }
