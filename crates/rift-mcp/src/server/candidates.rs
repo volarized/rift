@@ -620,6 +620,7 @@ impl RiftMcp {
 pub(in crate::server) fn naming_context(
     failure: ToolFailure,
     operation: &str,
+    symbols: &rift_protocol::symbol_read::SymbolFqdns,
     source: Option<&rift_protocol::identity::SourceAddress>,
     context: &rift_protocol::context::AnswerContext,
 ) -> ToolFailure {
@@ -633,7 +634,12 @@ pub(in crate::server) fn naming_context(
         errors::server::read_selection()
             .operation(operation)
             .detail(format!(
-                "source {source} is not a source of context {context}"
+                "source {source} is not a source of {} in context {context}",
+                symbols
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
             .error(),
     )
