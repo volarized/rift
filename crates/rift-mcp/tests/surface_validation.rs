@@ -1225,7 +1225,7 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         ),
         (
             "search",
-            json!({ "query": "helper_beacon", "scope": "global", "revision": "rift://revision/git/main", "packages": packages }),
+            json!({ "query": "helper_beacon", "scope": "global", "revision": "main", "packages": packages }),
         ),
     ];
     for (name, producer) in requests {
@@ -1298,7 +1298,7 @@ async fn search_pattern_refusals_carry_their_codes() -> TestResult {
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({ "pattern": "beacon", "revision": "rift://revision/git/main" }),
+            json!({ "pattern": "beacon", "revision": "main" }),
             ErrorCode::InvalidRequest,
         ),
         (json!({ "pattern": "beacon(" }), ErrorCode::InvalidRequest),
@@ -1537,10 +1537,7 @@ async fn search_commit_refusals_name_the_field() -> TestResult {
             json!({ "change": { "from": {"revision": "baseline"} } }),
             "change",
         ),
-        (
-            json!({ "revision": "rift://revision/git/main" }),
-            "revision",
-        ),
+        (json!({ "revision": "main" }), "revision"),
         (json!({ "packages": packages, "scope": "all" }), "packages"),
         (json!({ "paths": { "include": ["lib.rs"] } }), "paths"),
         (json!({ "scope": "global" }), "scope"),

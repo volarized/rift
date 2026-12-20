@@ -734,8 +734,8 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
     let selected = SourceUnitId::parse("rift://source?namespace=pypi&package=demo&path=entry.py")
         .expect("source unit");
 
-    let release = Revision::parse("rift://revision/pypi/demo@1.2.3").expect("release");
-    let later = Revision::parse("rift://revision/pypi/demo@1.2.4").expect("later release");
+    let release = Revision::parse("pkg:pypi/demo@1.2.3").expect("release");
+    let later = Revision::parse("pkg:pypi/demo@1.2.4").expect("later release");
     let registry = |endpoint| Registry::parse(endpoint).expect("registry origin").into();
     let inventory = |release: &Revision, origin: ReleaseOrigin, text: &'static str| {
         let mut inventory = Inventory::default();
@@ -778,7 +778,7 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
         ),
         inventory(&later, registry("pypi.org"), public_bytes),
     ];
-    let other = Revision::parse("rift://revision/pypi/other@1.2.3").expect("other release");
+    let other = Revision::parse("pkg:pypi/other@1.2.3").expect("other release");
     assert!(
         CollectionSource::new(
             rift_core::FileKey::captured(std::path::Path::new("fixture"), super::CAPTURE),

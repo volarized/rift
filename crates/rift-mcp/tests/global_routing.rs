@@ -1281,7 +1281,7 @@ async fn a_revision_search_with_a_global_scope_refuses_invalid_request() -> Test
         client
             .call_tool(tool_request(
                 "search_retrieval",
-                &json!({"query": "local_beacon", "scope": "all", "revision": "rift://revision/git/main"}),
+                &json!({"query": "local_beacon", "scope": "all", "revision": "main"}),
             ))
             .await,
     )?;
@@ -2447,10 +2447,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     let target = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let request = package_edges_request(std::slice::from_ref(&id))?;
     let answer = call_tool(&client, "edges", request.clone()).await?;
-    assert_eq!(
-        answer["revision"], "rift://revision/cargo/demo@1.0.0",
-        "{answer:#}"
-    );
+    assert_eq!(answer["revision"], "pkg:cargo/demo@1.0.0", "{answer:#}");
     assert_eq!(answer["symbols"][0]["fqdn"], request["symbol"][0]);
     assert_occurrence(
         &answer["symbols"][0],
@@ -2551,7 +2548,7 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     let request = package_edges_request(std::slice::from_ref(&id))?;
     let read = call_tool(&client, "edges", request).await?;
-    let release = "rift://revision/cargo/demo@1.0.0";
+    let release = "pkg:cargo/demo@1.0.0";
     assert_eq!(read["revision"], release, "{read:#}");
     assert!(
         !read["symbols"][0]["candidates"][0]["edges"]
@@ -2752,10 +2749,7 @@ async fn source_selected_package_edges_keep_release_candidates_and_occurrences()
         "source": "rift://source?namespace=cargo&registry=crates.io&package=demo&path=src/lib.rs",
         "direction": "out"
     }))).await?;
-    assert_eq!(
-        answer["revision"], "rift://revision/cargo/demo@1.0.0",
-        "{answer}"
-    );
+    assert_eq!(answer["revision"], "pkg:cargo/demo@1.0.0", "{answer}");
     let symbols = answer["symbols"].as_array().ok_or("candidate entries")?;
     assert_eq!(symbols.len(), 2, "{answer}");
     for (entry, expected) in symbols.iter().zip(&addresses) {
@@ -2777,7 +2771,7 @@ async fn source_selected_package_edges_keep_release_candidates_and_occurrences()
         .collect::<Vec<_>>();
     assert_eq!(symbols.len(), 1, "{requests:#?}");
     assert_eq!(symbols[0]["fqdn"], json!(addresses));
-    assert_eq!(symbols[0]["revision"], "rift://revision/cargo/demo@1.0.0");
+    assert_eq!(symbols[0]["revision"], "pkg:cargo/demo@1.0.0");
     let edges = requests
         .iter()
         .filter(|request| request.uri.contains("/v1/edges"))
@@ -2853,7 +2847,7 @@ async fn shared_empty_collection_passes_native_stats_validation() -> TestResult 
     assert!(page.items.is_empty());
     assert_eq!(page.pagination.total, 0);
     let symbols = serde_json::from_value(serde_json::json!({
-        "fqdn":"rift://symbol/rust/demo#beacon", "revision":"rift://revision/cargo/demo@1.0.0"
+        "fqdn":"rift://symbol/rust/demo#beacon", "revision":"pkg:cargo/demo@1.0.0"
     }))?;
     assert!(
         client.symbols_with_evidence(&symbols).await?.value.symbols[0]

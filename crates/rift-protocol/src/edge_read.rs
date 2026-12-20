@@ -359,7 +359,7 @@ mod tests {
         }
     }
 
-    const RELEASE: &str = "rift://revision/cargo/beacon@1.2.0";
+    const RELEASE: &str = "pkg:cargo/beacon@1.2.0";
 
     #[derive(Clone, Copy)]
     struct Case<'a> {
@@ -473,7 +473,7 @@ mod tests {
                 ..base
             },
             Case {
-                release: Some("rift://revision/cargo/beacon@2.0.0"),
+                release: Some("pkg:cargo/beacon@2.0.0"),
                 ..base
             },
             Case {
@@ -510,7 +510,7 @@ mod tests {
             ),
             (
                 Case {
-                    release: Some("rift://revision/cargo/beacon@2.0.0"),
+                    release: Some("pkg:cargo/beacon@2.0.0"),
                     ..base
                 },
                 EdgeKind::Calls,

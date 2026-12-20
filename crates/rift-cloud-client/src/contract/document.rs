@@ -418,7 +418,7 @@ fn flows() -> Value {
                             "value": {
                                 "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
                                 "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
-                                "revision": "rift://revision/pypi/idna@3.12",
+                                "revision": "pkg:pypi/idna@3.12",
                             },
                         },
                     },
@@ -437,7 +437,7 @@ fn flows() -> Value {
                                 "value": {
                                     "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
                                     "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
-                                    "revision": "rift://revision/pypi/idna@3.12",
+                                    "revision": "pkg:pypi/idna@3.12",
                                     "flows": [{"steps": [
                                         {"symbol": "rift://symbol/python/idna/codec#Codec/encode"},
                                         {"symbol": "rift://symbol/python/idna/core#encode", "kind": "calls"},
@@ -467,7 +467,7 @@ fn symbols() -> Value {
                             "value": {
                                 "fqdn": "rift://symbol/rust/itoa#Buffer",
                                 "context": {"packages": [{"manager":"cargo","registry":"crates.io","name":"itoa","version":"1.0.18"}]},
-                                "revision": "rift://revision/cargo/itoa@1.0.18",
+                                "revision": "pkg:cargo/itoa@1.0.18",
                                 "max_results": 5,
                             },
                         },
@@ -1167,7 +1167,7 @@ fn search_200_documentation() -> Value {
 fn edges_200() -> Value {
     json!({"value":{
         "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
-        "revision":"rift://revision/cargo/demo@1.0.0",
+        "revision":"pkg:cargo/demo@1.0.0",
         "symbols":[{"fqdn":"rift://symbol/rust/demo#entry","candidates":[{
             "sources":["rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25"],
             "edges":[{"from":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25", "to":"rift://symbol/rust/demo#helper", "kind":"call","kinds":["calls"],
@@ -1179,7 +1179,7 @@ fn edges_200() -> Value {
 fn symbols_200_exact() -> Value {
     json!({"value": {
         "analyzer_revision":"analyzer-v1", "corpus_revision":"corpus-v1",
-        "revision":"rift://revision/cargo/itoa@1.0.18",
+        "revision":"pkg:cargo/itoa@1.0.18",
         "symbols":[{"fqdn":"rift://symbol/rust/itoa#Buffer",
             "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/itoa#Buffer","name":"Buffer","kind":"struct","kinds":["type"]},
                 "sources":[{"uri":"rift://source?namespace=cargo&registry=crates.io&package=itoa&revision=1.0.18&path=src/lib.rs#2357-2427","language":"rust","origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"itoa","version":"1.0.18"}}}]}],

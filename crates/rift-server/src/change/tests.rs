@@ -1073,7 +1073,7 @@ fn change_beside_rev_refuses_as_an_invalid_request() -> TestResult {
     let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
 
     let error = fixture
-        .search(&json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "rift://revision/git/main"}))
+        .search(&json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "main"}))
         .expect_err("change beside rev must refuse");
 
     assert_eq!(error.slug(), errors::server::read_invalid::SLUG);

@@ -456,8 +456,7 @@ fn a_history_hit_names_the_last_revision_that_held_it() {
     let hit = SearchHit {
         matched_by: vec![MatchedField::History],
         last_revision: Some(
-            Revision::parse("rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1")
-                .expect("a commit revision"),
+            Revision::parse("1f2080e49da12fee4431e6872630509355cd62d1").expect("a commit revision"),
         ),
         ..placed_symbol_hit(symbol(Some(A_ID), "A"))
     };
@@ -800,7 +799,7 @@ fn every_exceptional_fact_is_written_in_order() {
         &[
             "1 result",
             "\tstruct A",
-            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency pkg:cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\trift://symbol/rust/app/a#A",
         ],
     );
@@ -884,7 +883,7 @@ fn the_origin_is_written_only_when_it_is_not_the_project_default() {
             }),
             source_kind: SourceKind::Authored,
         }),
-        "stdlib rift://revision/stdlib/rustc@1.98.1"
+        "stdlib pkg:stdlib/rustc@1.98.1"
     );
     assert_eq!(
         facts(SymbolOrigin {
@@ -1712,7 +1711,7 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
             "",
             "\t\t↳ constructs (providers: static)",
             "\t\t\tstruct Config",
-            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency pkg:cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\t\t\tat rift://symbol/rust/serde#Config",
             "\t\t\tSettings of a run.",
             "\t\t\tmodified | rift://source?namespace=local&path=old/lib.rs | rift://source?namespace=local&path=new/lib.rs",
@@ -2570,8 +2569,7 @@ fn syntax_fixture() -> SyntaxFixture {
     SyntaxFixture {
         fqdn: SymbolAddress::parse("rift://symbol/rust/app/config#Config")
             .expect("canonical symbol FQDN"),
-        revision: Revision::parse("rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123")
-            .expect("tree revision"),
+        revision: Revision::parse("4e1b6c1ab5d6ddbd.1764460800000123").expect("tree revision"),
         declarations: vec![rift_protocol::read::SourceExcerpt {
             span: rift_protocol::read::SourceUnitSpan {
                 unit: SourceAddress::local_file("src/config.rs").expect("local file"),
@@ -2592,7 +2590,7 @@ fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
     };
     let limits = GraphLimits::default();
     let mut dataset = GraphDataset::builder(limits);
-    let revision = RevisionIri::parse(&fixture.revision.to_string()).expect("syntax revision");
+    let revision = RevisionIri::of(&fixture.revision).expect("syntax revision");
     let count = fixture.read.syntax.as_ref().map_or(0, Vec::len);
     for declaration in &fixture.declarations {
         dataset
@@ -3674,7 +3672,7 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
         let pagination = json!({"page": 1, "pages": 1, "max_results": 10, "total": 1});
 
         let mut symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
-            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "revision": "aaaaaaaaaaaaaaaa.1",
             "symbols": [{"fqdn": head, "candidates": [], "pagination": pagination}],
         }))
         .expect("a symbols answer");
@@ -3684,7 +3682,7 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
         assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources 1/1:\n"));
 
         let mut edges: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(json!({
-            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "revision": "aaaaaaaaaaaaaaaa.1",
             "symbols": [{
                 "fqdn": head,
                 "candidates": [],

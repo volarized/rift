@@ -230,7 +230,7 @@ pub struct CandidateFlow {
     {
         "from": "rift://symbol/typescript/@acme/ui/src/Button#Button",
         "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
-        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "revision": "aaaaaaaaaaaaaaaa.1",
         "page": 1,
         "flows": [{"steps": [
             {"symbol": "rift://symbol/typescript/@acme/ui/src/Button#Button"},
@@ -241,7 +241,7 @@ pub struct CandidateFlow {
         "outcome": "unavailable",
         "from": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
         "to": "rift://symbol/typescript/@acme/ui/src/Button#Button",
-        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "revision": "aaaaaaaaaaaaaaaa.1",
         "reason": "no_results_found"
     }
 ]))]
@@ -436,7 +436,7 @@ mod tests {
 
     const FROM: &str = "rift://symbol/rust/app#main";
     const TO: &str = "rift://symbol/rust/app/parser#parse";
-    const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
+    const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
     fn selected_context_and_revision_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
@@ -462,10 +462,10 @@ mod tests {
     #[test]
     fn reference_requests_accept_resolved_commits() -> Result<(), Box<dyn std::error::Error>> {
         let request: FlowsToolParams = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": "rift://revision/git/main"
+            "from": FROM, "to": TO, "revision": "main"
         }))?;
         let mut answer: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": format!("rift://revision/git/{}", "a".repeat(40)), "flows": []
+            "from": FROM, "to": TO, "revision": "a".repeat(40), "flows": []
         }))?;
         assert!(answer.is_valid_for_request(&request));
         let FlowsToolResult::Flows { revision, .. } = &mut answer else {
@@ -531,7 +531,7 @@ mod tests {
             "from": {"fqdn": FROM, "source": source, "binding": {"resolver":"selected"}},
             "to": source, "page": 2
         }))?;
-        let answer = json!({"from":request.from,"to":request.to,"revision":"rift://revision/cargo/demo@1.0.0",
+        let answer = json!({"from":request.from,"to":request.to,"revision":"pkg:cargo/demo@1.0.0",
             "flows":[{"steps":[{"symbol":FROM,"source":source,"binding":{"resolver":"selected"}}, {"symbol":TO,"kind":"calls","source":source}]}],
             "page": 2, "more": true});
         let decoded: FlowsToolResult = serde_json::from_value(answer.clone())?;

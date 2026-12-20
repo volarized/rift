@@ -1430,7 +1430,7 @@ mod tests {
                 id: SymbolAddress::parse(len).expect("canonical symbol FQDN"),
                 kind: ExactKind("class".to_owned()),
                 origin: python.clone(),
-                revision: release("rift://revision/stdlib/cpython@3.12.9"),
+                revision: release("pkg:stdlib/cpython@3.12.9"),
                 target_origin: None,
             })
             .ok_or("the id names a language")?;
@@ -1464,7 +1464,7 @@ mod tests {
                 id: SymbolAddress::parse(runtime_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: physical.clone(),
-                revision: release("rift://revision/stdlib/python@3.14.3"),
+                revision: release("pkg:stdlib/python@3.14.3"),
                 target_origin: None,
             })
             .ok_or("canonical runtime identity")?;
@@ -1549,7 +1549,7 @@ mod tests {
                 id: SymbolAddress::parse(id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: rust.clone(),
-                revision: release("rift://revision/stdlib/rustc@1.98.1"),
+                revision: release("pkg:stdlib/rustc@1.98.1"),
                 target_origin: None,
             })
             .ok_or("the id names a language")?;

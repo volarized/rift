@@ -2093,7 +2093,7 @@ mod tests {
             let (candidate, _) = graph_fixture_symbol(graph_id(&address));
             json!({"fqdn":address,"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":1}})
         }).collect::<Vec<_>>();
-        json!({"revision":request.get("revision").cloned().unwrap_or(json!("rift://revision/cargo/demo@1.0.0")),"symbols":symbols})
+        json!({"revision":request.get("revision").cloned().unwrap_or(json!("pkg:cargo/demo@1.0.0")),"symbols":symbols})
     }
 
     pub(super) fn graph_edges(request: &Value, incoming: bool) -> Value {
@@ -2456,18 +2456,9 @@ mod tests {
                 .iter()
                 .all(|request| request["direction"] == "out")
         );
-        assert_eq!(
-            requests_seen[0]["revision"],
-            "rift://revision/cargo/demo@1.0.0"
-        );
-        assert_eq!(
-            requests_seen[1]["revision"],
-            "rift://revision/cargo/demo@1.0.0"
-        );
-        assert_eq!(
-            requests_seen[2]["revision"],
-            "rift://revision/cargo/dependency@2.0.0"
-        );
+        assert_eq!(requests_seen[0]["revision"], "pkg:cargo/demo@1.0.0");
+        assert_eq!(requests_seen[1]["revision"], "pkg:cargo/demo@1.0.0");
+        assert_eq!(requests_seen[2]["revision"], "pkg:cargo/dependency@2.0.0");
         assert_eq!(requests_seen.len(), 3);
         assert!(requests_seen.iter().all(|request| request["context"]["packages"]
             == json!([
@@ -2672,7 +2663,7 @@ mod tests {
     }
 
     fn remote_syntax_symbols(request: &Value) -> Value {
-        const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
+        const RELEASE: &str = "pkg:cargo/demo@1.0.0";
         assert_eq!(request["fqdn"], graph_address(ROOT));
         assert_eq!(request["revision"], RELEASE);
         let (mut candidate, _) = graph_fixture_symbol(ROOT);
@@ -2722,7 +2713,6 @@ mod tests {
     #[tokio::test]
     async fn graph_query_reads_remote_syntax_element_pages_at_the_selected_release() -> TestResult {
         use axum::response::IntoResponse as _;
-        const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
         const UNIT: &str = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&pages);
@@ -2805,7 +2795,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(starts, ["0", "13", "0", "13"]);
         assert!(bindings.iter().all(|row| {
-            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == RELEASE)
+            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == "rift://revision/cargo/demo@1.0.0")
         }));
         partial.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_unavailable_syntax(&server).await?;

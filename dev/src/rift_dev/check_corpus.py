@@ -723,7 +723,7 @@ class Corpus:
         ...     return {"type": "literal", "value": str(value), "datatype": "http://www.w3.org/2001/XMLSchema#" + datatype}
         >>> rows = [{**{key: term(value) for key, value in {"name": f"entry{index}", "kind": "function", "language": "typescript", "path": "src/test.ts"}.items()}, "start": term(index * 2, "integer"), "end": term(index * 2 + 1, "integer"), "symbol": {"type": "iri", "value": f"urn:fixture:sample:{index}"}} for index in range(SYMBOL_COUNT)]
         >>> def answer(bindings, page):
-        ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "rift://revision/tree/" + "0" * 64, "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
+        ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "0" * 16 + ".1", "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
         >>> languages = [{"language": language, "enabled": True, "syntax": True, "include": ["**"]} for language in ("rust", "typescript", "typescript:tsx", "markdown")]
         >>> orientation = {"languages": languages}
         >>> client = SimpleNamespace(resource=AsyncMock(return_value=orientation), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))

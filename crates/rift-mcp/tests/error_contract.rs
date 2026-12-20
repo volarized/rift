@@ -290,21 +290,18 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
             "symbols",
             json!({ "name": "beacon", "include": {"history": true} }),
         ),
-        (
-            "symbols",
-            json!({ "name": "beacon", "revision": "rift://revision/git/main" }),
-        ),
+        ("symbols", json!({ "name": "beacon", "revision": "main" })),
         (
             "search",
             serde_json::to_value(query::tool_params(&query::retrieval(
                 &serde_json::from_value(json!({
-                    "query": "beacon", "revision": "rift://revision/git/main"
+                    "query": "beacon", "revision": "main"
                 }))?,
             )?)?)?,
         ),
         (
             "symbols",
-            json!({ "path": "lib.rs", "position": 0, "revision": "rift://revision/git/HEAD~1" }),
+            json!({ "path": "lib.rs", "position": 0, "revision": "HEAD~1" }),
         ),
     ];
     for (tool, request) in failing_requests {

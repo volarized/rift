@@ -181,10 +181,7 @@ impl SymbolCandidatesParams {
                         || (resolved_reference
                             && *key == "revision"
                             && selected.namespace() == crate::identity::SourceNamespace::Local
-                            && crate::revision::Revision::parse(&format!(
-                                "rift://revision/git/{value}"
-                            ))
-                            .is_ok_and(|revision| {
+                            && crate::revision::Revision::parse(value).is_ok_and(|revision| {
                                 matches!(
                                     revision.point(),
                                     crate::revision::RevisionPoint::Reference(_)

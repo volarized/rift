@@ -288,7 +288,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     }
     assert!(!selection.includes(super::VocabularyProperty::Occurrence));
 
-    let revision = Revision::parse(RELEASE).expect("valid release");
+    let revision = Revision::parse("pkg:cargo/demo@1.0.0").expect("valid release");
     let mut graph = GraphDataset::builder(limits);
     for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
         let edge = edge_use(MAIN, provider, 0);
@@ -432,7 +432,7 @@ fn reified_edge_adds_annotations_only_when_the_query_asks() {
         &limits,
     )
     .expect("annotation query parses");
-    let revision = Revision::parse(RELEASE).expect("valid release");
+    let revision = Revision::parse("pkg:cargo/demo@1.0.0").expect("valid release");
     let edge = edge_use(MAIN, "static", 0);
     let mut graph = GraphDataset::builder(limits);
     graph
@@ -1183,7 +1183,8 @@ fn history_projection_preserves_commit_and_release_events() {
     use rift_protocol::revision::Revision;
 
     let commit = HistoryCommit {
-        revision: Revision::parse(COMMIT).expect("commit revision"),
+        revision: Revision::parse("0123456789abcdef0123456789abcdef01234567")
+            .expect("commit revision"),
         path: ProjectPath("lib.rs".to_owned()),
         timestamp: "2026-01-01T00:00:00Z".to_owned(),
         summary: None,
@@ -1192,7 +1193,7 @@ fn history_projection_preserves_commit_and_release_events() {
             email: "fixture@example.com".to_owned(),
         },
     };
-    let release = Revision::parse(RELEASE).expect("release revision");
+    let release = Revision::parse("pkg:cargo/demo@1.0.0").expect("release revision");
     let history = SymbolHistory {
         symbol: symbol("rift://symbol/rust/app/main"),
         edges: vec![

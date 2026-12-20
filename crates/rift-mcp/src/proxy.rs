@@ -4728,7 +4728,7 @@ mod tests {
         ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
             let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let context = json!({"value": "worktree=.", "worktree": self.worktree});
-            let revision = "rift://revision/tree/aaaaaaaaaaaaaaaa.1";
+            let revision = "aaaaaaaaaaaaaaaa.1";
             let answer = match request.name.as_ref() {
                 "symbols" | "edges" => json!({
                     "context": context,
@@ -5065,11 +5065,11 @@ mod tests {
 
     /// The git revision the named initial read selects.
     #[cfg(unix)]
-    const HEAD: &str = "rift://revision/git/HEAD";
+    const HEAD: &str = "HEAD";
 
     /// The commit the backend answers the named initial read at.
     #[cfg(unix)]
-    const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
+    const COMMIT_REVISION: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
 
     #[cfg(unix)]
     async fn answer_named_symbol_requests(
@@ -5093,7 +5093,7 @@ mod tests {
             let answer = json!({"content":[],"structuredContent":{"revision":COMMIT_REVISION,"symbols":[{
                 "fqdn":"rift://symbol/rust/app#load",
                 "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION.trim_start_matches("rift://revision/git/")),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
+                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
             }]}});
             let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
             writing
@@ -5143,10 +5143,7 @@ mod tests {
                 .as_str()
                 .ok_or("source address")?,
         )?;
-        assert_eq!(
-            source.selector("revision"),
-            Some(COMMIT_REVISION.trim_start_matches("rift://revision/git/"))
-        );
+        assert_eq!(source.selector("revision"), Some(COMMIT_REVISION));
         std::fs::remove_file(&registration_path)?;
         symlink(second.path(), &registration_path)?;
         let repeated = CallToolRequestParams::new("symbols")

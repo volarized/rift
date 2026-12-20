@@ -3841,7 +3841,7 @@ mod tests {
         );
         assert_eq!(
             publication.revision.to_string(),
-            "rift://revision/cargo/beacon@1.0.0",
+            "pkg:cargo/beacon@1.0.0",
             "the release lives on the publication, never in its ids"
         );
         let kinds = publication

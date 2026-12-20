@@ -310,10 +310,7 @@ async fn service_context_resolves_a_worktree_revision_before_forwarding() -> Tes
     let calls = local.received();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "search_retrieval");
-    assert_eq!(
-        calls[0].1["revision"],
-        format!("rift://revision/git/{expected}")
-    );
+    assert_eq!(calls[0].1["revision"], expected);
     Ok(())
 }
 
@@ -427,7 +424,7 @@ async fn test_a_combined_query_pages_in_its_context() -> TestResult {
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        revision: Some(format!("{}.1", digit.repeat(16))),
         symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
         ..RecordingUpstream::default()
     };
@@ -468,12 +465,8 @@ async fn test_a_combined_query_pages_in_its_context() -> TestResult {
         .revision
         .ok_or("a combined answer names its revision")?;
     let pinned = revision.to_string();
-    assert!(pinned.starts_with("rift://revision/tree/"), "{pinned}");
     for digit in ["a", "b"] {
-        assert_ne!(
-            pinned,
-            format!("rift://revision/tree/{}.1", digit.repeat(16))
-        );
+        assert_ne!(pinned, format!("{}.1", digit.repeat(16)));
     }
     let pagination = first.pagination.ok_or("first page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (1, 2));
@@ -541,7 +534,7 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
     let registered = tempfile::tempdir()?;
     let proxy = proxy_with_api(&main, registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        revision: Some(format!("{}.1", digit.repeat(16))),
         symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
         ..RecordingUpstream::default()
     };
@@ -764,7 +757,7 @@ async fn combined_query_reads_each_page_after_another_query() -> TestResult {
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        revision: Some(format!("{}.1", digit.repeat(16))),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;

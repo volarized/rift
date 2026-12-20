@@ -1664,7 +1664,7 @@ async fn operation_failure(
                 &serde_json::from_value(serde_json::json!({
                     "from": {"fqdn":"rift://symbol/rust/demo#entry","source":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs"},
                     "to": {"fqdn":"rift://symbol/rust/demo#helper","source":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs"},
-                    "revision": "rift://revision/cargo/demo@1.0.0"
+                    "revision": "pkg:cargo/demo@1.0.0"
                 }))
                 .expect("flows request"),
             )
@@ -2258,7 +2258,7 @@ fn symbol_request() -> SymbolsRequest {
 
 fn symbol_result_json(package: &str, suffix: &str) -> serde_json::Value {
     json!({
- "revision":format!("rift://revision/cargo/{package}@1.0.0"),"symbols":[{"fqdn":format!("rift://symbol/rust/{package}"),"candidates":[{"symbol":{"fqdn":format!("rift://symbol/rust/{package}"),"name":package,"kind":"function"},"sources":[{"uri":format!("rift://source?namespace=cargo&registry=crates.io&package={package}&revision=1.0.0&path=src/{suffix}.rs#0-4"),"language":"rust","origin":{"location":"dependency","package":package_json(package),"source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
+ "revision":format!("pkg:cargo/{package}@1.0.0"),"symbols":[{"fqdn":format!("rift://symbol/rust/{package}"),"candidates":[{"symbol":{"fqdn":format!("rift://symbol/rust/{package}"),"name":package,"kind":"function"},"sources":[{"uri":format!("rift://source?namespace=cargo&registry=crates.io&package={package}&revision=1.0.0&path=src/{suffix}.rs#0-4"),"language":"rust","origin":{"location":"dependency","package":package_json(package),"source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
 }
 
 async fn canonical_symbol_response(
@@ -2994,7 +2994,7 @@ async fn candidate_transport_keeps_order_binding_context_and_publication() {
 async fn candidate_transport_preserves_empty_selections() {
     let request = symbol_request();
     let value = json!({
-        "revision":"rift://revision/cargo/demo@1.0.0",
+        "revision":"pkg:cargo/demo@1.0.0",
         "symbols":[{"fqdn": request.fqdn, "candidates":[], "pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]
     });
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;

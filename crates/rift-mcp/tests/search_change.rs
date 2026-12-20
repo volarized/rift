@@ -352,7 +352,7 @@ async fn search_change_refuses_the_requests_it_cannot_answer() -> TestResult {
 
     let refusals = [
         (
-            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "rift://revision/git/main"}),
+            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "main"}),
             ErrorCode::InvalidRequest,
         ),
         (

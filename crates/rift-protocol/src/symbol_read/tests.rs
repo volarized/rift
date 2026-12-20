@@ -5,7 +5,7 @@ use crate::read::{Symbol, SymbolAddress, SymbolHistory};
 
 const ID: &str = "rift://symbol/rust/app/parser#parse";
 const VIEW: &str = "local0123456789abcdef.1";
-const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
+const COMMIT_REVISION: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
 
 fn symbol() -> Value {
     json!({
@@ -209,9 +209,9 @@ fn released_history() -> Value {
     json!({
         "symbol": PACKAGE_ID,
         "edges": [
-            {"edge": "removed_in_release", "revision": "rift://revision/cargo/demo@2.0.0"},
-            {"edge": "changed_in_release", "revision": "rift://revision/cargo/demo@1.1.0"},
-            {"edge": "introduced_in_release", "revision": "rift://revision/cargo/demo@1.0.0"}
+            {"edge": "removed_in_release", "revision": "pkg:cargo/demo@2.0.0"},
+            {"edge": "changed_in_release", "revision": "pkg:cargo/demo@1.1.0"},
+            {"edge": "introduced_in_release", "revision": "pkg:cargo/demo@1.0.0"}
         ]
     })
 }
@@ -247,7 +247,7 @@ fn release_history_answers_only_for_its_package_owner() {
             .map(|result| result.is_valid_in(&requested, &owner))
     };
     let other_owner =
-        json!([{"edge": "introduced_in_release", "revision": "rift://revision/cargo/other@1.0.0"}]);
+        json!([{"edge": "introduced_in_release", "revision": "pkg:cargo/other@1.0.0"}]);
     assert!(
         !altered("edges", other_owner).expect("valid fixture"),
         "a release of another owner"

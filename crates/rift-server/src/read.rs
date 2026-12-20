@@ -3919,12 +3919,12 @@ pub(crate) mod tests {
         );
         let tree = working.served_revision()?;
         assert!(matches!(tree.point(), RevisionPoint::Tree(_)), "{tree}");
-        let reference = Revision::parse("rift://revision/git/main")?;
+        let reference = Revision::parse("main")?;
         at_head.accept_revision(Some(&reference))?;
         at_head.accept_revision(Some(&commit))?;
         working.accept_revision(Some(&tree))?;
         working.accept_revision(None)?;
-        let release = Revision::parse("rift://revision/cargo/demo@1.0.0")?;
+        let release = Revision::parse("pkg:cargo/demo@1.0.0")?;
         let moved = Revision::tree("0000000000000000.1")?;
         for (service, requested) in [
             (&working, &reference),

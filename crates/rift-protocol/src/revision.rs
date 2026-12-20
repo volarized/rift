@@ -11,28 +11,21 @@ use crate::identity::{
 };
 use crate::read::RevisionId;
 
-/// Prefix shared by every revision IRI.
-pub const REVISION_URI_PREFIX: &str = "rift://revision/";
+/// Scheme that starts the Package URL of a release.
+pub const RELEASE_SCHEME: &str = "pkg:";
 
-/// Longest revision IRI the wire accepts, in bytes.
+/// Longest revision the wire accepts, in bytes.
 pub const REVISION_BYTES_MAX: usize = 8_192;
 
 /// Structural wire pattern. The codec also validates release coordinates and canonical
 /// spelling.
 pub const REVISION_PATTERN: &str = concat!(
-    r"^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*",
-    r"|tree/[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})",
-    r"|stdlib/[a-z][a-z0-9_-]*@[^/?#]+",
-    r"|[a-z][a-z0-9_-]*",
+    r"^(?:[A-Za-z0-9._/-]+(?:~[0-9]*)*",
+    r"|pkg:stdlib/[a-z][a-z0-9_-]*@[^/?#]+",
+    r"|pkg:[a-z][a-z0-9_-]*",
     package_namespace_elements_pattern!(),
     r"@[^@/?#]+)$"
 );
-
-/// Form word of a git revision.
-const GIT_FORM: &str = "git";
-
-/// Form word of a served working tree revision.
-const TREE_FORM: &str = "tree";
 
 /// Hex width of a SHA-1 commit id.
 const SHA1_HEX_BYTES: usize = 40;
@@ -49,7 +42,10 @@ const TREE_SERIAL_DIGITS_MAX: usize = 20;
 /// The field name a request carries a revision under, named by every refusal of one.
 pub const REVISION_FIELD: &str = "revision";
 
-/// One point on the history axis, spelled as an IRI under `rift://revision/`.
+/// One point on the history axis.
+///
+/// A commit is spelled as its id, a git reference as Git takes it, a release as a Package
+/// URL such as `pkg:cargo/demo@1.0.0`, and a served working tree as `<origin>.<serial>`.
 ///
 /// A commit, a release, and a working tree name a point exactly. A git reference names
 /// a point through the repository it is resolved in, so only a request carries one: the
@@ -97,9 +93,9 @@ pub enum RevisionPoint<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevisionViolation {
-    /// The IRI is longer than [`REVISION_BYTES_MAX`] bytes.
+    /// The revision is longer than [`REVISION_BYTES_MAX`] bytes.
     Length,
-    /// The IRI lacks the `rift://revision/` prefix or a form after it.
+    /// The revision is empty.
     Structure,
     /// A git revision names neither a complete commit id nor a reference spelling.
     Reference,
@@ -157,26 +153,22 @@ impl Revision {
     }
 
     /// The revision of one release of a package or runtime owner, as
-    /// `rift://revision/cargo/demo@1.0.0`.
+    /// `pkg:cargo/demo@1.0.0`.
     ///
     /// # Errors
     /// Returns `read_invalid` for invalid release coordinates or an oversized revision.
     pub fn release(owner: &SymbolNamespace, version: &str) -> Result<Self, RiftError> {
-        if !owner.accepts_release(version)
-            || matches!(owner, SymbolNamespace::Package { manager, .. } if [GIT_FORM, TREE_FORM].contains(&manager.as_str()))
-        {
+        if !owner.accepts_release(version) {
             return Err(RevisionViolation::Release.error());
         }
         let namespace = owner.address_namespace();
-        if REVISION_URI_PREFIX.len() + namespace.release_spelling(version).len()
-            > REVISION_BYTES_MAX
-        {
+        if RELEASE_SCHEME.len() + namespace.release_spelling(version).len() > REVISION_BYTES_MAX {
             return Err(RevisionViolation::Length.error());
         }
         Ok(Self(Point::Release(namespace, version.to_owned())))
     }
 
-    /// Parses one revision IRI without resolving it.
+    /// Parses one revision without resolving it.
     ///
     /// # Errors
     /// Returns `read_invalid` naming `revision` and the [`RevisionViolation`] it breaks.
@@ -188,17 +180,15 @@ impl Revision {
         if value.len() > REVISION_BYTES_MAX {
             return Err(RevisionViolation::Length);
         }
-        let rest = value
-            .strip_prefix(REVISION_URI_PREFIX)
-            .ok_or(RevisionViolation::Structure)?;
-        let (form, body) = rest.split_once('/').ok_or(RevisionViolation::Structure)?;
-        match form {
-            GIT_FORM => git_point(body),
-            TREE_FORM if is_tree_revision(body) => Ok(Point::Tree(body.to_owned())),
-            TREE_FORM => Err(RevisionViolation::Tree),
-            _ => parse_release_namespace(rest)
+        if value.is_empty() {
+            return Err(RevisionViolation::Structure);
+        }
+        match value.strip_prefix(RELEASE_SCHEME) {
+            Some(release) => parse_release_namespace(release)
                 .map(|(namespace, version)| Point::Release(namespace, version))
                 .map_err(|_| RevisionViolation::Release),
+            None if is_tree_revision(value) => Ok(Point::Tree(value.to_owned())),
+            None => git_point(value),
         }
         .map(Self)
     }
@@ -300,13 +290,14 @@ fn is_hex(value: &str, width: usize) -> bool {
 
 impl fmt::Display for Revision {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(REVISION_URI_PREFIX)?;
         match &self.0 {
-            Point::Commit(spelling) | Point::Reference(spelling) => {
-                write!(formatter, "{GIT_FORM}/{spelling}")
+            Point::Commit(spelling) | Point::Reference(spelling) | Point::Tree(spelling) => {
+                formatter.write_str(spelling)
             }
-            Point::Tree(digest) => write!(formatter, "{TREE_FORM}/{digest}"),
-            Point::Release(owner, version) => formatter.write_str(&owner.release_spelling(version)),
+            Point::Release(owner, version) => {
+                formatter.write_str(RELEASE_SCHEME)?;
+                formatter.write_str(&owner.release_spelling(version))
+            }
         }
     }
 }
@@ -335,14 +326,14 @@ impl schemars::JsonSchema for Revision {
             "minLength": 1,
             "maxLength": REVISION_BYTES_MAX,
             "pattern": REVISION_PATTERN,
-            "description": "One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.",
+            "description": "One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.",
             "examples": [
-                "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
-                "rift://revision/git/main",
-                "rift://revision/cargo/serde@1.0.228",
-                "rift://revision/npm/@types/node@26.6.4",
-                "rift://revision/stdlib/cpython@3.12.9",
-                "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123"
+                "1f2080e49da12fee4431e6872630509355cd62d1",
+                "main",
+                "pkg:cargo/serde@1.0.228",
+                "pkg:npm/@types/node@26.6.4",
+                "pkg:stdlib/cpython@3.12.9",
+                "4e1b6c1ab5d6ddbd.1764460800000123"
             ]
         })
     }

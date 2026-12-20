@@ -63,7 +63,7 @@ fn partner_and_release_edges_name_no_commit() {
     };
     assert_eq!(edge_commit(&co_change), None);
     let release = HistoryEdge::IntroducedInRelease {
-        revision: Revision::parse("rift://revision/cargo/demo@1.0.0").expect("release revision"),
+        revision: Revision::parse("pkg:cargo/demo@1.0.0").expect("release revision"),
     };
     assert_eq!(edge_commit(&release), None);
 }
@@ -143,10 +143,7 @@ fn the_served_tree_uses_each_pinned_release_once_in_release_order() -> Result<()
     let releases: Vec<String> = uses.iter().map(|used| used.release.to_string()).collect();
     assert_eq!(
         releases,
-        [
-            "rift://revision/cargo/anyhow@1.0.99",
-            "rift://revision/cargo/serde@1.0.228",
-        ]
+        ["pkg:cargo/anyhow@1.0.99", "pkg:cargo/serde@1.0.228",]
     );
     assert!(uses.iter().all(|used| used.workspace == workspace));
     Ok(())

@@ -26,8 +26,8 @@ CONTENT = b"# original\n" + BODY
 START = CONTENT.index(b"def ")
 END = len(CONTENT.rstrip(b"\n"))
 UNIT = project_source_unit(PATH)
-REVISION = "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
-BEFORE = "rift://revision/tree/aaaaaaaaaaaaaaaa.0"
+REVISION = "aaaaaaaaaaaaaaaa.1"
+BEFORE = "aaaaaaaaaaaaaaaa.0"
 LEXICAL_SYMBOL = f"rift://declaration/python/{PATH}/{MARKER}"
 
 
@@ -123,7 +123,7 @@ class EditLexicalTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as connection:
                 connection.execute(
                     "UPDATE lexical_index_state SET tree_revision=?",
-                    (REVISION.removeprefix("rift://revision/tree/"),),
+                    (REVISION,),
                 )
                 connection.commit()
             self.assertEqual(edit.lexical_revision(root), REVISION)
@@ -218,12 +218,8 @@ class EditLexicalTests(unittest.TestCase):
                             edit.lexical_state(root, MARKER, PATH), expected
                         )
                 self.assertIsNone(edit.lexical_state(root, "missing", PATH))
-                self.assertEqual(
-                    edit.lexical_revision(root), "rift://revision/tree/main"
-                )
-                self.assertEqual(
-                    edit.lexical_revision(linked), "rift://revision/tree/linked"
-                )
+                self.assertEqual(edit.lexical_revision(root), "main")
+                self.assertEqual(edit.lexical_revision(linked), "linked")
                 self.assertIsNone(edit.lexical_state(root, MARKER, "other.py"))
                 connection.execute("DELETE FROM repo_lexical_ready WHERE generation=2")
                 connection.commit()
@@ -411,7 +407,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             page = syntax(2)
             row = page["answer"]["bindings"][0]
             if name == "revision":
-                page["revision"] = "rift://revision/tree/bbbbbbbbbbbbbbbb.1"
+                page["revision"] = "bbbbbbbbbbbbbbbb.1"
             elif name == "document":
                 row["unit"] = term(project_source_unit("other.py"), "iri")
             elif name == "scope":

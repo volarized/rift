@@ -12,19 +12,18 @@ fn violation(value: &str) -> String {
 }
 
 #[test]
-fn every_form_round_trips_through_its_iri() {
+fn every_form_round_trips_through_its_spelling() {
     let accepted = [
-        format!("rift://revision/git/{COMMIT}"),
-        format!("rift://revision/git/{TREE}"),
-        "rift://revision/git/main".to_owned(),
-        "rift://revision/git/origin/release-1.2".to_owned(),
-        "rift://revision/git/HEAD~2".to_owned(),
-        format!("rift://revision/tree/{TREE}"),
-        "rift://revision/cargo/serde@1.0.228".to_owned(),
-        "rift://revision/npm/@types/node@26.6.4".to_owned(),
-        "rift://revision/stdlib/cpython@3.12.9".to_owned(),
-        "rift://revision/pypi/demo@1!2.0.post1+local".to_owned(),
-        "rift://revision/go/example.com/~~/demo@2026.10".to_owned(),
+        COMMIT.to_owned(),
+        TREE.to_owned(),
+        "main".to_owned(),
+        "origin/release-1.2".to_owned(),
+        "HEAD~2".to_owned(),
+        "pkg:cargo/serde@1.0.228".to_owned(),
+        "pkg:npm/@types/node@26.6.4".to_owned(),
+        "pkg:stdlib/cpython@3.12.9".to_owned(),
+        "pkg:pypi/demo@1!2.0.post1+local".to_owned(),
+        "pkg:go/example.com/~~/demo@2026.10".to_owned(),
     ];
     for value in accepted {
         let revision = Revision::parse(&value).expect("accepted revision");
@@ -34,13 +33,13 @@ fn every_form_round_trips_through_its_iri() {
 
 #[test]
 fn a_git_revision_names_a_commit_only_with_a_complete_lowercase_id() {
-    let commit = Revision::parse(&format!("rift://revision/git/{COMMIT}")).expect("commit");
+    let commit = Revision::parse(COMMIT).expect("commit");
     assert_eq!(commit.point(), RevisionPoint::Commit(COMMIT));
     assert_eq!(commit, Revision::commit(COMMIT).expect("commit"));
-    let short = Revision::parse("rift://revision/git/1f2080e").expect("short id");
+    let short = Revision::parse("1f2080e").expect("short id");
     assert_eq!(short.point(), RevisionPoint::Reference("1f2080e"));
     let upper = COMMIT.to_uppercase();
-    let reference = Revision::parse(&format!("rift://revision/git/{upper}")).expect("reference");
+    let reference = Revision::parse(&upper).expect("reference");
     assert_eq!(reference.point(), RevisionPoint::Reference(upper.as_str()));
     assert!(Revision::commit("main").is_err());
     assert_eq!(
@@ -51,7 +50,7 @@ fn a_git_revision_names_a_commit_only_with_a_complete_lowercase_id() {
 
 #[test]
 fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
-    let release = Revision::parse("rift://revision/cargo/serde@1.0.228").expect("ok");
+    let release = Revision::parse("pkg:cargo/serde@1.0.228").expect("ok");
     let owner = SymbolNamespace::Package {
         manager: "cargo".to_owned(),
         registry: "crates.io".to_owned(),
@@ -76,6 +75,9 @@ fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
     assert_eq!(tree.release_version(), None);
     assert!(Revision::release(&SymbolNamespace::Local, "1.0.0").is_err());
     assert!(Revision::tree(COMMIT).is_err());
+    for serial in ["0123", "18446744073709551616"] {
+        assert!(Revision::tree(&format!("4e1b6c1ab5d6ddbd.{serial}")).is_err());
+    }
     for serial in ["0", "18446744073709551615"] {
         assert!(Revision::tree(&format!("4e1b6c1ab5d6ddbd.{serial}")).is_ok());
     }
@@ -83,64 +85,33 @@ fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
 
 #[test]
 fn each_broken_spelling_names_its_violation() {
-    let long = format!("rift://revision/git/{}", "a".repeat(REVISION_BYTES_MAX));
+    let long = "a".repeat(REVISION_BYTES_MAX + 1);
     let refused = [
         (long.as_str(), RevisionViolation::Length),
-        ("rift://symbol/git/main", RevisionViolation::Structure),
-        ("rift://revision/git", RevisionViolation::Structure),
-        ("rift://revision/git/main^2", RevisionViolation::Reference),
-        ("rift://revision/git/HEAD@{1}", RevisionViolation::Reference),
-        ("rift://revision/git//main", RevisionViolation::Reference),
-        ("rift://revision/tree/abc", RevisionViolation::Tree),
-        // The digest form a working tree had before its revision became a counter.
-        (
-            "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
-            RevisionViolation::Tree,
-        ),
+        ("", RevisionViolation::Structure),
+        ("rift://symbol/git/main", RevisionViolation::Reference),
+        ("main^2", RevisionViolation::Reference),
+        ("HEAD@{1}", RevisionViolation::Reference),
+        ("/main", RevisionViolation::Reference),
         // A serial has one spelling: no leading zero, no sign, and a `u64`.
+        ("4e1b6c1ab5d6ddbd.+123", RevisionViolation::Reference),
+        ("pkg:git", RevisionViolation::Release),
+        ("pkg:cargo/serde", RevisionViolation::Release),
+        ("pkg:local/app@1.0.0", RevisionViolation::Release),
+        ("pkg:stdlib/cpython@3.12", RevisionViolation::Release),
         (
-            "rift://revision/tree/4e1b6c1ab5d6ddbd.0123",
-            RevisionViolation::Tree,
-        ),
-        (
-            "rift://revision/tree/4e1b6c1ab5d6ddbd.+123",
-            RevisionViolation::Tree,
-        ),
-        (
-            "rift://revision/tree/4e1b6c1ab5d6ddbd.18446744073709551616",
-            RevisionViolation::Tree,
-        ),
-        ("rift://revision/cargo/serde", RevisionViolation::Release),
-        (
-            "rift://revision/local/app@1.0.0",
+            "pkg:cargo/crates%2Eio/serde@1.0.228",
             RevisionViolation::Release,
         ),
+        ("pkg:npm/@types@26.6.4", RevisionViolation::Release),
+        ("pkg:stdlib/@3.12.9", RevisionViolation::Release),
         (
-            "rift://revision/stdlib/cpython@3.12",
+            "pkg:cargo/crates.io/serde@1.0.228",
             RevisionViolation::Release,
         ),
-        (
-            "rift://revision/cargo/crates%2Eio/serde@1.0.228",
-            RevisionViolation::Release,
-        ),
-        (
-            "rift://revision/npm/@types@26.6.4",
-            RevisionViolation::Release,
-        ),
-        ("rift://revision/stdlib/@3.12.9", RevisionViolation::Release),
-        (
-            "rift://revision/cargo/crates.io/serde@1.0.228",
-            RevisionViolation::Release,
-        ),
-        (
-            "rift://revision/cargo/serde@^1.0.0",
-            RevisionViolation::Release,
-        ),
-        ("rift://revision/pypi/demo@>=1", RevisionViolation::Release),
-        (
-            "rift://revision/cargo/serde@1.0.228/src",
-            RevisionViolation::Release,
-        ),
+        ("pkg:cargo/serde@^1.0.0", RevisionViolation::Release),
+        ("pkg:pypi/demo@>=1", RevisionViolation::Release),
+        ("pkg:cargo/serde@1.0.228/src", RevisionViolation::Release),
     ];
     for (value, expected) in refused {
         let message = violation(value);
@@ -152,7 +123,7 @@ fn each_broken_spelling_names_its_violation() {
 }
 
 #[test]
-fn release_constructor_enforces_wire_length_and_reserved_forms() {
+fn release_constructor_enforces_wire_length() {
     let owner = |manager: &str, name: String| SymbolNamespace::Package {
         manager: manager.into(),
         registry: "registry.example".into(),
@@ -164,19 +135,16 @@ fn release_constructor_enforces_wire_length_and_reserved_forms() {
         Revision::release(&owner("custom", oversized_name), &version),
         Err(error) if error.message().contains(RevisionViolation::Length.as_str())
     ));
-    for reserved in ["git", "tree"] {
-        assert!(Revision::release(&owner(reserved, "demo".into()), "1.0.0").is_err());
-    }
 }
 
 #[test]
-fn serde_spells_the_iri_and_refuses_a_broken_one() {
+fn serde_spells_the_revision_and_refuses_a_broken_one() {
     let revision = Revision::tree(TREE).expect("tree");
     let value = serde_json::to_value(&revision).expect("serialize");
-    assert_eq!(value, json!(format!("rift://revision/tree/{TREE}")));
+    assert_eq!(value, json!(TREE));
     let decoded: Revision = serde_json::from_value(value).expect("deserialize");
     assert_eq!(decoded, revision);
-    let refused = serde_json::from_value::<Revision>(json!("rift://revision/tree/0"));
+    let refused = serde_json::from_value::<Revision>(json!("main^2"));
     assert!(refused.is_err());
 }
 
@@ -195,5 +163,5 @@ fn the_schema_pattern_and_the_codec_accept_the_same_examples() {
             "codec accepts {spelling}"
         );
     }
-    assert!(!validator.is_valid(&json!("rift://revision/git/main^2")));
+    assert!(!validator.is_valid(&json!("main^2")));
 }

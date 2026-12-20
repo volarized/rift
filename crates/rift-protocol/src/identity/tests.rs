@@ -120,7 +120,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
     );
     assert_eq!(
         package.release().expect("release").to_string(),
-        "rift://revision/cargo/demo@1.0.0"
+        "pkg:cargo/demo@1.0.0"
     );
     let mut ranged = json.clone();
     ranged["version"] = serde_json::json!("^1.0");
@@ -135,7 +135,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
     ));
     assert_eq!(
         runtime.release().expect("release").to_string(),
-        "rift://revision/stdlib/cpython@3.12.9"
+        "pkg:stdlib/cpython@3.12.9"
     );
     let partial = RuntimeIdentity {
         runtime: "cpython".into(),

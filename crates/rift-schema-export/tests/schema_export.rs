@@ -84,7 +84,7 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         // A revision carries a commit, release, or tree digest in place of a path.
         if pattern.starts_with("^rift://symbol/")
             || pattern.starts_with("^rift://source\\?")
-            || pattern.starts_with("^rift://revision/")
+            || pattern.starts_with("^pkg:")
         {
             continue;
         }

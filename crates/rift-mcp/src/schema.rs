@@ -114,6 +114,16 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     if has_path_field(example) {
         return true;
     }
+    let project_revision = example
+        .get(rift_protocol::revision::REVISION_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|revision| {
+            !Revision::parse(revision)
+                .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
+        });
+    if project_revision {
+        return true;
+    }
     let mut addresses = Vec::new();
     example_addresses(example, &mut addresses);
     addresses.iter().any(|address| {
@@ -123,9 +133,6 @@ fn names_a_project(example: &serde_json::Value) -> bool {
                     .get("context")
                     .and_then(|value| serde_json::from_value::<SymbolNamespace>(value.clone()).ok())
                     .is_none_or(|context| context.is_local())
-        } else if address.starts_with("rift://revision/") {
-            !Revision::parse(address)
-                .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
         } else {
             rift_protocol::identity::SourceAddress::parse(address).is_ok_and(|source| {
                 source.namespace() == rift_protocol::identity::SourceNamespace::Local

@@ -3608,7 +3608,7 @@ pub fn unlocated() {}
         let seed = crate::traversal::tests::graph_identity("beacon");
         for (extra, slug, context_key, context_value) in [
             (
-                json!({"revision": "rift://revision/git/main"}),
+                json!({"revision": "main"}),
                 errors::server::read_unsupported::SLUG,
                 "capability",
                 "traversal at a revision",

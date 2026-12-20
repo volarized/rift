@@ -36,6 +36,8 @@ const SOURCE_UNIT_PREFIX: &str = rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 const REVISION_PREFIX: &str = "rift://revision/";
 /// IRI prefix of a git commit revision, which the dataset also types `Commit`.
 const COMMIT_PREFIX: &str = "rift://revision/git/";
+/// IRI prefix of a served working tree revision.
+const TREE_PREFIX: &str = "rift://revision/tree/";
 
 /// One revision a history or dependency fact names: `rift://revision/git/<commit sha>`, a
 /// package or runtime release, or a served working tree.
@@ -50,6 +52,45 @@ impl RevisionIri {
     /// Returns `graph_identity_invalid` when `value` is no IRI under `rift://revision/`.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
         identity_iri(value, REVISION_PREFIX).map(Self)
+    }
+
+    /// The graph node of `revision`: a commit, a release or a served working tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns `graph_identity_invalid` when the revision does not spell an IRI.
+    pub fn of(revision: &rift_protocol::revision::Revision) -> Result<Self, RiftError> {
+        use rift_protocol::revision::{RELEASE_SCHEME, RevisionPoint};
+        let spelled = revision.to_string();
+        let value = match revision.point() {
+            RevisionPoint::Commit(id) | RevisionPoint::Reference(id) => {
+                format!("{COMMIT_PREFIX}{id}")
+            }
+            RevisionPoint::Tree(tree) => format!("{TREE_PREFIX}{tree}"),
+            RevisionPoint::Release(..) => format!(
+                "{REVISION_PREFIX}{}",
+                spelled.strip_prefix(RELEASE_SCHEME).unwrap_or(&spelled)
+            ),
+        };
+        Self::parse(&value)
+    }
+
+    /// The revision this graph node stands for.
+    ///
+    /// # Errors
+    ///
+    /// Returns `read_invalid` when the node spells no revision.
+    pub fn revision(&self) -> Result<rift_protocol::revision::Revision, RiftError> {
+        use rift_protocol::revision::{RELEASE_SCHEME, Revision};
+        let value = self.as_str();
+        if let Some(git) = value.strip_prefix(COMMIT_PREFIX) {
+            return Revision::parse(git);
+        }
+        if let Some(tree) = value.strip_prefix(TREE_PREFIX) {
+            return Revision::tree(tree);
+        }
+        let release = value.strip_prefix(REVISION_PREFIX).unwrap_or(value);
+        Revision::parse(&format!("{RELEASE_SCHEME}{release}"))
     }
 
     /// The IRI as written.
@@ -357,7 +398,7 @@ impl GraphDatasetBuilder {
             self.insert(GraphFact::History {
                 symbol: &history.symbol,
                 event,
-                revision: &RevisionIri::parse(&revision.to_string())?,
+                revision: &RevisionIri::of(revision)?,
             })?;
         }
         Ok(())

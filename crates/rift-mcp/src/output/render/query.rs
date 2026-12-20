@@ -518,7 +518,7 @@ mod tests {
         let sha1 = format!("12345678{}", "a".repeat(32));
         let sha256 = format!("abcdef01{}", "b".repeat(56));
         let literal = |value: &str| serde_json::json!({ "type": "literal", "value": value, "datatype": XSD_STRING });
-        let release = "rift://revision/cargo/demo@1.0.0";
+        let release = "pkg:cargo/demo@1.0.0";
         let structured = serde_json::json!({
             "answer": {
                 "result": "bindings",

@@ -135,7 +135,7 @@ impl AdjacencyWalk<'_> {
                 named.push(None);
                 continue;
             }
-            let selected_revision = RevisionIri::parse(&declaration.revision.to_string())?;
+            let selected_revision = RevisionIri::of(&declaration.revision)?;
             let existing = self.acquired.named_package_symbols.get(&declaration.id);
             let held = existing.filter(|(_, revision)| revision == &selected_revision);
             if held.is_some_and(|(symbol, _)| symbol.registry.as_ref() != registry) {
