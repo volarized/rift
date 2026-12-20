@@ -2123,9 +2123,7 @@ impl RiftMcp {
     }
 
     /// Reads the sources of each `symbol`, in request order, in what `context` names.
-    /// Full `binding` and `source` selection precedes grouping, result bounds and paging.
-    /// `include` requests source signatures or documentation, including fileless sources.
-    /// Empty candidates establish absence; unavailable selections report a typed reason.
+    /// `source` selects one source; `include` names the parts of each source.
     #[tool(title = "Read symbols", annotations(read_only_hint = true))]
     async fn symbols(
         &self,
@@ -2143,7 +2141,9 @@ impl RiftMcp {
                     .await
                     .map(|Json(mut answer)| {
                         answer.context = Some(context.clone());
-                        Json(answer)
+                        Json(rift_protocol::mcp_symbol::SymbolsResult::present(
+                            answer, &params,
+                        ))
                     })
                     .map_err(|failure| {
                         candidates::naming_context(
@@ -8658,20 +8658,20 @@ done
         .map_err(|_| "a history read waits on no fill")??
         .0;
         let [
-            rift_protocol::symbol_read::SymbolCandidatesResult {
-                fqdn, candidates, ..
+            rift_protocol::mcp_symbol::SymbolEntry {
+                symbol, sources, ..
             },
         ] = answer.symbols.as_slice()
         else {
             return Err("canonical beacon must be found".into());
         };
         assert_eq!(
-            fqdn.as_str(),
+            symbol.as_str(),
             request["symbol"].as_str().ok_or("public address")?
         );
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].sources.len(), 1);
-        let source = &candidates[0].sources[0].uri;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].line, Some(1));
+        let source = &sources[0].source;
         assert_eq!(
             source.target(),
             &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
@@ -9544,16 +9544,15 @@ done
         let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
         let first = read().await?.0;
         let [
-            rift_protocol::symbol_read::SymbolCandidatesResult {
-                fqdn, candidates, ..
+            rift_protocol::mcp_symbol::SymbolEntry {
+                symbol, sources, ..
             },
         ] = first.symbols.as_slice()
         else {
             return Err(format!("one canonical beacon must be found: {first:?}").into());
         };
-        assert_eq!(fqdn, &params.symbol.as_slice()[0]);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].sources.len(), 1);
+        assert_eq!(symbol, &params.symbol.as_slice()[0]);
+        assert_eq!(sources.len(), 1);
         assert!(
             !first
                 .warnings
@@ -11689,13 +11688,10 @@ done
             .symbols(Parameters(request), rmcp::model::Extensions::default())
             .await
             .map_err(rmcp::ErrorData::from)?;
-        let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } =
-            symbols.symbols.remove(0);
-        assert_eq!(candidates.len(), 1);
-        let found = &candidates[0];
-        assert_eq!(found.symbol.name, "BLOB");
+        let found = symbols.symbols.remove(0);
+        assert_eq!(found.name.as_deref(), Some("BLOB"));
         assert_eq!(found.sources.len(), 1);
-        let uri = found.sources[0].uri.clone();
+        let uri = found.sources[0].source.clone();
         assert_eq!(
             uri.target(),
             &rift_protocol::identity::SourceTarget::Path("src/blob.rs".into())

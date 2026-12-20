@@ -514,7 +514,8 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
                 .as_object_mut()
                 .ok_or("symbol result")?
                 .remove("corpus_revision");
-            let result = serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsResult>(value)?;
+            let result =
+                serde_json::from_value::<rift_protocol::mcp_symbol::SymbolCandidateReads>(value)?;
             let request: rift_protocol::mcp_symbol::SymbolsRequest = serde_json::from_value(
                 json!({"fqdn":"rift://symbol/rust/itoa#Buffer","max_results":5}),
             )?;
@@ -712,7 +713,7 @@ fn exact_symbol_contract_rejects_name_selectors_and_hit_pages() -> TestResult {
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/PackageSymbolPage"});
-    assert_invalid(&document, "200 response must use SymbolsResult")?;
+    assert_invalid(&document, "200 response must use SymbolCandidateReads")?;
     Ok(())
 }
 

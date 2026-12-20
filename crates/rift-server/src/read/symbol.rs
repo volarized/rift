@@ -118,6 +118,7 @@ impl ReadService {
         let mut answer = catalog
             .read(request)
             .map_err(|reason| symbol_read_error(reason, request))?;
+        self.place_sources(&mut answer);
         if answer.pagination.total == 0 {
             answer.library = self.unread_library(&request.fqdn)?;
             if answer.library.is_none() {
@@ -125,6 +126,27 @@ impl ReadService {
             }
         }
         Ok(answer)
+    }
+
+    /// Sets the line where each local source of `answer` begins, read from the served file.
+    /// A source whose file the index does not hold keeps no line.
+    fn place_sources(&self, answer: &mut rift_protocol::symbol_read::SymbolCandidatesResult) {
+        for source in answer
+            .candidates
+            .iter_mut()
+            .flat_map(|candidate| candidate.sources.iter_mut())
+        {
+            let Some(range) = source.uri.range() else {
+                continue;
+            };
+            let Ok(path) = super::source_bytes::publication_path(&source.uri.without_range())
+            else {
+                continue;
+            };
+            if let Some(file) = self.index.file(&path) {
+                source.line = Some(rift_core::line::line_number_at(file.source(), range.start));
+            }
+        }
     }
 
     /// The served symbols closest to `id` when the served tree has no symbol at `id`; empty

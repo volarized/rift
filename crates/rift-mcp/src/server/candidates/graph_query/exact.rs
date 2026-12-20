@@ -171,7 +171,7 @@ pub(super) async fn candidate_pages(
     client: &rift_cloud_client::GlobalClient,
     request: &SymbolsRequest,
     publication: &mut rift_protocol::context::PublicationAgreement,
-) -> Result<rift_protocol::mcp_symbol::SymbolsResult, RiftError> {
+) -> Result<rift_protocol::mcp_symbol::SymbolCandidateReads, RiftError> {
     let mut answer = client.symbols_with_evidence(request).await?;
     publication
         .observe(&answer.evidence)

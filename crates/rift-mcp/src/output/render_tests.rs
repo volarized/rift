@@ -2651,6 +2651,8 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 .expect("source address"),
             language: logical.language.clone(),
             origin: logical.origin.clone(),
+            line: None,
+            visibility: None,
             signatures: vec![
                 serde_json::from_value(
                     serde_json::json!({"display":declaration.text,"language":logical.language}),
@@ -2660,7 +2662,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
             documentation: logical.documentation.clone(),
         })
         .collect();
-    rift_protocol::mcp_symbol::SymbolsResult {
+    presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
         context: None,
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![SymbolCandidatesResult {
@@ -2680,7 +2682,33 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
             closest: Vec::new(),
         }],
         warnings: fixture.warnings.clone(),
-    }
+    })
+}
+
+/// The `symbols` answer that presents `reads` with every part included.
+fn presented(
+    reads: rift_protocol::mcp_symbol::SymbolCandidateReads,
+) -> rift_protocol::mcp_symbol::SymbolsResult {
+    let symbols = reads
+        .symbols
+        .iter()
+        .map(|read| read.fqdn.clone())
+        .collect::<Vec<_>>();
+    let params: rift_protocol::mcp_symbol::SymbolsParams =
+        serde_json::from_value(json!({ "symbol": symbols })).expect("symbols arguments");
+    rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params)
+}
+
+/// The `symbols` answer of the one read `read`.
+fn presented_one(
+    read: rift_protocol::symbol_read::SymbolCandidatesResult,
+) -> rift_protocol::mcp_symbol::SymbolsResult {
+    presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
+        context: None,
+        revision: tree_revision(),
+        symbols: vec![read],
+        warnings: Vec::new(),
+    })
 }
 
 // Symbol source answers.
@@ -3122,7 +3150,7 @@ fn output_allocation_cost() {
 fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() {
     let answer =
         candidate_example("rift://source?namespace=stdlib&runtime=rust&revision=1.98&key=A");
-    let text = rendered(&answer);
+    let text = rendered(&presented_one(answer));
     assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
     assert!(text.contains("key=A"), "{text}");
     assert!(!text.contains("path="), "{text}");
@@ -3139,16 +3167,14 @@ fn candidate_example(uri: &str) -> rift_protocol::symbol_read::SymbolCandidatesR
 }
 
 #[test]
-fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
+fn canonical_symbol_render_keeps_location_and_documentation() {
     let answer = candidate_example(
         "rift://source?namespace=local&project=local&worktree=local&path=a.rs#0-9",
     );
-    let text = rendered(&answer);
-    assert_eq!(text.lines().nth(1), Some("sources 2/2:"), "{text}");
-    assert!(text.contains("module: app"), "{text}");
-    assert!(text.contains("path=a.rs#0-9"), "{text}");
-    assert!(text.contains("struct A;"), "{text}");
-    assert!(text.contains("A source."), "{text}");
+    let text = rendered(&presented_one(answer));
+    assert_eq!(text.lines().nth(1), Some("sources (2/2):"), "{text}");
+    assert!(text.contains("path=a.rs#0-9 :"), "{text}");
+    assert!(text.contains("doc: A source."), "{text}");
     assert_no_trailing_space(&text);
 }
 
@@ -3159,32 +3185,23 @@ fn local_symbols_render_plural_sources_with_one_based_pages() {
         let mut candidate = candidate_example(uri);
         let rift_protocol::symbol_read::SymbolCandidatesResult { pagination, .. } = &mut candidate;
         pagination.page = page;
-        let answer = rift_protocol::mcp_symbol::SymbolsResult {
-            context: None,
-            revision: tree_revision(),
-            symbols: vec![candidate],
-            warnings: Vec::new(),
-        };
-        let wire = serde_json::to_value(&answer).expect("candidate response");
+        let answer = presented_one(candidate);
+        let wire = serde_json::to_value(&answer).expect("symbols response");
         golden(
             &answer,
             &[
                 "rift://symbol/rust/app/a#A",
-                &format!("sources {page}/2:"),
-                "candidate:",
-                "\tmodule: app",
-                &format!("\t{uri}"),
-                "\t\trust",
-                "\t\tstruct A;",
-                "\t\tA source.",
+                &format!("sources ({page}/2):"),
+                &format!("  {uri} :"),
+                "    doc: A source.",
             ],
         );
         assert_eq!(
             serde_json::to_value(&answer).expect("unchanged response"),
             wire
         );
-        assert_eq!(wire["symbols"][0]["pagination"]["max_results"], 1);
-        assert_eq!(wire["symbols"][0]["pagination"]["total"], 2);
+        assert_eq!(wire["symbols"][0]["page"], page);
+        assert_eq!(wire["symbols"][0]["pages"], 2);
     }
 }
 
@@ -3203,9 +3220,8 @@ fn symbols_render_each_source_with_requested_metadata() {
         .iter()
         .map(|source| source.uri.to_string())
         .collect::<Vec<_>>();
-    let text = rendered(&answer);
-    assert_eq!(text.matches("struct A;").count(), 2);
-    assert_eq!(text.matches("A source.").count(), 2);
+    let text = rendered(&presented_one(answer));
+    assert_eq!(text.matches("doc: A source.").count(), 2);
     for uri in uris {
         assert!(text.contains(&uri), "{text}");
     }
@@ -3313,7 +3329,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
 fn a_missing_symbol_names_the_closest_symbols_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
     let address = |text: &str| SymbolAddress::parse(text).expect("public address");
-    let answer = rift_protocol::mcp_symbol::SymbolsResult {
+    let answer = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
         context: Some(answer_context("worktree=.")),
         revision: tree_revision(),
         symbols: vec![SymbolCandidatesResult {
@@ -3327,7 +3343,7 @@ fn a_missing_symbol_names_the_closest_symbols_in_text() {
             ],
         }],
         warnings: Vec::new(),
-    };
+    });
     golden(
         &answer,
         &[
@@ -3344,7 +3360,7 @@ fn a_missing_symbol_names_the_closest_symbols_in_text() {
 fn a_standard_library_symbol_names_its_library_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
     let fqdn = SymbolAddress::parse("rift://symbol/rust/core/result#Result").expect("address");
-    let answer = rift_protocol::mcp_symbol::SymbolsResult {
+    let answer = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
         context: Some(answer_context("worktree=.")),
         revision: tree_revision(),
         symbols: vec![SymbolCandidatesResult {
@@ -3358,7 +3374,7 @@ fn a_standard_library_symbol_names_its_library_in_text() {
             closest: Vec::new(),
         }],
         warnings: Vec::new(),
-    };
+    });
     golden(
         &answer,
         &[
@@ -3383,16 +3399,16 @@ fn unavailable_search(
 
 #[test]
 fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
-    let mut answer = rift_protocol::mcp_symbol::SymbolsResult {
+    let mut answer = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
         context: None,
         revision: tree_revision(),
         symbols: vec![candidate_example(
             "rift://source?namespace=local&path=a.rs#0-9",
         )],
         warnings: vec![ReadWarning::GlobalAccessDisabled],
-    };
+    });
     answer.log_warnings();
-    assert!(rendered(&answer).contains("struct A;"));
+    assert!(rendered(&answer).contains("doc: A source."));
 }
 
 #[test]
@@ -3641,7 +3657,7 @@ fn syntax_allocation_fixture_keeps_every_element_and_source() {
 }
 
 #[test]
-fn empty_documentation_keeps_the_candidate_symbol_label() {
+fn empty_documentation_keeps_the_symbol_and_its_source() {
     let mut candidate = candidate_example("rift://source?namespace=local&path=a.rs#0-9");
     for source in candidate
         .candidates
@@ -3650,8 +3666,8 @@ fn empty_documentation_keeps_the_candidate_symbol_label() {
     {
         source.documentation.clear();
     }
-    let text = rendered(&candidate);
-    assert!(text.contains("struct A;"), "{text}");
+    let text = rendered(&presented_one(candidate));
+    assert!(text.contains("path=a.rs#0-9 :"), "{text}");
     assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
 }
 
@@ -3728,17 +3744,15 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
             context.value,
             "{line}"
         );
-        let pagination = json!({"page": 1, "pages": 1, "max_results": 10, "total": 1});
 
         let mut symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
-            "revision": "aaaaaaaaaaaaaaaa.1",
-            "symbols": [{"fqdn": head, "candidates": [], "pagination": pagination}],
+            "symbols": [{"symbol": head, "sources": [], "page": 1, "pages": 1}],
         }))
         .expect("a symbols answer");
         symbols.context = Some(context.clone());
         let symbol_text = rendered(&symbols);
         assert_element_head("symbols", &symbol_text, head, line);
-        assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources 1/1:\n"));
+        assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources (1/1):\n"));
 
         let mut edges: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(json!({
             "revision": "aaaaaaaaaaaaaaaa.1",

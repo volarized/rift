@@ -1,5 +1,5 @@
 use super::validate_request;
-use rift_protocol::mcp_symbol::{SymbolsRequest, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use serde_json::{Value, json};
 
 fn request() -> SymbolsRequest {
@@ -10,7 +10,7 @@ fn response() -> Value {
     json!({"revision":"pkg:cargo/demo@1.0.0","symbols":[{"fqdn":"rift://symbol/rust/demo#Beacon","candidates":[{"symbol":{"fqdn":"rift://symbol/rust/demo#Beacon","name":"Beacon","kind":"struct"},"sources":[{"uri":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-12","language":"rust","origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}}}]}],"pagination":{"page":1,"pages":1,"max_results":2,"total":1}}]})
 }
 fn valid(value: Value, request: &SymbolsRequest) -> bool {
-    serde_json::from_value::<SymbolsResult>(value)
+    serde_json::from_value::<SymbolCandidateReads>(value)
         .is_ok_and(|answer| answer.is_valid_for_request(request))
 }
 

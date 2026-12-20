@@ -483,7 +483,13 @@ async fn capture_paged_examples(
     let request = symbol_request(&id)?;
     let address = request["symbol"].as_str().ok_or("public symbol address")?;
     let all = capture_tool(client, "symbols", request.clone(), false).await?;
-    assert_eq!(all["json"]["symbols"][0]["pagination"]["total"], 2, "{all}");
+    assert_eq!(
+        all["json"]["symbols"][0]["sources"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{all}"
+    );
     let first = capture_tool(
         client,
         "symbols",
@@ -498,10 +504,7 @@ async fn capture_paged_examples(
         false,
     )
     .await?;
-    assert_eq!(
-        next["json"]["symbols"][0]["pagination"]["page"], 2,
-        "{next}"
-    );
+    assert_eq!(next["json"]["symbols"][0]["page"], 2, "{next}");
     let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
     assert_eq!(lines.next(), Some(address), "{next}");
     assert_eq!(
@@ -510,8 +513,11 @@ async fn capture_paged_examples(
         "{next}"
     );
     assert_eq!(lines.next(), Some(""), "{next}");
-    assert_eq!(lines.next().map(str::trim), Some("sources 2/2:"), "{next}");
-    assert!(lines.any(|line| line == "candidate:"), "{next}");
+    assert_eq!(
+        lines.next().map(str::trim),
+        Some("sources (2/2):"),
+        "{next}"
+    );
     for (name, example) in [
         ("multi-declaration-full", all),
         ("multi-declaration-first", first),
@@ -535,12 +541,8 @@ async fn capture_missing_examples(
         .to_owned();
     let missing = capture_tool(client, "symbols", symbol_request(&missing_id)?, false).await?;
     assert_eq!(
-        missing["json"]["symbols"][0]["candidates"],
+        missing["json"]["symbols"][0]["sources"],
         json!([]),
-        "{missing}"
-    );
-    assert_eq!(
-        missing["json"]["symbols"][0]["pagination"]["total"], 0,
         "{missing}"
     );
     examples.insert("missing-symbol".to_owned(), missing);
@@ -606,14 +608,14 @@ async fn capture_local_symbol_examples(
         (
             "local-symbol",
             "symbols",
-            json!({"symbol": symbol_request(&symbol)?["symbol"], "include":["signatures","documentation"]}),
+            json!({"symbol": symbol_request(&symbol)?["symbol"], "include":["documentation"]}),
             false,
         ),
         ("local-edges", "edges", local_edges_request(&symbol)?, false),
         (
             "local-symbol-selection",
             "symbols",
-            symbol_request(&symbol)?,
+            json!({"symbol": symbol_request(&symbol)?["symbol"], "include": []}),
             false,
         ),
         (
@@ -633,7 +635,7 @@ async fn capture_local_symbol_examples(
         queries.insert(name.to_owned(), example);
     }
     let local = &queries["local-symbol"]["json"]["symbols"][0];
-    let uri = local["candidates"][0]["sources"][0]["uri"]
+    let uri = local["sources"][0]["source"]
         .as_str()
         .ok_or("candidate source URI")?
         .to_owned();
@@ -696,34 +698,32 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         .to_owned();
     assert_eq!(local_text.lines().next(), Some(address.as_str()), "{local}");
     assert!(
-        local_text.contains("sources 1/1:\n")
-            && local_text.contains("candidate:\n")
+        local_text.contains("sources (1/1):\n")
             && local_text.contains("rift://source?")
             && local_text.contains("Loads the workspace configuration")
             && !local_text.lines().any(|line| line == "edges:"),
         "{local}"
     );
     assert!(local_json.get("edges").is_none(), "{local}");
-    let source = &local_json["candidates"][0]["sources"][0];
+    let source = &local_json["sources"][0];
     assert!(source.is_object(), "{local}");
     assert_eq!(
-        source["uri"], queries["source-bytes"]["arguments"]["uri"],
+        source["source"], queries["source-bytes"]["arguments"]["uri"],
         "{local}"
     );
     assert_eq!(
-        source["documentation"][0]["text"], "Loads the workspace configuration from `rift.toml`.",
+        source["documentation"], "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
     check_local_edges(&address, &queries["local-edges"])?;
     let projected = &queries["local-symbol-selection"];
     let projected_json = &projected["json"]["symbols"][0];
-    let projected_source = &projected_json["candidates"][0]["sources"][0];
-    assert!(projected_source.get("signatures").is_none(), "{projected}");
+    let projected_source = &projected_json["sources"][0];
     assert!(
         projected_source.get("documentation").is_none(),
         "{projected}"
     );
-    assert_eq!(projected_source["uri"], source["uri"], "{projected}");
+    assert_eq!(projected_source["source"], source["source"], "{projected}");
     let source_example = &queries["source-bytes"];
     let text = source_example["text"].as_str().ok_or("source text")?;
     assert!(text.contains("pub fn load_config"), "{source_example}");
@@ -731,7 +731,10 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         source_example["json"]["contents"].as_array().map(Vec::len),
         Some(1)
     );
-    assert_eq!(source_example["json"]["contents"][0]["uri"], source["uri"]);
+    assert_eq!(
+        source_example["json"]["contents"][0]["uri"],
+        source["source"]
+    );
     assert!(!text.contains("code:"));
     assert!(!text.contains("visibility_modifier"), "{source_example}");
     let syntax = queries["source-syntax"]["json"]["answer"]["bindings"]

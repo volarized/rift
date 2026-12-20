@@ -2352,3 +2352,25 @@ fn closest_names_prefer_the_same_language_and_module() {
     assert_eq!(closest_symbols(&requested, names.iter()), expected);
     assert_eq!(closest_symbols(&requested, names.iter().rev()), expected);
 }
+
+// Each source of a read names the line where it begins and the visibility it declares.
+#[test]
+fn candidate_sources_name_their_line_and_visibility() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\n/// Loads the configuration.\npub fn load() {}\n",
+    )?;
+    let service = build(directory.path())?;
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": "rift://symbol/rust/beacon#load" }))?;
+    let SymbolCandidatesResult { candidates, .. } =
+        service.symbol_candidates(&request, &service.local_context()?)?;
+    let sources = candidates
+        .iter()
+        .flat_map(|candidate| &candidate.sources)
+        .map(|source| (source.line, source.visibility.as_deref()))
+        .collect::<Vec<_>>();
+    assert_eq!(sources, [(Some(4), Some("pub"))], "{candidates:?}");
+    Ok(())
+}

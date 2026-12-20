@@ -508,8 +508,7 @@ impl CandidateRead for SymbolsParams {
     }
 
     fn answers(&self, answer: &SymbolsResult) -> bool {
-        self.request(None)
-            .is_ok_and(|request| answer.is_valid_for_request(&request))
+        answer.is_valid_for_request(self)
     }
 
     fn answer_context(
