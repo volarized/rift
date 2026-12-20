@@ -16,6 +16,7 @@ use crate::symbol_read::CapturedView;
 /// A SPARQL query and the context every service reads by default.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.73"))]
 #[schemars(extend("examples" = [{"query": "SELECT ?symbol ?name { ?symbol a :Symbol; :name ?name } ORDER BY ?name ?symbol LIMIT 5"}]))]
 pub struct QueryToolParams {
     /// The worktree, commit or package release to read.
