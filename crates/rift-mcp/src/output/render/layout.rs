@@ -234,41 +234,6 @@ pub(super) fn revision(
     }
 }
 
-/// Note on a context that reads the main worktree, which Git does not name.
-const MAIN_WORKTREE_NOTE: &str = " (main worktree)";
-
-/// Writes the first line of an answer element, then its `context:` line.
-///
-/// # Errors
-///
-/// Returns the first failure of the writer.
-pub(super) fn element_head(
-    out: &mut TextWriter,
-    head: &str,
-    context: &str,
-) -> Result<(), TextError> {
-    out.raw_line(0, &visible(head))?;
-    out.raw_line(0, &format!("context: {context}"))
-}
-
-/// The context value of the read at `revision`: the live files of the served worktree, a Git
-/// revision, or a package release.
-pub(super) fn context_of(revision: &rift_protocol::revision::Revision) -> String {
-    use rift_protocol::identity::SymbolNamespace;
-    use rift_protocol::revision::RevisionPoint;
-
-    match revision.point() {
-        RevisionPoint::Tree(_) => format!("worktree=.{MAIN_WORKTREE_NOTE}"),
-        RevisionPoint::Commit(spelling) | RevisionPoint::Reference(spelling) => {
-            format!("revision={spelling}")
-        }
-        RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) => {
-            format!("package=pkg:{manager}/{name}@{version}")
-        }
-        RevisionPoint::Release(..) => format!("revision={revision}"),
-    }
-}
-
 /// Writes the head of one answer element: its first line, a `label: value` line for each
 /// context it read, then one empty line. The content follows from the left margin.
 ///

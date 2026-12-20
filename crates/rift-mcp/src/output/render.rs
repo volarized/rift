@@ -299,9 +299,6 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 }
             }
         }
-        let (FlowsToolResult::Unavailable { revision, .. }
-        | FlowsToolResult::Flows { revision, .. }) = self;
-        layout::selected_revision(out, Some(revision))?;
         Ok(())
     }
 }
