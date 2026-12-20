@@ -2676,6 +2676,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 sources,
             }],
             pagination: fixture.pagination.clone(),
+            library: None,
         }],
         warnings: fixture.warnings.clone(),
     }
@@ -3315,8 +3316,38 @@ fn canonical_read_render_keeps_an_empty_selection() {
         fqdn: fqdn.clone(),
         candidates: Vec::new(),
         pagination: Pagination::new(1, 10, 0),
+        library: None,
     };
     assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
+}
+
+#[test]
+fn a_standard_library_symbol_names_its_library_in_text() {
+    use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
+    let fqdn = SymbolAddress::parse("rift://symbol/rust/core/result#Result").expect("address");
+    let answer = rift_protocol::mcp_symbol::SymbolsResult {
+        context: Some(answer_context("worktree=.")),
+        revision: tree_revision(),
+        symbols: vec![SymbolCandidatesResult {
+            fqdn,
+            candidates: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            library: Some(rift_protocol::symbol_read::SymbolLibrary {
+                name: "rust".to_owned(),
+                version: Some("1.98.0".to_owned()),
+            }),
+        }],
+        warnings: Vec::new(),
+    };
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/core/result#Result belongs to the standard library, rust 1.98.0.",
+            "context: worktree=. (main worktree)",
+            "",
+            "Rift does not read that library here, so it cannot check whether the symbol exists.",
+        ],
+    );
 }
 
 fn unavailable_search(

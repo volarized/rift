@@ -3,7 +3,7 @@
 mod candidates;
 pub use candidates::{
     CandidateSymbol, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
-    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude, check_page,
+    SymbolCandidatesResult, SymbolLibrary, SymbolSource, SymbolSourceInclude, check_page,
 };
 
 use schemars::JsonSchema;

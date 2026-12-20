@@ -285,6 +285,31 @@ pub struct SymbolCandidate {
     pub sources: Vec<SymbolSource>,
 }
 
+/// The standard library a symbol address belongs to, when Rift does not read that library
+/// in the project.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolLibrary {
+    /// The standard library entry of the dependency context, such as `rust`.
+    #[schemars(length(min = 1, max = 128))]
+    pub name: String,
+    /// The version the dependency context names, such as `1.98.0`, or its version
+    /// requirement, such as `~1.98`. Absent when no file states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub version: Option<String>,
+}
+
+impl std::fmt::Display for SymbolLibrary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.name)?;
+        if let Some(version) = &self.version {
+            write!(formatter, " {version}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Candidates of one requested symbol address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -296,6 +321,10 @@ pub struct SymbolCandidatesResult {
     pub candidates: Vec<SymbolCandidate>,
     /// Source page and source total after source and full binding selection.
     pub pagination: Pagination,
+    /// The standard library the address belongs to when the project has no candidate and
+    /// Rift does not read that library, so it cannot check whether the symbol exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<SymbolLibrary>,
 }
 
 impl SymbolCandidatesResult {
@@ -306,8 +335,10 @@ impl SymbolCandidatesResult {
             fqdn,
             candidates,
             pagination,
+            library,
         } = self;
         fqdn == &request.fqdn
+            && (library.is_none() || candidates.is_empty())
             && request.accepts_page(
                 pagination,
                 candidates
@@ -374,6 +405,7 @@ impl SymbolCandidatesResult {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
+            library: None,
         }
     }
 }

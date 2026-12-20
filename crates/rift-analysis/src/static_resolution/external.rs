@@ -29,6 +29,25 @@ mod sites;
 
 pub(super) use names::{RUST_RUNTIME_CRATES, rust_prelude};
 
+/// The standard library that owns `address` by the first module segment, as this analyzer
+/// assigns a target no selected source declares: a Rust runtime crate such as `core`, or a
+/// top-level `CPython` module such as `json`. `None` for every other address.
+#[must_use]
+pub fn standard_library_of(address: &SymbolAddress) -> Option<StandardLibrary> {
+    let path = address.path();
+    let head = path.module().first()?.as_str();
+    match ShippedLanguage::of(&address.language())? {
+        ShippedLanguage::Rust => names::RUST_RUNTIME_CRATES
+            .contains(&head)
+            .then_some(StandardLibrary::Rust),
+        ShippedLanguage::Python => names::PYTHON_STANDARD_MODULES
+            .binary_search(&head)
+            .is_ok()
+            .then_some(StandardLibrary::Python),
+        _ => None,
+    }
+}
+
 const CARGO_SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 const NPM_SECTIONS: [&str; 4] = [
     "dependencies",
