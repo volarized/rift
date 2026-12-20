@@ -19,6 +19,15 @@ error_namespace! {
         },
     }
 
+    context_profile_unknown {
+        message = "context names profile {profile}, which rift.toml does not define; the profiles are {profiles}",
+        action = "name a profile from the [profiles] table of rift.toml, or leave profile out, and resend the request",
+        fields = {
+            profile: required(string),
+            profiles: required(string),
+        },
+    }
+
     context_revision_range {
         message = "context revision {revision} is a range, not one commit",
         action = "pass one commit in revision; the change tool compares two contexts",
@@ -31,15 +40,6 @@ error_namespace! {
         message = "context names staged=true and revision; the staged files and a commit are two places",
         action = "pass staged=true or revision, not both, and resend the request",
         fields = {},
-    }
-
-    context_profile_unknown {
-        message = "context names profile {profile}, which rift.toml does not define; the profiles are {profiles}",
-        action = "name a profile from the [profiles] table of rift.toml, or leave profile out, and resend the request",
-        fields = {
-            profile: required(string),
-            profiles: required(string),
-        },
     }
 
     context_worktree_unknown {
