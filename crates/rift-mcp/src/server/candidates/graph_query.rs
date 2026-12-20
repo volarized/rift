@@ -2606,7 +2606,7 @@ mod tests {
         assert_eq!(row["provider"]["value"], "static");
         assert_eq!(row["start"]["value"], "10");
         assert_eq!(row["end"]["value"], "29");
-        assert_eq!(row["revision"]["value"], "rift://revision/cargo/demo@1.0.0");
+        assert_eq!(row["revision"]["value"], "pkg:cargo/demo@1.0.0");
 
         let metadata = server.graph_query(QueryParams {
             context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
@@ -2795,7 +2795,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(starts, ["0", "13", "0", "13"]);
         assert!(bindings.iter().all(|row| {
-            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == "rift://revision/cargo/demo@1.0.0")
+            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == "pkg:cargo/demo@1.0.0")
         }));
         partial.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_unavailable_syntax(&server).await?;

@@ -198,13 +198,13 @@ impl VocabularyClass {
                 "One physical definition or use of a symbol. A definition occurrence identifies a contribution by its unit, byte range and revision."
             }
             Self::Revision => {
-                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
+                "A point on the history axis. A git commit answers its commit id, a package or runtime release its Package URL such as `pkg:cargo/demo@1.0.0`, and a served working tree `<origin>.<serial>`."
             }
             Self::SourceUnit => {
                 "A physical file or fileless origin. Flow evidence retains its canonical source address, including namespace and state selectors, without a byte range."
             }
             Self::Commit => {
-                "A git revision `rift://revision/git/<commit sha>`, typed both `Commit` and `Revision`."
+                "A git commit, typed both `Commit` and `Revision`. It answers its commit id."
             }
         }
     }

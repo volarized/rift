@@ -1666,7 +1666,7 @@ mod domain_tests {
                 .expect("exact release")
                 .iri
                 .as_str(),
-            "rift://revision/npm/@scope/parser@1.0.0"
+            "pkg:npm/@scope/parser@1.0.0"
         );
 
         let ambiguous = exact_domain(&workspace.with_requested(&[public, other], 2))

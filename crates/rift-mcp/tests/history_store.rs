@@ -195,7 +195,7 @@ async fn assert_history_queries(
             .iter()
             .filter(|row| row["message"]["value"].as_str() == message)
             .filter_map(|row| row["revision"]["value"].as_str())
-            .map(|revision| format!("rift://revision/git/{revision}"))
+            .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         for selection in [format!("<{id}>"), "?symbol".to_owned()] {
             let text = format!(

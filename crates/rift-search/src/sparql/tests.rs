@@ -17,9 +17,9 @@ const MAIN: &str = "rift://symbol/rust/app/main";
 const PARSE: &str = "rift://symbol/rust/app/parser/parse";
 const LOAD: &str = "rift://symbol/rust/app/config/load";
 const UNIT: &str = "rift://source?namespace=local&path=src/main.rs";
-const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
-const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const RELEASE: &str = "pkg:cargo/demo@1.0.0";
+const TREE: &str = "9f86d081884c7d65.1";
 
 #[test]
 fn search_service_context_selects_worktree_and_revision() -> Result<(), RiftError> {
@@ -92,8 +92,9 @@ fn rust() -> Language {
     }
 }
 
-fn revision(iri: &str) -> RevisionIri {
-    RevisionIri::parse(iri).expect("revision IRI is valid")
+fn revision(spelling: &str) -> RevisionIri {
+    let revision = rift_protocol::revision::Revision::parse(spelling).expect("revision is valid");
+    RevisionIri::of(&revision).expect("revision spells a graph node")
 }
 
 /// A dataset holding every fact kind once.
@@ -739,12 +740,8 @@ fn test_graph_dataset_refuses_identity_outside_its_form() {
         );
         assert!(serde_json::from_value::<SymbolAddress>(serde_json::json!(case)).is_err());
     }
-    assert_eq!(
-        refusal(RevisionIri::parse(UNIT)),
-        errors::search::graph_identity_invalid::SLUG
-    );
     assert!(revision(COMMIT).is_commit() && !revision(RELEASE).is_commit());
-    assert_eq!(revision(TREE).as_str(), TREE);
+    assert_eq!(revision(RELEASE).as_str(), RELEASE);
 }
 
 #[test]
@@ -1232,7 +1229,7 @@ fn history_projection_preserves_commit_and_release_events() {
         let text = format!(
             "SELECT ?revision {{ ?symbol :{predicate} ?revision . ?revision a :Revision }}"
         );
-        assert_eq!(rows(&dataset, &text), vec![vec![RELEASE], vec![COMMIT]]);
+        assert_eq!(rows(&dataset, &text), vec![vec![COMMIT], vec![RELEASE]]);
     }
     assert_eq!(
         rows(&dataset, "SELECT ?revision { ?revision a :Commit }"),

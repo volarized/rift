@@ -210,9 +210,7 @@ fn a_release_target_keeps_its_revision_in_the_edge_row() -> Result<(), RiftError
             .into_iter()
             .map(|(values, _)| values)
             .collect::<Vec<_>>(),
-        [vec![
-            "rift://revision/maven/org.example:parser@1.2.3".to_owned()
-        ]]
+        [vec!["pkg:maven/org.example:parser@1.2.3".to_owned()]]
     );
     Ok(())
 }
