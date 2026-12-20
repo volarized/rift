@@ -227,3 +227,151 @@ fn a_definite_symbol_miss_has_text_and_a_typed_body() {
     let content = result.content[0].as_text().expect("a miss has text");
     assert_eq!(content.text.lines().next(), Some(id));
 }
+
+/// A repository of two worktrees, served from the linked one, which Git names `agent-a`.
+fn agent_worktrees()
+-> Result<(tempfile::TempDir, crate::context::AddressWorktrees), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let main = std::fs::canonicalize(directory.path())?.join("main");
+    std::fs::create_dir(&main)?;
+    std::fs::write(main.join("a.rs"), "pub fn a() {}\n")?;
+    rift_history::fixture::init(&main);
+    rift_history::fixture::commit_all(&main, "add a");
+    let agent = main.with_file_name("agent-a");
+    let agent_folder = agent.to_str().ok_or("temporary path is UTF-8")?;
+    rift_history::fixture::git(
+        &main,
+        &["worktree", "add", "-q", "--detach", agent_folder, "HEAD"],
+    );
+    let worktrees =
+        crate::context::AddressWorktrees::of(&agent).ok_or("a repository of two worktrees")?;
+    Ok((directory, worktrees))
+}
+
+/// The completed result of `answer`, encoded inside a tool call that names `worktrees`.
+async fn named_result<T: Render + Serialize>(
+    worktrees: crate::context::AddressWorktrees,
+    answer: T,
+) -> Result<CallToolResult, Box<dyn std::error::Error>> {
+    let response = super::naming_worktrees(Some(worktrees), async {
+        Json(answer).into_call_tool_result()
+    })
+    .await?;
+    let CallToolResponse::Complete(result) = response else {
+        return Err("the answer completes".into());
+    };
+    Ok(result)
+}
+
+fn text_of_result(result: &CallToolResult) -> Option<&str> {
+    result
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .map(|block| block.text.as_str())
+}
+
+const LIVE: &str = "rift://source?namespace=local&path=a.rs";
+const NAMED: &str = "rift://source?namespace=local&worktree=agent-a&path=a.rs";
+
+/// A search hit placed by a typed address names its worktree in the structured content and
+/// in its place line. Documentation, a signature and source text that are that same bare
+/// address keep their bytes in both, and so do a commit address and an address of another
+/// form.
+#[tokio::test]
+async fn typed_addresses_name_their_worktree_and_authored_bytes_stay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_directory, worktrees) = agent_worktrees()?;
+    let bare = format!("{LIVE}#0-4");
+    let commit =
+        "rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs";
+    let hit = |unit: &str, line: u64| {
+        serde_json::json!({
+            "hit": {"target": "symbol", "symbol": {
+                "language": "rust", "name": "a", "kind": "function", "kinds": ["callable"],
+                "origin": {"location": "project", "source_kind": "authored"},
+                "signatures": [{"display": bare, "language": "rust"}],
+                "documentation": [{"format": "markdown", "text": bare}],
+            }},
+            "source": bare,
+            "line": line,
+            "unit": unit,
+        })
+    };
+    let answer: SearchResult = serde_json::from_value(serde_json::json!({
+        "results": [hit(LIVE, 1), hit(commit, 2)],
+        "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 2},
+    }))?;
+    let mut expected = serde_json::to_value(&answer)?;
+    assert_eq!(expected["results"][0]["unit"], LIVE);
+    expected["results"][0]["unit"] = NAMED.into();
+    let authored_lines = text_of(&answer)?
+        .lines()
+        .filter(|line| line.contains(bare.as_str()))
+        .count();
+
+    let result = named_result(worktrees, answer).await?;
+
+    assert_eq!(result.structured_content, Some(expected));
+    let text = text_of_result(&result).ok_or("answer text")?;
+    assert!(authored_lines >= 4, "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(bare.as_str()))
+            .count(),
+        authored_lines,
+        "{text}"
+    );
+    let named = text
+        .lines()
+        .filter(|line| line.contains(NAMED))
+        .collect::<Vec<_>>();
+    assert_eq!(named.len(), 1, "{text}");
+    assert!(
+        named[0].trim_start().starts_with(&format!("{NAMED}:1")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("{commit}:2")), "{text}");
+    Ok(())
+}
+
+/// A query row names the worktree in an address IRI alone: a literal and a language-tagged
+/// literal with the same spelling keep their lexical value in the structured content and in
+/// the row the text prints.
+#[tokio::test]
+async fn a_query_row_names_the_worktree_of_an_iri_and_keeps_its_literals()
+-> Result<(), Box<dyn std::error::Error>> {
+    const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+    let (_directory, worktrees) = agent_worktrees()?;
+    let row = |unit: &str| {
+        serde_json::json!({
+            "answer": {
+                "result": "bindings",
+                "variables": ["unit", "documentation", "spelled", "tagged"],
+                "bindings": [{
+                    "unit": {"type": "iri", "value": unit},
+                    "documentation": {"type": "iri", "value": unit},
+                    "spelled": {"type": "literal", "value": LIVE, "datatype": XSD_STRING},
+                    "tagged": {"type": "language_literal", "value": LIVE, "language": "en"},
+                }],
+            },
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1},
+        })
+    };
+    let output = |unit: &str| {
+        serde_json::from_value::<rift_protocol::query::QueryReadResult>(row(unit))
+            .map(super::QueryOutput::from)
+    };
+    // The text a server writes when the rows hold the named address from the start.
+    let expected_text = text_of(&output(NAMED)?)?;
+
+    let result = named_result(worktrees, output(LIVE)?).await?;
+
+    assert_eq!(result.structured_content, Some(row(NAMED)));
+    let text = text_of_result(&result).ok_or("answer text")?;
+    assert_eq!(text, expected_text);
+    assert_eq!(text.matches(NAMED).count(), 2, "{text}");
+    assert_eq!(text.matches(&format!("\"{LIVE}\"")).count(), 2, "{text}");
+    assert!(text.contains(&format!("\"{LIVE}\"@en")), "{text}");
+    Ok(())
+}

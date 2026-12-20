@@ -872,152 +872,6 @@ impl RiftMcp {
     }
 }
 
-/// Fields of an answer that hold authored bytes: documentation and signatures. An address
-/// inside them is content, not a typed address of the answer.
-const AUTHORED_FIELDS: [&str; 2] = ["documentation", "signatures"];
-
-/// Names the worktree in every typed address of a live file in the structured content of
-/// `result`, and in the text where it writes those same addresses, so an address handed to
-/// another agent reads the same worktree. Documentation, signatures and literal query values
-/// keep their bytes in the structured content and in each text line that prints them: only a
-/// whole typed address value is renamed, and the text only where it prints one.
-fn name_live_worktree(
-    result: &mut rmcp::model::CallToolResult,
-    worktrees: &crate::context::AddressWorktrees,
-) {
-    #[derive(Default)]
-    struct Named {
-        /// Each renamed address without its range, before and after.
-        renamed: Vec<(String, String)>,
-        /// Each line of authored bytes that holds an address.
-        authored: Vec<String>,
-    }
-
-    fn authored(value: &serde_json::Value, found: &mut Named) {
-        match value {
-            serde_json::Value::String(text) => found.authored.extend(
-                text.lines()
-                    .map(str::trim)
-                    // A line that is one bare address reads in the text as a typed one does.
-                    .filter(|line| {
-                        line.contains(rift_protocol::identity::SOURCE_ADDRESS_PREFIX)
-                            && line.contains(char::is_whitespace)
-                    })
-                    .map(str::to_owned),
-            ),
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    authored(value, found);
-                }
-            }
-            serde_json::Value::Object(fields) => {
-                for value in fields.values() {
-                    authored(value, found);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn named(
-        value: &mut serde_json::Value,
-        worktrees: &crate::context::AddressWorktrees,
-        found: &mut Named,
-    ) {
-        match value {
-            serde_json::Value::String(text)
-                if text.starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX) =>
-            {
-                let Ok(address) = rift_protocol::identity::SourceAddress::parse(text) else {
-                    return;
-                };
-                if let Some(address_named) = worktrees.named(&address) {
-                    found.renamed.push((
-                        address.without_range().as_str().to_owned(),
-                        address_named.without_range().as_str().to_owned(),
-                    ));
-                    address_named.as_str().clone_into(text);
-                }
-            }
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    named(value, worktrees, found);
-                }
-            }
-            serde_json::Value::Object(fields) => {
-                // A literal term of a query row holds source text or another authored value.
-                let literal =
-                    fields.get("type").and_then(serde_json::Value::as_str) == Some("literal");
-                for (key, value) in fields.iter_mut() {
-                    if AUTHORED_FIELDS.contains(&key.as_str()) || (literal && key == "value") {
-                        authored(value, found);
-                    } else {
-                        named(value, worktrees, found);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut found = Named::default();
-    if let Some(structured) = result.structured_content.as_mut() {
-        named(structured, worktrees, &mut found);
-    }
-    if found.renamed.is_empty() {
-        return;
-    }
-    found.renamed.sort();
-    found.renamed.dedup();
-    for block in &mut result.content {
-        if let rmcp::model::ContentBlock::Text(text) = block {
-            text.text = text
-                .text
-                .split_inclusive('\n')
-                .map(|line| {
-                    if found
-                        .authored
-                        .iter()
-                        .any(|authored| line.contains(authored.as_str()))
-                    {
-                        line.to_owned()
-                    } else {
-                        renamed_text(line, &found.renamed)
-                    }
-                })
-                .collect();
-        }
-    }
-}
-
-/// `text` with each address of `renamed` it prints, with or without a range or line, written
-/// as its renamed form. A longer path that starts with a renamed one stays as it is.
-fn renamed_text(text: &str, renamed: &[(String, String)]) -> String {
-    let prefix = rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
-    let mut written = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(found) = rest.find(prefix) {
-        let (before, address) = rest.split_at(found);
-        written.push_str(before);
-        let replaced = renamed.iter().find(|(old, _)| {
-            address.strip_prefix(old.as_str()).is_some_and(|after| {
-                after
-                    .chars()
-                    .next()
-                    .is_none_or(|next| next.is_whitespace() || "#:,;|)]>`'\"".contains(next))
-            })
-        });
-        if let Some((old, new)) = replaced {
-            written.push_str(new);
-            rest = &address[old.len()..];
-        } else {
-            written.push_str(prefix);
-            rest = &address[prefix.len()..];
-        }
-    }
-    written.push_str(rest);
-    written
-}
-
 /// The request-time capture a test forces in place of reading the tree.
 #[cfg(test)]
 type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
@@ -4882,6 +4736,13 @@ impl ServerHandler for RiftMcp {
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.address_folders(&mut request).await?;
+        // The answer writes each typed address of a live file with its worktree before its
+        // text is rendered, so the text and the structured content print one address.
+        let root = self.root.clone();
+        let worktrees =
+            tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -4904,7 +4765,7 @@ impl ServerHandler for RiftMcp {
         let answered;
         let elapsed = rift_tracing::measure_elapsed!("tools/call", {
             answered = span
-                .instrument(async {
+                .instrument(crate::output::naming_worktrees(worktrees, async {
                     rift_tracing::debug!("tool request started");
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
@@ -4949,7 +4810,7 @@ impl ServerHandler for RiftMcp {
                         "tool request completed"
                     );
                     result
-                })
+                }))
                 .await;
         })
         .ok()
@@ -4959,20 +4820,7 @@ impl ServerHandler for RiftMcp {
             elapsed,
             Ending::of_tool_call(&answered),
         );
-        match answered {
-            Ok(CallToolResponse::Complete(mut result)) => {
-                let root = self.root.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Some(worktrees) = crate::context::AddressWorktrees::of(&root) {
-                        name_live_worktree(&mut result, &worktrees);
-                    }
-                    CallToolResponse::Complete(result)
-                })
-                .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))
-            }
-            answered => answered,
-        }
+        answered
     }
 
     /// Lists the served tools. A workspace whose `[search] default_scope` is `global` lists
@@ -5370,83 +5218,6 @@ mod global_api;
 mod tests {
     mod source_resources;
 
-    /// Live addresses of an answer name their worktree in the structured content and in the
-    /// text that prints them; a commit address, a longer path, and documentation, a signature
-    /// and a literal query value that quote a typed address keep their bytes, and a worktree
-    /// folder becomes its name.
-    #[test]
-    fn live_addresses_name_their_worktree_and_documentation_keeps_its_bytes() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let main = std::fs::canonicalize(directory.path())?.join("main");
-        std::fs::create_dir(&main)?;
-        std::fs::write(main.join("a.rs"), "pub fn a() {}\n")?;
-        rift_history::fixture::init(&main);
-        rift_history::fixture::commit_all(&main, "add a");
-        let agent = main.with_file_name("agent-a");
-        let agent_folder = agent.to_str().ok_or("temporary path is UTF-8")?;
-        rift_history::fixture::git(
-            &main,
-            &["worktree", "add", "-q", "--detach", agent_folder, "HEAD"],
-        );
-        let worktrees =
-            crate::context::AddressWorktrees::of(&agent).ok_or("a repository of two worktrees")?;
-        let live = "rift://source?namespace=local&path=a.rs#0-4";
-        let local = "rift://source?namespace=local&project=local&worktree=local&path=b.rs";
-        let folder = rift_protocol::identity::SourceAddress::parse(
-            "rift://source?namespace=local&path=c.rs",
-        )?
-        .with_selector("worktree", main.to_str().ok_or("temporary path is UTF-8")?)?;
-        let commit = "rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs";
-        // The documentation quotes an address the answer also holds as a typed one.
-        let quoted = format!(
-            "See {} and rift://source?namespace=local&path=a.rs.bak",
-            "rift://source?namespace=local&path=a.rs"
-        );
-        let whole = "rift://source?namespace=local&path=a.rs#0-4";
-        let signature = "fn a() -> rift://source?namespace=local&path=a.rs#0-4";
-        let mut result = rmcp::model::CallToolResult::success(vec![
-            rmcp::model::ContentBlock::text(format!(
-                "{live}\n{local}:3\n{folder}\n{commit}\n\t{quoted}\n\t\t{signature}\nrift://source?namespace=local&path=a.rs:1"
-            )),
-        ]);
-        result.structured_content = Some(serde_json::json!({
-            "sources": [live, local, folder.as_str(), commit],
-            "documentation": [{"format": "markdown", "text": quoted}],
-            "signatures": [{"display": signature}],
-            "bindings": [{"unit": {"type": "iri", "value": live}, "source": {"type": "literal", "value": whole}}],
-        }));
-        super::name_live_worktree(&mut result, &worktrees);
-        let named = [
-            "rift://source?namespace=local&worktree=agent-a&path=a.rs#0-4",
-            "rift://source?namespace=local&project=local&worktree=agent-a&path=b.rs",
-            "rift://source?namespace=local&worktree=.&path=c.rs",
-        ];
-        assert_eq!(
-            result.structured_content,
-            Some(serde_json::json!({
-                "sources": [named[0], named[1], named[2], commit],
-                "documentation": [{"format": "markdown", "text": quoted}],
-                "signatures": [{"display": signature}],
-                "bindings": [{"unit": {"type": "iri", "value": named[0]}, "source": {"type": "literal", "value": whole}}],
-            }))
-        );
-        let text = result
-            .content
-            .first()
-            .and_then(|block| block.as_text())
-            .map(|block| block.text.as_str());
-        assert_eq!(
-            text,
-            Some(
-                format!(
-                    "{}\n{}:3\n{}\n{commit}\n\t{quoted}\n\t\t{signature}\nrift://source?namespace=local&worktree=agent-a&path=a.rs:1",
-                    named[0], named[1], named[2]
-                )
-                .as_str()
-            )
-        );
-        Ok(())
-    }
     /// `initialize` answers the instructions of the served root, whatever the default scope.
     #[tokio::test]
     async fn initialize_answers_the_instructions_of_the_root() -> TestResult {
