@@ -3,13 +3,14 @@
 //! makes to those routes.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
-use rift_protocol::lock::ServerLock;
+use rift_protocol::lock::{IndexJobState, ServerLock};
 
 use crate::http::{WORKSPACE_ROOT_HEADER, WorkspaceRefusal};
 
@@ -21,12 +22,49 @@ const JOB_STATUS_BYTES_MAX: usize = 64 * 1024;
 /// client that polls late still reads its own job's outcome.
 const RETAINED_JOBS_MAX: usize = 8;
 
+/// How often a job that waits for the collection lane reads its place in the line.
+const PLACE_READ_INTERVAL: Duration = Duration::from_millis(100);
+
 /// The status document of one kind of job.
 pub(crate) trait JobStatus: Clone + serde::Serialize + Send + 'static {
     /// The job's id, counted from 1 within one server process.
     fn id(&self) -> u64;
-    /// Whether the job still runs.
-    fn running(&self) -> bool;
+    /// Where the job stands.
+    fn state(&self) -> IndexJobState;
+
+    /// Whether the job has not ended: it waits for its turn or runs.
+    fn running(&self) -> bool {
+        !self.state().ended()
+    }
+}
+
+/// The status document of a job that can wait for the collection lane.
+pub(crate) trait LinedJobStatus: JobStatus {
+    /// Records the job's `place` in the line for the collection lane, `1` for the next
+    /// one: a job with none, or one that passed a step, runs.
+    fn place(&mut self, place: Option<u64>);
+}
+
+/// Runs `work` and, until it ends, records in `status` the place `place` reads for it in
+/// the line for the collection lane at every [`PLACE_READ_INTERVAL`].
+pub(crate) async fn run_in_line<
+    Status: LinedJobStatus,
+    Place: Future<Output = Option<u64>>,
+    Output,
+>(
+    status: &Mutex<Status>,
+    place: impl Fn() -> Place,
+    work: impl Future<Output = Output>,
+) -> Output {
+    let mut work = std::pin::pin!(work);
+    loop {
+        let read = place().await;
+        locked(status).place(read);
+        tokio::select! {
+            output = &mut work => return output,
+            () = tokio::time::sleep(PLACE_READ_INTERVAL) => {}
+        }
+    }
 }
 
 /// Why a job request, a sync's or a compaction's, to the serving server did not answer a
@@ -37,7 +75,7 @@ pub enum JobRequestFailure {
     Failed(reqwest::Error),
     /// The server answered with something other than a status.
     Refused(reqwest::StatusCode),
-    /// A sync of fewer rows than asked for runs in the server.
+    /// A sync of fewer rows than asked for waits or runs in the server.
     Busy(rift_protocol::lock::IndexSyncMode),
     /// The answer was not a status document.
     Unreadable(String),
@@ -52,7 +90,7 @@ impl std::fmt::Display for JobRequestFailure {
             Self::Refused(status) => write!(formatter, "the server answered {status}"),
             Self::Busy(mode) => write!(
                 formatter,
-                "an {} sync runs in the server; retry once it ends",
+                "an {} sync waits or runs in the server; retry once it ends",
                 match mode {
                     rift_protocol::lock::IndexSyncMode::Initial => "initial",
                     rift_protocol::lock::IndexSyncMode::Full => "full",
@@ -247,12 +285,27 @@ pub(crate) async fn read_job<Status: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{JobSlots, JobStatus, RETAINED_JOBS_MAX, locked};
+    use std::error::Error;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use rift_protocol::lock::IndexJobState;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{JobSlots, JobStatus, LinedJobStatus, RETAINED_JOBS_MAX, locked, run_in_line};
+    use crate::collection_gate::{CollectionGate, CollectionPriority};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// Failure bound on one step; never a way to order two events.
+    const STEP_MAX: Duration = Duration::from_secs(10);
 
     #[derive(Clone, Debug, serde::Serialize)]
     struct Job {
         id: u64,
-        running: bool,
+        state: IndexJobState,
+        position: Option<u64>,
     }
 
     impl JobStatus for Job {
@@ -260,8 +313,21 @@ mod tests {
             self.id
         }
 
-        fn running(&self) -> bool {
-            self.running
+        fn state(&self) -> IndexJobState {
+            self.state
+        }
+    }
+
+    impl LinedJobStatus for Job {
+        fn place(&mut self, place: Option<u64>) {
+            if self.state.ended() {
+                return;
+            }
+            self.position = place;
+            self.state = match place {
+                Some(_) => IndexJobState::Queued,
+                None => IndexJobState::Running,
+            };
         }
     }
 
@@ -273,14 +339,112 @@ mod tests {
         let total = u64::try_from(RETAINED_JOBS_MAX).unwrap_or(u64::MAX) + 1;
         for _ in 0..total {
             let started = slots
-                .start(|id| Job { id, running: true })
+                .start(|id| Job {
+                    id,
+                    state: IndexJobState::Running,
+                    position: None,
+                })
                 .unwrap_or_else(|running| panic!("job {} still runs", running.id));
-            locked(&started).running = false;
+            locked(&started).state = IndexJobState::Succeeded;
         }
         assert!(slots.status(1).is_none(), "the oldest job left");
         for id in 2..=total {
             assert!(slots.status(id).is_some(), "job {id} is retained");
         }
         assert_eq!(locked(&slots.recent).jobs.len(), RETAINED_JOBS_MAX);
+    }
+
+    /// Waits until the status `job` holds reads `expected`.
+    async fn reaches(
+        job: &Mutex<Job>,
+        expected: (IndexJobState, Option<u64>),
+    ) -> Result<(), Box<dyn Error>> {
+        tokio::time::timeout(STEP_MAX, async {
+            loop {
+                let held = locked(job).clone();
+                if (held.state, held.position) == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("the job never reached {expected:?}: {:?}", locked(job)))?;
+        Ok(())
+    }
+
+    /// A job whose worktree's build waits for the collection lane is queued with its
+    /// place, moves up as the builds before it take their turns, runs once its build holds
+    /// a turn, and ends once its work ends. A waiting job also keeps its slot, so a second
+    /// request meets it instead of starting another.
+    #[tokio::test]
+    async fn a_job_is_queued_with_its_place_then_runs_then_ends() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let cancellation = CancellationToken::new();
+        let busy = gate
+            .turn(
+                Path::new("/work/example-project"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("an idle gate grants a turn")?;
+        let root = Path::new("/work/codex-1");
+        let own = gate.build(root, CollectionPriority::Asked);
+        let own_turn = tokio::spawn(own.turn(&cancellation));
+        let other = gate.build(Path::new("/work/agent-a"), CollectionPriority::Asked);
+        let other_turn = tokio::spawn(other.turn(&cancellation));
+
+        let slots = JobSlots::new();
+        let status = slots
+            .start(|id| Job {
+                id,
+                state: IndexJobState::Running,
+                position: None,
+            })
+            .map_err(|running| format!("job {} still runs", running.id))?;
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let job = tokio::spawn({
+            let status = Arc::clone(&status);
+            let gate = gate.clone();
+            async move {
+                let place = || {
+                    let gate = gate.clone();
+                    async move { gate.place(root) }
+                };
+                let _ = run_in_line(&status, place, finished).await;
+                locked(&status).state = IndexJobState::Succeeded;
+            }
+        });
+
+        // The build of agent-a registered last, so it goes first after the busy one.
+        reaches(&status, (IndexJobState::Queued, Some(3))).await?;
+        assert!(
+            slots
+                .start(|id| Job {
+                    id,
+                    state: IndexJobState::Running,
+                    position: None,
+                })
+                .is_err(),
+            "a queued job keeps its slot"
+        );
+        drop(busy);
+        let other_held = tokio::time::timeout(STEP_MAX, other_turn)
+            .await??
+            .ok_or("agent-a takes its turn")?;
+        reaches(&status, (IndexJobState::Queued, Some(2))).await?;
+        drop(other_held);
+        drop(other);
+        let own_held = tokio::time::timeout(STEP_MAX, own_turn)
+            .await??
+            .ok_or("codex-1 takes its turn")?;
+        reaches(&status, (IndexJobState::Running, None)).await?;
+        finish.send(()).map_err(|()| "the job still runs")?;
+        tokio::time::timeout(STEP_MAX, job).await??;
+        reaches(&status, (IndexJobState::Succeeded, None)).await?;
+        drop(own_held);
+        drop(own);
+        Ok(())
     }
 }
