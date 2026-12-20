@@ -609,12 +609,12 @@ impl RepositoryWorkspaceRegistry {
                 .worker_queue_timeout
                 .milliseconds(),
         );
-        let _build = tokio::select! {
+        // The gate orders the election claim and the storage open of the workspaces built
+        // at once; the server build after it starts no collection.
+        let build = tokio::select! {
             () = self.stop.cancelled() => return Err(Self::stopping()),
             acquired = rift_tracing::lock(REPOSITORY_BUILD_GATE_LOCK)
-                .acquire_within(timeout, self.build_gate.lock()) => acquired.map_err(|_| {
-                (StatusCode::SERVICE_UNAVAILABLE, "workspace build admission timed out")
-            })?,
+                .acquire(self.build_gate.lock()) => acquired,
         };
         if self.stop.is_cancelled() {
             return Err(Self::stopping());
@@ -633,6 +633,7 @@ impl RepositoryWorkspaceRegistry {
         let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease)))
             .await
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
+        drop(build);
         let database = storage.database();
         let logs = storage.logs();
         // A stop wins over a build in progress: the build ends at once and its storage
@@ -2793,6 +2794,93 @@ mod tests {
         Ok(())
     }
 
+    /// `initialize` and `tools/list` on a new worktree answer while another worktree
+    /// builds, with the new worktree's supervisor not started and no file of it
+    /// collected; its first read starts the supervisor.
+    #[tokio::test]
+    async fn initialize_and_tools_list_on_a_new_worktree_start_no_collection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        // The main worktree builds and keeps the collection lane while it is held.
+        let held = crate::collection_gate::test_hold::hold(&main);
+        let main_read = repository_symbol(&server, &main, "amber");
+        let listing = async {
+            let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://127.0.0.1:{}/api/mcp",
+                server.port()
+            ));
+            config.auth_header = Some(server.token().to_owned());
+            config.custom_headers.insert(
+                HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+                HeaderValue::from_str(&linked.to_string_lossy())?,
+            );
+            let started = tokio::time::Instant::now();
+            let service = tokio::time::timeout(
+                STEP_MAX,
+                ().serve(StreamableHttpClientTransport::from_config(config)),
+            )
+            .await??;
+            let tools = tokio::time::timeout(STEP_MAX, service.list_tools(None))
+                .await??
+                .tools;
+            let answered = started.elapsed();
+            service.cancel().await?;
+            assert!(!tools.is_empty(), "the listing names the served tools");
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(&linked)
+                .cloned()
+                .ok_or("initialize admits the new worktree")?;
+            let workspace = cell.get().ok_or("the admitted worktree is built")?;
+            assert!(
+                workspace.supervisor.validation.task.lock().await.is_none(),
+                "initialize and tools/list start no supervisor"
+            );
+            assert_eq!(
+                workspace.server.published_index().await.file_count(),
+                0,
+                "initialize and tools/list collect no file"
+            );
+            drop(held);
+            Ok::<_, Box<dyn std::error::Error>>(answered)
+        };
+        let (main_found, answered) = tokio::join!(main_read, listing);
+        let answered = answered?;
+        let _ = main_found?;
+        rift_tracing::info!(?answered, "initialize and tools/list answered");
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the linked worktree stays retained")?;
+        assert!(
+            cell.get()
+                .ok_or("the linked worktree is built")?
+                .supervisor
+                .validation
+                .task
+                .lock()
+                .await
+                .is_some(),
+            "the first read starts the supervisor"
+        );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// A Git control file that moves while a linked worktree prepares its index asks for a
     /// whole capture. The capture stands on the index the preparation published: no file
     /// the main worktree holds is read or parsed a second time.
@@ -3143,6 +3231,8 @@ mod tests {
             .get_or_try_init(|| registry.build_workspace(root.clone()))
             .await
             .map_err(|error| format!("{error:?}"))?;
+        // A request that reads starts the supervisor.
+        workspace.server.supervise().await;
         let validation = &workspace.supervisor.validation;
         let stuck = tokio::spawn(std::future::pending::<()>());
         let supervisor_task = validation.task.lock().await.replace(stuck);
@@ -3221,6 +3311,7 @@ mod tests {
         let holding = tokio::spawn(async move {
             let _ = released.await;
         });
+        held.server.supervise().await;
         let validation = &held.supervisor.validation;
         let supervisor_task = validation.task.lock().await.replace(holding);
         let supervisor_task = supervisor_task.ok_or("the built workspace runs its supervisor")?;
@@ -3295,6 +3386,9 @@ mod tests {
         }
         let main = cells[0].get().ok_or("the main worktree is built")?;
         let other = cells[1].get().ok_or("the other workspace is built")?;
+        // A request that reads starts each workspace's supervisor.
+        main.server.supervise().await;
+        other.server.supervise().await;
 
         // A source edit makes the other workspace's supervisor rebuild under its own
         // `index.build` span, whose close record names the workspace only through the span.

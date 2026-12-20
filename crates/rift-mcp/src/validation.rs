@@ -957,11 +957,11 @@ pub(crate) struct IndexSupervisorContext {
 }
 
 impl IndexSupervisorContext {
-    /// Registers one build of this workspace with the process's collection gate, at the
-    /// priority its root collects at.
+    /// Registers the whole build of this workspace with the process's collection gate, at
+    /// the priority its root collects at, or asked when a read or a sync waits on it.
     pub(crate) fn collection_build(&self) -> CollectionBuild {
         let gate = &self.lanes.gate;
-        gate.build(&self.root, gate.priority(&self.root))
+        gate.build(&self.root, gate.whole_build_priority(&self.root))
     }
 
     /// Waits for one turn of a single-batch build of this workspace, or answers none once
