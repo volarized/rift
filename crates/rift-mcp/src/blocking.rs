@@ -11,6 +11,7 @@ use rift_protocol::configuration::{SERVER_NUM_WORKERS_MAX, ServerConfiguration};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::collection_gate::CollectionGate;
 use crate::metrics::SCOPE;
 
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
@@ -88,6 +89,9 @@ pub(crate) struct Lane<Kind> {
     pub(crate) operations: Arc<Semaphore>,
     pub(crate) queue_timeout_ms: u64,
     pub(crate) rayon_pool: Arc<ThreadPool>,
+    /// The collection gate a wait for one of the lane's permits withholds turns from:
+    /// the read lane's, none on the collection lane.
+    withholds: Option<CollectionGate>,
     kind: PhantomData<fn() -> Kind>,
 }
 
@@ -97,6 +101,7 @@ impl<Kind> Clone for Lane<Kind> {
             operations: Arc::clone(&self.operations),
             queue_timeout_ms: self.queue_timeout_ms,
             rayon_pool: Arc::clone(&self.rayon_pool),
+            withholds: self.withholds.clone(),
             kind: PhantomData,
         }
     }
@@ -114,7 +119,11 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
 }
 
 impl<Kind: LaneKind> Lane<Kind> {
-    fn new(workers: usize, queue_timeout_ms: u64) -> Result<Self, RiftError> {
+    fn new(
+        workers: usize,
+        queue_timeout_ms: u64,
+        withholds: Option<CollectionGate>,
+    ) -> Result<Self, RiftError> {
         let rayon_pool = ThreadPoolBuilder::new()
             .num_threads(workers)
             .thread_name(|index| format!("{}-{index}", Kind::THREAD))
@@ -129,6 +138,7 @@ impl<Kind: LaneKind> Lane<Kind> {
             operations: Arc::new(Semaphore::new(workers)),
             queue_timeout_ms,
             rayon_pool: Arc::new(rayon_pool),
+            withholds,
             kind: PhantomData,
         })
     }
@@ -177,6 +187,8 @@ impl<Kind: LaneKind> Lane<Kind> {
             );
         });
         let operations = Arc::clone(&self.operations);
+        // Held until the wait ends either way: collection takes no turn meanwhile.
+        let _withheld = self.withholds.as_ref().map(CollectionGate::read_waiting);
         let waiting = rift_tracing::lock(Kind::LOCK).acquire_fallible(async move {
             match tokio::time::timeout(
                 Duration::from_millis(queue_timeout_ms),
@@ -296,6 +308,9 @@ impl<Kind: LaneKind> Lane<Kind> {
 pub(crate) struct WorkerLanes {
     pub(crate) read: ReadLane,
     pub(crate) collection: CollectionLane,
+    /// The order the process's builds take their collection turns in; a read waiting on
+    /// the read lane withholds them.
+    pub(crate) gate: CollectionGate,
     pub(crate) content_cache: rift_index::WorkspaceContentCache,
     /// Keeps both lanes' permit counts reported while a clone of the lanes lives.
     _permit_readings: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -312,23 +327,37 @@ impl std::fmt::Debug for WorkerLanes {
 }
 
 impl WorkerLanes {
-    /// Sizes both lanes and their queue wait from one accepted `[server]` table.
-    pub(crate) fn for_configuration(server: &ServerConfiguration) -> Result<Self, RiftError> {
+    /// Sizes both lanes and their queue wait from one accepted `[server]` table. `main`
+    /// names the main worktree the gate puts ahead of the others; with none, every
+    /// workspace collects as the main one.
+    pub(crate) fn for_configuration(
+        server: &ServerConfiguration,
+        main: Option<&std::path::Path>,
+    ) -> Result<Self, RiftError> {
         // Acceptance bounds the value to 1..=SERVER_NUM_WORKERS_MAX, so
         // the clamp only guards the usize conversion.
         let workers = usize::try_from(server.num_workers.min(SERVER_NUM_WORKERS_MAX))
             .unwrap_or(1)
             .max(1);
-        Self::sized(workers, server.worker_queue_timeout.milliseconds())
+        Self::sized(
+            workers,
+            server.worker_queue_timeout.milliseconds(),
+            CollectionGate::new(main.map(std::path::Path::to_path_buf)),
+        )
     }
 
-    fn sized(workers: usize, queue_timeout_ms: u64) -> Result<Self, RiftError> {
-        let read = ReadLane::new(workers, queue_timeout_ms)?;
-        let collection = CollectionLane::new(workers, queue_timeout_ms)?;
+    fn sized(
+        workers: usize,
+        queue_timeout_ms: u64,
+        gate: CollectionGate,
+    ) -> Result<Self, RiftError> {
+        let read = ReadLane::new(workers, queue_timeout_ms, Some(gate.clone()))?;
+        let collection = CollectionLane::new(workers, queue_timeout_ms, None)?;
         Ok(Self {
             _permit_readings: permit_readings(&read, &collection, workers),
             read,
             collection,
+            gate,
             content_cache: rift_index::WorkspaceContentCache::default(),
         })
     }
@@ -344,7 +373,8 @@ impl WorkerLanes {
             queue_timeout_ms > 0,
             "blocking queue timeout must be positive: queue_timeout_ms={queue_timeout_ms}"
         );
-        Self::sized(operations_max, queue_timeout_ms).expect("test worker pools must build")
+        Self::sized(operations_max, queue_timeout_ms, CollectionGate::new(None))
+            .expect("test worker pools must build")
     }
 
     pub(crate) fn content_cache(&self) -> rift_index::WorkspaceContentCache {
@@ -836,7 +866,7 @@ mod tests {
             num_workers: 2,
             ..Default::default()
         };
-        let lanes = WorkerLanes::for_configuration(&configuration)
+        let lanes = WorkerLanes::for_configuration(&configuration, None)
             .expect("accepted worker configuration must build pools");
         let names = || {
             let names = (0..16)

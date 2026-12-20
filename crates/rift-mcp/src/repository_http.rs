@@ -122,7 +122,7 @@ pub(crate) async fn serve_repository_http(
                 .source(error)
                 .error()
         })?;
-    let lanes = WorkerLanes::for_configuration(&server_configuration)?;
+    let lanes = WorkerLanes::for_configuration(&server_configuration, Some(&authority_root))?;
     let identity = crate::identity::product_identity(checkout)
         .await
         .map_err(|error| {
@@ -2807,7 +2807,7 @@ mod tests {
             .repository_workspaces
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
-        let held = crate::validation::source_hold::hold(&linked);
+        let held = crate::collection_gate::test_hold::hold(&linked);
         let observe = async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             let admitted = loop {
@@ -2979,7 +2979,10 @@ mod tests {
             peers: crate::peers::PeerIndexes::new(root),
             authority_root: root.to_path_buf(),
             common_directory: root.to_path_buf(),
-            lanes: crate::blocking::WorkerLanes::for_configuration(&server_configuration)?,
+            lanes: crate::blocking::WorkerLanes::for_configuration(
+                &server_configuration,
+                Some(root),
+            )?,
             idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
             workspaces_max: 1,
             server_configuration,
