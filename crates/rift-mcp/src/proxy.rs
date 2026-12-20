@@ -24,6 +24,7 @@ use rift_protocol::configuration::ServerConfiguration;
 use rift_protocol::error as wire;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::{ProductIdentity, ServerLock};
+use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::CallToolRequest;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, GetExtensions as _,
@@ -919,7 +920,6 @@ impl RiftProxy {
     /// `result`, with a registered project's configuration refusal naming its file as the
     /// client's workspace does: the project's server names it relative to the project.
     fn named(&self, result: ServerResult) -> ServerResult {
-        use rmcp::handler::server::tool::IntoCallToolResult as _;
         let (Some(project), ServerResult::CallToolResult(answer)) = (&self.project, &result) else {
             return result;
         };
@@ -1966,8 +1966,13 @@ impl ServerHandler for RiftProxy {
                         format!("unknown tool {}", request.name),
                         None,
                     ))),
+                    // A call the route refuses never reaches a server: it completes here
+                    // as a tool result with `isError`, which steers the agent to a context.
                     _ => match self.call_route(&request).await {
-                        Err(refusal) => Err(refusal),
+                        Err(refusal) => {
+                            operation.record("error.type", refusal.slug().as_str());
+                            Ok(refusal.mcp().tool_failure(phase).into_call_tool_result())
+                        }
                         Ok(None) => self.read_call(request).await,
                         Ok(Some(route)) => CALL_ROUTE.scope(route, self.read_call(request)).await,
                     },
@@ -3020,6 +3025,71 @@ mod tests {
             super::identity::backend_key(&super::candidates::candidate_route(Some(&replayed))?),
             Some("sample:docs".to_owned())
         );
+        Ok(())
+    }
+
+    /// Over the wire, a call without context in a repository with two checkouts completes as
+    /// a tool result with `isError` whose text names each worktree with its absolute folder.
+    #[tokio::test]
+    async fn a_call_without_context_completes_as_a_tool_error_over_the_wire() -> TestResult {
+        use rmcp::ServiceExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/toml-errors",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = agent.canonicalize()?;
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
+        let connection = tokio::spawn(serve_connection(proxy, proxy_half));
+        let client = Box::pin(().serve(client_half)).await?;
+
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("symbols").with_arguments(
+                    json!({"symbol": "rift://symbol/rust/app#load"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+            )
+            .await?;
+        assert_eq!(result.is_error, Some(true));
+        let text = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+            .collect::<String>();
+        let main_folder = main.display().to_string();
+        let agent_folder = agent.display().to_string();
+        let width = main_folder.len().max(agent_folder.len());
+        assert_eq!(
+            text,
+            format!(
+                "error - invalid request\n\
+                 context is required: this repository has several worktrees. Pass the context \
+                 of the worktree whose folder holds your working directory:\n\n\
+                 context: worktree=.        | {main_folder:<width$}  | main\n\
+                 context: worktree=agent-a  | {agent_folder:<width$}  | feat/toml-errors\n"
+            )
+        );
+        client.cancel().await?;
+        connection.abort();
         Ok(())
     }
 

@@ -338,9 +338,23 @@ pub(crate) fn resource_text<'a>(answer: &'a ReadResourceResult, uri: &str) -> Te
 pub(crate) async fn await_workspace_ready(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult<()> {
-    let body =
-        call_retrying_acceptance(client, tool_request("search", &json!({"query": "ASK {}"})))
-            .await?;
+    ready_answer(client, &json!({"query": "ASK {}"})).await
+}
+
+/// [`await_workspace_ready`] for the worktree `context` names, as a repository with several
+/// checkouts requires.
+pub(crate) async fn await_worktree_ready(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    context: &str,
+) -> TestResult<()> {
+    ready_answer(client, &json!({"query": "ASK {}", "context": context})).await
+}
+
+async fn ready_answer(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    arguments: &Value,
+) -> TestResult<()> {
+    let body = call_retrying_acceptance(client, tool_request("search", arguments)).await?;
     assert!(
         body["answer"]["value"] == true,
         "graph readiness probe: {body}"
