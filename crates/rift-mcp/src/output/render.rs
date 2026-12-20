@@ -196,12 +196,6 @@ mod tests;
 #[path = "resource_render_tests.rs"]
 mod resource_tests;
 
-impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        symbol::canonical(out, self, None)
-    }
-}
-
 impl Render for rift_protocol::mcp_symbol::SymbolsResult {
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
         Some(serde::Deserialize::deserialize(structured))

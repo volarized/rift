@@ -1,5 +1,5 @@
 use super::*;
-use rift_protocol::mcp_symbol::{SymbolsRequest, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use serde_json::json;
 
 fn assert_registered_field(error: &rift_error::RiftError, slug: &str, field: &str) {
@@ -2265,7 +2265,7 @@ async fn canonical_symbol_response(
     value: serde_json::Value,
     request: &SymbolsRequest,
     source_bytes_max: usize,
-) -> Result<SymbolsResult, RiftError> {
+) -> Result<SymbolCandidateReads, RiftError> {
     canonical_symbol_response_with_bounds(value, request, source_bytes_max, SOURCE_BYTES_MAX).await
 }
 
@@ -2274,7 +2274,7 @@ async fn canonical_symbol_response_with_bounds(
     request: &SymbolsRequest,
     configured_source_bytes_max: usize,
     advertised_source_bytes_max: usize,
-) -> Result<SymbolsResult, RiftError> {
+) -> Result<SymbolCandidateReads, RiftError> {
     let (server, _) = operation_client(OperationFixture::DocumentationBounds {
         search: documentation::page(),
         symbols: value,
@@ -2776,7 +2776,8 @@ fn generated_candidate_symbol_shapes_keep_shared_requests_and_results() {
         wire
     );
     let mut value = symbol_result_json("demo", "first");
-    let shared: SymbolsResult = serde_json::from_value(value.clone()).expect("shared response");
+    let shared: SymbolCandidateReads =
+        serde_json::from_value(value.clone()).expect("shared response");
     assert!(shared.is_valid_for_request(&request));
     value["analyzer_revision"] = json!("analyzer-v1");
     value["corpus_revision"] = json!("corpus-v1");

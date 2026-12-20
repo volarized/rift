@@ -264,6 +264,14 @@ pub struct SymbolSource {
     pub language: Language,
     /// Established source owner and source kind.
     pub origin: SymbolOrigin,
+    /// One-based line where the source's range begins, when its bytes are served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+    /// How widely the declaration is visible, in the language's own terms, such as `pub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub visibility: Option<String>,
     /// Requested callable forms in their authored syntax languages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<Signature>,

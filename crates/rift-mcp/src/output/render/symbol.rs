@@ -1,7 +1,10 @@
 //! Text of `symbols` answers.
 
+use std::fmt::Write as _;
+
+use rift_protocol::mcp_symbol::SymbolEntry;
 use rift_protocol::read::EdgeProvider;
-use rift_protocol::symbol_read::{SymbolBinding, SymbolCandidatesResult};
+use rift_protocol::symbol_read::SymbolBinding;
 
 use super::facts::Facts;
 use super::layout::Lines;
@@ -13,62 +16,94 @@ const UNREAD_LIBRARY: &str =
 
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
-    result: &SymbolCandidatesResult,
+    entry: &SymbolEntry,
     context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
-    let SymbolCandidatesResult {
-        fqdn,
-        candidates,
-        pagination,
+    let SymbolEntry {
+        symbol,
+        sources,
         library,
         closest,
-    } = result;
+        page,
+        pages,
+        ..
+    } = entry;
     if let Some(library) = library {
         super::layout::element(
             out,
-            &format!("{fqdn} belongs to the standard library, {library}."),
+            &format!("{symbol} belongs to the standard library, {library}."),
             &super::layout::context_label(context),
         )?;
         return out.raw_line(0, UNREAD_LIBRARY);
     }
-    if pagination.total == 0 {
+    let (Some(page), Some(pages)) = (page, pages) else {
+        let closest = closest.as_deref().unwrap_or_default();
         let sentence = if closest.is_empty() {
-            format!("{fqdn} does not exist.")
+            format!("{symbol} does not exist.")
         } else {
-            format!("{fqdn} does not exist. Closest:")
+            format!("{symbol} does not exist. Closest:")
         };
         super::layout::element(out, &sentence, &super::layout::context_label(context))?;
         for address in closest {
             out.raw_line(0, address.as_str())?;
         }
         return Ok(());
-    }
-    super::layout::element(out, fqdn.as_str(), &super::layout::context_label(context))?;
-    if pagination.pages > 0 || pagination.page > 1 {
-        out.raw_line(
-            0,
-            &format!("sources {}/{}:", pagination.page, pagination.pages),
-        )?;
-    }
-    for candidate in candidates {
-        out.raw_line(0, "candidate:")?;
-        if let Some(binding) = &candidate.binding {
-            for (key, value) in binding.facts() {
-                Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
+    };
+    super::layout::element(out, symbol.as_str(), &super::layout::context_label(context))?;
+    out.raw_line(0, &format!("sources ({page}/{pages}):"))?;
+    for source in sources {
+        indented(out, 1, &format!("{} :", source.source))?;
+        if let Some(documentation) = &source.documentation {
+            let mut lines = documentation.split('\n');
+            indented(
+                out,
+                2,
+                &format!("doc: {}", lines.next().unwrap_or_default()),
+            )?;
+            for line in lines {
+                indented(out, 3, line)?;
             }
         }
-        for source in &candidate.sources {
-            out.raw_line(1, &source.uri.to_string())?;
-            Lines::new(out, 0, 1).line(1, &source.language.identity_segment())?;
-            for signature in &source.signatures {
-                Lines::new(out, 0, 1).verbatim(1, &signature.display)?;
+        if let Some(edges) = &source.edges {
+            indented(out, 2, "edges:")?;
+            for (direction, group) in [("in", &edges.incoming), ("out", &edges.outgoing)] {
+                if group.items.is_empty() {
+                    continue;
+                }
+                indented(
+                    out,
+                    3,
+                    &format!("{direction} {}/{}:", group.items.len(), group.total),
+                )?;
+                for edge in &group.items {
+                    let mut row = format!("{} | {}", edge.kind, edge.symbol);
+                    if let (Some(path), Some(line)) = (&edge.path, edge.line) {
+                        let _ = write!(row, " | {path}:{line}");
+                    }
+                    indented(out, 4, &row)?;
+                }
             }
-            for block in &source.documentation {
-                Lines::new(out, 0, 1).verbatim(1, &block.text)?;
+        }
+        if let Some(preview) = &source.preview {
+            indented(out, 2, "preview:")?;
+            for line in preview.split('\n') {
+                indented(out, 3, line)?;
             }
         }
     }
     Ok(())
+}
+
+/// Writes `text` after `level` two-space indents, or an empty line for empty `text`.
+fn indented(
+    out: &mut crate::output::text::TextWriter,
+    level: usize,
+    text: &str,
+) -> Result<(), TextError> {
+    if text.is_empty() {
+        return out.raw_line(0, "");
+    }
+    out.raw_line(0, &format!("{}{text}", "  ".repeat(level)))
 }
 
 /// Appends the resolver facts of `binding`, one `key: value` fact each.

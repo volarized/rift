@@ -96,7 +96,8 @@ async fn native_http_reads_preserve_old_and_current_documentation() {
         canonical_symbol_response(symbols.clone(), &mixed_symbol_request(), SOURCE_BYTES_MAX)
             .await
             .expect("source documentation");
-    let expected: SymbolsResult = serde_json::from_value(symbols).expect("candidate response");
+    let expected: SymbolCandidateReads =
+        serde_json::from_value(symbols).expect("candidate response");
     assert_eq!(actual, expected);
 }
 

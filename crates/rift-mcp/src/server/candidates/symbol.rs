@@ -9,7 +9,7 @@ use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesRequest, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
-use rift_protocol::mcp_symbol::{SymbolsRequest, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
 mod release;
@@ -19,7 +19,7 @@ impl RiftMcp {
     pub(in crate::server) async fn read_symbols(
         &self,
         mut params: SymbolsRequest,
-    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
             .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
@@ -68,7 +68,7 @@ impl RiftMcp {
         &self,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
         mut params: SymbolsRequest,
-    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let (mut registry, mut revision) = params
             .source
             .as_ref()
@@ -156,7 +156,7 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsRequest,
-    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let remote = !params.context.is_local()
             || params.source.as_ref().is_some_and(|source| {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
@@ -421,7 +421,7 @@ impl super::ReadAnswer for EdgesResult {
     }
 }
 
-impl super::ReadAnswer for SymbolsResult {
+impl super::ReadAnswer for SymbolCandidateReads {
     fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
         &mut self.warnings
     }
@@ -533,7 +533,7 @@ fn git_state(
 fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsRequest,
-) -> Result<SymbolsResult, RiftError> {
+) -> Result<SymbolCandidateReads, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let symbols = params
         .fqdn
@@ -548,7 +548,7 @@ fn candidate_read(
             }
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
-    Ok(SymbolsResult {
+    Ok(SymbolCandidateReads {
         context: None,
         revision: served,
         symbols,

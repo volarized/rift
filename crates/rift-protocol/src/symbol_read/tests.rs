@@ -558,3 +558,115 @@ fn an_unindexed_release_names_the_package_its_source_selects() {
         assert!(error.to_string().contains(release), "{error}");
     }
 }
+
+/// The `symbols` arguments of `value`.
+fn symbols_params(value: Value) -> crate::mcp_symbol::SymbolsParams {
+    serde_json::from_value(value).expect("symbols arguments")
+}
+
+/// One read of `config#load_config`: two candidates whose sources all stand under the one
+/// symbol of the answer, with no candidate and no binding.
+fn load_config_reads() -> crate::mcp_symbol::SymbolCandidateReads {
+    let source = |range: &str, path: &str, line: u64, language: &str| {
+        json!({"uri": format!("rift://source?namespace=local&path={path}#{range}"),
+            "language": language, "line": line, "visibility": "pub",
+            "origin": {"location": "project", "source_kind": "authored"},
+            "documentation": [{"format": "markdown", "text": "Loads the workspace configuration from `rift.toml`."}]})
+    };
+    let symbol = json!({"fqdn": "rift://symbol/rust/example_project/config#load_config",
+        "name": "load_config", "kind": "function"});
+    serde_json::from_value(json!({
+        "revision": COMMIT_REVISION,
+        "symbols": [{
+            "fqdn": "rift://symbol/rust/example_project/config#load_config",
+            "candidates": [
+                {"symbol": symbol, "binding": {"module": "reader"},
+                    "sources": [source("218-361", "src/config.rs", 11, "rust")]},
+                {"symbol": symbol, "binding": {"module": "writer"},
+                    "sources": [source("13-43", "src/config.tsx", 1, "rust:tsx")]}
+            ],
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 2}
+        }, {
+            "fqdn": "rift://symbol/rust/docs_example#beacn",
+            "candidates": [],
+            "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0},
+            "closest": ["rift://symbol/rust/docs_example#beacon", "rift://symbol/rust/docs_example#data_dir"]
+        }]
+    }))
+    .expect("candidate reads")
+}
+
+#[test]
+fn symbols_answer_lists_sources_under_the_symbol_without_candidates() {
+    let params = symbols_params(json!({"symbol": [
+        "rift://symbol/rust/example_project/config#load_config",
+        "rift://symbol/rust/docs_example#beacn"
+    ]}));
+    let answer = crate::mcp_symbol::SymbolsResult::present(load_config_reads(), &params);
+    assert!(answer.is_valid_for_request(&params));
+    let documentation = "Loads the workspace configuration from `rift.toml`.";
+    assert_eq!(
+        serde_json::to_value(&answer).expect("symbols answer"),
+        json!({"symbols": [{
+            "symbol": "rift://symbol/rust/example_project/config#load_config",
+            "name": "load_config",
+            "sources": [{
+                "source": "rift://source?namespace=local&path=src/config.rs#218-361",
+                "path": "src/config.rs", "line": 11, "kind": "function", "visibility": "pub",
+                "documentation": documentation
+            }, {
+                "source": "rift://source?namespace=local&path=src/config.tsx#13-43",
+                "path": "src/config.tsx", "line": 1, "kind": "function", "visibility": "pub",
+                "dialect": "tsx", "documentation": documentation
+            }],
+            "page": 1, "pages": 1
+        }, {
+            "symbol": "rift://symbol/rust/docs_example#beacn",
+            "sources": [],
+            "closest": ["rift://symbol/rust/docs_example#beacon", "rift://symbol/rust/docs_example#data_dir"]
+        }]})
+    );
+}
+
+#[test]
+fn symbols_include_selects_parts_and_defaults_to_all_three() {
+    use crate::mcp_symbol::SymbolInclude;
+    let all = symbols_params(json!({"symbol": "rift://symbol/rust/app#load"}));
+    assert!(SymbolInclude::ALL.iter().all(|part| all.includes(*part)));
+    let request = all.request(None).expect("default request");
+    assert!(request.binding.is_none());
+    assert!(
+        request
+            .include
+            .contains(&super::SymbolSourceInclude::Documentation)
+    );
+    let edges =
+        symbols_params(json!({"symbol": "rift://symbol/rust/app#load", "include": ["edges"]}));
+    assert!(edges.includes(SymbolInclude::Edges));
+    assert!(!edges.includes(SymbolInclude::Documentation));
+    assert!(
+        edges
+            .request(None)
+            .expect("edges request")
+            .include
+            .is_empty()
+    );
+    let params = symbols_params(json!({
+        "symbol": ["rift://symbol/rust/example_project/config#load_config", "rift://symbol/rust/docs_example#beacn"],
+        "include": ["preview"]
+    }));
+    let answer = crate::mcp_symbol::SymbolsResult::present(load_config_reads(), &params);
+    assert!(
+        answer.symbols[0]
+            .sources
+            .iter()
+            .all(|source| source.documentation.is_none())
+    );
+    for refused in [
+        json!({"symbol": "rift://symbol/rust/app#load", "include": ["edges", "edges"]}),
+        json!({"symbol": "rift://symbol/rust/app#load", "include": ["signatures"]}),
+        json!({"symbol": "rift://symbol/rust/app#load", "binding": {"module": "reader"}}),
+    ] {
+        assert!(serde_json::from_value::<crate::mcp_symbol::SymbolsParams>(refused).is_err());
+    }
+}

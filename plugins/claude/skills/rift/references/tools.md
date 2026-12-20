@@ -89,17 +89,14 @@ Parameters:
 ## symbols
 
 Reads the sources of each `symbol`, in request order, in what `context` names.
-Full `binding` and `source` selection precedes grouping, result bounds and paging.
-`include` requests source signatures or documentation, including fileless sources.
-Empty candidates establish absence; unavailable selections report a typed reason.
+`source` selects one source; `include` names the parts of each source.
 
 Parameters:
 
 - `context` - What to read, as `key=value` pairs joined by `&`.
 - `symbol` (required) - One symbol address, or a list of up to 100.
 - `source` - One source of the symbol.
-- `binding` - Complete resolver binding.
-- `include` - Metadata requested beside each source, including sources without bytes.
+- `include` - Any of documentation, edges, preview.
 - `page` - Page of the answer.
 - `max_results` - Entries per page.
 

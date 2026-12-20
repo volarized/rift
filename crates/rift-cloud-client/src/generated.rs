@@ -1921,7 +1921,8 @@ impl<'de> serde::Deserialize<'de> for KnownRegistry {
         }
     }
 }
-/// Candidate results in the same order as the requested public addresses.
+/// Candidate results in the same order as the requested public addresses: the answer of the
+/// global API, and the server's own read before [`SymbolsResult`] presents it.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolsResult {
@@ -2019,6 +2020,10 @@ pub struct SymbolSource {
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
     /// package.
     pub origin: SymbolOrigin,
+    /// One-based line where the source's range begins, when its bytes are served.
+    pub line: Option<u64>,
+    /// How widely the declaration is visible, in the language's own terms, such as `pub`.
+    pub visibility: Option<String>,
     /// Requested callable forms in their authored syntax languages.
     pub signatures: Option<Vec<Signature>>,
     /// Requested documentation in its authored markup.

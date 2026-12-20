@@ -8,7 +8,7 @@ use rift_protocol::{
     context::PublicationAgreement,
     identity::{Registry, SourceAddress, SourceNamespace, SymbolAddress, SymbolNamespace},
     mcp_edges::{CandidateEdges, EdgesRequest, EdgesResult, SymbolEdgesResult},
-    mcp_symbol::{SymbolsRequest, SymbolsResult},
+    mcp_symbol::{SymbolCandidateReads, SymbolsRequest},
     revision::Revision,
     symbol_read::{SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason},
 };
@@ -81,7 +81,7 @@ struct SelectedEdges {
 }
 
 impl SelectedEdges {
-    fn new(value: SymbolsResult) -> Result<Self, RiftError> {
+    fn new(value: SymbolCandidateReads) -> Result<Self, RiftError> {
         let mut groups = BTreeMap::<(String, String), ReleaseGroup>::new();
         let mut symbols = Vec::with_capacity(value.symbols.len());
         for (index, entry) in value.symbols.into_iter().enumerate() {
