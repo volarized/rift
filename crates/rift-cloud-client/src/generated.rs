@@ -1975,6 +1975,9 @@ pub struct SymbolCandidatesResult {
     pub candidates: Vec<SymbolCandidate>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
+    /// The standard library a symbol address belongs to, when Rift does not read that library
+    /// in the project.
+    pub library: Option<SymbolLibrary>,
 }
 /// Language-established contributions belonging to one independent candidate.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2029,6 +2032,17 @@ pub struct Pagination {
     pub max_results: u64,
     /// Total results within the server's result bound.
     pub total: u64,
+}
+/// The standard library a symbol address belongs to, when Rift does not read that library
+/// in the project.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolLibrary {
+    /// The standard library entry of the dependency context, such as `rust`.
+    pub name: String,
+    /// The version the dependency context names, such as `1.98.0`, or its version
+    /// requirement, such as `~1.98`. Absent when no file states it.
+    pub version: Option<String>,
 }
 /// A source read or a typed refusal of the selected state.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]

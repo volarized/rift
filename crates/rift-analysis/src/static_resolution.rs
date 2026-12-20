@@ -3,6 +3,7 @@
 mod captured_rows;
 mod declarations;
 mod external;
+pub use external::standard_library_of;
 mod javascript;
 mod javascript_callbacks;
 mod javascript_edges;

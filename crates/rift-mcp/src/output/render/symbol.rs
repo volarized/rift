@@ -7,6 +7,10 @@ use super::facts::Facts;
 use super::layout::Lines;
 use crate::output::text::TextError;
 
+/// The line after the context of a symbol whose standard library Rift does not read.
+const UNREAD_LIBRARY: &str =
+    "Rift does not read that library here, so it cannot check whether the symbol exists.";
+
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
     result: &SymbolCandidatesResult,
@@ -16,7 +20,16 @@ pub(super) fn canonical(
         fqdn,
         candidates,
         pagination,
+        library,
     } = result;
+    if let Some(library) = library {
+        super::layout::element(
+            out,
+            &format!("{fqdn} belongs to the standard library, {library}."),
+            &super::layout::context_label(context),
+        )?;
+        return out.raw_line(0, UNREAD_LIBRARY);
+    }
     super::layout::element(out, fqdn.as_str(), &super::layout::context_label(context))?;
     if pagination.pages > 0 || pagination.page > 1 {
         out.raw_line(

@@ -254,6 +254,7 @@ impl SymbolCandidateCatalog {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
+            library: None,
         })
     }
     fn selected<'catalog>(

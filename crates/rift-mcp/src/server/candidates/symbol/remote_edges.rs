@@ -89,6 +89,7 @@ impl SelectedEdges {
                 fqdn,
                 candidates,
                 pagination,
+                ..
             } = entry;
             let mut projected = Vec::with_capacity(candidates.len());
             for (candidate_index, candidate) in candidates.iter().enumerate() {

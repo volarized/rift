@@ -115,9 +115,69 @@ impl ReadService {
                 request,
             ));
         }
-        catalog
+        let mut answer = catalog
             .read(request)
-            .map_err(|reason| symbol_read_error(reason, request))
+            .map_err(|reason| symbol_read_error(reason, request))?;
+        if answer.pagination.total == 0 {
+            answer.library = self.unread_library(&request.fqdn)?;
+        }
+        Ok(answer)
+    }
+
+    /// The standard library `id` belongs to when the served tree declares nothing in the
+    /// first module of `id`, with the version the dependency context names.
+    ///
+    /// The static analyzer records a use of such a symbol as an edge to that library with
+    /// no source, and the served tree holds no publication of the library, so a read finds
+    /// no candidate whether the symbol exists or not.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    fn unread_library(
+        &self,
+        id: &SymbolAddress,
+    ) -> Result<Option<rift_protocol::symbol_read::SymbolLibrary>, RiftError> {
+        let Some(library) = rift_analysis::standard_library_of(id) else {
+            return Ok(None);
+        };
+        let path = id.path();
+        let Some(head) = path.module().first() else {
+            return Ok(None);
+        };
+        let module = id.with_path(&rift_protocol::identity::SymbolPath::declaration(
+            vec![head.clone()],
+            Vec::new(),
+        ))?;
+        let declared = self.index.symbol_view()?.objects().any(|(candidate, _)| {
+            candidate
+                .as_str()
+                .strip_prefix(module.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
+        });
+        if declared {
+            return Ok(None);
+        }
+        let context = self.dependency_context();
+        let version = context
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.manager == rift_dependency::STANDARD_LIBRARY_MANAGER
+                    && entry.name == library.name()
+            })
+            .and_then(|entry| match context.declared_version(entry) {
+                Some(declared)
+                    if declared.kind == rift_dependency::LanguageVersionKind::Minimum =>
+                {
+                    Some(format!(">={}", declared.value))
+                }
+                Some(declared) => Some(declared.value.clone()),
+                None => entry.version.clone(),
+            });
+        Ok(Some(rift_protocol::symbol_read::SymbolLibrary {
+            name: library.name().to_owned(),
+            version,
+        }))
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.

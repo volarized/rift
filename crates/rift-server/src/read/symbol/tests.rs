@@ -684,6 +684,43 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     Ok(())
 }
 
+// The project reads no publication of the Rust standard library, so a standard library
+// address answers the library and its version instead of an empty result.
+#[test]
+fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\npub fn load() -> core::result::Result<(), ()> { Ok(()) }\n",
+    )?;
+    std::fs::write(
+        directory.path().join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.0\"\n",
+    )?;
+    let service = build(directory.path())?;
+    let read = |address: &str| -> TestResult<SymbolCandidatesResult> {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        Ok(service.symbol_candidates(&request, &service.local_context()?)?)
+    };
+    let standard = read("rift://symbol/rust/core/result#Result")?;
+    assert!(standard.candidates.is_empty(), "{standard:?}");
+    assert_eq!(
+        standard.library,
+        Some(rift_protocol::symbol_read::SymbolLibrary {
+            name: "rust".to_owned(),
+            version: Some("1.98.0".to_owned()),
+        })
+    );
+    let missing = read("rift://symbol/rust/beacon/config#load_confg")?;
+    assert!(missing.candidates.is_empty(), "{missing:?}");
+    assert_eq!(missing.library, None);
+    let found = read("rift://symbol/rust/beacon#load")?;
+    assert_eq!(found.candidates.len(), 1, "{found:?}");
+    assert_eq!(found.library, None);
+    Ok(())
+}
+
 #[test]
 fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence() -> TestResult {
     let directory = tempfile::tempdir()?;
