@@ -2985,22 +2985,38 @@ mod tests {
         )
     }
 
-    /// Waits until the registry holds a built workspace for `root`.
-    async fn wait_admitted(
+    /// Admits the worktree `root` and starts its build at background priority, with no read
+    /// behind it, while the turns of `root` are held. Returns once the gate holds the build
+    /// waiting at background priority.
+    async fn start_held_background_build(
         registry: &super::RepositoryWorkspaceRegistry,
         root: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<
+        (
+            crate::collection_gate::test_hold::GateHold,
+            crate::collection_gate::CollectionGate,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let held = crate::collection_gate::test_hold::hold(root);
+        let cell = registry
+            .workspace_cell(root)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        cell.get_or_try_init(|| registry.build_workspace(root.to_path_buf()))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let workspace = cell.get().ok_or("the worktree is built")?;
+        workspace.server.supervise_unasked().await;
+        let gate = workspace.server.collection_gate().clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let cell = registry.workspaces.lock().await.get(root).cloned();
-            if cell.is_some_and(|cell| cell.get().is_some()) {
-                return Ok(());
-            }
+        while gate.priorities(root) != [crate::collection_gate::CollectionPriority::Background] {
             if tokio::time::Instant::now() >= deadline {
-                return Err("the worktree must be admitted while it is held".into());
+                return Err("the held build must wait at background priority".into());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        Ok((held, gate))
     }
 
     /// Twenty reads of the indexed main worktree, each answered with no refusal within the
@@ -3025,9 +3041,17 @@ mod tests {
         Ok(slowest)
     }
 
-    /// While a linked worktree builds and its turns are held, twenty reads of the indexed
-    /// main worktree each answer within the readiness timeout with no refusal, and the
-    /// linked build collects no file meanwhile.
+    /// Stops the server and waits for it.
+    async fn stop_server(server: HttpServer) -> Result<(), Box<dyn std::error::Error>> {
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// While a linked worktree's background build waits on a held turn, twenty reads of the
+    /// indexed main worktree each answer within the readiness timeout with no refusal, the
+    /// held build stays at background priority and collects no file meanwhile.
     #[tokio::test]
     async fn read_during_background_build_answers_within_readiness()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3039,43 +3063,37 @@ mod tests {
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
         let _ = repository_symbol(&server, &main, "amber").await?;
-        let held = crate::collection_gate::test_hold::hold(&linked);
-        let building = repository_symbol(&server, &linked, "cedar");
-        let reading = async {
-            wait_admitted(registry, &linked).await?;
-            let slowest = read_main_twenty_times(&server, &main).await?;
-            let cell = registry
-                .workspaces
-                .lock()
+        let (held, gate) = start_held_background_build(registry, &linked).await?;
+        let slowest = read_main_twenty_times(&server, &main).await?;
+        assert_eq!(
+            gate.priorities(&linked),
+            [crate::collection_gate::CollectionPriority::Background],
+            "reads of main leave the background build where it was"
+        );
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the linked worktree stays retained")?;
+        assert_eq!(
+            cell.get()
+                .ok_or("the linked worktree is built")?
+                .server
+                .published_index()
                 .await
-                .get(&linked)
-                .cloned()
-                .ok_or("the linked worktree stays retained")?;
-            assert_eq!(
-                cell.get()
-                    .ok_or("the linked worktree is built")?
-                    .server
-                    .published_index()
-                    .await
-                    .file_count(),
-                0,
-                "the held build is paused while the reads are answered"
-            );
-            drop(held);
-            Ok::<_, Box<dyn std::error::Error>>(slowest)
-        };
-        let (found, slowest) = tokio::join!(building, reading);
-        let slowest = slowest?;
-        let _ = found?;
+                .file_count(),
+            0,
+            "the held build is paused while the reads are answered"
+        );
+        drop(held);
         rift_tracing::info!(?slowest, "reads of main answered during the held build");
-        server.stop.cancel();
-        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
-        stopped?;
-        Ok(())
+        stop_server(server).await
     }
 
     /// `initialize` for a new worktree answers in under a second while another worktree's
-    /// build is held.
+    /// background build is held.
     #[tokio::test]
     async fn initialize_during_build() -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
@@ -3088,46 +3106,35 @@ mod tests {
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
         let _ = repository_symbol(&server, &main, "amber").await?;
-        let held = crate::collection_gate::test_hold::hold(&linked);
-        let building = repository_symbol(&server, &linked, "cedar");
-        let initializing = async {
-            wait_admitted(registry, &linked).await?;
-            let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
-                "http://127.0.0.1:{}/api/mcp",
-                server.port()
-            ));
-            config.auth_header = Some(server.token().to_owned());
-            config.custom_headers.insert(
-                HeaderName::from_static(WORKSPACE_ROOT_HEADER),
-                HeaderValue::from_str(&second.to_string_lossy())?,
-            );
-            let started = tokio::time::Instant::now();
-            let service = tokio::time::timeout(
-                Duration::from_secs(10),
-                ().serve(StreamableHttpClientTransport::from_config(config)),
-            )
-            .await??;
-            let answered = started.elapsed();
-            service.cancel().await?;
-            drop(held);
-            Ok::<_, Box<dyn std::error::Error>>(answered)
-        };
-        let (found, answered) = tokio::join!(building, initializing);
-        let answered = answered?;
-        let _ = found?;
+        let (held, _gate) = start_held_background_build(registry, &linked).await?;
+        let _ = read_main_twenty_times(&server, &main).await?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&second.to_string_lossy())?,
+        );
+        let started = tokio::time::Instant::now();
+        let service = tokio::time::timeout(
+            Duration::from_secs(10),
+            ().serve(StreamableHttpClientTransport::from_config(config)),
+        )
+        .await??;
+        let answered = started.elapsed();
+        service.cancel().await?;
+        drop(held);
         assert!(
             answered < Duration::from_secs(1),
             "initialize answered in {answered:?} while another worktree was held"
         );
-        server.stop.cancel();
-        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
-        stopped?;
-        Ok(())
+        stop_server(server).await
     }
 
-    /// A read naming a held worktree waits on its build, raised to the priority of a read,
-    /// and answers within the readiness timeout once the hold drops; reads of main stay
-    /// answered meanwhile.
+    /// A read naming a worktree whose background build waits raises that build to asked
+    /// priority, and answers within the readiness timeout once the hold drops.
     #[tokio::test]
     async fn read_raises_priority() -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
@@ -3138,19 +3145,26 @@ mod tests {
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
         let _ = repository_symbol(&server, &main, "amber").await?;
-        let held = crate::collection_gate::test_hold::hold(&linked);
+        let (held, gate) = start_held_background_build(registry, &linked).await?;
         {
             let mut asked = std::pin::pin!(repository_symbol(&server, &linked, "cedar"));
-            let waiting = async {
-                wait_admitted(registry, &linked).await?;
-                let _ = read_main_twenty_times(&server, &main).await?;
-                Ok::<_, Box<dyn std::error::Error>>(())
+            let raised = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while gate.priorities(&linked)
+                    != [crate::collection_gate::CollectionPriority::Asked]
+                {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("the read must raise the waiting build to asked priority");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
             };
             tokio::select! {
                 found = &mut asked => {
                     return Err(format!("the held worktree answered at once: {:?}", found.map(|_| ())).into());
                 }
-                waited = waiting => waited?,
+                raised = raised => raised?,
             }
             drop(held);
             let started = tokio::time::Instant::now();
@@ -3162,10 +3176,7 @@ mod tests {
             );
             rift_tracing::info!(elapsed = ?started.elapsed(), "the asked worktree answered");
         }
-        server.stop.cancel();
-        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
-        stopped?;
-        Ok(())
+        stop_server(server).await
     }
 
     /// A Git control file that moves while a linked worktree prepares its index asks for a

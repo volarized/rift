@@ -1479,9 +1479,23 @@ impl RiftMcp {
     /// so they start no collection.
     pub(crate) async fn supervise(&self) {
         if self.deferred_supervisor.held().is_none() {
+            self.lanes.gate.raise(&self.root);
             return;
         }
         self.start_supervisor(true).await;
+    }
+
+    /// Starts the supervisor with no read behind it, so its whole build registers at the
+    /// priority its root collects at.
+    #[cfg(test)]
+    pub(crate) async fn supervise_unasked(&self) {
+        self.start_supervisor(false).await;
+    }
+
+    /// The process's collection gate.
+    #[cfg(test)]
+    pub(crate) fn collection_gate(&self) -> &crate::collection_gate::CollectionGate {
+        &self.lanes.gate
     }
 
     /// Whether the history fill still waits for the supervisor's start.
