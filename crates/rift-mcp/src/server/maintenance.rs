@@ -340,6 +340,7 @@ impl RiftMcp {
         &self,
         operation: &'static str,
     ) -> Result<Arc<PublishedWorkspace>, RiftError> {
+        self.supervise().await;
         let cancellation = self.validation.cancellation.clone();
         tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {
             loop {

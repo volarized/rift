@@ -24,13 +24,6 @@ pub(crate) enum CollectionPriority {
     /// The main worktree.
     Main,
     /// A worktree a read or a sync waits on.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a read or a sync raises its worktree once it waits on the build"
-        )
-    )]
     Asked,
 }
 
@@ -67,6 +60,8 @@ struct GateState {
     owner: Option<u64>,
     /// Read lane runs waiting for a permit.
     read_waits: usize,
+    /// The roots whose next whole build a read or a sync waits on.
+    asked: std::collections::BTreeSet<PathBuf>,
 }
 
 struct BuildEntry {
@@ -169,6 +164,22 @@ impl CollectionGate {
         match &self.inner.main {
             Some(main) if main != root => CollectionPriority::Background,
             _ => CollectionPriority::Main,
+        }
+    }
+
+    /// Records that a read or a sync waits on the next whole build of `root`, which
+    /// [`Self::whole_build_priority`] then raises to [`CollectionPriority::Asked`].
+    pub(crate) fn ask(&self, root: &Path) {
+        self.state().asked.insert(root.to_path_buf());
+    }
+
+    /// The priority the next whole build of `root` registers at: asked once, when a read
+    /// or a sync asked for it, and the root's own priority otherwise.
+    pub(crate) fn whole_build_priority(&self, root: &Path) -> CollectionPriority {
+        if self.state().asked.remove(root) {
+            CollectionPriority::Asked
+        } else {
+            self.priority(root)
         }
     }
 

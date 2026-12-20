@@ -1372,6 +1372,37 @@ pub struct RiftMcp {
     tool_router: ToolRouter<Self>,
     local_views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
     candidate_responses: Arc<candidates::CandidateResponses>,
+    /// The index supervisor's parts while no request has needed the index yet.
+    deferred_supervisor: Arc<DeferredSupervisor>,
+}
+
+/// The parts of an index supervisor a served workspace starts on its first request that
+/// needs the index: until then, the workspace collects no file.
+#[derive(Default)]
+struct DeferredSupervisor(std::sync::Mutex<Option<SupervisorParts>>);
+
+impl std::fmt::Debug for DeferredSupervisor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeferredSupervisor")
+            .field("deferred", &self.held().is_some())
+            .finish()
+    }
+}
+
+impl DeferredSupervisor {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<SupervisorParts>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The watcher, the invalidations it feeds, and the supervisor's context.
+struct SupervisorParts {
+    watcher: notify::RecommendedWatcher,
+    invalidations: tokio::sync::mpsc::Receiver<()>,
+    context: IndexSupervisorContext,
 }
 
 /// The search tier one server opens at startup: the index and the lanes over it.
@@ -1407,19 +1438,58 @@ struct AssembledServer {
 impl AssembledServer {
     /// Starts the index supervisor over the held parts and returns the serving server.
     async fn supervised(self) -> RiftMcp {
-        tokio::spawn(sample_preparation(
-            Arc::clone(&self.server.published),
-            Arc::clone(&self.server.validation),
-        ));
-        let task = tokio::spawn(run_index_supervisor(
-            self.watcher,
-            self.invalidations,
-            self.context,
-        ));
-        let mut held = self.server.validation.task.lock().await;
-        *held = Some(task);
-        drop(held);
+        let server = self.deferred();
+        server.start_supervisor(false).await;
+        server
+    }
+
+    /// Returns the serving server holding the supervisor's parts: its first request that
+    /// needs the index starts the supervisor, see [`RiftMcp::supervise`].
+    fn deferred(self) -> RiftMcp {
+        *self.server.deferred_supervisor.held() = Some(SupervisorParts {
+            watcher: self.watcher,
+            invalidations: self.invalidations,
+            context: self.context,
+        });
         self.server
+    }
+}
+
+impl RiftMcp {
+    /// Starts the index supervisor a served workspace deferred, asking the process's
+    /// collection gate to build this worktree first. A request that reads the index, and
+    /// a sync or a compaction, call it before they wait on the index; `initialize` and the
+    /// listings do not, so they start no collection.
+    pub(crate) async fn supervise(&self) {
+        if self.deferred_supervisor.held().is_none() {
+            return;
+        }
+        self.start_supervisor(true).await;
+    }
+
+    /// Starts the supervisor over the deferred parts, once. A server whose supervisor
+    /// was cancelled starts none: the task lock orders the start before the join of a
+    /// stop, which cancels before it takes the task.
+    async fn start_supervisor(&self, asked: bool) {
+        let mut held = self.validation.task.lock().await;
+        if self.validation.cancellation.is_cancelled() {
+            return;
+        }
+        let Some(parts) = self.deferred_supervisor.held().take() else {
+            return;
+        };
+        if asked {
+            self.lanes.gate.ask(&self.root);
+        }
+        tokio::spawn(sample_preparation(
+            Arc::clone(&self.published),
+            Arc::clone(&self.validation),
+        ));
+        *held = Some(tokio::spawn(run_index_supervisor(
+            parts.watcher,
+            parts.invalidations,
+            parts.context,
+        )));
     }
 }
 
@@ -1505,6 +1575,9 @@ impl RiftMcp {
 
     /// Builds one workspace with a worker pool shared by its serving process, beside the
     /// other checkouts of its repository that process serves.
+    ///
+    /// The index supervisor waits for the first request that needs the index, see
+    /// [`Self::supervise`].
     pub(crate) async fn build_with_storage_and_executor(
         root: &Path,
         limits: WorkspaceIndexLimits,
@@ -1528,7 +1601,7 @@ impl RiftMcp {
             },
         )
         .await?;
-        Ok(assembled.supervised().await)
+        Ok(assembled.deferred())
     }
 
     async fn resolve_storage(
@@ -1771,6 +1844,7 @@ impl RiftMcp {
             tool_router: Self::tool_router(),
             local_views,
             candidate_responses: Arc::default(),
+            deferred_supervisor: Arc::default(),
         };
         Ok(AssembledServer {
             server,
@@ -4494,6 +4568,7 @@ impl ServerHandler for RiftMcp {
         mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        self.supervise().await;
         self.address_folders(&mut request).await?;
         // The answer writes each typed address of a live file with its worktree before its
         // text is rendered, so the text and the structured content print one address.
@@ -4697,6 +4772,7 @@ impl ServerHandler for RiftMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        self.supervise().await;
         let span = rift_tracing::info_span!(
             "mcp.request",
             component = "mcp",
