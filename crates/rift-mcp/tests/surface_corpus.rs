@@ -454,7 +454,7 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
             json!({
                 "from": TRAVERSAL_CALLER,
                 "to": TRAVERSAL_CALLEE,
-                "revision": "main"
+                "context": "revision=main"
             }),
         ),
     ]

@@ -1259,9 +1259,9 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         if name == "symbols" {
             assert!(
                 failure.message.contains("tool symbols")
-                    && failure
-                        .message
-                        .contains("accepted binding, context, fqdn, include")
+                    && failure.message.contains(
+                        "accepted binding, context, include, max_results, page, source, symbol"
+                    )
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
                 failure.message
@@ -1422,10 +1422,12 @@ async fn reads_report_their_revision_and_cached_sources_read_the_index() -> Test
         }
     }
     let source_only = json!({"symbol":address,"source":"rift://source?namespace=local&revision=main&path=lib.rs"});
-    assert_eq!(
-        structured_answer(&client, "symbols", &source_only).await?,
-        committed
-    );
+    // The source names the commit and the call names no context, so the answer agrees on
+    // everything but the context it repeats.
+    let mut by_source = structured_answer(&client, "symbols", &source_only).await?;
+    assert_eq!(by_source["context"]["value"], "worktree=.", "{by_source:#}");
+    by_source["context"] = committed["context"].clone();
+    assert_eq!(by_source, committed);
     let cached =
         json!({"symbol":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
     let staged = structured_answer(&client, "symbols", &cached).await?;
@@ -1484,8 +1486,8 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     let refused = [
         (
             "symbols",
-            json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "context": "revision=HEAD@{1}" }),
-            "field revision",
+            json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "context": "revision=main..HEAD" }),
+            "field context",
         ),
         (
             "search",
