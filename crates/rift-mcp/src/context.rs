@@ -20,6 +20,7 @@ pub(crate) struct ContextWorktree {
     root: PathBuf,
     branch: Option<String>,
     head: Option<String>,
+    created: Option<std::time::SystemTime>,
 }
 
 impl ContextWorktree {
@@ -33,6 +34,7 @@ impl ContextWorktree {
             head: worktree
                 .head()
                 .map(rift_history::ResolvedRevision::commit_id),
+            created: worktree.created(),
         }
     }
 
@@ -43,6 +45,7 @@ impl ContextWorktree {
             root,
             branch: None,
             head: None,
+            created: None,
         }
     }
 
@@ -155,10 +158,13 @@ impl ResolvedContext {
     }
 }
 
-/// The context of a call that names none, read by the server or proxy at `root`: the live
-/// files of the worktree that holds `root`, which is what such a call reads.
-pub(crate) fn served_context(root: &Path) -> ReadContext {
-    ReadContext::default().with_worktree(Worktree::Path(root.display().to_string()))
+/// The number of checkouts of the repository that holds `root`: its main worktree and each
+/// linked worktree Git lists. A folder outside Git, or a repository Git cannot list, has one.
+pub(crate) fn checkout_count(root: &Path) -> usize {
+    Repository::open(root)
+        .ok()
+        .and_then(|repository| repository.worktrees().ok())
+        .map_or(1, |worktrees| worktrees.len().max(1))
 }
 
 /// The worktrees of a repository with several, as live addresses of its answers name them.
@@ -190,6 +196,23 @@ impl AddressWorktrees {
     /// The worktree that holds the served root, as a context writes it.
     pub(crate) const fn served(&self) -> &Worktree {
         &self.served
+    }
+
+    /// The refusal of a call that reads code and names no context: one row per worktree,
+    /// the main worktree first, then the newest first, each with its absolute folder, so an
+    /// agent finds the worktree whose folder holds its working directory.
+    pub(crate) fn context_required(&self) -> RiftError {
+        let mut ordered = self.worktrees.clone();
+        ordered.sort_by(|left, right| {
+            let main = |worktree: &ContextWorktree| worktree.worktree != Worktree::Main;
+            main(left)
+                .cmp(&main(right))
+                .then_with(|| right.created.cmp(&left.created))
+                .then_with(|| left.worktree.as_str().cmp(right.worktree.as_str()))
+        });
+        errors::server::context_required()
+            .worktrees(worktree_rows(&ordered))
+            .error()
     }
 
     fn holding<'a>(worktrees: &'a [ContextWorktree], folder: &Path) -> Option<&'a Worktree> {

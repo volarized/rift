@@ -577,7 +577,7 @@ impl RiftMcp {
     /// What `context` reads, resolved against the repository of this server: the commit its
     /// `revision` names, resolved inside the worktree the context names as Git resolves it so
     /// `HEAD` is that worktree's own, and the context the answer names. No context reads the
-    /// live files of the worktree that holds this server's root.
+    /// live files of the only checkout; a repository with several refuses such a call first.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::context::resolve_context`], such as a history refusal
@@ -593,9 +593,7 @@ impl RiftMcp {
         RiftError,
     > {
         let root = self.root.clone();
-        let context = context
-            .cloned()
-            .unwrap_or_else(|| crate::context::served_context(&root));
+        let context = context.cloned().unwrap_or_default();
         let resolved =
             tokio::task::spawn_blocking(move || crate::context::resolve_context(&root, &context))
                 .await

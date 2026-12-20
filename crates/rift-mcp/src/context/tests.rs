@@ -249,18 +249,21 @@ fn worktree_rows_match_the_mock_layout() {
             root: PathBuf::from("/work/example-project"),
             branch: Some("main".to_owned()),
             head: None,
+            created: None,
         },
         super::ContextWorktree {
             worktree: Worktree::Name("agent-a".to_owned()),
             root: PathBuf::from("/work/example-project/.claude/worktrees/agent-a"),
             branch: Some("feat/toml-errors".to_owned()),
             head: None,
+            created: None,
         },
         super::ContextWorktree {
             worktree: Worktree::Name("codex-1".to_owned()),
             root: PathBuf::from("/work/example-project/.codex/worktrees/codex-1"),
             branch: None,
             head: None,
+            created: None,
         },
     ]);
 
@@ -269,6 +272,53 @@ fn worktree_rows_match_the_mock_layout() {
         "context: worktree=.        | /work/example-project                            | main\n\
          context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | feat/toml-errors\n\
          context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached"
+    );
+}
+
+#[test]
+fn a_call_without_context_lists_the_main_worktree_then_the_newest_first() {
+    let made = |seconds| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+    let worktrees = super::AddressWorktrees {
+        served: Worktree::Main,
+        worktrees: vec![
+            super::ContextWorktree {
+                worktree: Worktree::Main,
+                root: PathBuf::from("/work/example-project"),
+                branch: Some("main".to_owned()),
+                head: None,
+                created: None,
+            },
+            super::ContextWorktree {
+                worktree: Worktree::Name("agent-a".to_owned()),
+                root: PathBuf::from("/work/example-project/.claude/worktrees/agent-a"),
+                branch: Some("feat/toml-errors".to_owned()),
+                head: None,
+                created: made(10),
+            },
+            super::ContextWorktree {
+                worktree: Worktree::Name("codex-1".to_owned()),
+                root: PathBuf::from("/work/example-project/.codex/worktrees/codex-1"),
+                branch: None,
+                head: None,
+                created: made(20),
+            },
+        ],
+    };
+
+    let error = worktrees.context_required();
+
+    assert_eq!(error.slug().as_str(), "rift.server.context_required");
+    assert_eq!(
+        error.message(),
+        "context is required: this repository has several worktrees. Pass the context of the \
+         worktree whose folder holds your working directory:\n\n\
+         context: worktree=.        | /work/example-project                            | main\n\
+         context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached\n\
+         context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | feat/toml-errors"
+    );
+    assert_eq!(
+        crate::failure::wire_code_for_error(&error).as_deref(),
+        Some("invalid_request")
     );
 }
 
