@@ -480,7 +480,7 @@ mod read_context {
     }
 
     /// Every example row of the context table, the Git table and the branch table.
-    const EXAMPLES: [&str; 18] = [
+    const EXAMPLES: [&str; 19] = [
         "",
         "worktree=/work/example-project/.claude/worktrees/agent-a/src",
         "worktree=agent-a",
@@ -489,6 +489,7 @@ mod read_context {
         "staged=true",
         "package=pkg:cargo/serde@1.0.228",
         "profile=docs",
+        "project=docs-site&profile=docs",
         "worktree=.&staged=true",
         "worktree=.&revision=HEAD",
         "worktree=.",
@@ -521,6 +522,10 @@ mod read_context {
         assert!(parsed("worktree=.&staged=true").staged());
         assert!(!parsed("staged=false").staged());
         assert_eq!(parsed("profile=docs").profile(), Some("docs"));
+        let registered = parsed("project=docs-site&profile=docs");
+        assert_eq!(registered.project(), Some("docs-site"));
+        assert_eq!(registered.profile(), Some("docs"));
+        assert_eq!(parsed("project=local"), parsed(""));
         let package = parsed("package=pkg:cargo/serde@1.0.228");
         let package = package.package().expect("package");
         assert_eq!(
@@ -563,11 +568,46 @@ mod read_context {
             ),
             ("staged=false", "worktree=. (main worktree)"),
             ("profile=docs", "worktree=.&profile=docs (main worktree)"),
+            (
+                "profile=docs&project=docs-site",
+                "worktree=.&project=docs-site&profile=docs (main worktree)",
+            ),
+            (
+                "project=docs-site&worktree=agent-a&revision=main",
+                "worktree=agent-a&revision=main&project=docs-site",
+            ),
+            ("project=local", "worktree=. (main worktree)"),
         ];
         for (value, written) in cases {
             assert_eq!(parsed(value).to_string(), written, "{value}");
         }
         assert_eq!(parsed("revision=main").value(), "worktree=.&revision=main");
+    }
+
+    /// A context line of a read in a registered project parses back to the same project,
+    /// and the backend of that project reads it without the project and the profile.
+    #[test]
+    fn a_project_context_line_reads_the_same_project() {
+        let context = parsed("worktree=agent-a&project=docs-site&profile=docs");
+        let line = format!("context: {context}");
+        assert_eq!(
+            line,
+            "context: worktree=agent-a&project=docs-site&profile=docs"
+        );
+        assert_eq!(parsed(&line), context);
+        assert_eq!(
+            context.clone().without_project().value(),
+            "worktree=agent-a&profile=docs"
+        );
+        let served = context.without_owner();
+        assert_eq!(served.value(), "worktree=agent-a");
+        assert_eq!(
+            served
+                .with_project(Some("docs-site"))
+                .with_profile(Some("docs"))
+                .value(),
+            "worktree=agent-a&project=docs-site&profile=docs"
+        );
     }
 
     fn assert_round_trip(value: &str) {
@@ -677,7 +717,7 @@ mod read_context {
         assert_eq!(error.slug(), errors::server::context_key_unknown::SLUG);
         assert_eq!(
             error.message(),
-            "context has no key branch; the keys are worktree, revision, staged, package, profile"
+            "context has no key branch; the keys are worktree, revision, staged, package, project, profile"
         );
         assert_eq!(
             refused("worktree=agent-a&rev=main").slug(),
@@ -740,6 +780,8 @@ mod read_context {
             ("package=serde@1.0.228", "package", "package_url"),
             ("package=pkg:cargo/serde", "package", "package_url"),
             ("profile=Docs", "profile", "profile_name"),
+            ("project=Docs", "project", "project_name"),
+            ("project=global", "project", "project_name"),
             ("worktree=src/lib", "worktree", "relative_path"),
             ("revision=%FF", "revision", "encoding"),
             ("revision=a%0Ab", "revision", "control"),

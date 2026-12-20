@@ -335,7 +335,9 @@ pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
 /// checkout, `.`.
 ///
 /// # Errors
-/// Returns `context_worktree_unknown` with one row per worktree for a worktree the
+/// Returns `context_invalid` naming `project` for a context that names a registered project,
+/// which the proxy that registers it resolves in that project's repository,
+/// `context_worktree_unknown` with one row per worktree for a worktree the
 /// repository does not have, `context_profile_unknown` for a profile `rift.toml` does not
 /// define, a history refusal for a revision that names no commit or for `revision` or
 /// `staged` outside Git, and a storage or configuration refusal when the repository or
@@ -344,6 +346,12 @@ pub(crate) fn resolve_context(
     start: &Path,
     context: &ReadContext,
 ) -> Result<ResolvedContext, RiftError> {
+    if context.project().is_some() {
+        return errors::server::context_invalid()
+            .key("project")
+            .violation("a registered project is read through the connection that registers it")
+            .fail();
+    }
     let repository = Repository::open(start);
     let worktrees = match &repository {
         Ok(repository) => repository

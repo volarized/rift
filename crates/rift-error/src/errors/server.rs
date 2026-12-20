@@ -12,7 +12,7 @@ error_namespace! {
 
     context_key_unknown {
         message = "context has no key {key}; the keys are {keys}",
-        action = "name what to read with the keys worktree, revision, staged, package and profile, then resend the request",
+        action = "name what to read with the keys worktree, revision, staged, package, project and profile, then resend the request",
         fields = {
             key: required(string),
             keys: required(string),
@@ -25,6 +25,15 @@ error_namespace! {
         fields = {
             profile: required(string),
             profiles: required(string),
+        },
+    }
+
+    context_project_unknown {
+        message = "There is no project {project} registered in rift.toml. Registered projects are:\n\n{projects}",
+        action = "pass one of the listed context values, or leave project out for the served project, and resend the request",
+        fields = {
+            project: required(string),
+            projects: required(string),
         },
     }
 

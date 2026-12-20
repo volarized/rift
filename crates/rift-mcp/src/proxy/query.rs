@@ -214,7 +214,7 @@ impl RiftProxy {
                 serde_json::to_value(
                     parameters
                         .context
-                        .map(rift_protocol::context::ReadContext::without_profile),
+                        .map(rift_protocol::context::ReadContext::without_owner),
                 )
                 .map_err(|_| query_failure("invalid source context"))?,
             );
@@ -264,7 +264,7 @@ impl RiftProxy {
         }
         let mut answer: QueryReadResult = decode(result)?;
         if let QueryReadResult::Results(result) = &mut answer {
-            super::candidates::restore_profile(&mut result.context, backend);
+            super::candidates::restore_owner(&mut result.context, backend);
         }
         let mut meta = result.meta.clone();
         let display = QueryOutput::take_display(&mut meta);
@@ -392,11 +392,17 @@ impl RiftProxy {
             }
             _ => crate::context::served_context(&self.root),
         };
-        let root = Arc::clone(&self.root);
+        let root = self.context_start(&context)?;
+        let project = context.project().map(str::to_owned);
+        let context = context.without_project();
         self.query_routes
             .work(move || crate::context::resolve_context(&root, &context))
             .await
-            .map(|resolved| resolved.answer())
+            .map(|resolved| {
+                let mut answer = resolved.answer();
+                answer.value = answer.value.with_project(project.as_deref());
+                answer
+            })
     }
 
     /// Reads every retrieval request of `query` from its producers, or the response that
