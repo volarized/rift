@@ -599,7 +599,7 @@ async fn capture_local_symbol_examples(
         (
             "change",
             "change",
-            json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+            json!({"from": "revision=baseline", "to": "revision=HEAD"}),
             false,
         ),
     ] {
