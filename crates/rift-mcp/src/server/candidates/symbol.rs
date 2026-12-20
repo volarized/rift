@@ -659,7 +659,8 @@ fn unavailable_release(release: &str) -> super::ToolFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::{BlockingExecutor, ResolvedWorkspace, StaleIndexReason, ToolFailure};
+    use crate::blocking::WorkerLanes;
+    use crate::server::{ResolvedWorkspace, StaleIndexReason, ToolFailure};
     use rift_index::{PathChanges, WorkspaceIndexLimits};
     use rift_protocol::mcp_edges::SymbolEdgesResult;
     use rift_protocol::symbol_read::SymbolCandidatesResult;
@@ -1609,8 +1610,8 @@ mod tests {
     #[tokio::test]
     async fn exact_symbol_waiting_for_capture_capacity_observes_cancellation() -> TestResult {
         let (_directory, mut server) = fixture().await?;
-        server.blocking = BlockingExecutor::isolated(1, 1_000);
-        let pool = server.blocking.clone();
+        server.lanes = WorkerLanes::isolated(1, 1_000);
+        let pool = server.lanes.read.clone();
         let (started, admitted) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::sync_channel(0);
         let task = tokio::spawn(async move {

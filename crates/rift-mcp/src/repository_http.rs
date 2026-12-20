@@ -18,12 +18,13 @@ use rift_protocol::configuration::{SERVER_WORKSPACES_MAX, ServerConfiguration};
 use rift_tracing::RunningLogDrain;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service as _;
 
 use crate::RiftMcp;
+use crate::blocking::WorkerLanes;
 use crate::election::{ElectionGuard, claim};
 use crate::http::{
     HttpServer, INDEX_COMPACT_PATH, INDEX_COMPACT_STATUS_PATH, INDEX_SYNC_PATH,
@@ -35,7 +36,7 @@ use crate::identity::BuildCheckout;
 use crate::repository::{
     ConfigurationHold, RepositoryServing, discover_common_directory, held_configuration,
 };
-use crate::server::{BlockingExecutor, EngineHold};
+use crate::server::EngineHold;
 use crate::storage::WorkspaceStorage;
 use crate::validation::IndexSupervisor;
 use crate::validation::{ConfigurationFingerprint, ConfigurationState, configuration_fingerprint};
@@ -87,16 +88,10 @@ const CONFIGURATION_RESTART_SETTLE: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
-/// The lock a repository request's admission is recorded under, waits and holds alike.
-const REPOSITORY_ADMISSION_LOCK: &str = "repository.admission";
-
 /// The lock a workspace build's turn at the repository's build gate is recorded under.
 const REPOSITORY_BUILD_GATE_LOCK: &str = "repository.build_gate";
 
-/// One request's admission, recorded as [`REPOSITORY_ADMISSION_LOCK`].
-type RepositoryAdmission = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
-
-/// Serves one repository's workspaces through a process-wide bounded executor.
+/// Serves one repository's workspaces through the process's two worker lanes.
 ///
 /// Each admitted workspace retains its own server and mutable stores.
 pub(crate) async fn serve_repository_http(
@@ -127,7 +122,7 @@ pub(crate) async fn serve_repository_http(
                 .source(error)
                 .error()
         })?;
-    let blocking = BlockingExecutor::for_configuration(&server_configuration)?;
+    let lanes = WorkerLanes::for_configuration(&server_configuration)?;
     let identity = crate::identity::product_identity(checkout)
         .await
         .map_err(|error| {
@@ -148,12 +143,9 @@ pub(crate) async fn serve_repository_http(
         server_configuration: server_configuration.clone(),
         limits,
         checkout,
-        blocking,
+        lanes,
         stop: stop.clone(),
         idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
-        admissions: Arc::new(Semaphore::new(
-            usize::try_from(server_configuration.num_workers).unwrap_or(1),
-        )),
         workspaces_max: usize::try_from(server_configuration.workspaces).unwrap_or(1),
         build_gate: AsyncMutex::new(()),
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
@@ -235,17 +227,16 @@ impl Drop for RepositoryRequestActivity {
     }
 }
 
-/// Services admitted by one repository server; requests share one bounded worker pool.
+/// Services admitted by one repository server; requests share the process's worker lanes.
 pub(crate) struct RepositoryWorkspaceRegistry {
     authority_root: std::path::PathBuf,
     common_directory: std::path::PathBuf,
     server_configuration: ServerConfiguration,
     limits: WorkspaceIndexLimits,
     checkout: BuildCheckout,
-    blocking: BlockingExecutor,
+    lanes: WorkerLanes,
     stop: CancellationToken,
     idle_timeout: Duration,
-    admissions: Arc<Semaphore>,
     workspaces_max: usize,
     /// The index states the served worktrees publish, which a worktree admitted later
     /// prepares beside.
@@ -443,7 +434,8 @@ impl RepositoryWorkspaceRegistry {
         if self.workspaces.lock().await.contains_key(&path) {
             return Ok(path);
         }
-        self.blocking
+        self.lanes
+            .read
             .run_with_cancellation("workspace.root", self.stop.clone(), move |_| {
                 let root = std::fs::canonicalize(path)
                     .map_err(|_| (StatusCode::BAD_REQUEST, "workspace root is unavailable"));
@@ -487,11 +479,9 @@ impl RepositoryWorkspaceRegistry {
         if self.stop.is_cancelled() {
             return Err(Self::stopping());
         }
-        let _admission;
         let cell;
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
-            _admission = self.admit().await?;
             self.validate_membership(root.clone()).await?;
             cell = self.workspace_cell(&root).await?;
             let named = root.display().to_string();
@@ -549,34 +539,6 @@ impl RepositoryWorkspaceRegistry {
         }
     }
 
-    /// Waits for one of the repository's admissions by `[server] worker_queue_timeout`, or
-    /// until the server stops.
-    ///
-    /// The wait is recorded as the lock [`REPOSITORY_ADMISSION_LOCK`], so a contended wait
-    /// names the waiting operation and the one holding the oldest admission.
-    async fn admit(&self) -> Result<RepositoryAdmission, (StatusCode, &'static str)> {
-        let timeout = Duration::from_millis(
-            self.server_configuration
-                .worker_queue_timeout
-                .milliseconds(),
-        );
-        let admissions = Arc::clone(&self.admissions);
-        let waiting = rift_tracing::lock(REPOSITORY_ADMISSION_LOCK).acquire_fallible(async move {
-            match tokio::time::timeout(timeout, admissions.acquire_owned()).await {
-                Ok(Ok(permit)) => Ok(permit),
-                Ok(Err(_closed)) => Err(rift_tracing::Refusal::Refused(())),
-                Err(_) => Err(rift_tracing::Refusal::Timeout(())),
-            }
-        });
-        tokio::select! {
-            () = self.stop.cancelled() => Err(Self::stopping()),
-            acquired = waiting => acquired.map_err(|()| (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "repository admission timed out",
-            )),
-        }
-    }
-
     fn stopping() -> (StatusCode, &'static str) {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -585,18 +547,32 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Refuses a workspace outside the repository this process serves.
+    ///
+    /// The check is the request's admission: it waits for a read lane permit by `[server]
+    /// worker_queue_timeout`, so a first request is admitted while collection holds every
+    /// collection permit, and refused as a timed-out admission once that wait passes.
     async fn validate_membership(&self, root: PathBuf) -> Result<(), (StatusCode, &'static str)> {
         let common_directory = self
-            .blocking
+            .lanes
+            .read
             .run_with_cancellation("workspace.repository", self.stop.clone(), move |_| {
                 Ok(discover_common_directory(&root))
             })
             .await
-            .map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "workspace repository is unavailable",
-                )
+            .map_err(|error| {
+                if error.slug() == errors::server::read_capacity_timeout::SLUG {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "repository admission timed out",
+                    )
+                } else if error.slug() == errors::server::read_cancelled::SLUG {
+                    Self::stopping()
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "workspace repository is unavailable",
+                    )
+                }
             })?;
         if common_directory.as_deref() == Some(self.common_directory.as_path()) {
             Ok(())
@@ -645,7 +621,8 @@ impl RepositoryWorkspaceRegistry {
         }
         let lease_root = root.clone();
         let lease = self
-            .blocking
+            .lanes
+            .read
             .run_with_cancellation("workspace.election", self.stop.clone(), move |_| {
                 Ok(claim(&lease_root))
             })
@@ -667,7 +644,7 @@ impl RepositoryWorkspaceRegistry {
                 self.limits,
                 storage,
                 self.checkout,
-                (self.blocking.clone(), self.peers.clone()),
+                (self.lanes.clone(), self.peers.clone()),
             ) => Some(built),
         };
         let Some(Ok(server)) = built else {
@@ -2763,9 +2740,8 @@ mod tests {
             peers: crate::peers::PeerIndexes::new(root),
             authority_root: root.to_path_buf(),
             common_directory: root.to_path_buf(),
-            blocking: crate::server::BlockingExecutor::for_configuration(&server_configuration)?,
+            lanes: crate::blocking::WorkerLanes::for_configuration(&server_configuration)?,
             idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
-            admissions: Arc::new(tokio::sync::Semaphore::new(1)),
             workspaces_max: 1,
             server_configuration,
             limits: WorkspaceIndexLimits::default(),
@@ -2788,76 +2764,6 @@ mod tests {
         let wait = waits.next().ok_or("the wait closed with a record")?;
         assert!(waits.next().is_none(), "one wait, one record");
         Ok(serde_json::from_str(wait.fields())?)
-    }
-
-    /// A request waiting for the repository's only admission names itself and the
-    /// operation that holds it, and acquires it once that operation releases it.
-    #[tokio::test]
-    async fn an_admission_wait_names_the_request_holding_the_admission()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let directory = tempfile::tempdir()?;
-        let registry = unserved_registry(directory.path())?;
-        let holder = rift_tracing::traced!("index.build", async { registry.admit().await })
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let mut waiter = std::pin::pin!(rift_tracing::traced!(
-            component = "mcp",
-            operation = "tools/call",
-            async { registry.admit().await.map(drop) }
-        ));
-        let pending = tokio::select! {
-            biased;
-            _ = waiter.as_mut() => false,
-            () = std::future::ready(()) => true,
-        };
-        assert!(pending, "the holder keeps the only admission");
-        drop(holder);
-        waiter.await.map_err(|error| format!("{error:?}"))?;
-        drop(recorder);
-
-        let wait = lock_wait(&drain.queued_records())?;
-        assert_eq!(
-            wait["lock.name"],
-            super::REPOSITORY_ADMISSION_LOCK,
-            "{wait}"
-        );
-        assert_eq!(wait["waiter"], "tools/call", "{wait}");
-        assert_eq!(wait["holder"], "index.build", "{wait}");
-        assert_eq!(wait["outcome"], "acquired", "{wait}");
-        Ok(())
-    }
-
-    /// A request that finds the repository's admissions closed ends its wait `refused`,
-    /// records no hold, and is refused as a timed-out admission is.
-    #[tokio::test]
-    async fn a_closed_admission_semaphore_ends_the_wait_refused_and_holds_nothing()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let directory = tempfile::tempdir()?;
-        let registry = unserved_registry(directory.path())?;
-        registry.admissions.close();
-        let refusal = rift_tracing::traced!(component = "mcp", operation = "tools/call", async {
-            registry.admit().await.map(drop)
-        })
-        .await
-        .expect_err("a closed semaphore admits nothing");
-        assert_eq!(refusal.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        drop(recorder);
-
-        let records = drain.queued_records();
-        let wait = lock_wait(&records)?;
-        assert_eq!(
-            wait["lock.name"],
-            super::REPOSITORY_ADMISSION_LOCK,
-            "{wait}"
-        );
-        assert_eq!(wait["outcome"], "refused", "{wait}");
-        assert!(
-            records.iter().all(|record| record.message() != "lock.held"),
-            "a refused wait records no hold"
-        );
-        Ok(())
     }
 
     /// A workspace build waiting at the build gate when the server stops names itself and
@@ -3233,7 +3139,7 @@ mod tests {
                 .contains("rift_mcp::validation::supervise")
     }
 
-    /// A request that waits for the repository's only admission past `[server]
+    /// A first request that waits for a read lane permit past `[server]
     /// worker_queue_timeout` ends its wait `timeout` and is refused as a timed-out
     /// admission.
     #[tokio::test(start_paused = true)]
@@ -3242,15 +3148,17 @@ mod tests {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         let registry = unserved_registry(directory.path())?;
-        let holder = registry
-            .admit()
-            .await
-            .map_err(|error| format!("{error:?}"))?;
+        let permits = registry.lanes.read.operations.available_permits();
+        let holder = Arc::clone(&registry.lanes.read.operations)
+            .acquire_many_owned(u32::try_from(permits)?)
+            .await?;
         let refusal = rift_tracing::traced!(component = "mcp", operation = "tools/call", async {
-            registry.admit().await.map(drop)
+            registry
+                .validate_membership(directory.path().to_path_buf())
+                .await
         })
         .await
-        .expect_err("the holder keeps the only admission past the queue timeout");
+        .expect_err("the holder keeps every read permit past the queue timeout");
         drop(holder);
         drop(recorder);
 
@@ -3264,7 +3172,7 @@ mod tests {
         let wait = lock_wait(&drain.queued_records())?;
         assert_eq!(
             wait["lock.name"],
-            super::REPOSITORY_ADMISSION_LOCK,
+            <crate::blocking::Read as crate::blocking::LaneKind>::LOCK,
             "{wait}"
         );
         assert_eq!(wait["outcome"], "timeout", "{wait}");

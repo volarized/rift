@@ -203,7 +203,8 @@ impl RiftMcp {
             || required.occurrences.is_some_and(|usage| usage.enclosing);
         let capture = Arc::clone(reads);
         let (seeds, coverage) = self
-            .blocking
+            .lanes
+            .read
             .run("semantic inventory seeds", move || {
                 capture.local_search_view_input()?.inventory_seeds()
             })
@@ -316,7 +317,8 @@ impl RiftMcp {
         let capture = Arc::clone(&reads);
         let selection = inventory.facts;
         let (files, mut read, sources) = self
-            .blocking
+            .lanes
+            .read
             .run("engine inventory files", move || {
                 let sources = if selection.references {
                     rift_server::DocumentSources::of(&capture)
@@ -333,7 +335,8 @@ impl RiftMcp {
         let capture = Arc::clone(&reads);
         let engine_capture = Arc::clone(engines);
         let roots = self
-            .blocking
+            .lanes
+            .read
             .run("engine inventory package roots", move || {
                 Ok(rift_server::CalleeRoots::read(&capture, &engine_capture))
             })
@@ -351,7 +354,8 @@ impl RiftMcp {
                     return Ok(None);
                 };
                 let inventory = self
-                    .blocking
+                    .lanes
+                    .read
                     .run("engine inventory locations", move || {
                         answer.resolve(&capture, &roots)
                     })
@@ -531,7 +535,8 @@ impl RiftMcp {
         }
         let capture = Arc::clone(&resolved.published.reads);
         let seeds = self
-            .blocking
+            .lanes
+            .read
             .run("engine inventory seeds", move || {
                 Ok(capture.local_search_view_input()?.inventory_seeds()?.0)
             })

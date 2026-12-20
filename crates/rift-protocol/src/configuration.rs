@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 /// bounded tables and entries; one this large is not configuration.
 pub const CONFIGURATION_FILE_BYTES_MAX: u64 = 256 << 10;
 
-/// Workers the server's blocking pool may hold, at most.
+/// Workers each of the server's two worker lanes may hold, at most.
 pub const SERVER_NUM_WORKERS_MAX: u64 = 64;
 /// Maximum workspaces one repository process may retain.
 pub const SERVER_WORKSPACES_MAX: u64 = 64;
@@ -903,7 +903,8 @@ pub struct ResolvedLspConfiguration<'configuration> {
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_server_ranges)]
 pub struct ServerConfiguration {
-    /// Workers running blocking filesystem and parser operations at once, 1 to 64.
+    /// Workers of each lane, reads and collection, running blocking filesystem and parser
+    /// operations at once, 1 to 64.
     #[schemars(range(min = 1, max = 64))]
     pub num_workers: u64,
     /// Workspaces one repository process may retain, 1 to 64.

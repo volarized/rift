@@ -208,7 +208,8 @@ impl AdjacencyWalk<'_> {
         let mut analyses = std::mem::take(&mut self.installed_analyses);
         let (targets, analyses) = self
             .server
-            .blocking
+            .lanes
+            .read
             .run("capture installed engine targets", move || {
                 let mut targets = Vec::with_capacity(callees.len());
                 for callee in callees {

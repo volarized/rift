@@ -38,7 +38,8 @@ pub(super) async fn start(
         .server_configuration();
     let root = context.root.clone();
     let lock = context
-        .blocking
+        .lanes
+        .collection
         .run_with_cancellation(
             "Git index lock discovery",
             context.validation.cancellation.clone(),
@@ -155,7 +156,8 @@ impl BackgroundValidation {
         let limits = context.limits;
         let last = Arc::clone(&self.last);
         let observation = context
-            .blocking
+            .lanes
+            .collection
             .run_with_cancellation(
                 "background workspace validation",
                 context.validation.cancellation.clone(),
@@ -320,7 +322,7 @@ impl VersionControlHold {
         loop {
             let wait_deadline = self.deadline.filter(|deadline| *deadline > Instant::now());
             let path = lock.clone();
-            let present = context.blocking.run_with_cancellation(
+            let present = context.lanes.collection.run_with_cancellation(
                 "Git index lock validation",
                 context.validation.cancellation.clone(),
                 move |_| {
@@ -546,7 +548,7 @@ mod tests {
                     failure: None,
                 })),
                 validation,
-                blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
                 population: None,
                 lexical: None,
             },
@@ -910,7 +912,7 @@ mod tests {
             limits,
             published,
             validation,
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };
@@ -990,7 +992,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };
@@ -1044,7 +1046,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };
@@ -1338,7 +1340,7 @@ mod tests {
             limits,
             published: Arc::clone(&published),
             validation: Arc::clone(&validation),
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };

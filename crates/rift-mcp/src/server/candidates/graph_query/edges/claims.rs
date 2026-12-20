@@ -32,7 +32,8 @@ impl RiftMcp {
             let supplied = claims.clone();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
             let inputs = self
-                .blocking
+                .lanes
+                .read
                 .run("flow inputs", move || {
                     Ok(reads.flow_inputs(&request, &supplied))
                 })
@@ -110,7 +111,8 @@ impl RiftMcp {
         }
         let reads = Arc::clone(&resolved.published.reads);
         let served = self
-            .blocking
+            .lanes
+            .read
             .run("edge claim owners", move || {
                 let mut owners = BTreeSet::new();
                 for request in &requests {
@@ -127,7 +129,8 @@ impl RiftMcp {
         let reads = Arc::clone(&resolved.published.reads);
         let capture = Arc::clone(&engines);
         let roots = self
-            .blocking
+            .lanes
+            .read
             .run("edge package roots", move || {
                 Ok(rift_server::CalleeRoots::read(&reads, &capture))
             })

@@ -55,7 +55,8 @@ impl<'request> FlowAcquisition<'request> {
             let reads = std::sync::Arc::clone(&self.resolved.published.reads);
             let traversal = self
                 .server
-                .blocking
+                .lanes
+                .read
                 .run("ranked candidate claims", move || {
                     let revision = reads.served_revision()?;
                     let failure = |reason| flow_failure(reason, &revision);
@@ -113,7 +114,8 @@ impl<'request> FlowAcquisition<'request> {
         let revision = self.resolved.published.reads.served_revision()?;
         let flows = self
             .server
-            .blocking
+            .lanes
+            .read
             .run("ranked flow page", move || {
                 flow_page(&traversal, limit, page, &revision)
             })
