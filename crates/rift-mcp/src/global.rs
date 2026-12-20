@@ -3171,7 +3171,9 @@ mod source_syntax_tests {
         let mut builder = GraphDataset::builder(limits);
         builder.insert_contribution_syntax(
             id,
-            &RevisionIri::parse("rift://revision/tree/0000000000000000.1")?,
+            &RevisionIri::of(&rift_protocol::revision::Revision::tree(
+                "0000000000000000.1",
+            )?)?,
             SyntaxLocation {
                 unit: &uri.without_range(),
                 range: uri.range().ok_or("contribution range")?,

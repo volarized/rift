@@ -173,9 +173,7 @@ fn wire_term(term: TermRef<'_>) -> RdfTerm {
         TermRef::Triple(triple) => RdfTerm::Triple {
             value: Box::new(wire_triple(triple)),
         },
-        TermRef::NamedNode(iri) => RdfTerm::Iri {
-            value: iri.as_str().to_owned(),
-        },
+        TermRef::NamedNode(iri) => GraphTerm::named(iri.as_str()).into(),
         TermRef::BlankNode(node) => RdfTerm::BlankNode {
             value: node.as_str().to_owned(),
             providers: BTreeSet::new(),
@@ -411,10 +409,26 @@ impl Deadline {
     }
 }
 
+impl GraphTerm {
+    /// The term an answer prints for the graph node `iri`. The node of a commit or a served
+    /// working tree prints as its id, a plain string; every other node prints as its IRI.
+    fn named(iri: &str) -> Self {
+        match super::dataset::revision_spelling(iri) {
+            Some(spelling) => Self::Literal {
+                value: spelling.to_owned(),
+                datatype: oxrdf::vocab::xsd::STRING.as_str().to_owned(),
+                language: None,
+                direction: None,
+            },
+            None => Self::Iri(iri.to_owned()),
+        }
+    }
+}
+
 impl From<&Term> for GraphTerm {
     fn from(term: &Term) -> Self {
         match term {
-            Term::NamedNode(iri) => Self::Iri(iri.as_str().to_owned()),
+            Term::NamedNode(iri) => Self::named(iri.as_str()),
             Term::BlankNode(syntax_element) => Self::BlankNode(syntax_element.as_str().to_owned()),
             Term::Literal(literal) => Self::Literal {
                 value: literal.value().to_owned(),
