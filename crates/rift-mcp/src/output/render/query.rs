@@ -123,6 +123,14 @@ impl From<QueryReadResult> for QueryOutput {
 }
 
 impl Render for QueryOutput {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        // The blank node label width is no part of the structured content.
+        Some(
+            serde::Deserialize::deserialize(structured)
+                .map(|result| Self::new(result, self.display.clone())),
+        )
+    }
+
     fn metadata(&self) -> Result<Option<MetaObject>, serde_json::Error> {
         if self.display == QueryDisplay::default() {
             return Ok(None);

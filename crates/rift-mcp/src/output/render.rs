@@ -46,6 +46,15 @@ pub(crate) trait Render {
         Ok(None)
     }
 
+    /// This answer read back from `structured`, its structured content after the typed
+    /// addresses in it were renamed. `None` for an answer that keeps its addresses as written.
+    fn reread(&self, _structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Writes this answer into `out`.
     ///
     /// # Errors
@@ -73,6 +82,10 @@ pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextErro
 }
 
 impl Render for rift_protocol::change::ChangeResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         let page = Page {
             pagination: &self.pagination,
@@ -95,6 +108,10 @@ impl Render for rift_protocol::change::ChangeResult {
 }
 
 impl Render for SearchResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -121,6 +138,10 @@ impl Render for SearchResult {
 }
 
 impl Render for rift_protocol::search_read::SearchReadResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         match self {
             Self::Results(result) => result.log_warnings(),
@@ -182,6 +203,10 @@ impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
 }
 
 impl Render for rift_protocol::mcp_symbol::SymbolsResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -197,6 +222,10 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
 }
 
 impl Render for rift_protocol::mcp_edges::EdgesResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -215,6 +244,10 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
 }
 
 impl Render for rift_protocol::mcp_flows::FlowsToolResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(self.warnings_mut());
     }
