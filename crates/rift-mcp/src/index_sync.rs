@@ -16,7 +16,8 @@ use crate::RiftMcp;
 use crate::http::{INDEX_SYNC_PATH, IdleTracker};
 use crate::index_management::{IndexProgress, SyncMode};
 use crate::served_jobs::{
-    JobRequestFailure, JobSlots, JobStatus, json, locked, read_job, start_job,
+    JobRequestFailure, JobSlots, JobStatus, LinedJobStatus, json, locked, read_job, run_in_line,
+    start_job,
 };
 
 impl JobStatus for IndexSyncStatus {
@@ -24,9 +25,29 @@ impl JobStatus for IndexSyncStatus {
         self.id
     }
 
-    fn running(&self) -> bool {
-        self.state == IndexJobState::Running
+    fn state(&self) -> IndexJobState {
+        self.state
     }
+}
+
+impl LinedJobStatus for IndexSyncStatus {
+    fn place(&mut self, place: Option<u64>) {
+        if self.state.ended() {
+            return;
+        }
+        if let Some(place) = place.filter(|_| !started(self)) {
+            self.state = IndexJobState::Queued;
+            self.position = Some(place);
+        } else {
+            self.state = IndexJobState::Running;
+            self.position = None;
+        }
+    }
+}
+
+/// Whether the sync passed a step or counted a finished file: its build held a turn.
+fn started(status: &IndexSyncStatus) -> bool {
+    !status.reached.is_empty() || status.files > 0
 }
 
 /// The recent index syncs one server ran, shared by its route handlers.
@@ -46,24 +67,34 @@ impl ServedSyncs {
         }
     }
 
-    /// Starts a sync unless one runs, and answers the status of the sync that serves the
-    /// request: the new one, or the running one when it refreshes at least the rows asked
-    /// for. A full sync asked for while an initial one runs is refused with the running
-    /// sync's status.
-    fn start(&self, request: IndexSyncRequest) -> Result<IndexSyncStatus, Box<IndexSyncStatus>> {
-        let started = self.jobs.start(|id| IndexSyncStatus {
-            id,
-            mode: request.mode,
-            state: IndexJobState::Running,
-            reached: Vec::new(),
-            files: 0,
-            files_total: 0,
-            symbols: 0,
-            edges: 0,
-            pages: 0,
-            revisions: 0,
-            failure: None,
-            warnings: Vec::new(),
+    /// Starts a sync unless one waits or runs, and answers the status of the sync that
+    /// serves the request: the new one, queued with its place while another worktree's
+    /// build holds the collection lane, or the one that waits or runs when it refreshes at
+    /// least the rows asked for. A full sync asked for while an initial one waits or runs
+    /// is refused with that sync's status.
+    async fn start(
+        &self,
+        request: IndexSyncRequest,
+    ) -> Result<IndexSyncStatus, Box<IndexSyncStatus>> {
+        let place = self.server.collection_place().await;
+        let started = self.jobs.start(|id| {
+            let mut status = IndexSyncStatus {
+                id,
+                mode: request.mode,
+                state: IndexJobState::Running,
+                position: None,
+                reached: Vec::new(),
+                files: 0,
+                files_total: 0,
+                symbols: 0,
+                edges: 0,
+                pages: 0,
+                revisions: 0,
+                failure: None,
+                warnings: Vec::new(),
+            };
+            status.place(place);
+            status
         });
         match started {
             Ok(status) => {
@@ -86,7 +117,7 @@ impl ServedSyncs {
         }
     }
 
-    /// The running sync, if any, without starting or retaining another one.
+    /// The sync that waits or runs, if any, without starting or retaining another one.
     pub(crate) fn running(&self) -> Option<IndexSyncStatus> {
         self.jobs.running()
     }
@@ -97,7 +128,8 @@ impl ServedSyncs {
     }
 }
 
-/// Runs one sync in the server and records each step and its outcome in `status`.
+/// Runs one sync in the server and records its place in the line for the collection
+/// lane, each step, and its outcome in `status`.
 ///
 /// The sync counts as an active request until it ends, so the idle deadline does not stop
 /// the server under it.
@@ -113,9 +145,12 @@ async fn run(
         IndexSyncMode::Full => SyncMode::Full,
     };
     let record = |progress: IndexProgress| record_step(&mut locked(&status), progress);
-    let result = server
-        .sync_served((mode, request.max_revisions), &record)
-        .await;
+    let result = run_in_line(
+        &status,
+        || server.collection_place(),
+        server.sync_served((mode, request.max_revisions), &record),
+    )
+    .await;
     let mut held = locked(&status);
     match result {
         Ok(synced) => {
@@ -149,6 +184,9 @@ fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
         IndexProgress::Files { done, total } => {
             status.files = done;
             status.files_total = total;
+            if started(status) {
+                status.place(None);
+            }
             return;
         }
         IndexProgress::SourcePrepared { symbols, edges } => {
@@ -167,11 +205,13 @@ fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
         IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
     };
     status.reached.push(step);
+    status.place(None);
 }
 
-/// `POST /api/index/sync`: starts a sync unless one runs, and answers `202 Accepted` with
-/// the status of the sync that serves the request. A full sync asked for while an initial
-/// one runs answers `409 Conflict` with the running sync's status. A body that is not a
+/// `POST /api/index/sync`: starts a sync unless one waits or runs, and answers `202
+/// Accepted` with the status of the sync that serves the request, queued with its place
+/// while another worktree's build holds the collection lane. A full sync asked for while
+/// an initial one waits or runs answers `409 Conflict` with that sync's status. A body that is not a
 /// sync request with an accepted revision limit answers `422 Unprocessable Entity`.
 pub(crate) async fn start_sync(State(syncs): State<ServedSyncs>, body: Bytes) -> Response {
     let request = match serde_json::from_slice::<IndexSyncRequest>(&body) {
@@ -181,7 +221,7 @@ pub(crate) async fn start_sync(State(syncs): State<ServedSyncs>, body: Bytes) ->
     if let Err(error) = crate::index_management::accept_revisions(request.max_revisions) {
         return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response();
     }
-    match syncs.start(request) {
+    match syncs.start(request).await {
         Ok(status) => json(StatusCode::ACCEPTED, &status),
         Err(running) => json(StatusCode::CONFLICT, &running),
     }
@@ -243,6 +283,7 @@ mod tests {
             id: 1,
             mode: IndexSyncMode::Full,
             state: IndexJobState::Running,
+            position: None,
             reached: Vec::new(),
             files: 0,
             files_total: 0,

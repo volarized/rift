@@ -330,14 +330,13 @@ impl RepositoryWorkspaceRegistry {
 
     /// Forwards one MCP request to the service of the workspace it names.
     async fn route(&self, mut request: Request) -> Response {
-        let (cell, _activity) = match self.requested_workspace(&mut request).await {
+        let (mut service, _activity) = match self
+            .requested_workspace(&mut request, |workspace| workspace.service.clone())
+            .await
+        {
             Ok(admitted) => admitted,
             Err(refusal) => return refusal_response(refusal),
         };
-        let Some(workspace) = cell.get() else {
-            return (StatusCode::SERVICE_UNAVAILABLE, "workspace is starting").into_response();
-        };
-        let mut service = workspace.service.clone();
         if std::future::poll_fn(|context| {
             tower_service::Service::<Request>::poll_ready(&mut service, context)
         })
@@ -356,39 +355,35 @@ impl RepositoryWorkspaceRegistry {
         }
     }
 
-    /// The workspace `request` names in its workspace root header, admitted and built on
-    /// its first request. A request without the header names the authority root.
+    /// What `select` takes of the workspace `request` names in its workspace root header,
+    /// admitted and built on its first request. A request without the header names the
+    /// authority root.
     ///
     /// Each request names its own workspace: the proxy sends the worktree the context of
     /// each call names, so two calls on one connection read two worktrees at once.
-    async fn requested_workspace(
+    async fn requested_workspace<Selected>(
         &self,
         request: &mut Request,
-    ) -> Result<
-        (
-            Arc<OnceCell<RepositoryWorkspace>>,
-            RepositoryRequestActivity,
-        ),
-        (StatusCode, &'static str),
-    > {
+        select: impl FnOnce(&RepositoryWorkspace) -> Selected,
+    ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let workspace_root = self.requested_workspace_root(request)?;
         request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
         let workspace_root = self.normalize_workspace_root(workspace_root).await?;
-        self.workspace_for(&workspace_root).await
+        self.workspace_for(&workspace_root, select).await
     }
 
     /// The job slots `slots` selects of the workspace `request` names, with the request
-    /// and the activity that keeps the workspace retained until the route answers.
+    /// and the activity that keeps the workspace retained until the route answers. A job
+    /// asked while another worktree builds is taken at once: the job waits for its turn.
     async fn job<Slots: Clone>(
         &self,
         mut request: Request,
         slots: impl FnOnce(&RepositoryWorkspace) -> &Slots,
     ) -> Result<(Slots, Request, RepositoryRequestActivity), (StatusCode, &'static str)> {
-        let (cell, activity) = self.requested_workspace(&mut request).await?;
-        let workspace = cell
-            .get()
-            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "workspace is starting"))?;
-        Ok((slots(workspace).clone(), request, activity))
+        let (slots, activity) = self
+            .requested_workspace(&mut request, |workspace| slots(workspace).clone())
+            .await?;
+        Ok((slots, request, activity))
     }
 
     /// The process status, with the index status of the workspace `request` names when the
@@ -456,25 +451,20 @@ impl RepositoryWorkspaceRegistry {
             })?
     }
 
-    /// The retained workspace at `root`, admitted and built on its first request, with the
-    /// activity that keeps it from idle release until the request ends.
-    async fn workspace_for(
+    /// What `select` takes of the retained workspace at `root`, admitted and built on its
+    /// first request, with the activity that keeps it from idle release until the request
+    /// ends.
+    async fn workspace_for<Selected>(
         &self,
         root: &Path,
-    ) -> Result<
-        (
-            Arc<OnceCell<RepositoryWorkspace>>,
-            RepositoryRequestActivity,
-        ),
-        (StatusCode, &'static str),
-    > {
+        select: impl FnOnce(&RepositoryWorkspace) -> Selected,
+    ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let root = root.to_path_buf();
         let existing_cell = self.workspaces.lock().await.get(&root).cloned();
         if let Some(cell) = existing_cell
             && cell.get().is_some()
         {
-            let activity = self.active_workspace(&root, &cell).await?;
-            return Ok((cell, activity));
+            return self.active_workspace(&root, &cell, select).await;
         }
         if self.stop.is_cancelled() {
             return Err(Self::stopping());
@@ -508,8 +498,7 @@ impl RepositoryWorkspaceRegistry {
                     elapsed_ms,
                     "repository workspace ready for its first request"
                 );
-                let activity = self.active_workspace(&root, &cell).await?;
-                Ok((cell, activity))
+                self.active_workspace(&root, &cell, select).await
             }
             Err(error) => {
                 rift_tracing::warn!(
@@ -721,12 +710,14 @@ impl RepositoryWorkspaceRegistry {
         })
     }
 
-    /// Marks one request active on the built workspace `cell` holds for `root`.
-    async fn active_workspace(
+    /// Marks one request active on the built workspace `cell` holds for `root`, and
+    /// answers what `select` takes of it.
+    async fn active_workspace<Selected>(
         &self,
         root: &Path,
         cell: &Arc<OnceCell<RepositoryWorkspace>>,
-    ) -> Result<RepositoryRequestActivity, (StatusCode, &'static str)> {
+        select: impl FnOnce(&RepositoryWorkspace) -> Selected,
+    ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
         let workspaces = self.workspaces.lock().await;
         if !workspaces
             .get(root)
@@ -741,9 +732,10 @@ impl RepositoryWorkspaceRegistry {
             return Err(Self::stopping());
         }
         workspace.activity.start();
-        Ok(RepositoryRequestActivity {
+        let activity = RepositoryRequestActivity {
             activity: Arc::clone(&workspace.activity),
-        })
+        };
+        Ok((select(workspace), activity))
     }
 
     /// Stops every retained workspace before the repository server leaves.
@@ -1537,7 +1529,7 @@ mod tests {
                 })
                 .await?;
             let _service = retry_registry
-                .active_workspace(&retry_root, &retry_cell)
+                .active_workspace(&retry_root, &retry_cell, |_| ())
                 .await?;
             Ok::<_, (axum::http::StatusCode, &'static str)>(())
         });
@@ -2422,16 +2414,26 @@ mod tests {
             .ok_or("a revision limit of zero must be refused")?;
         assert!(refused.to_string().contains("422"), "{refused}");
 
+        // Both syncs are asked at once: each is taken, queued or running, and each ends.
+        let mut accepted = Vec::new();
         for root in [&linked, &main] {
             let request = IndexSyncRequest {
                 mode: IndexSyncMode::Initial,
                 max_revisions: Some(1),
             };
-            let mut status = crate::request_index_sync(&lock, root, request)
+            let status = crate::request_index_sync(&lock, root, request)
                 .await
                 .map_err(|failure| failure.to_string())?;
+            assert_eq!(
+                status.position.is_some(),
+                status.state == IndexJobState::Queued,
+                "a sync names its place exactly while it is queued: {status:?}"
+            );
+            accepted.push((root, status));
+        }
+        for (root, mut status) in accepted {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            while status.state == IndexJobState::Running {
+            while !status.state.ended() {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(format!("the sync of {} did not end", root.display()).into());
                 }
@@ -3551,7 +3553,7 @@ mod tests {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
 
         let refusal = registry
-            .workspace_for(&root)
+            .workspace_for(&root, |_| ())
             .await
             .map(drop)
             .expect_err("a held election refuses the build");

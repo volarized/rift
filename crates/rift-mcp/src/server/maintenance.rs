@@ -334,6 +334,15 @@ impl RiftMcp {
         })
     }
 
+    /// The place of this worktree's build in the line for the collection lane, `1` for
+    /// the next one, while its preparation waits for its first turn: none once the build
+    /// held a turn or no preparation is pending.
+    pub(crate) async fn collection_place(&self) -> Option<u64> {
+        let (published, _) = self.published.read().await.snapshot();
+        published.preparation.as_ref()?;
+        self.lanes.gate.place(&self.root)
+    }
+
     /// The publication once the server's workspace preparation finished, waiting at most
     /// one hour; `operation` names the waiting command in the refusal.
     async fn prepared(

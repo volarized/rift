@@ -201,12 +201,22 @@ pub struct IndexSyncRequest {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexJobState {
+    /// The job waits for its turn: another worktree's build holds the collection lane.
+    Queued,
     /// The job runs.
     Running,
     /// The job ended as asked.
     Succeeded,
     /// The job stopped with its `failure`.
     Failed,
+}
+
+impl IndexJobState {
+    /// Whether the job ended, as asked or with its `failure`.
+    #[must_use]
+    pub const fn ended(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed)
+    }
 }
 
 /// One step a server's index sync has passed, in the order the sync passes them.
@@ -243,6 +253,10 @@ pub struct IndexSyncStatus {
     pub mode: IndexSyncMode,
     /// Where the sync stands.
     pub state: IndexJobState,
+    /// The sync's place among the builds that wait for the collection lane, `1` for the
+    /// next one, present exactly when `state` is `queued`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u64>,
     /// The steps the sync has passed, in order.
     pub reached: Vec<IndexSyncStep>,
     /// Files the running source step finished: files prepared before `source_prepared`,

@@ -13,8 +13,7 @@ use rift_mcp::index_management::{
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
-    IndexCompactStep, IndexJobState, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
-    IndexSyncStep, ServerLock,
+    IndexCompactStep, IndexSyncMode, IndexSyncRequest, IndexSyncStatus, IndexSyncStep, ServerLock,
 };
 use rift_tracing::Readings;
 
@@ -756,7 +755,7 @@ async fn served_compact(
         if let Some(step) = status.step {
             progress.compact_step(step);
         }
-        if status.state != IndexJobState::Running {
+        if status.state.ended() {
             break;
         }
         tokio::time::sleep(SERVED_POLL_INTERVAL).await;
@@ -1021,7 +1020,8 @@ async fn served_sync(
     let mut reported = 0;
     let ended = loop {
         progress.observe(&status, &mut reported);
-        if status.state != IndexJobState::Running {
+        // A queued sync is followed as a running one: it waits for its turn.
+        if status.state.ended() {
             break status;
         }
         tokio::time::sleep(SERVED_POLL_INTERVAL).await;

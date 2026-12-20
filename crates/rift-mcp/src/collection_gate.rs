@@ -67,11 +67,23 @@ struct GateState {
 struct BuildEntry {
     root: PathBuf,
     priority: CollectionPriority,
+    /// Whether the build held a turn.
+    started: bool,
 }
 
 impl GateState {
     fn priority(&self, build: u64) -> Option<CollectionPriority> {
         self.builds.get(&build).map(|entry| entry.priority)
+    }
+
+    /// The order key [`Self::next`] grants the next turn by: the larger goes first.
+    fn rank(&self, build: u64) -> (Option<CollectionPriority>, bool, u64, Reverse<u64>) {
+        (
+            self.priority(build),
+            Some(build) == self.owner,
+            self.activity(build),
+            Reverse(build),
+        )
     }
 
     fn activity(&self, build: u64) -> u64 {
@@ -105,14 +117,11 @@ impl GateState {
         if self.running.is_some() || self.read_waits > 0 {
             return None;
         }
-        let best = self.waiting.iter().copied().max_by_key(|build| {
-            (
-                self.priority(*build),
-                Some(*build) == self.owner,
-                self.activity(*build),
-                Reverse(*build),
-            )
-        })?;
+        let best = self
+            .waiting
+            .iter()
+            .copied()
+            .max_by_key(|build| self.rank(*build))?;
         if self.held(best) {
             return None;
         }
@@ -183,6 +192,35 @@ impl CollectionGate {
         }
     }
 
+    /// The place of `root`'s build in the line for the collection lane, `1` for the next
+    /// one: the builds of other roots that hold the lane or go before it, plus one. None
+    /// once a build of `root` held a turn. A root with no waiting build takes the place a
+    /// new asked build would, which goes before every waiting build.
+    pub(crate) fn place(&self, root: &Path) -> Option<u64> {
+        let state = self.state();
+        let own = || state.builds.iter().filter(|(_, entry)| entry.root == root);
+        if own().any(|(_, entry)| entry.started) {
+            return None;
+        }
+        let rank = own()
+            .map(|(build, _)| *build)
+            .filter(|build| state.waiting.contains(build))
+            .map(|build| state.rank(build))
+            .max();
+        let ahead = state
+            .builds
+            .iter()
+            .filter(|(build, entry)| {
+                entry.root != root
+                    && (Some(**build) == state.owner
+                        || Some(**build) == state.running
+                        || (state.waiting.contains(build)
+                            && rank.is_some_and(|rank| state.rank(**build) > rank)))
+            })
+            .count();
+        Some(u64::try_from(ahead).unwrap_or(u64::MAX).saturating_add(1))
+    }
+
     /// Registers one build of `root` at `priority`. The build asks for a turn before each
     /// batch; dropping it gives up the lane.
     pub(crate) fn build(&self, root: &Path, priority: CollectionPriority) -> CollectionBuild {
@@ -198,6 +236,7 @@ impl CollectionGate {
             BuildEntry {
                 root: root.to_path_buf(),
                 priority,
+                started: false,
             },
         );
         drop(state);
@@ -290,6 +329,9 @@ impl CollectionBuild {
                         state.waiting.remove(&id);
                         state.running = Some(id);
                         state.owner = Some(id);
+                        if let Some(entry) = state.builds.get_mut(&id) {
+                            entry.started = true;
+                        }
                         drop(state);
                         return Some(CollectionTurn {
                             gate: gate.clone(),

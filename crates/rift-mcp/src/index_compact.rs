@@ -21,8 +21,8 @@ impl JobStatus for IndexCompactStatus {
         self.id
     }
 
-    fn running(&self) -> bool {
-        self.state == IndexJobState::Running
+    fn state(&self) -> IndexJobState {
+        self.state
     }
 }
 
