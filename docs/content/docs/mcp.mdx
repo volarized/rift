@@ -251,15 +251,23 @@ A candidate's `binding` contains its complete resolver facts. Pass that binding 
 address together to select their intersection. Selection occurs before grouping, bounds and
 paging.
 
-A symbol address stays the same across projects and profiles. The `context` field selects
-an accepted project registration for an exact read:
+A symbol address stays the same across projects and profiles. The `project` key of the
+`context` string names a project registered in the `[projects]` table of `rift.toml`, and
+`profile` names a profile of that project:
 
 ```json
 {
-  "fqdn": "rift://symbol/rust/docs_sdk#load_config",
-  "context": { "kind": "named_local", "name": "docs_sdk" }
+  "symbol": "rift://symbol/rust/docs_sdk#load_config",
+  "context": "project=docs-site&profile=docs"
 }
 ```
+
+Without `project`, or with `project=local`, the read is in the project the server serves.
+`project` combines with every other key: `worktree` and `revision` are resolved in the
+repository of that project. A source address uses the same `project=` spelling, and the
+context line of an answer names the project, so a context copied from an answer reads the
+same files. A project that `rift.toml` does not register is refused, and the error lists
+the registered projects.
 
 A list shares one `context` and revision selection. Use separate requests to read addresses
 in different projects.

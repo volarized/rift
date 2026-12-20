@@ -70,7 +70,7 @@ impl RiftProxy {
             return Err(invalid("symbol", "the project answered another symbol"));
         }
         P::qualify(&mut answer, name)?;
-        restore_profile(P::answer_context(&mut answer), name);
+        restore_owner(P::answer_context(&mut answer), name);
         let response = crate::output::Json(answer)
             .into_call_tool_result()
             .map(|mut response| {
@@ -165,8 +165,9 @@ impl RiftProxy {
         .or_else(|| self.backend_key(from).map(str::to_owned));
         let name = key.as_deref().unwrap_or("local");
         let mut dispatched = params.clone();
-        // The backend serves the profile as its own files; revision and package stay.
-        dispatched.context = dispatched.context.take().map(ReadContext::without_profile);
+        // The backend serves the project or profile as its own files; revision and package
+        // stay.
+        dispatched.context = dispatched.context.take().map(ReadContext::without_owner);
         for endpoint in [&mut dispatched.from, &mut dispatched.to] {
             if let FlowAddress::Source(source) = endpoint {
                 *source = dispatch_local_source(source, name)?;
@@ -196,7 +197,7 @@ impl RiftProxy {
             return Err(invalid("from", "the project answered another pair"));
         }
         super::super::identity::qualify_flows(&mut answer, name)?;
-        restore_profile(answer.context_mut(), name);
+        restore_owner(answer.context_mut(), name);
         answer.echo(&requested);
         let response = crate::output::Json(answer)
             .into_call_tool_result()
@@ -287,9 +288,9 @@ fn symbol_backend(
     })
 }
 
-/// The namespace whose backend serves a `symbols` or `edges` read: the profile its context
-/// names, also beside a package, whose release that backend reads with the profile's own
-/// configuration, and otherwise the owner the context selects.
+/// The namespace whose backend serves a `symbols` or `edges` read: the registered project
+/// or the profile its context names, also beside a package, whose release that backend
+/// reads with its own configuration, and otherwise the owner the context selects.
 ///
 /// # Errors
 /// Returns the refusal of [`rift_protocol::identity::candidate_context`].
@@ -297,35 +298,37 @@ pub(in crate::proxy) fn candidate_route(
     context: Option<&ReadContext>,
 ) -> Result<rift_protocol::identity::SymbolNamespace, RiftError> {
     let (owner, _) = rift_protocol::identity::candidate_context(context)?;
-    Ok(match context.and_then(ReadContext::profile) {
-        Some(name) => rift_protocol::identity::SymbolNamespace::ProfileLocal {
-            name: name.to_owned(),
-        },
-        None => owner,
+    Ok(match context.map(rift_protocol::identity::context_owner) {
+        None | Some(rift_protocol::identity::SymbolNamespace::Local) => owner,
+        Some(selected) => selected,
     })
 }
 
-/// Names in `answer` the profile whose backend, `backend`, read it: the backend serves the
-/// profile as its own files, so its answer names none. The profile is the one the context
-/// selected or the one a source or flow endpoint selected, and the context line the answer
-/// prints reads the same profile when passed back.
-pub(in crate::proxy) fn restore_profile(
+/// Names in `answer` the registered project and the profile whose backend, `backend`, read
+/// it: the backend serves them as its own files, so its answer names none. They are the ones
+/// the context selected or the ones a source or flow endpoint selected, and the context line
+/// the answer prints reads the same files when passed back. The served project is not named.
+pub(in crate::proxy) fn restore_owner(
     answer: &mut Option<rift_protocol::context::AnswerContext>,
     backend: &str,
 ) {
-    let profile = super::super::identity::key_profile(backend);
+    let (project, profile) = super::super::identity::backend_context_owner(backend);
     if let Some(answer) = answer.as_mut()
-        && profile.is_some()
+        && (project.is_some() || profile.is_some())
     {
-        answer.value = answer.value.clone().with_profile(profile);
+        answer.value = answer
+            .value
+            .clone()
+            .with_project(project.as_deref())
+            .with_profile(profile.as_deref());
     }
 }
 
 fn dispatch_source<P: CandidateRead>(params: &P, backend: &str) -> Result<P, RiftError> {
     let mut dispatched = params.clone();
-    // The backend serves the profile as its own files.
+    // The backend serves the project or profile as its own files.
     let context = dispatched.context_mut();
-    *context = context.take().map(ReadContext::without_profile);
+    *context = context.take().map(ReadContext::without_owner);
     if let Some(source) = params.source() {
         *dispatched.source_mut() = Some(dispatch_local_source(source, backend)?);
     }

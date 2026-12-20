@@ -13,11 +13,12 @@ use crate::identity::valid_registration_name;
 pub const CONTEXT_BYTES_MAX: usize = 8_192;
 
 /// Keys of the context argument, in the order a context is written.
-pub const CONTEXT_KEYS: [&str; 5] = [
+pub const CONTEXT_KEYS: [&str; 6] = [
     WORKTREE_KEY,
     REVISION_KEY,
     STAGED_KEY,
     PACKAGE_KEY,
+    PROJECT_KEY,
     PROFILE_KEY,
 ];
 
@@ -25,13 +26,17 @@ pub const CONTEXT_KEYS: [&str; 5] = [
 pub const MAIN_WORKTREE_NOTE: &str = "(main worktree)";
 
 /// Description of the context argument in every tool schema.
-pub const CONTEXT_DESCRIPTION: &str = "What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.";
+pub const CONTEXT_DESCRIPTION: &str = "What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.";
 
 const WORKTREE_KEY: &str = "worktree";
 const REVISION_KEY: &str = "revision";
 const STAGED_KEY: &str = "staged";
 const PACKAGE_KEY: &str = "package";
+const PROJECT_KEY: &str = "project";
 const PROFILE_KEY: &str = "profile";
+
+/// Spelling of the served project, as a source address writes it.
+const SERVED_PROJECT: &str = "local";
 
 /// Spelling of the main worktree.
 const MAIN_WORKTREE: &str = ".";
@@ -149,7 +154,8 @@ impl fmt::Display for PackageUrl {
 /// What one tool call reads: the parsed context argument.
 ///
 /// A key left out takes its default: the main worktree, its live files, the locked version
-/// of each dependency and no profile. Written, the context spells the default worktree as
+/// of each dependency, the served project and no profile. `project=local` is the served
+/// project and is not written. Written, the context spells the default worktree as
 /// `worktree=.`, and a context naming the main worktree ends with [`MAIN_WORKTREE_NOTE`].
 /// Every accepted context writes a line that parses back to the same context.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -158,6 +164,7 @@ pub struct ReadContext {
     revision: Option<String>,
     staged: bool,
     package: Option<PackageUrl>,
+    project: Option<String>,
     profile: Option<String>,
 }
 
@@ -235,6 +242,11 @@ impl ReadContext {
                 };
             }
             PACKAGE_KEY => self.package = Some(PackageUrl::parse(value)?),
+            PROJECT_KEY if value == SERVED_PROJECT => self.project = None,
+            PROJECT_KEY if valid_registration_name(value) => {
+                self.project = Some(value.to_owned());
+            }
+            PROJECT_KEY => return Err(invalid(key, "project_name")),
             PROFILE_KEY if valid_registration_name(value) => {
                 self.profile = Some(value.to_owned());
             }
@@ -268,7 +280,13 @@ impl ReadContext {
         self.package.as_ref()
     }
 
-    /// The profile the context names.
+    /// The registered project the context names. Absent, the served project.
+    #[must_use]
+    pub fn project(&self) -> Option<&str> {
+        self.project.as_deref()
+    }
+
+    /// The profile the context names, a profile of the project it names.
     #[must_use]
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
@@ -281,10 +299,28 @@ impl ReadContext {
         self
     }
 
-    /// The same context without its profile, as the backend serving that profile reads it.
+    /// The same context without its project and profile, as the backend serving that
+    /// project or profile reads it.
     #[must_use]
-    pub fn without_profile(mut self) -> Self {
+    pub fn without_owner(mut self) -> Self {
+        self.project = None;
         self.profile = None;
+        self
+    }
+
+    /// The same context without its project, as a read inside that project's repository
+    /// takes it.
+    #[must_use]
+    pub fn without_project(mut self) -> Self {
+        self.project = None;
+        self
+    }
+
+    /// The same context with the registered project `project`, as the proxy names a
+    /// project it routed to the backend that serves it. `None` is the served project.
+    #[must_use]
+    pub fn with_project(mut self, project: Option<&str>) -> Self {
+        self.project = project.map(str::to_owned);
         self
     }
 
@@ -320,6 +356,9 @@ impl ReadContext {
         }
         if let Some(package) = &self.package {
             push(PACKAGE_KEY, &package.to_string());
+        }
+        if let Some(project) = &self.project {
+            push(PROJECT_KEY, project);
         }
         if let Some(profile) = &self.profile {
             push(PROFILE_KEY, profile);

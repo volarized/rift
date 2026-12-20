@@ -441,6 +441,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.server.context_invalid",
                 "rift.server.context_key_unknown",
                 "rift.server.context_profile_unknown",
+                "rift.server.context_project_unknown",
                 "rift.server.context_revision_range",
                 "rift.server.context_staged_with_revision",
                 "rift.server.context_worktree_unknown",

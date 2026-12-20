@@ -227,7 +227,7 @@ fn mcp_contexts_select_known_registries() {
 /// A context string selects its profile, or the served project for a worktree alone; a
 /// string naming what this read does not take is refused.
 #[test]
-fn mcp_context_string_selects_its_profile_or_the_served_project()
+fn mcp_context_string_selects_its_project_and_profile_or_the_served_project()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::mcp_context_namespace;
 
@@ -237,6 +237,25 @@ fn mcp_context_string_selects_its_profile_or_the_served_project()
     );
     assert_eq!(
         mcp_context_namespace(serde_json::json!("worktree=.&profile=docs"))?,
+        SymbolNamespace::ProfileLocal {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("project=docs-site"))?,
+        SymbolNamespace::NamedLocal {
+            name: "docs-site".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("project=docs-site&profile=docs"))?,
+        SymbolNamespace::NamedProfileLocal {
+            project: "docs-site".to_owned(),
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("project=local&profile=docs"))?,
         SymbolNamespace::ProfileLocal {
             name: "docs".to_owned()
         }

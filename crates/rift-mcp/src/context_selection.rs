@@ -16,7 +16,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const NAMES: &str =
     "SELECT ?name { ?symbol a :Symbol; :kind 'function'; :name ?name } ORDER BY ?name";
 const SELECTED: &str = "rift://symbol/rust/example_project#selected";
-const CONTEXT_DESCRIPTION: &str = "What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.";
+const CONTEXT_DESCRIPTION: &str = "What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.";
 
 struct Workspace {
     _directory: tempfile::TempDir,

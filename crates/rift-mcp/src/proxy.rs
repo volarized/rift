@@ -123,6 +123,22 @@ async fn context_route(
     .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
 }
 
+/// `request` with the registered project taken out of its `context` string: the backend
+/// of that project serves the project as its own files.
+fn without_context_project(mut request: CallToolRequestParams) -> CallToolRequestParams {
+    let context = request
+        .arguments
+        .as_mut()
+        .and_then(|arguments| arguments.get_mut("context"));
+    if let Some(serde_json::Value::String(value)) = context
+        && let Ok(parsed) = rift_protocol::context::ReadContext::parse(value)
+        && parsed.project().is_some()
+    {
+        *value = parsed.without_project().value();
+    }
+    request
+}
+
 /// Serves agents over stdio MCP, forwarding every request to the
 /// workspace's elected server, as the build `checkout` describes.
 ///
@@ -510,6 +526,12 @@ impl RiftProxy {
     ///
     /// A context that names a profile routes the profile's backend to that profile's root
     /// inside the named worktree; one without a profile routes this proxy to the worktree.
+    /// A context that names a registered project resolves its worktree, revision and
+    /// profile in that project's repository and routes that project's backend.
+    ///
+    /// # Errors
+    /// Returns `context_project_unknown` with one row per registered project for a project
+    /// no registration names, and the refusal of [`context_route`].
     async fn call_route(
         &self,
         request: &CallToolRequestParams,
@@ -522,11 +544,19 @@ impl RiftProxy {
             return Ok(None);
         };
         let context = rift_protocol::context::ReadContext::parse(value)?;
-        let (route, profile) = context_route(&self.root, context).await?;
-        let forwarded_by = match profile {
-            Some(name) => self
+        let start = self.context_start(&context)?;
+        let project = context.project().map(str::to_owned);
+        let (route, profile) = context_route(&start, context.without_project()).await?;
+        let key = match (project, profile) {
+            (None, None) => None,
+            (None, Some(name)) => Some(identity::profile_key(&name)),
+            (Some(project), None) => Some(project),
+            (Some(project), Some(name)) => Some(identity::project_profile_key(&project, &name)),
+        };
+        let forwarded_by = match key {
+            Some(key) => self
                 .backends
-                .get(&identity::profile_key(&name))
+                .get(&key)
                 .map(|backend| Arc::clone(&backend.root)),
             None => Some(Arc::clone(&self.root)),
         };
@@ -536,15 +566,40 @@ impl RiftProxy {
         }))
     }
 
+    /// The folder whose repository resolves `context`: the root of the registered project
+    /// it names, or this proxy's root for the served project.
+    ///
+    /// # Errors
+    /// Returns `context_project_unknown` with one row per registered project for a project
+    /// no registration names.
+    fn context_start(
+        &self,
+        context: &rift_protocol::context::ReadContext,
+    ) -> Result<Arc<Path>, RiftError> {
+        let Some(project) = context.project() else {
+            return Ok(Arc::clone(&self.root));
+        };
+        self.registrations
+            .project_root(project)
+            .map(Arc::from)
+            .ok_or_else(|| {
+                errors::server::context_project_unknown()
+                    .project(project)
+                    .projects(self.registrations.project_rows())
+                    .error()
+            })
+    }
+
     /// Reads one `tools/call` through the route its tool and selectors name.
     async fn read_call(
         &self,
         request: CallToolRequestParams,
     ) -> Result<Result<CallToolResponse, ErrorData>, RiftError> {
-        match self.routed_read(&request).await? {
-            Some(answer) => Ok(answer),
-            None => self.call_backend(&request)?.forward_read(request).await,
+        if let Some(answer) = self.routed_read(&request).await? {
+            return Ok(answer);
         }
+        let backend = self.call_backend(&request)?;
+        backend.forward_read(without_context_project(request)).await
     }
 
     /// `request`, carrying the route of the call being served when this proxy is the one
@@ -2672,6 +2727,168 @@ mod tests {
         assert_eq!(
             unknown.slug().as_str(),
             "rift.server.context_worktree_unknown"
+        );
+        Ok(())
+    }
+
+    /// A context that names a registered project resolves its worktree and profile in that
+    /// project's repository and routes the backend of that project or profile; a project no
+    /// registration names is refused with one row per registered project.
+    #[tokio::test]
+    async fn a_project_context_routes_the_backend_of_the_project_it_names() -> TestResult {
+        use super::{CALL_ROUTE, CallToolRequest, ClientRequest, WorktreeRoute};
+        use rmcp::model::GetExtensions as _;
+
+        let primary = tempfile::tempdir()?;
+        let root = primary.path().canonicalize()?;
+        let registered = tempfile::tempdir()?;
+        let sample = registered.path().canonicalize()?;
+        rift_history::fixture::init(&sample);
+        std::fs::create_dir_all(sample.join("docs"))?;
+        std::fs::write(sample.join("docs/lib.rs"), "pub fn amber() {}\n")?;
+        std::fs::write(sample.join("rift.toml"), "[profiles.docs]\nroot = 'docs'\n")?;
+        rift_history::fixture::commit_all(&sample, "add docs");
+        let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
+        configuration
+            .projects
+            .insert("sample".to_owned(), sample.to_string_lossy().into_owned());
+        let registrations =
+            super::projects::Registrations::accept(&root, &configuration.projects, &[], None)?
+                .with_profiles(&root, &configuration)?;
+        let proxy = RiftProxy::with_configuration(
+            &root,
+            test_identity(),
+            OutputPolicy::All,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+            registrations,
+        );
+        let call = |context: &str| {
+            CallToolRequestParams::new("symbols").with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load", "context": context})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let forwarded = || {
+            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+                "symbols",
+            )))
+        };
+
+        for (context, backend, folder) in [
+            ("project=sample", "sample", sample.clone()),
+            (
+                "project=sample&profile=docs",
+                "sample:docs",
+                sample.join("docs"),
+            ),
+        ] {
+            let route = proxy
+                .call_route(&call(context))
+                .await?
+                .ok_or("a context string names a route")?;
+            assert_eq!(route.route, WorktreeRoute::for_root(&folder)?, "{context}");
+            let backend = proxy.backends.get(backend).ok_or("a registered backend")?;
+            let routed = CALL_ROUTE
+                .scope(route.clone(), async { backend.routed(forwarded()) })
+                .await;
+            assert_eq!(
+                routed.extensions().get::<WorktreeRoute>(),
+                Some(&WorktreeRoute::for_root(&folder)?),
+                "{context}"
+            );
+            let primary = CALL_ROUTE
+                .scope(route, async { proxy.routed(forwarded()) })
+                .await;
+            assert_eq!(
+                primary.extensions().get::<WorktreeRoute>(),
+                None,
+                "{context}"
+            );
+        }
+
+        let unknown = proxy
+            .call_route(&call("project=other&profile=docs"))
+            .await
+            .err()
+            .ok_or("an unknown project is refused")?;
+        assert_eq!(
+            unknown.slug().as_str(),
+            "rift.server.context_project_unknown"
+        );
+        assert_eq!(
+            unknown.message(),
+            format!(
+                "There is no project other registered in rift.toml. Registered projects are:\n\ncontext: project=sample  | {}",
+                sample.display()
+            )
+        );
+        let profile = proxy
+            .call_route(&call("project=sample&profile=web"))
+            .await
+            .err()
+            .ok_or("an unknown profile of a registered project is refused")?;
+        assert_eq!(
+            profile.slug().as_str(),
+            "rift.server.context_profile_unknown"
+        );
+
+        Ok(())
+    }
+
+    /// A call forwarded to the backend of a registered project carries its context without
+    /// the project, which that backend serves as its own files; another context is unchanged.
+    #[test]
+    fn a_forwarded_context_leaves_out_the_project_its_backend_serves() {
+        let forwarded_context = |context: &str| {
+            let call = CallToolRequestParams::new("symbols").with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load", "context": context})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            super::without_context_project(call)
+                .arguments
+                .and_then(|arguments| arguments.get("context").cloned())
+        };
+        assert_eq!(
+            forwarded_context("project=sample&profile=docs&revision=main"),
+            Some(json!("worktree=.&revision=main&profile=docs"))
+        );
+        assert_eq!(
+            forwarded_context("profile=docs"),
+            Some(json!("profile=docs"))
+        );
+    }
+
+    /// The backend of a registered project or profile answers under its own context; the
+    /// proxy names the project and the profile in the context the answer prints, and never
+    /// names the served project.
+    #[test]
+    fn an_answer_names_the_project_and_the_profile_its_backend_read() -> TestResult {
+        let answered = |backend: &str| -> TestResult<String> {
+            let mut context = Some(serde_json::from_value(json!({
+                "value": "worktree=agent-a",
+                "worktree": "/work/example-project/.claude/worktrees/agent-a",
+            }))?);
+            super::candidates::restore_owner(&mut context, backend);
+            Ok(context.ok_or("the answer keeps its context")?.to_string())
+        };
+        assert_eq!(answered("sample")?, "worktree=agent-a&project=sample");
+        assert_eq!(
+            answered("sample:docs")?,
+            "worktree=agent-a&project=sample&profile=docs"
+        );
+        assert_eq!(answered(":docs")?, "worktree=agent-a&profile=docs");
+        assert_eq!(answered("local")?, "worktree=agent-a");
+        let replayed = rift_protocol::context::ReadContext::parse(&format!(
+            "context: {}",
+            answered("sample:docs")?
+        ))?;
+        assert_eq!(
+            super::identity::backend_key(&super::candidates::candidate_route(Some(&replayed))?),
+            Some("sample:docs".to_owned())
         );
         Ok(())
     }

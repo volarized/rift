@@ -4,14 +4,18 @@ use std::collections::BTreeMap;
 
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::symbol_read::SymbolCandidatesResult;
+use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use crate::workspace_client::query;
 
 use crate::harness::{
-    StopOnDrop, TestResult, await_workspace_ready, laid_out_workspace, proxied_call, proxy_client,
-    within,
+    StopOnDrop, TestResult, await_workspace_ready, laid_out_workspace, proxied_call,
+    proxied_result, proxy_client, within,
 };
+
+/// The context string that names the profile `docs` of the registered project `other`.
+const PROFILE_CONTEXT: &str = "project=other&profile=docs";
 
 const PRIMARY_SOURCE: &str = "pub fn beacon() -> u32 { 11 }";
 const PROJECT_SOURCE: &str = "pub fn beacon() -> u32 { 22 }";
@@ -137,6 +141,7 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     assert_eq!(query::literal(count, "count")?, "3");
 
     assert_exact_profile_reads(&client, profile_id).await?;
+    assert_project_context_reads(&client, profile_id, &project_hits["local@other"].0).await?;
     assert_reads_across_projects(&client, &primary_hits["local"].0, profile_id).await?;
     for scope in ["local@other:api", "local:docs"] {
         require_unregistered_scope(&client, scope).await?;
@@ -189,7 +194,7 @@ async fn assert_reads_across_projects(
 async fn selected_syntax_rows(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     id: &str,
-    context: &SymbolNamespace,
+    context: &str,
 ) -> TestResult<Vec<serde_json::Value>> {
     let answer = proxied_call(client, "search", &json!({
         "context":context,
@@ -228,7 +233,7 @@ async fn assert_exact_profile_reads(
         Some("docs")
     );
 
-    let syntax = selected_syntax_rows(client, profile_id, &context).await?;
+    let syntax = selected_syntax_rows(client, profile_id, PROFILE_CONTEXT).await?;
     let item = syntax
         .iter()
         .find(|row| row["index"]["value"] == "0")
@@ -243,5 +248,100 @@ async fn assert_exact_profile_reads(
         PROFILE_SOURCE
     );
 
+    Ok(())
+}
+
+/// The first source of the one symbol a `symbols` answer names, and the context it read.
+fn answered_source(answer: &CallToolResult) -> TestResult<(serde_json::Value, String)> {
+    let structured = answer
+        .structured_content
+        .as_ref()
+        .ok_or("symbols returns structured content")?;
+    let context = structured["context"]["value"]
+        .as_str()
+        .ok_or_else(|| format!("the answer names its context: {structured}"))?
+        .to_owned();
+    Ok((structured["symbols"][0].clone(), context))
+}
+
+/// The `project` key of a context reads the registered project it names, alone and with
+/// that project's profile; the answer names the project in its context, that context read
+/// again answers the same rows, and a project no registration names is refused with the
+/// registered ones.
+async fn assert_project_context_reads(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    profile_id: &str,
+    project_id: &str,
+) -> TestResult {
+    for (context, id, written, profile, source) in [
+        (
+            PROFILE_CONTEXT,
+            profile_id,
+            "worktree=.&project=other&profile=docs",
+            Some("docs"),
+            PROFILE_SOURCE,
+        ),
+        (
+            "project=other",
+            project_id,
+            "worktree=.&project=other",
+            None,
+            PROJECT_SOURCE,
+        ),
+    ] {
+        let request = json!({"symbol": id, "context": context});
+        let answer = proxied_result(client, "symbols", &request).await?;
+        assert_ne!(answer.is_error, Some(true), "{context}: {answer:?}");
+        let (entry, answered) = answered_source(&answer)?;
+        assert_eq!(answered, written, "{context}");
+        let text = answer
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .map(|text| text.text.as_str())
+            .collect::<String>();
+        assert!(
+            text.contains(&format!("context: {written} (main worktree)")),
+            "{context}: {text}"
+        );
+        let address = entry.to_string();
+        assert!(address.contains("project=other"), "{context}: {entry}");
+        assert_eq!(
+            address.contains("profile=docs"),
+            profile.is_some(),
+            "{context}: {entry}"
+        );
+
+        let copied = format!("context: {written} (main worktree)");
+        let again =
+            proxied_result(client, "symbols", &json!({"symbol": id, "context": copied})).await?;
+        let (replayed, replayed_context) = answered_source(&again)?;
+        assert_eq!(replayed_context, written, "{context}");
+        assert_eq!(replayed, entry, "a copied context line reads the same rows");
+
+        let syntax = selected_syntax_rows(client, id, &copied).await?;
+        let item = syntax
+            .iter()
+            .find(|row| row["index"]["value"] == "0")
+            .ok_or("project syntax root")?;
+        assert_eq!(query::literal(item, "source")?, source, "{context}");
+    }
+
+    let arguments = json!({"symbol": profile_id, "context": "project=missing&profile=docs"});
+    let response = within(
+        "unknown project context",
+        client.call_tool(crate::workspace_client::tool_request("symbols", &arguments)),
+    )
+    .await?;
+    let refusal = match response {
+        Err(rmcp::ServiceError::McpError(failure)) => failure.message.to_string(),
+        Ok(answer) if answer.is_error == Some(true) => format!("{answer:?}"),
+        other => return Err(format!("expected unknown project refusal: {other:?}").into()),
+    };
+    assert!(
+        refusal.contains("There is no project missing registered in rift.toml"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("context: project=other"), "{refusal}");
     Ok(())
 }

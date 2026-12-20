@@ -155,7 +155,7 @@ where
 }
 
 /// The namespace the MCP `context` argument `value` selects: a namespace object, or a
-/// context string whose profile names a profile of the served project.
+/// context string whose project and profile name a registered project or a profile.
 ///
 /// # Errors
 /// Returns the refusal of [`crate::context::ReadContext::parse`] for a malformed string,
@@ -181,18 +181,34 @@ pub fn mcp_context_namespace(value: serde_json::Value) -> Result<SymbolNamespace
     if let Some((key, _)) = unread.into_iter().find(|(_, named)| *named) {
         return Err(errors::server::context_invalid()
             .key(key)
-            .violation("this read takes the worktree and the profile of its context")
+            .violation("this read takes the worktree, the project and the profile of its context")
             .error());
     }
-    Ok(context.profile().map_or(SymbolNamespace::Local, |name| {
-        SymbolNamespace::ProfileLocal {
+    Ok(context_owner(&context))
+}
+
+/// The project or profile whose files `context` reads: the registered project its `project`
+/// names, the profile its `profile` names in that project, or the served project.
+#[must_use]
+pub fn context_owner(context: &crate::context::ReadContext) -> SymbolNamespace {
+    match (context.project(), context.profile()) {
+        (None, None) => SymbolNamespace::Local,
+        (None, Some(name)) => SymbolNamespace::ProfileLocal {
             name: name.to_owned(),
-        }
-    }))
+        },
+        (Some(project), None) => SymbolNamespace::NamedLocal {
+            name: project.to_owned(),
+        },
+        (Some(project), Some(name)) => SymbolNamespace::NamedProfileLocal {
+            project: project.to_owned(),
+            name: name.to_owned(),
+        },
+    }
 }
 
 /// The namespace and the release a context selects for a `symbols` or `edges` read: the
-/// dependency release its `package` names, the profile it names, or the served project.
+/// dependency release its `package` names, the registered project or the profile it names,
+/// or the served project.
 /// The commit of its `revision` is resolved inside its worktree by the server that reads it.
 ///
 /// # Errors
@@ -235,12 +251,7 @@ pub fn candidate_context(
             .map_err(|source| refused("package", source.message()))?;
         return Ok((owner, Some(release)));
     }
-    let namespace = context.profile().map_or(SymbolNamespace::Local, |name| {
-        SymbolNamespace::ProfileLocal {
-            name: name.to_owned(),
-        }
-    });
-    Ok((namespace, None))
+    Ok((context_owner(context), None))
 }
 
 /// Namespace selected by a symbol address. Package registry selection travels separately.

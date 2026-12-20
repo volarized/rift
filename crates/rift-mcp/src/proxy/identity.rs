@@ -45,10 +45,15 @@ pub(super) fn profile_key(name: &str) -> String {
     format!("{PROFILE_SEPARATOR}{name}")
 }
 
-/// The profile of the primary project whose backend `key` names; `None` for the primary
-/// project itself and for a registered project or one of its profiles.
-pub(super) fn key_profile(key: &str) -> Option<&str> {
-    key.strip_prefix(PROFILE_SEPARATOR)
+/// The registered project and the profile whose backend `key` names, as a context writes
+/// them: no project for the served project and its profiles.
+pub(super) fn backend_context_owner(key: &str) -> (Option<String>, Option<String>) {
+    match backend_owner(key) {
+        Some(SymbolNamespace::NamedLocal { name }) => (Some(name), None),
+        Some(SymbolNamespace::ProfileLocal { name }) => (None, Some(name)),
+        Some(SymbolNamespace::NamedProfileLocal { project, name }) => (Some(project), Some(name)),
+        _ => (None, None),
+    }
 }
 
 use rift_error::{RiftError, errors};
