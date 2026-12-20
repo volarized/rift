@@ -178,7 +178,6 @@ impl SymbolCandidatesParams {
             .all(|key| {
                 selected.selector(key).is_none_or(|value| {
                     source.selector(key) == Some(value)
-                        || (*key == "worktree" && source.names_served_worktree(selected))
                         || (resolved_reference
                             && *key == "revision"
                             && selected.namespace() == crate::identity::SourceNamespace::Local
@@ -365,48 +364,6 @@ mod tests {
                 serde_json::from_value(value.clone()).expect("strict candidate result");
             assert_eq!(serde_json::to_value(decoded).expect("wire result"), value);
         }
-    }
-
-    #[test]
-    fn a_local_worktree_selector_accepts_the_worktree_the_answer_names() {
-        let request = |source: &str| -> SymbolCandidatesParams {
-            serde_json::from_value(serde_json::json!({
-                "fqdn": "rift://symbol/typescript/app#parse",
-                "source": source,
-            }))
-            .expect("request")
-        };
-        let source = |uri: &str| SourceAddress::parse(uri).expect("source");
-        let served =
-            request("rift://source?namespace=local&project=local&worktree=local&path=a.ts");
-        for answered in [
-            "rift://source?namespace=local&project=local&worktree=local&path=a.ts#0-4",
-            "rift://source?namespace=local&project=local&worktree=agent-a&path=a.ts#0-4",
-            "rift://source?namespace=local&project=local&worktree=.&path=a.ts#0-4",
-        ] {
-            assert!(
-                served.accepts_retained_source(&source(answered)),
-                "{answered}"
-            );
-        }
-        for answered in [
-            "rift://source?namespace=local&project=local&worktree=agent-a&path=b.ts#0-4",
-            "rift://source?namespace=local&project=local&path=a.ts#0-4",
-            "rift://source?namespace=local&project=local&worktree=/work/example-project&path=a.ts#0-4",
-        ] {
-            assert!(
-                !served.accepts_retained_source(&source(answered)),
-                "{answered}"
-            );
-        }
-        let named =
-            request("rift://source?namespace=local&project=local&worktree=agent-a&path=a.ts");
-        assert!(!named.accepts_retained_source(&source(
-            "rift://source?namespace=local&project=local&worktree=codex-1&path=a.ts#0-4"
-        )));
-        assert!(!named.accepts_retained_source(&source(
-            "rift://source?namespace=local&project=local&worktree=local&path=a.ts#0-4"
-        )));
     }
 
     /// A candidate of `count` sources, each one byte of `path`.

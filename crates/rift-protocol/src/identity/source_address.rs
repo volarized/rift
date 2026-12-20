@@ -414,20 +414,6 @@ impl SourceAddress {
         builder.build()
     }
 
-    /// Whether this address, as an answer wrote it, names the worktree that `requested`
-    /// selects with `worktree=local`: the worktree the answering connection serves, by `.`
-    /// or its Git worktree name. `local` names no worktree by itself, so the answer's name
-    /// is the one both addresses read. A folder is not a name.
-    #[must_use]
-    pub fn names_served_worktree(&self, requested: &Self) -> bool {
-        self.namespace == SourceNamespace::Local
-            && requested.namespace == SourceNamespace::Local
-            && requested.selector("worktree") == Some("local")
-            && self
-                .selector("worktree")
-                .is_some_and(|name| !std::path::Path::new(name).is_absolute())
-    }
-
     fn validate(&self) -> Result<(), RiftError> {
         let invalid = || Err(source_unit_address_error());
         if self.selectors.len() > self.namespace.selectors().len() {

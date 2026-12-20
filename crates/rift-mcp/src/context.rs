@@ -187,6 +187,11 @@ impl AddressWorktrees {
         Some(Self { served, worktrees })
     }
 
+    /// The worktree that holds the served root, as a context writes it.
+    pub(crate) const fn served(&self) -> &Worktree {
+        &self.served
+    }
+
     fn holding<'a>(worktrees: &'a [ContextWorktree], folder: &Path) -> Option<&'a Worktree> {
         worktrees
             .iter()
