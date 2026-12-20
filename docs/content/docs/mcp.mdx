@@ -267,7 +267,8 @@ Without `project`, or with `project=local`, the read is in the project the serve
 repository of that project. A source address uses the same `project=` spelling, and the
 context line of an answer names the project, so a context copied from an answer reads the
 same files. A project that `rift.toml` does not register is refused, and the error lists
-the registered projects.
+the registered projects. The `change` tool compares two states of one project: `from` and
+`to` name the same project, and a side you leave out reads the live files of that project.
 
 A list shares one `context` and revision selection. Use separate requests to read addresses
 in different projects.

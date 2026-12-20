@@ -197,6 +197,26 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 Ok(result.into())
             }
             "search_candidates" => Ok(self.candidate_response(&retrieval, publication, call)),
+            "change" => {
+                let side = |name: &str| {
+                    let value = request
+                        .arguments
+                        .as_ref()
+                        .and_then(|arguments| arguments.get(name))
+                        .cloned()
+                        .unwrap_or_else(|| json!("worktree=."));
+                    json!({"value": value, "worktree": "/work/example-project"})
+                };
+                Ok(CallToolResult::structured(json!({
+                    "from": side("from"),
+                    "to": side("to"),
+                    "changes": [{"kind": "added", "after": {
+                        "source": "rift://source?namespace=local&path=lib.rs#0-14"
+                    }}],
+                    "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+                }))
+                .into())
+            }
             "search" => Ok(CallToolResult::structured(json!({
                 "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
                 "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
@@ -228,6 +248,211 @@ fn proxy_with_api(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> 
         &ServerConfiguration::default(),
         registrations,
     ))
+}
+
+/// A proxy for `root` that registered `registered_root` as `api`, with the profile `docs`
+/// that project defines in its own `rift.toml`.
+fn proxy_with_api_profile(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> {
+    std::fs::create_dir_all(registered_root.join("docs"))?;
+    std::fs::write(
+        registered_root.join("rift.toml"),
+        "[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
+    configuration.projects.insert(
+        "api".to_owned(),
+        registered_root.to_string_lossy().into_owned(),
+    );
+    let registrations = Registrations::accept(root, &configuration.projects, &[], None)?
+        .with_profiles(root, &configuration)?;
+    let identity = ProductIdentity {
+        version: "0.0.11+b006b8433ba06679f06a3c7f0743d65634d32c34".to_owned(),
+    };
+    Ok(RiftProxy::with_configuration(
+        root,
+        identity,
+        OutputPolicy::All,
+        &ServerConfiguration::default(),
+        registrations,
+    ))
+}
+
+/// An upstream whose pattern search answers the symbol `rift://symbol/rust/app#<name>`.
+fn named_upstream(name: &str) -> RecordingUpstream {
+    RecordingUpstream {
+        symbol: Some(format!("rift://symbol/rust/app#{name}")),
+        ..RecordingUpstream::default()
+    }
+}
+
+/// A service whose `:context` names a registered project reads the backend of that project,
+/// and one that names a profile beside it reads the backend of that project's profile; the
+/// served project and the other backends are not read.
+#[tokio::test]
+async fn a_service_context_reads_the_project_and_the_profile_it_names() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (local, _local) = connect_upstream(&proxy, named_upstream("served")).await?;
+    let (api, _api) = connect_upstream(&proxy.backends["api"], named_upstream("project")).await?;
+    let (docs, _docs) =
+        connect_upstream(&proxy.backends["api:docs"], named_upstream("profile")).await?;
+    let symbols = |response: CallToolResponse| -> TestResult<Vec<String>> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        let structured = answer.structured_content.ok_or("typed query result")?;
+        Ok(structured["answer"]["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|binding| binding["symbol"]["value"].as_str())
+            .map(str::to_owned)
+            .collect())
+    };
+
+    let project = proxy
+        .query_forward(&pattern_search(":context 'project=api';")?)
+        .await??;
+    assert_eq!(symbols(project)?, ["rift://symbol/rust/app#project"]);
+    assert_eq!(retrieval_scopes(&api), [json!("local")]);
+    assert_eq!(tools(&docs), Vec::<String>::new());
+
+    let profile = proxy
+        .query_forward(&pattern_search(":context 'project=api&profile=docs';")?)
+        .await??;
+    assert_eq!(symbols(profile)?, ["rift://symbol/rust/app#profile"]);
+    assert_eq!(retrieval_scopes(&docs), [json!("local")]);
+    assert_eq!(tools(&api), ["search_retrieval"]);
+    assert_eq!(
+        tools(&local),
+        Vec::<String>::new(),
+        "the served project is not read"
+    );
+    Ok(())
+}
+
+/// A search whose context names a registered project beside a package goes to the backend
+/// of that project, which reads the release; the project is left out of the context it
+/// receives and the package stays.
+#[tokio::test]
+async fn a_project_context_with_a_package_reads_the_backend_of_the_project() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let (docs, _docs) = connect_recording_upstream(&proxy.backends["api:docs"]).await?;
+    let search = |context: &str| -> TestResult<CallToolRequestParams> {
+        let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
+        arguments.insert("context".to_owned(), json!(context));
+        Ok(CallToolRequestParams::new("search").with_arguments(arguments))
+    };
+
+    proxy
+        .query_forward(&search("project=api&package=pkg:cargo/serde@1.0.228")?)
+        .await??;
+    proxy
+        .query_forward(&search(
+            "project=api&profile=docs&package=pkg:cargo/serde@1.0.228",
+        )?)
+        .await??;
+    for upstream in [&api, &docs] {
+        let calls = upstream.received();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "search");
+        assert_eq!(
+            calls[0].1["context"],
+            "worktree=.&package=pkg:cargo/serde@1.0.228"
+        );
+    }
+    assert_eq!(tools(&local), Vec::<String>::new());
+    Ok(())
+}
+
+/// A change whose contexts name a registered project is compared by the backend of that
+/// project, which receives them without the project; the answer names the project in both
+/// contexts and in each source. A side left out reads the same project, two different
+/// projects are refused, and so is a project no registration names.
+#[tokio::test]
+async fn a_change_reads_the_registered_project_its_contexts_name() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let change = |arguments: Value| -> TestResult<CallToolRequestParams> {
+        Ok(CallToolRequestParams::new("change").with_arguments(serde_json::from_value(arguments)?))
+    };
+
+    let CallToolResponse::Complete(answer) = proxy
+        .routed_read(&change(json!({"from": "project=api&revision=HEAD"}))?)
+        .await?
+        .ok_or("a change in a registered project is routed")??
+    else {
+        return Err("the change answers a complete result".into());
+    };
+    let calls = api.received();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "change");
+    assert_eq!(calls[0].1["from"], "worktree=.&revision=HEAD");
+    assert_eq!(calls[0].1.get("to"), None);
+    let structured = answer.structured_content.ok_or("typed change result")?;
+    assert_eq!(
+        structured["from"]["value"],
+        "worktree=.&revision=HEAD&project=api"
+    );
+    assert_eq!(structured["to"]["value"], "worktree=.&project=api");
+    assert_eq!(
+        structured["changes"][0]["after"]["source"],
+        "rift://source?namespace=local&project=api&path=lib.rs#0-14"
+    );
+    let text = &answer.content[0].as_text().ok_or("text answer")?.text;
+    assert!(
+        text.contains("worktree=.&revision=HEAD&project=api"),
+        "{text}"
+    );
+
+    proxy
+        .routed_read(&change(
+            json!({"from": "project=api&revision=HEAD", "to": "project=api&profile=docs"}),
+        )?)
+        .await?
+        .ok_or("both sides name the project")??;
+    assert_eq!(api.received()[1].1["to"], "worktree=.&profile=docs");
+
+    let mixed = proxy
+        .routed_read(&change(
+            json!({"from": "project=api&revision=HEAD", "to": "revision=main"}),
+        )?)
+        .await
+        .err()
+        .ok_or("two projects are refused")?;
+    assert_eq!(mixed.slug().as_str(), "rift.server.read_invalid");
+    let unknown = proxy
+        .routed_read(&change(json!({"to": "project=web"}))?)
+        .await
+        .err()
+        .ok_or("an unknown project is refused")?;
+    assert_eq!(
+        unknown.slug().as_str(),
+        "rift.server.context_project_unknown"
+    );
+    assert!(
+        unknown.message().contains("context: project=api"),
+        "{}",
+        unknown.message()
+    );
+    assert!(
+        proxy
+            .routed_read(&change(json!({"from": "revision=HEAD"}))?)
+            .await?
+            .is_none(),
+        "a change in the served project stays with the next route"
+    );
+    assert_eq!(api.received().len(), 2);
+    assert_eq!(tools(&local), Vec::<String>::new());
+    Ok(())
 }
 
 /// Connects `backend` to a [`RecordingUpstream`] and returns that upstream with its
