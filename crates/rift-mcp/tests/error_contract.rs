@@ -491,6 +491,9 @@ async fn revision_read_with_history_disabled_is_refused() -> TestResult {
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
+    // A revision resolves inside Git, so the fixture commits its files on `main`.
+    rift_history::fixture::init(directory.path());
+    rift_history::fixture::commit_all(directory.path(), "head");
     let failure =
         failing_observed_symbol_error(directory.path(), json!({ "context": "revision=main" }))
             .await?;

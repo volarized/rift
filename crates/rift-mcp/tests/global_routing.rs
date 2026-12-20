@@ -27,7 +27,7 @@ use workspace_client::{
 const LOCK_WITH_HELPER: &str = "version = 4\n\n[[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\ndependencies = [\n \"helper\",\n]\n";
 
 fn package_context() -> Value {
-    json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"})
+    json!("package=pkg:cargo/demo@1.0.0")
 }
 
 /// A served workspace whose manifest depends on `helper` by a path outside it.
@@ -1616,7 +1616,7 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
         (
             "search",
             json!({"query": "SELECT ?hit { SERVICE :search { ?hit :query 42; :scope 'all'; :index ?index } }"}),
-            "retrieval query and pattern must be string literals",
+            "retrieval query, pattern and context must be string literals",
         ),
         (
             "search",
@@ -2608,6 +2608,9 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
         json!([{"fqdn": absent, "candidates": [], "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}}]),
         "{missing:#}"
     );
+    // A revision resolves inside Git, so the workspace commits its files on `main`.
+    rift_history::fixture::init(directory.path());
+    rift_history::fixture::commit_all(directory.path(), "head");
     let at_revision = failed_call(
         client
             .call_tool(tool_request(

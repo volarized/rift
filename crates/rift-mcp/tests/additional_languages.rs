@@ -271,7 +271,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         first["candidates"][0]["symbol"],
         next["candidates"][0]["symbol"]
     );
-    let syntax = workspace_client::syntax_rows(&client, symbol, revision.as_str()).await?;
+    let syntax = workspace_client::syntax_rows(&client, symbol, None).await?;
     let (head, tail) = (
         syntax_source_spans(&first["candidates"][0], &syntax)?,
         syntax_source_spans(&next["candidates"][0], &syntax)?,

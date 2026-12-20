@@ -8240,9 +8240,7 @@ done
             failing_call(&json!({"query": "ASK {}", "path": "src/lib.rs"}), "search").await?;
         let text = assert_error_result(&result, "invalid_request")?;
         assert!(
-            text.contains(
-                "accepted context, include, language, max_results, page, query, revision"
-            ),
+            text.contains("accepted context, include, max_results, page, query"),
             "{text}"
         );
         assert!(text.contains("tool search"), "{text}");
@@ -8257,12 +8255,15 @@ done
     /// A closed set's member names the values it takes.
     #[tokio::test]
     async fn a_value_outside_a_closed_set_is_refused_by_listing_the_set() -> TestResult {
-        let result =
-            failing_call(&json!({"query": "ASK {}", "language": "cypher"}), "search").await?;
+        let result = failing_call(
+            &json!({"symbol": "rift://symbol/typescript/example#parse", "direction": "sideways"}),
+            "edges",
+        )
+        .await?;
         let text = assert_error_result(&result, "invalid_request")?;
-        assert!(text.contains("example \"sparql\""), "{text}");
-        assert!(text.contains("field language"), "{text}");
-        assert!(text.contains("tool search"), "{text}");
+        assert!(text.contains("accepted in, out"), "{text}");
+        assert!(text.contains("field direction"), "{text}");
+        assert!(text.contains("tool edges"), "{text}");
         assert!(!text.contains("unknown variant"), "{text}");
         Ok(())
     }

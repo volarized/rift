@@ -120,6 +120,26 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
     if lines.next() != Some(title.as_str()) {
         return Err("change count or page differs from structured output".to_owned());
     }
+    // The contexts the comparison read, one `label: value` line each, then an empty line.
+    let mut named = false;
+    for label in ["from", "to"] {
+        let Some(context) = structured.get(label) else {
+            continue;
+        };
+        let value = context["value"]
+            .as_str()
+            .ok_or_else(|| format!("$.{label}.value"))?;
+        let value =
+            rift_protocol::context::ReadContext::parse(value).map_err(|error| error.to_string())?;
+        let line = format!("{label}: {value}");
+        if lines.next() != Some(line.as_str()) {
+            return Err(format!("missing `{line}`"));
+        }
+        named = true;
+    }
+    if named && !matches!(lines.next(), Some("") | None) {
+        return Err("missing the empty line under the contexts".to_owned());
+    }
     for change in changes {
         let line = lines.next().ok_or("missing contribution change")?;
         let rendered: serde_json::Value =
