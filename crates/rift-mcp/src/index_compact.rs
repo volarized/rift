@@ -69,7 +69,7 @@ impl ServedCompactions {
 /// Runs one compaction in the server and records each step and its outcome in `status`.
 /// The compaction counts as an active request until it ends.
 async fn run(server: RiftMcp, idle: Arc<IdleTracker>, status: Arc<Mutex<IndexCompactStatus>>) {
-    let _active = idle.begin();
+    let _active = idle.begin_background();
     let record = |step: IndexCompactStep| {
         let mut status = locked(&status);
         status.step = Some(step);

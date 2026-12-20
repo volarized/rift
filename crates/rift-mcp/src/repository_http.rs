@@ -830,8 +830,12 @@ impl RepositoryWorkspaceRegistry {
         )
     }
 
-    /// Releases each retained workspace that is idle past the idle timeout or whose root
-    /// folder is gone: a removed worktree stops being served, whatever its activity.
+    /// Releases each retained workspace that no request read for the idle timeout or whose
+    /// root folder is gone: a removed worktree stops being served, whatever its activity.
+    ///
+    /// A build, a revalidation tick, or a gate turn is no read. The main worktree and a
+    /// workspace with a request in progress are never released for idleness. A release
+    /// drops the server and its in-memory index; the index on disk stays.
     async fn evict_released(&self) {
         // A failed initializer can leave waiters that retry through the same cell.
         // Remove empty cells only after every caller has released its reference.
@@ -855,10 +859,11 @@ impl RepositoryWorkspaceRegistry {
             let Some(workspace) = cell.get() else {
                 continue;
             };
-            let idle = workspace
-                .activity
-                .idle_deadline(self.idle_timeout)
-                .is_some_and(|deadline| deadline <= Instant::now());
+            let idle = root != self.authority_root
+                && workspace
+                    .activity
+                    .idle_deadline(self.idle_timeout)
+                    .is_some_and(|deadline| deadline <= Instant::now());
             if !idle && !removed {
                 continue;
             }
@@ -3131,6 +3136,103 @@ mod tests {
         Ok(())
     }
 
+    /// A worktree built without a read leaves memory after the idle timeout and keeps its
+    /// index on disk; the main worktree and a worktree read every 200 ms stay held.
+    #[tokio::test]
+    async fn a_worktree_nobody_reads_is_released_and_the_read_ones_stay_held()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
+        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"1s\"\n")?;
+        let unread_parent = tempfile::tempdir()?;
+        let unread = unread_parent.path().join("unread");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                unread.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let unread = std::fs::canonicalize(unread)?;
+        let server = repository_server(&main).await?;
+        let registry = Arc::clone(
+            server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("repository server must retain its workspace registry")?,
+        );
+        assert_eq!(registry.idle_timeout, Duration::from_secs(1));
+        let (main_read, linked_read) = tokio::join!(
+            repository_symbol(&server, &main, "amber"),
+            repository_symbol(&server, &linked, "cedar")
+        );
+        let _ = (main_read?, linked_read?);
+        // A build no request reads: the workspace a sync builds in the background.
+        let cell = registry
+            .workspace_cell(&unread)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        // Reads of the others keep the process serving while the build runs.
+        let mut building =
+            std::pin::pin!(cell.get_or_try_init(|| registry.build_workspace(unread.clone())));
+        loop {
+            tokio::select! {
+                built = &mut building => {
+                    built.map_err(|error| format!("{error:?}"))?;
+                    break;
+                }
+                reads = async {
+                    tokio::join!(
+                        repository_symbol(&server, &main, "amber"),
+                        repository_symbol(&server, &linked, "cedar")
+                    )
+                } => {
+                    let _ = (reads.0?, reads.1?);
+                }
+            }
+        }
+        let started = tokio::time::Instant::now();
+        let bound = registry.idle_timeout + super::IDLE_EVICTION_TICK * 3;
+        loop {
+            // Together, so neither waits idle behind the other under load.
+            let (main_read, linked_read) = tokio::join!(
+                repository_symbol(&server, &main, "amber"),
+                repository_symbol(&server, &linked, "cedar")
+            );
+            let _ = (main_read?, linked_read?);
+            let retained = retained_workspaces(&registry).await.0;
+            if !retained.contains(&unread) {
+                assert!(
+                    retained.contains(&main) && retained.contains(&linked),
+                    "the read worktrees stay held: {retained:?}"
+                );
+                break;
+            }
+            assert!(
+                started.elapsed() < bound + STEP_MAX,
+                "the unread worktree is released: {retained:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            started.elapsed() >= registry.idle_timeout,
+            "the release waits out the idle timeout"
+        );
+        assert!(
+            unread.join(".rift").exists(),
+            "the released worktree keeps its index on disk"
+        );
+        drop(linked_parent);
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Failure bound on one step; never a way to order two events.
     const STEP_MAX: Duration = Duration::from_secs(10);
 
@@ -3310,7 +3412,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
-        let registry = unserved_registry(&root)?;
+        let mut registry = unserved_registry(&root)?;
+        // The main worktree is never released for idleness, so the stuck one is another.
+        registry.authority_root = directory.path().join("main");
         let cell = registry
             .workspace_cell(&root)
             .await
