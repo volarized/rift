@@ -119,8 +119,11 @@ mod tests {
 
     const LINKED: &str = "/work/example-project/.claude/worktrees/agent-a";
 
-    fn call(tool: &str, cwd: &str, input: impl Into<Value>) -> Value {
-        let input: Value = input.into();
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "call sites build the json inline"
+    )]
+    fn call(tool: &str, cwd: &str, input: Value) -> Value {
         json!({
             "hook_event_name": "PreToolUse",
             "cwd": cwd,
@@ -129,8 +132,11 @@ mod tests {
         })
     }
 
-    fn filled(arguments: impl Into<Value>) -> Value {
-        let arguments: Value = arguments.into();
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "call sites build the json inline"
+    )]
+    fn filled(arguments: Value) -> Value {
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": arguments}})
     }
 

@@ -5073,9 +5073,10 @@ pub(crate) fn instructions(root: &Path) -> String {
          Use `search` to find symbols, `symbols` to read a symbol's outline (useful while \
          planning), and `sources` to read the code of a symbol. Use `change` to compare two \
          worktrees or two branches, and `edges` and `flows` to follow the code paths between \
-         symbols. Rift works with worktrees: when the project has several, every call must pass \
-         `context`, for example `worktree=.` for the main worktree or `worktree=agent-a` for a \
-         linked one. Each answer repeats the context it read.",
+         symbols. When the repository has more than one checkout, every call that reads code \
+         passes `context`, starting with `worktree=` and the worktree name or the folder you \
+         work in, for example `worktree=agent-a`. A call without it is refused, and the \
+         refusal lists the worktrees. Each answer repeats the context it read.",
         root = root.display()
     )
 }
@@ -5278,7 +5279,7 @@ mod tests {
             "edges",
             "flows",
             "context",
-            "worktree=.",
+            "worktree=",
             "worktree=agent-a",
         ] {
             assert!(text.contains(&format!("`{named}`")), "{named}: {text}");
