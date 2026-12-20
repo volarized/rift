@@ -476,8 +476,9 @@ status request, and the index job requests. The process admits a root whose comm
 is its own, builds that workspace on its first request, and refuses any other root with `409`.
 A status request admits no workspace. Building a workspace opens its stores and collects no file:
 `initialize`, `tools/list`, `resources/list`, and the other listings answer without starting the
-index supervisor. The first tool call, resource read, sync, or compaction starts it, and its first
-build of the worktree goes before the builds of worktrees no request waits on. A read that needs
+index supervisor or the history fill. The first tool call or resource read that reads the index,
+or the first sync or compaction, starts both, and the first build of the worktree goes before the
+builds of worktrees no request waits on. A read that needs
 the index waits up to `[server] readiness_timeout` and then answers with the build's progress.
 
 Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own

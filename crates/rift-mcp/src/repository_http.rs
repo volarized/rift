@@ -609,8 +609,15 @@ impl RepositoryWorkspaceRegistry {
                 .worker_queue_timeout
                 .milliseconds(),
         );
-        // The gate orders the election claim and the storage open of the workspaces built
-        // at once; the server build after it starts no collection.
+        // The election claim runs under a read permit taken before the gate: the gate
+        // orders the claim and the storage open of the workspaces built at once, never a
+        // permit wait, and the server build after it starts no collection.
+        let permit = self
+            .lanes
+            .read
+            .admit("workspace.election", &self.stop)
+            .await
+            .map_err(|_| Self::stopping())?;
         let build = tokio::select! {
             () = self.stop.cancelled() => return Err(Self::stopping()),
             acquired = rift_tracing::lock(REPOSITORY_BUILD_GATE_LOCK)
@@ -623,9 +630,12 @@ impl RepositoryWorkspaceRegistry {
         let lease = self
             .lanes
             .read
-            .run_with_cancellation("workspace.election", self.stop.clone(), move |_| {
-                Ok(claim(&lease_root))
-            })
+            .run_admitted(
+                permit,
+                "workspace.election",
+                self.stop.clone(),
+                move |_, _| Ok(claim(&lease_root)),
+            )
             .await
             .map_err(|_| Self::stopping())?
             .map_err(|_| WORKSPACE_HELD)?;
@@ -2795,8 +2805,8 @@ mod tests {
     }
 
     /// `initialize` and `tools/list` on a new worktree answer while another worktree
-    /// builds, with the new worktree's supervisor not started and no file of it
-    /// collected; its first read starts the supervisor.
+    /// builds, with the new worktree's supervisor and history fill not started and no file
+    /// of it collected; its first read starts both.
     #[tokio::test]
     async fn initialize_and_tools_list_on_a_new_worktree_start_no_collection()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2844,6 +2854,10 @@ mod tests {
                 workspace.supervisor.validation.task.lock().await.is_none(),
                 "initialize and tools/list start no supervisor"
             );
+            assert!(
+                workspace.server.history_fill_deferred(),
+                "initialize and tools/list start no history analysis"
+            );
             assert_eq!(
                 workspace.server.published_index().await.file_count(),
                 0,
@@ -2874,6 +2888,14 @@ mod tests {
                 .await
                 .is_some(),
             "the first read starts the supervisor"
+        );
+        assert!(
+            !cell
+                .get()
+                .ok_or("the linked worktree is built")?
+                .server
+                .history_fill_deferred(),
+            "the first read starts the history fill"
         );
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;

@@ -15,7 +15,7 @@ use crate::collection_gate::CollectionGate;
 use crate::metrics::SCOPE;
 
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
-type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
+pub(crate) type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
 
 /// Why a worker permit wait ended without the permit: the semaphore closed, which records
 /// the wait `refused`, or the queue timeout passed, which records it `timeout`.
@@ -249,10 +249,36 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        // The admission's timer and lock records, and the held permit the run carries, live
-        // on the heap: every blocking operation awaits this body, and its callers' futures
-        // sit near `clippy::large_futures`.
-        let permit = Box::pin(self.admitted(operation, &cancellation)).await?;
+        let permit = self.admit(operation, &cancellation).await?;
+        self.run_admitted(permit, operation, cancellation, work)
+            .await
+    }
+
+    /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
+    /// `cancellation`. A caller that orders its work under a lock takes the permit first,
+    /// so the lock covers the work and never a permit wait.
+    pub(crate) async fn admit(
+        &self,
+        operation: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<WorkerPermit, RiftError> {
+        // The admission's timer and lock records live on the heap: every blocking operation
+        // awaits this body, and its callers' futures sit near `clippy::large_futures`.
+        Box::pin(self.admitted(operation, cancellation)).await
+    }
+
+    /// Runs one operation under a permit [`Self::admit`] gave. A serial database write runs
+    /// on Tokio's blocking thread; its CPU batches can enter the lane's pool.
+    pub(crate) async fn run_admitted<Output>(
+        &self,
+        permit: WorkerPermit,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
         rift_tracing::debug!(
             component = "worker",
             operation = "worker.queue",

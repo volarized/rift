@@ -429,22 +429,25 @@ impl HistoryLane {
         analyzer_revision: &str,
         (activity, cancellation, gate): (Arc<IdleTracker>, CancellationToken, Option<AnalysisGate>),
     ) -> Option<Self> {
-        Self::start_with_owner(
+        let (lane, fill) = Self::open_with_owner(
             (root, &rift_protocol::identity::SymbolNamespace::Local),
             configuration,
             analyzer_revision,
             (activity, cancellation, gate),
         )
-        .await
+        .await?;
+        fill.start();
+        Some(lane)
     }
 
-    /// Opens one history lane bound to a fixed root and local owner.
-    pub(crate) async fn start_with_owner(
+    /// Opens one history lane bound to a fixed root and local owner, with the fill that
+    /// analyzes its commits held apart: the fill starts when [`HistoryFill::start`] runs.
+    pub(crate) async fn open_with_owner(
         (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
         configuration: &ConfigurationState,
         analyzer_revision: &str,
         (activity, cancellation, gate): (Arc<IdleTracker>, CancellationToken, Option<AnalysisGate>),
-    ) -> Option<Self> {
+    ) -> Option<(Self, HistoryFill)> {
         let history = configuration.history_configuration();
         if !history.enabled || !configuration.is_accepted() {
             return None;
@@ -482,13 +485,35 @@ impl HistoryLane {
             warned_past_bound: 0,
             gate,
         };
-        tokio::spawn(task.run(Arc::clone(&wake), cancellation));
-        Some(Self {
-            stored,
-            pass,
-            wake,
-            writer,
-        })
+        let fill = HistoryFill {
+            task,
+            wake: Arc::clone(&wake),
+            cancellation,
+        };
+        Some((
+            Self {
+                stored,
+                pass,
+                wake,
+                writer,
+            },
+            fill,
+        ))
+    }
+}
+
+/// The task that analyzes one lane's commits, not yet running: a served workspace starts
+/// it with its index supervisor, on the first request that needs the index.
+pub(crate) struct HistoryFill {
+    task: HistoryTask,
+    wake: Arc<Notify>,
+    cancellation: CancellationToken,
+}
+
+impl HistoryFill {
+    /// Spawns the task that fills the lane's store.
+    pub(crate) fn start(self) {
+        tokio::spawn(self.task.run(self.wake, self.cancellation));
     }
 }
 
