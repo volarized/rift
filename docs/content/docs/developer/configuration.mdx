@@ -80,7 +80,9 @@ idle_timeout = "30m"
 readiness_timeout = "10s"
 ```
 
-- `num_workers` caps concurrent blocking operations and sizes the parser worker pool, 1 to 64
+- `num_workers` caps concurrent blocking operations and sizes the worker pool of each of two
+  lanes, 1 to 64: reads run on one lane and index collection on the other, so a read never waits
+  for a worker that collection holds
 - `worker_queue_timeout` bounds one request's wait for a free worker, 1ms to 1h - when it
   expires, the request fails with `temporarily_unavailable` and the client can retry without
   stacking another waiter

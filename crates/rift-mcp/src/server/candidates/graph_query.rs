@@ -108,7 +108,7 @@ impl RiftMcp {
         let released = !params.context.is_local();
         let (addresses, history) = tokio::time::timeout_at(
             deadline.at(),
-            self.blocking.run("graph query parse", move || {
+            self.lanes.read.run("graph query parse", move || {
                 let history = GraphQuery::parse(&text, &limits)?
                     .history_selection()
                     .is_some();
@@ -155,7 +155,7 @@ impl RiftMcp {
         let context = context.cloned();
         let queries = tokio::time::timeout_at(
             deadline.at(),
-            self.blocking.run("graph query parse", move || {
+            self.lanes.read.run("graph query parse", move || {
                 GraphQuery::resolve_symbols(&text, &limits, |address| {
                     let request = rift_protocol::symbol_read::SymbolCandidatesParams {
                         fqdn: address.clone(),
@@ -327,7 +327,7 @@ impl RiftMcp {
         let _guard = QueryGuard(cancellation.clone());
         tokio::time::timeout_at(
             deadline.at(),
-            self.blocking.run("graph query", move || {
+            self.lanes.read.run("graph query", move || {
                 AcquiredGraph::evaluate(graphs, deadline, &cancellation, &views, paging, key)
             }),
         )
@@ -381,7 +381,7 @@ impl RiftMcp {
         let views = Arc::clone(&self.local_views);
         tokio::time::timeout_at(
             deadline.at(),
-            self.blocking.run("retained query page", move || {
+            self.lanes.read.run("retained query page", move || {
                 let Some((view, bytes)) = views.get().and_then(|views| views.query(&key)) else {
                     return Ok(None);
                 };

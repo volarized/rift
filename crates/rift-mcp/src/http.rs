@@ -198,7 +198,7 @@ impl TokenCheck {
 /// # Cancel safety
 ///
 /// Dropping this future discards construction; an accepted initial index
-/// scan still finishes in the bounded blocking executor. A returned
+/// scan still finishes on the bounded collection lane. A returned
 /// [`HttpServer`] owns the serving tasks and is driven through
 /// [`HttpServer::stopped`].
 ///
@@ -1121,8 +1121,8 @@ async fn stop_server(State(stop): State<CancellationToken>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
-/// The server's work and memory, from its request tracker and its own instruments: the
-/// blocking pool's `worker_pool.permit.count` and the process's `process.memory.usage`,
+/// The server's work and memory, from its request tracker and its own instruments: both
+/// worker lanes' `worker_pool.permit.count` and the process's `process.memory.usage`,
 /// collected through the in-process readings the server installed. A status request is
 /// never tracked, so it neither counts itself nor delays the idle deadline.
 pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerStatus {

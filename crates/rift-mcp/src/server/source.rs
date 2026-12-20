@@ -29,9 +29,10 @@ impl RiftMcp {
             let root = self.root.clone();
             let source_root = self.source_root.clone();
             let base_limits = self.limits;
-            let cache = self.blocking.content_cache();
+            let cache = self.lanes.content_cache();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
-            self.blocking
+            self.lanes
+                .read
                 .run("local source bytes", move || {
                     let configuration = ConfigurationState::accept(&root);
                     let _ = configuration

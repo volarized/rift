@@ -12,7 +12,8 @@ use rift_protocol::identity::SymbolNamespace;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use super::{AssembleOptions, BlockingExecutor, RiftMcp, absolute_root};
+use super::{AssembleOptions, RiftMcp, absolute_root};
+use crate::blocking::WorkerLanes;
 use crate::index_management::{
     IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind, sync_warnings,
     unavailable,
@@ -192,7 +193,7 @@ pub(crate) async fn sync_workspace(
             storage: Some(storage),
             checkout,
             history_gate: None,
-            blocking: None,
+            lanes: None,
             one_shot: true,
             peers: None,
         },
@@ -230,7 +231,7 @@ pub(crate) async fn sync_workspace(
         let (published, history_warnings) = write_publication(
             &published,
             (
-                &assembled.context.blocking,
+                &assembled.context.lanes,
                 assembled.context.validation.cancellation.clone(),
             ),
             (&lane, &index, &files),
@@ -308,7 +309,7 @@ impl RiftMcp {
             let (written, revisions) = tokio::join!(
                 write_publication(
                     &published,
-                    (&self.blocking, cancellation),
+                    (&self.lanes, cancellation),
                     (lane, &index, &files),
                     (mode, max_revisions),
                     Some(&*self.published),
@@ -409,7 +410,7 @@ impl RiftMcp {
 /// one-shot sync's `published` is the only publication.
 async fn write_publication(
     published: &Arc<PublishedWorkspace>,
-    (blocking, cancellation): (&BlockingExecutor, CancellationToken),
+    (lanes, cancellation): (&WorkerLanes, CancellationToken),
     (lane, index, files): (
         &LexicalLane,
         &Arc<rift_search::SearchIndex>,
@@ -419,7 +420,7 @@ async fn write_publication(
     current: Option<&RwLock<IndexState>>,
     (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
 ) -> Result<(Arc<PublishedWorkspace>, Vec<SyncWarning>), RiftError> {
-    let content_cache = blocking.content_cache();
+    let content_cache = lanes.content_cache();
     let commits_max = max_revisions.map_or_else(
         || published.configuration.revisions_max(),
         |revisions| usize::try_from(revisions).unwrap_or(usize::MAX),
@@ -434,7 +435,8 @@ async fn write_publication(
     let seed_visibility = visibility.clone();
     let fill_policy = derivation.clone();
     let seed_files = Arc::clone(files);
-    blocking
+    lanes
+        .collection
         .run_with_cancellation(
             "seed repository generations",
             cancellation.clone(),
@@ -474,7 +476,8 @@ async fn write_publication(
     let fill_cache = content_cache.clone();
     let fill_cancellation = cancellation.clone();
     let syntax_files = Arc::clone(files);
-    blocking
+    lanes
+        .collection
         .run_with_cancellation(
             "write repository syntax facts",
             cancellation,
@@ -495,7 +498,7 @@ async fn write_publication(
     progress(IndexProgress::SourceIndexed);
     let warnings = fill_history(
         &published.reads,
-        blocking,
+        lanes,
         (fill_policy, unit_bytes_max, fill_cache),
         fill_cancellation,
     )
@@ -510,12 +513,13 @@ async fn write_publication(
 /// A pass that stopped before it ended names none.
 async fn fill_history(
     reads: &Arc<rift_server::ReadService>,
-    blocking: &BlockingExecutor,
+    lanes: &WorkerLanes,
     (policy, unit_bytes_max, cache): (String, usize, rift_index::WorkspaceContentCache),
     cancellation: CancellationToken,
 ) -> Vec<SyncWarning> {
     let reads = Arc::clone(reads);
-    let fill = blocking
+    let fill = lanes
+        .collection
         .run_on_blocking_thread(
             "fill repository history rows",
             cancellation,

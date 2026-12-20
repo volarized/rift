@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use rayon::{ThreadPool, ThreadPoolBuilder};
 use rift_core::SourceVisibility;
 use rift_error::{RiftError, errors};
 use rift_index::{
@@ -16,8 +15,8 @@ use rift_index::{
     WorkspaceIndexLimits, is_connection_unavailable,
 };
 use rift_protocol::configuration::{
-    LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_POOL_SLOTS_MAX, SERVER_NUM_WORKERS_MAX,
-    SearchConfiguration, ServerConfiguration,
+    LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_POOL_SLOTS_MAX, SearchConfiguration,
+    ServerConfiguration,
 };
 use rift_protocol::context::PublicationAgreement;
 use rift_protocol::error as wire;
@@ -45,9 +44,10 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use crate::blocking::{CollectionLane, WorkerLanes};
 use crate::failure::{McpErrorExt as _, McpErrorFailExt as _, WireFailure as _};
 use crate::global::{
     GlobalRoute, GlobalState, ReadContext, callee_declarations, captured_package_search,
@@ -58,7 +58,7 @@ use crate::http::IdleTracker;
 use crate::identity::BuildCheckout;
 use crate::metrics::{
     Ending, INITIALIZE, MCP_SERVER_OPERATION_DURATION, McpRequest, PING, RESOURCE_TEMPLATES_LIST,
-    RESOURCES_LIST, RESOURCES_READ, SCOPE, SKILLS_GET, SKILLS_LIST, TOOLS_CALL, TOOLS_LIST,
+    RESOURCES_LIST, RESOURCES_READ, SKILLS_GET, SKILLS_LIST, TOOLS_CALL, TOOLS_LIST,
 };
 use crate::output::{Json, ToolFailure};
 use crate::parameters::{ParameterFailure, Parameters, SymbolExamples};
@@ -78,278 +78,6 @@ fn deadline_failure(operation: &str) -> ToolFailure {
         .detail("the request readiness deadline elapsed")
         .mcp()
         .tool_failure(wire::ErrorPhase::Read)
-}
-
-/// The lock a blocking operation's worker permit is recorded under, waits and holds alike.
-pub(crate) const WORKER_PERMIT_LOCK: &str = "worker.permit";
-
-/// One admitted blocking operation's worker permit, recorded as [`WORKER_PERMIT_LOCK`].
-type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
-
-/// Why a worker permit wait ended without the permit: the semaphore closed, which records
-/// the wait `refused`, or the queue timeout passed, which records it `timeout`.
-enum WorkerAdmission {
-    Closed(tokio::sync::AcquireError),
-    TimedOut,
-}
-
-/// `worker_pool.permit.count`: the blocking pool's worker permits, by
-/// `worker_pool.permit.state` = `available` or `used`, read when the meter collects.
-static WORKER_PERMIT_COUNT: rift_tracing::ObservableUpDownCounter<1> =
-    rift_tracing::ObservableUpDownCounter::declare(
-        SCOPE,
-        "worker_pool.permit.count",
-        "{permit}",
-        &["worker_pool.permit.state"],
-    );
-
-// Each retained workspace owns two databases whose sizes and queues are observed (index,
-// metrics) and one executor; the observation bound holds them all.
-const _: () = assert!(
-    rift_tracing::OBSERVATIONS_MAX as u64
-        >= 3 * rift_protocol::configuration::SERVER_WORKSPACES_MAX
-);
-
-/// Reports [`WORKER_PERMIT_COUNT`] of `operations`, a semaphore of `permits` permits, while
-/// the executor that holds the returned guard lives: one atomic load of the semaphore per
-/// collection. The read holds the semaphore weakly.
-fn permit_readings(
-    operations: &Arc<Semaphore>,
-    permits: usize,
-) -> Option<Arc<rift_tracing::ObservationGuard>> {
-    let operations = Arc::downgrade(operations);
-    WORKER_PERMIT_COUNT
-        .observe(move |observation| {
-            if let Some(operations) = operations.upgrade() {
-                let available = operations.available_permits();
-                let used = permits.saturating_sub(available);
-                for (state, count) in [("available", available), ("used", used)] {
-                    observation.observe([state], u64::try_from(count).unwrap_or(u64::MAX));
-                }
-            }
-        })
-        .map(Arc::new)
-}
-
-/// Bounded Tokio acceptance for blocking filesystem and parser work.
-#[derive(Clone, Debug)]
-pub(crate) struct BlockingExecutor {
-    pub(crate) operations: Arc<Semaphore>,
-    pub(crate) queue_timeout_ms: u64,
-    rayon_pool: Arc<ThreadPool>,
-    content_cache: rift_index::WorkspaceContentCache,
-    /// Keeps the permit counts reported while a clone of the executor lives.
-    _permit_readings: Option<Arc<rift_tracing::ObservationGuard>>,
-}
-
-impl BlockingExecutor {
-    /// Sizes the workspace's pool and queue wait from one accepted
-    /// `[server]` table.
-    pub(crate) fn for_configuration(server: &ServerConfiguration) -> Result<Self, RiftError> {
-        // Acceptance bounds the value to 1..=SERVER_NUM_WORKERS_MAX, so
-        // the clamp only guards the usize conversion.
-        let workers = usize::try_from(server.num_workers.min(SERVER_NUM_WORKERS_MAX))
-            .unwrap_or(1)
-            .max(1);
-        let rayon_pool = ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|index| format!("rift-index-{index}"))
-            .build()
-            .map_err(|error| {
-                errors::server::read_task()
-                    .operation("index worker pool")
-                    .detail(error.to_string())
-                    .error()
-            })?;
-        let operations = Arc::new(Semaphore::new(workers));
-        Ok(Self {
-            _permit_readings: permit_readings(&operations, workers),
-            operations,
-            queue_timeout_ms: server.worker_queue_timeout.milliseconds(),
-            rayon_pool: Arc::new(rayon_pool),
-            content_cache: rift_index::WorkspaceContentCache::default(),
-        })
-    }
-
-    /// Creates an isolated executor for deterministic capacity tests.
-    #[cfg(test)]
-    pub(crate) fn isolated(operations_max: usize, queue_timeout_ms: u64) -> Self {
-        assert!(
-            operations_max > 0,
-            "blocking operation capacity must be positive: operations_max={operations_max}"
-        );
-        assert!(
-            queue_timeout_ms > 0,
-            "blocking queue timeout must be positive: queue_timeout_ms={queue_timeout_ms}"
-        );
-        let rayon_pool = ThreadPoolBuilder::new()
-            .num_threads(operations_max)
-            .thread_name(|index| format!("rift-index-{index}"))
-            .build()
-            .expect("test worker pool must build");
-        let operations = Arc::new(Semaphore::new(operations_max));
-        Self {
-            _permit_readings: permit_readings(&operations, operations_max),
-            operations,
-            queue_timeout_ms,
-            rayon_pool: Arc::new(rayon_pool),
-            content_cache: rift_index::WorkspaceContentCache::default(),
-        }
-    }
-
-    pub(crate) fn content_cache(&self) -> rift_index::WorkspaceContentCache {
-        self.content_cache.clone()
-    }
-
-    /// Runs one blocking operation after queued, bounded acceptance.
-    pub(crate) async fn run<Output>(
-        &self,
-        operation: &'static str,
-        work: impl FnOnce() -> Result<Output, RiftError> + Send + 'static,
-    ) -> Result<Output, RiftError>
-    where
-        Output: Send + 'static,
-    {
-        self.run_with_cancellation(operation, CancellationToken::new(), move |_| work())
-            .await
-    }
-
-    /// Waits for one worker permit for `operation`, by the queue timeout, or until
-    /// `cancellation`.
-    ///
-    /// The wait is recorded as the lock [`WORKER_PERMIT_LOCK`] from the calling operation,
-    /// so a contended wait names that operation and the operation that holds the oldest
-    /// permit, and a held permit stays in the table of operations in flight until it drops.
-    /// A wait that reaches the queue timeout also publishes that table, which lists the
-    /// operations holding every permit. The `worker.queue` span covers the semaphore wait
-    /// alone; both spans of a blocking operation sit at debug, since an info filter would
-    /// print two closing lines per request and per build.
-    async fn admitted(
-        &self,
-        operation: &'static str,
-        cancellation: &CancellationToken,
-    ) -> Result<WorkerPermit, RiftError> {
-        let queue_timeout_ms = self.queue_timeout_ms;
-        let queue = rift_tracing::debug_span!(
-            "worker.queue",
-            component = "worker",
-            operation = "worker.queue",
-            work = operation
-        );
-        queue.in_scope(|| {
-            rift_tracing::debug!(
-                work = operation,
-                queue_timeout_ms,
-                "worker admission started"
-            );
-        });
-        let operations = Arc::clone(&self.operations);
-        let waiting = rift_tracing::lock(WORKER_PERMIT_LOCK).acquire_fallible(async move {
-            match tokio::time::timeout(
-                Duration::from_millis(queue_timeout_ms),
-                queue.instrument(operations.acquire_owned()),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => Ok(permit),
-                Ok(Err(closed)) => Err(rift_tracing::Refusal::Refused(WorkerAdmission::Closed(
-                    closed,
-                ))),
-                Err(_) => Err(rift_tracing::Refusal::Timeout(WorkerAdmission::TimedOut)),
-            }
-        });
-        let permit = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
-            waited = waiting => waited.map_err(|admission| match admission {
-                WorkerAdmission::Closed(error) => errors::server::read_task()
-                    .operation(operation)
-                    .detail(error.to_string())
-                    .error(),
-                WorkerAdmission::TimedOut => {
-                    rift_tracing::publish_in_flight("worker_queue_timeout");
-                    errors::server::read_capacity_timeout().operation(operation).timeout_ms(queue_timeout_ms).error()
-                }
-            })?,
-        };
-        Ok(permit)
-    }
-
-    /// Runs blocking work with the same token the async caller uses to cancel queue
-    /// admission and bounded phase or file work.
-    pub(crate) async fn run_with_cancellation<Output>(
-        &self,
-        operation: &'static str,
-        cancellation: CancellationToken,
-        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
-    ) -> Result<Output, RiftError>
-    where
-        Output: Send + 'static,
-    {
-        self.run_on_blocking_thread(operation, cancellation, move |token, pool| {
-            let parent = rift_tracing::Span::current();
-            pool.install(move || parent.in_scope(|| work(token)))
-        })
-        .await
-    }
-
-    /// Admits one operation under the same workspace permit as parser work. A serial
-    /// database write runs on Tokio's blocking thread; its CPU batches can enter the pool.
-    pub(crate) async fn run_on_blocking_thread<Output>(
-        &self,
-        operation: &'static str,
-        cancellation: CancellationToken,
-        work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
-    ) -> Result<Output, RiftError>
-    where
-        Output: Send + 'static,
-    {
-        // The admission's timer and lock records, and the held permit the run carries, live
-        // on the heap: every blocking operation awaits this body, and its callers' futures
-        // sit near `clippy::large_futures`.
-        let permit = Box::pin(self.admitted(operation, &cancellation)).await?;
-        rift_tracing::debug!(
-            component = "worker",
-            operation = "worker.queue",
-            work = operation,
-            "worker admitted"
-        );
-        if cancellation.is_cancelled() {
-            drop(permit);
-            return errors::server::read_cancelled().fail();
-        }
-        let rayon_pool = Arc::clone(&self.rayon_pool);
-        Box::pin(
-            rift_tracing::debug_span!(
-                "worker.run",
-                component = "worker",
-                operation = "worker.run",
-                work = operation
-            )
-            .instrument(async move {
-                // The blocking thread has no ambient span, so the work's own spans attach to
-                // the current one explicitly rather than opening a disconnected trace.
-                let parent = rift_tracing::Span::current();
-                tokio::task::spawn_blocking(move || {
-                    let result = parent.in_scope(|| {
-                        rift_tracing::debug!(work = operation, "worker execution started");
-                        work(&cancellation, &rayon_pool)
-                    });
-                    // Explicit success-path release; unwinding also drops the owned permit.
-                    drop(permit);
-                    result
-                })
-                .await
-            }),
-        )
-        .await
-        .map_err(|error| {
-            errors::server::read_task()
-                .operation(operation)
-                .detail(error.to_string())
-                .error()
-        })?
-    }
 }
 
 /// Resolves the workspace root the server serves into an absolute path.
@@ -449,7 +177,7 @@ fn index_supervisor_context(
     limits: WorkspaceIndexLimits,
     published: &Arc<RwLock<IndexState>>,
     validation: &Arc<IndexValidation>,
-    blocking: &BlockingExecutor,
+    lanes: &WorkerLanes,
     population: &PopulationLane,
     lexical: &LexicalLane,
 ) -> IndexSupervisorContext {
@@ -458,7 +186,7 @@ fn index_supervisor_context(
         limits,
         published: Arc::clone(published),
         validation: Arc::clone(validation),
-        blocking: blocking.clone(),
+        lanes: lanes.clone(),
         population: Some(population.clone()),
         lexical: Some(lexical.clone()),
         context_reader: crate::validation::workspace_context_reader(),
@@ -982,7 +710,7 @@ impl RiftMcp {
             self.limits,
             current.configuration.clone(),
             current.epoch,
-            &self.blocking.content_cache(),
+            &self.lanes.content_cache(),
         )?;
         self.published.write().await.current = preparing;
         Ok(())
@@ -1055,7 +783,7 @@ impl RiftMcp {
         watch: impl WatchWorkspace,
         spawn_lexical: impl FnOnce(
             Arc<SearchIndex>,
-            BlockingExecutor,
+            CollectionLane,
             CancellationToken,
             Arc<str>,
         ) -> LexicalLane,
@@ -1626,7 +1354,7 @@ pub struct RiftMcp {
     /// never this guard, so the guard's drop is what ends them.
     #[expect(dead_code, reason = "held for its cancel-on-last-drop effect")]
     supervisor_cancellation: Arc<tokio_util::sync::DropGuard>,
-    blocking: BlockingExecutor,
+    lanes: WorkerLanes,
     /// The workspace's search index, opened before startup succeeds.
     search_index: Arc<SearchIndex>,
     /// The shares the identifier and full-text rankings fuse under, as
@@ -1672,7 +1400,7 @@ struct AssembleOptions {
     storage: Option<WorkspaceStorage>,
     checkout: BuildCheckout,
     history_gate: Option<AnalysisGate>,
-    blocking: Option<BlockingExecutor>,
+    lanes: Option<WorkerLanes>,
     one_shot: bool,
     /// The other checkouts of the repository the serving process serves.
     peers: Option<crate::peers::PeerIndexes>,
@@ -1778,7 +1506,7 @@ impl RiftMcp {
                 storage: Some(storage),
                 checkout,
                 history_gate: None,
-                blocking: None,
+                lanes: None,
                 one_shot: false,
                 peers: None,
             },
@@ -1794,7 +1522,7 @@ impl RiftMcp {
         limits: WorkspaceIndexLimits,
         storage: WorkspaceStorage,
         checkout: BuildCheckout,
-        (blocking, peers): (BlockingExecutor, crate::peers::PeerIndexes),
+        (lanes, peers): (WorkerLanes, crate::peers::PeerIndexes),
     ) -> Result<Self, RiftError> {
         let assembled = Self::assemble_with_executor(
             absolute_root(root)?,
@@ -1806,7 +1534,7 @@ impl RiftMcp {
                 storage: Some(storage),
                 checkout,
                 history_gate: None,
-                blocking: Some(blocking),
+                lanes: Some(lanes),
                 one_shot: false,
                 peers: Some(peers),
             },
@@ -1874,7 +1602,7 @@ impl RiftMcp {
         watch: impl WatchWorkspace,
         spawn_lexical: impl FnOnce(
             Arc<SearchIndex>,
-            BlockingExecutor,
+            CollectionLane,
             CancellationToken,
             Arc<str>,
         ) -> LexicalLane,
@@ -1890,7 +1618,7 @@ impl RiftMcp {
                 storage,
                 checkout,
                 history_gate,
-                blocking: None,
+                lanes: None,
                 one_shot: false,
                 peers: None,
             },
@@ -1909,7 +1637,7 @@ impl RiftMcp {
         watch: impl WatchWorkspace,
         spawn_lexical: impl FnOnce(
             Arc<SearchIndex>,
-            BlockingExecutor,
+            CollectionLane,
             CancellationToken,
             Arc<str>,
         ) -> LexicalLane,
@@ -1929,18 +1657,17 @@ impl RiftMcp {
             })?;
         let analyzer_revision: Arc<str> = Arc::from(rift_analysis::analyzer_revision().0);
         let startup_configuration = Self::startup_configuration(&root).await?;
-        let mut blocking = match options.blocking {
-            Some(blocking) => blocking,
-            None => {
-                BlockingExecutor::for_configuration(&startup_configuration.server_configuration())?
-            }
+        let mut lanes = match options.lanes {
+            Some(lanes) => lanes,
+            None => WorkerLanes::for_configuration(&startup_configuration.server_configuration())?,
         };
         // Every assembled server resolves workspace storage, and a Git workspace's index
         // lives in the repository store, so reads and publications share one repository cache.
         {
             let repository_root = root.clone();
-            let content_cache = blocking.content_cache();
-            blocking.content_cache = blocking
+            let content_cache = lanes.content_cache();
+            lanes.content_cache = lanes
+                .read
                 .run("repository index open", move || {
                     content_cache.for_workspace(&repository_root)
                 })
@@ -1952,14 +1679,14 @@ impl RiftMcp {
         } else {
             IndexValidation::new(files_max)
         };
-        let watcher = Self::start_watcher(&root, &validation, &blocking, watch).await?;
+        let watcher = Self::start_watcher(&root, &validation, &lanes, watch).await?;
         let published = Self::empty_publication(
             &root,
             &options.owner,
             limits,
             &startup_configuration,
             &validation,
-            &blocking,
+            &lanes,
         )
         .await?;
         // The empty index validates the root before opening workspace storage.
@@ -1992,7 +1719,12 @@ impl RiftMcp {
             &published,
             LexicalWrite::Hold,
             |index, cancellation| {
-                let lane = spawn_lexical(index, blocking.clone(), cancellation, analyzer_revision);
+                let lane = spawn_lexical(
+                    index,
+                    lanes.collection.clone(),
+                    cancellation,
+                    analyzer_revision,
+                );
                 lane.record_counts_in(state_directory, storage.election());
                 lane
             },
@@ -2013,7 +1745,7 @@ impl RiftMcp {
             limits,
             &published,
             &validation,
-            &blocking,
+            &lanes,
             &population,
             &lexical,
         );
@@ -2034,7 +1766,7 @@ impl RiftMcp {
             peers: options.peers,
             validation,
             supervisor_cancellation,
-            blocking,
+            lanes,
             search_index,
             ranking_weights,
             pattern_bounds,
@@ -2066,14 +1798,15 @@ impl RiftMcp {
         limits: WorkspaceIndexLimits,
         configuration: &ConfigurationState,
         validation: &IndexValidation,
-        blocking: &BlockingExecutor,
+        lanes: &WorkerLanes,
     ) -> Result<Arc<PublishedWorkspace>, RiftError> {
         let root = root.to_path_buf();
         let owner = owner.clone();
         let configuration = configuration.clone();
         let epoch = validation.observed_epoch();
-        let content_cache = blocking.content_cache();
-        let (published, preparation) = blocking
+        let content_cache = lanes.content_cache();
+        let (published, preparation) = lanes
+            .read
             .run("empty workspace publication", move || {
                 crate::validation::empty_workspace_preparation_with_owner(
                     (&root, &owner),
@@ -2110,7 +1843,7 @@ impl RiftMcp {
     async fn start_watcher(
         root: &Path,
         validation: &Arc<IndexValidation>,
-        blocking: &BlockingExecutor,
+        lanes: &WorkerLanes,
         watch: impl WatchWorkspace,
     ) -> Result<notify::RecommendedWatcher, RiftError> {
         let watch_root = root.to_path_buf();
@@ -2120,7 +1853,7 @@ impl RiftMcp {
             component = "index",
             operation = "watch.setup"
         )
-        .instrument(blocking.run("workspace watch setup", move || {
+        .instrument(lanes.read.run("workspace watch setup", move || {
             watch(&watch_root, &watch_validation)
         }))
         .await
@@ -2269,7 +2002,8 @@ impl RiftMcp {
     ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
         let root = self.root.clone();
         let (params, from, to) = self
-            .blocking
+            .lanes
+            .read
             .run("change context resolution", move || {
                 crate::context::change_selection(&root, params)
             })
@@ -2296,7 +2030,8 @@ impl RiftMcp {
         let root = self.root.clone();
         let current = Arc::clone(&resolved.published.reads);
         let limits = current.workspace_limits();
-        self.blocking
+        self.lanes
+            .read
             .run("contribution comparison", move || {
                 rift_server::local_change(&root, &params, &current, limits)
             })
@@ -2541,7 +2276,8 @@ impl RiftMcp {
             }
             let asked = params.clone();
             let answer = self
-                .blocking
+                .lanes
+                .read
                 .run("commit search", move || reads.search_commits(&asked))
                 .await;
             match answer {
@@ -2598,7 +2334,8 @@ impl RiftMcp {
         };
         let current = Arc::clone(&resolved.published.reads);
         let mut answer = self
-            .blocking
+            .lanes
+            .read
             .run("revision comparison read", move || {
                 rift_server::search_change(&root, &params, &change, &current, limits)
             })
@@ -2992,7 +2729,8 @@ impl RiftMcp {
         }
         let reads = Arc::clone(&published.reads);
         let engines = Arc::clone(engines);
-        self.blocking
+        self.lanes
+            .read
             .run("callee package roots", move || {
                 Ok(CalleeRoots::read(&reads, &engines))
             })
@@ -3154,7 +2892,8 @@ impl RiftMcp {
             &published.configuration,
         );
         let reads = Arc::clone(&published.reads);
-        self.blocking
+        self.lanes
+            .read
             .run("select repository generation", move || {
                 reads.repository_generation(&policy)
             })
@@ -3195,7 +2934,8 @@ impl RiftMcp {
             async move {
                 if let Some(view) = generation {
                     return self
-                        .blocking
+                        .lanes
+                        .read
                         .run("repository trigram query", move || {
                             view.pattern_candidates(&prefilter, line_bound)
                         })
@@ -3237,7 +2977,7 @@ impl RiftMcp {
         generation: Option<&RepositoryRead>,
     ) -> Result<RevisionScoped<PhasedRanking>, StoreReadFailure> {
         // History rows are read on a second connection of the same generation, at the same
-        // time as the current reads. Both run on the one blocking executor, so no reader
+        // time as the current reads. Both run on the read lane, so no reader
         // is added.
         let history = async {
             let (HistoryRead::Kept, Some(view)) = (history, generation.cloned()) else {
@@ -3245,7 +2985,8 @@ impl RiftMcp {
             };
             let asked = query.clone();
             let path = path.cloned();
-            self.blocking
+            self.lanes
+                .read
                 .run("repository history query", move || {
                     let Some(snapshot) = view.second()? else {
                         return Ok(None);
@@ -3341,7 +3082,8 @@ impl RiftMcp {
         }
         if let Some(view) = generation.cloned() {
             return self
-                .blocking
+                .lanes
+                .read
                 .run("repository term frequencies", move || {
                     view.lexical_frequencies(&terms)
                 })
@@ -3385,7 +3127,8 @@ impl RiftMcp {
             let asked = query.clone();
             let path = path.cloned();
             let lexical = self
-                .blocking
+                .lanes
+                .read
                 .run("repository lexical query", move || {
                     view.search_lexical(&asked, phase, path.as_ref())
                 })
@@ -3509,7 +3252,8 @@ impl RiftMcp {
         Answer: ReadAnswer + Send + 'static,
     {
         let reads = self.source_state_snapshot(resolved, selection).await?;
-        self.blocking
+        self.lanes
+            .read
             .run("revision workspace read", move || operation(&reads))
             .await
             .map(Json)
@@ -3530,8 +3274,9 @@ impl RiftMcp {
             history,
         } = self.revision_read(&resolved.published)?;
         let stored = self.history.as_ref().map(|lane| lane.stored().clone());
-        let cache = self.blocking.content_cache();
-        self.blocking
+        let cache = self.lanes.content_cache();
+        self.lanes
+            .read
             .run("revision workspace read", move || {
                 let reads = ReadService::at_source_state(
                     (&root, rift_protocol::identity::SymbolNamespace::Local),
@@ -3605,7 +3350,8 @@ impl RiftMcp {
             reads.attach_history_store(history.stored());
         }
         let mut answer = self
-            .blocking
+            .lanes
+            .read
             .run("current workspace read", move || operation(&reads))
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
@@ -3811,7 +3557,7 @@ impl RiftMcp {
         }
     }
 
-    /// Reads the fill state on the existing blocking executor; the shared gate owns waiting.
+    /// Reads the fill state on the read lane; the shared gate owns waiting.
     async fn history_ready(&self, reads: &ReadService) -> bool {
         let Some(history) = &self.history else {
             return true;
@@ -3819,7 +3565,8 @@ impl RiftMcp {
         let stored = history.stored().clone();
         let root = reads.workspace_index().root().to_owned();
         match self
-            .blocking
+            .lanes
+            .read
             .run("history readiness", move || stored.ready(&root))
             .await
         {
@@ -4202,7 +3949,8 @@ impl RiftMcp {
             return Ok(false);
         }
         let reads = Arc::clone(&current.reads);
-        self.blocking
+        self.lanes
+            .read
             .run("project environment", move || {
                 Ok(rift_tracing::traced!(
                     component = "index",
@@ -4327,7 +4075,8 @@ impl RiftMcp {
         }
         let published = Arc::clone(current);
         let root = self.root.clone();
-        self.blocking
+        self.lanes
+            .read
             .run("observed path read", move || {
                 Ok(published.rebuild_moves_every(&root, &added_or_removed))
             })
@@ -4370,7 +4119,7 @@ impl RiftMcp {
             operation = "capture.tree",
             epoch = current.epoch
         )
-        .instrument(self.blocking.run_with_cancellation(
+        .instrument(self.lanes.read.run_with_cancellation(
             "workspace capture",
             cancellation,
             move |cancellation| {
@@ -4449,7 +4198,8 @@ impl RiftMcp {
         let published = Arc::clone(current);
         let root = self.root.clone();
         let last_capture = Arc::clone(&self.last_capture);
-        self.blocking
+        self.lanes
+            .read
             .run_with_cancellation(
                 "prepared workspace capture",
                 self.validation.cancellation.clone(),
@@ -4606,7 +4356,8 @@ impl RiftMcp {
             .published;
         if current.map.get().is_none() {
             let published = Arc::clone(&current);
-            self.blocking
+            self.lanes
+                .read
                 .run("workspace map", move || {
                     let _ = published.workspace_map();
                     Ok(())
@@ -4617,7 +4368,8 @@ impl RiftMcp {
         let mut map = current.workspace_map().clone();
         let root = self.root.clone();
         let worktrees = self
-            .blocking
+            .lanes
+            .read
             .run(
                 "map worktrees",
                 move || match rift_history::Repository::open(&root) {
@@ -5759,7 +5511,7 @@ done
     use std::error::Error;
     use std::fs;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use crate::failure::{McpErrorExt as _, WireFailure as _};
@@ -5780,7 +5532,7 @@ done
 
     use crate::validation::RebuildRequest;
 
-    use super::{BlockingExecutor, Parameters, RequestDeadline, RiftMcp};
+    use super::{Parameters, RequestDeadline, RiftMcp};
     use crate::storage::WorkspaceStorage;
     use crate::validation::lexical_double::StoreDouble;
     use crate::validation::{
@@ -6242,7 +5994,7 @@ done
             context.limits,
             current.configuration.clone(),
             current.epoch,
-            &context.blocking.content_cache(),
+            &context.lanes.content_cache(),
         )?;
         preparation.discover(&current.configuration.source_visibility(), &|| false)?;
         let index = preparation.advance_to(2, &|| false)?;
@@ -7167,14 +6919,14 @@ done
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert_eq!(server.blocking.queue_timeout_ms, 1_250);
+        assert_eq!(server.lanes.read.queue_timeout_ms, 1_250);
         let held = tokio::time::timeout(
-            Duration::from_millis(server.blocking.queue_timeout_ms),
-            server.blocking.operations.acquire(),
+            Duration::from_millis(server.lanes.read.queue_timeout_ms),
+            server.lanes.read.operations.acquire(),
         )
         .await??;
-        assert!(server.blocking.operations.available_permits() < 2);
-        assert_eq!(server.blocking.rayon_pool.current_num_threads(), 2);
+        assert!(server.lanes.read.operations.available_permits() < 2);
+        assert_eq!(server.lanes.read.rayon_pool.current_num_threads(), 2);
         drop(held);
         Ok(())
     }
@@ -7184,11 +6936,11 @@ done
         let (_directory, server) = fixture().await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
-            server.blocking.queue_timeout_ms,
+            server.lanes.read.queue_timeout_ms,
             default_table.worker_queue_timeout.milliseconds()
         );
         assert_eq!(
-            server.blocking.rayon_pool.current_num_threads() as u64,
+            server.lanes.read.rayon_pool.current_num_threads() as u64,
             default_table.num_workers
         );
         Ok(())
@@ -7206,503 +6958,8 @@ done
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
-            server.blocking.rayon_pool.current_num_threads() as u64,
+            server.lanes.read.rayon_pool.current_num_threads() as u64,
             default_table.num_workers
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_queues_until_capacity_returns() {
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
-        let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
-        let held_executor = executor.clone();
-        let held = tokio::spawn(async move {
-            held_executor
-                .run("held operation", move || {
-                    let _ = started_sender.send(());
-                    release_receiver
-                        .recv()
-                        .expect("test must release held blocking operation");
-                    Ok(1_u8)
-                })
-                .await
-        });
-        started_receiver
-            .await
-            .expect("held blocking operation must start");
-
-        let queued_started = Arc::new(AtomicBool::new(false));
-        let queued_flag = Arc::clone(&queued_started);
-        let queued_executor = executor.clone();
-        let (queued_ready_sender, queued_ready_receiver) = tokio::sync::oneshot::channel();
-        let queued = tokio::spawn(async move {
-            queued_ready_sender
-                .send(())
-                .expect("queue witness must still be listening");
-            queued_executor
-                .run("queued operation", move || {
-                    queued_flag.store(true, Ordering::SeqCst);
-                    Ok(2_u8)
-                })
-                .await
-        });
-        queued_ready_receiver
-            .await
-            .expect("queued task must reach acceptance");
-        assert!(
-            !queued_started.load(Ordering::SeqCst),
-            "queued work must not start before capacity returns"
-        );
-
-        release_sender
-            .send(())
-            .expect("held blocking operation must accept release");
-        assert_eq!(
-            held.await
-                .expect("held task must join")
-                .expect("held operation must succeed"),
-            1
-        );
-        assert_eq!(
-            queued
-                .await
-                .expect("queued task must join")
-                .expect("queued operation must succeed"),
-            2
-        );
-        assert!(
-            queued_started.load(Ordering::SeqCst),
-            "queued work must start after capacity returns"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_serial_writer_keeps_its_permit_and_releases_both_projection_workers() -> TestResult {
-        let executor = BlockingExecutor::isolated(2, 2_000);
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let writer_executor = executor.clone();
-        let writer = tokio::spawn(async move {
-            writer_executor
-                .run_on_blocking_thread(
-                    "transaction",
-                    tokio_util::sync::CancellationToken::new(),
-                    move |_, pool| {
-                        assert_eq!(pool.install(rayon::current_num_threads), 2);
-                        assert!(pool.current_thread_index().is_none());
-                        let mut db = rusqlite::Connection::open_in_memory().expect("test database");
-                        let transaction = db.transaction().expect("test transaction");
-                        transaction
-                            .execute_batch("CREATE TABLE writer(i)")
-                            .expect("write");
-                        let _ = started.send(());
-                        let _ = wait.recv_timeout(Duration::from_secs(8));
-                        transaction.commit().expect("commit");
-                        Ok(())
-                    },
-                )
-                .await
-        });
-        ready.await?;
-        assert_eq!(executor.operations.available_permits(), 1);
-        let read = tokio::time::timeout(
-            Duration::from_secs(4),
-            executor.run("foreground", || {
-                Ok(rayon::broadcast(|worker| worker.index()))
-            }),
-        )
-        .await;
-        let _ = release.send(());
-        writer.await??;
-        let mut workers = read??;
-        workers.sort_unstable();
-        assert_eq!(workers, [0, 1]);
-        assert_eq!(executor.operations.available_permits(), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_rejects_pre_cancelled_work() {
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        cancellation.cancel();
-        let started = Arc::new(AtomicBool::new(false));
-        let work_started = Arc::clone(&started);
-        let error = executor
-            .run_with_cancellation("cancelled operation", cancellation, move |_| {
-                work_started.store(true, Ordering::SeqCst);
-                Ok(())
-            })
-            .await
-            .expect_err("pre-cancelled work must not dispatch");
-        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
-        assert!(!started.load(Ordering::SeqCst));
-        executor
-            .run("operation after cancellation", || Ok(()))
-            .await
-            .expect("pre-cancelled admission must retain no permit");
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_cancels_work_waiting_for_capacity() {
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
-        let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
-        let held_executor = executor.clone();
-        let held = tokio::spawn(async move {
-            held_executor
-                .run("held operation", move || {
-                    let _ = started_sender.send(());
-                    release_receiver
-                        .recv()
-                        .expect("test must release held blocking operation");
-                    Ok(())
-                })
-                .await
-        });
-        started_receiver
-            .await
-            .expect("held blocking operation must start");
-
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let queued_cancellation = cancellation.clone();
-        let started = Arc::new(AtomicBool::new(false));
-        let queued_started = Arc::clone(&started);
-        let queued_executor = executor.clone();
-        let (queued_ready_sender, queued_ready_receiver) = tokio::sync::oneshot::channel();
-        let queued = tokio::spawn(async move {
-            queued_ready_sender
-                .send(())
-                .expect("queue witness must still be listening");
-            queued_executor
-                .run_with_cancellation(
-                    "cancelled queued operation",
-                    queued_cancellation,
-                    move |_| {
-                        queued_started.store(true, Ordering::SeqCst);
-                        Ok(())
-                    },
-                )
-                .await
-        });
-        queued_ready_receiver
-            .await
-            .expect("queued task must reach acceptance");
-        tokio::task::yield_now().await;
-        cancellation.cancel();
-        let error = queued
-            .await
-            .expect("cancelled queued task must join")
-            .expect_err("cancelled queue wait must fail");
-        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
-        assert!(!started.load(Ordering::SeqCst));
-
-        release_sender
-            .send(())
-            .expect("held blocking operation must accept release");
-        held.await
-            .expect("held task must join")
-            .expect("held operation must succeed");
-        executor
-            .run("operation after queued cancellation", || Ok(()))
-            .await
-            .expect("cancelled queue wait must retain no permit");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn blocking_executor_queue_timeout_is_retryable_and_bounded() {
-        const QUEUE_TIMEOUT_MS: u64 = 25;
-        let executor = BlockingExecutor::isolated(1, QUEUE_TIMEOUT_MS);
-        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
-        let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
-        let held_executor = executor.clone();
-        let held = tokio::spawn(async move {
-            held_executor
-                .run("held operation", move || {
-                    let _ = started_sender.send(());
-                    release_receiver
-                        .recv()
-                        .expect("test must release held blocking operation");
-                    Ok(())
-                })
-                .await
-        });
-        started_receiver
-            .await
-            .expect("held blocking operation must start");
-        let queued_executor = executor.clone();
-        let (queued_ready_sender, queued_ready_receiver) = tokio::sync::oneshot::channel();
-        let queued = tokio::spawn(async move {
-            queued_ready_sender
-                .send(())
-                .expect("timeout witness must still be listening");
-            queued_executor.run("queued operation", || Ok(())).await
-        });
-        queued_ready_receiver
-            .await
-            .expect("timed operation must reach acceptance");
-        tokio::time::advance(Duration::from_millis(QUEUE_TIMEOUT_MS + 1)).await;
-        let error = queued
-            .await
-            .expect("queued task must join")
-            .expect_err("queue wait beyond timeout must fail");
-        assert_eq!(error.slug(), errors::server::read_capacity_timeout::SLUG);
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "operation" && value == "queued operation")
-        );
-        assert!(
-            error.context().any(|(key, value)| {
-                key == "timeout_ms" && value == QUEUE_TIMEOUT_MS.to_string()
-            })
-        );
-
-        release_sender
-            .send(())
-            .expect("held blocking operation must accept release");
-        held.await
-            .expect("held task must join")
-            .expect("held operation must succeed");
-        executor
-            .run("operation after timeout", || Ok(()))
-            .await
-            .expect("timed-out waiter must leave capacity reusable");
-    }
-
-    /// A blocking operation that waits past the queue timeout for the only worker permit
-    /// names itself and the operation holding the permit, and the timeout publishes the
-    /// table of operations in flight with that holder in it.
-    #[tokio::test(start_paused = true)]
-    async fn a_queue_timeout_names_the_operation_holding_the_worker_permit() -> TestResult {
-        const QUEUE_TIMEOUT_MS: u64 = 25;
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let executor = BlockingExecutor::isolated(1, QUEUE_TIMEOUT_MS);
-        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
-        let (release_sender, release_receiver) = std::sync::mpsc::sync_channel::<()>(0);
-        let held_executor = executor.clone();
-        let held = tokio::spawn(rift_tracing::traced!(
-            component = "index",
-            operation = "index.build",
-            async move {
-                held_executor
-                    .run("held operation", move || {
-                        let _ = started_sender.send(());
-                        release_receiver
-                            .recv()
-                            .map_err(|_| errors::server::read_cancelled().error())
-                    })
-                    .await
-            }
-        ));
-        started_receiver.await?;
-        let queued_executor = executor.clone();
-        let (queued_ready_sender, queued_ready_receiver) = tokio::sync::oneshot::channel();
-        let queued = tokio::spawn(rift_tracing::traced!(
-            component = "search",
-            operation = "search.read",
-            async move {
-                let _ = queued_ready_sender.send(());
-                queued_executor.run("queued operation", || Ok(())).await
-            }
-        ));
-        queued_ready_receiver.await?;
-        tokio::time::advance(Duration::from_millis(QUEUE_TIMEOUT_MS + 1)).await;
-        let refusal = queued
-            .await?
-            .expect_err("the queue wait passed its timeout");
-        assert_eq!(refusal.slug(), errors::server::read_capacity_timeout::SLUG);
-        release_sender.send(())?;
-        held.await??;
-        drop(recorder);
-
-        let records = drain.queued_records();
-        let wait = records
-            .iter()
-            .find(|record| record.message() == "lock.wait")
-            .ok_or("the wait closed with a record")?;
-        let wait: serde_json::Value = serde_json::from_str(wait.fields())?;
-        assert_eq!(wait["lock.name"], super::WORKER_PERMIT_LOCK, "{wait}");
-        assert_eq!(wait["waiter"], "search.read", "{wait}");
-        assert_eq!(wait["holder"], "index.build", "{wait}");
-        assert_eq!(wait["outcome"], "timeout", "{wait}");
-        let table = records
-            .iter()
-            .find(|record| record.message() == "operations in flight")
-            .ok_or("the timeout published the table")?;
-        let table: serde_json::Value = serde_json::from_str(table.fields())?;
-        assert_eq!(table["reason"], "worker_queue_timeout", "{table}");
-        let listed: serde_json::Value =
-            serde_json::from_str(table["operations"].as_str().ok_or("operations")?)?;
-        assert!(
-            listed.as_array().into_iter().flatten().any(|entry| {
-                entry["kind"] == "held"
-                    && entry["lock.name"] == super::WORKER_PERMIT_LOCK
-                    && entry["parent"] == "index.build"
-            }),
-            "{table}"
-        );
-        Ok(())
-    }
-
-    /// A blocking operation that finds the worker semaphore closed ends its wait `refused`
-    /// and records no hold, and the caller gets the read task error rather than a timeout.
-    #[tokio::test]
-    async fn a_closed_worker_semaphore_ends_the_wait_refused_and_holds_nothing() -> TestResult {
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        executor.operations.close();
-        let refusal =
-            rift_tracing::traced!(component = "search", operation = "search.read", async {
-                executor.run("closed operation", || Ok(())).await
-            })
-            .await
-            .expect_err("a closed semaphore admits nothing");
-        assert_eq!(refusal.slug(), errors::server::read_task::SLUG);
-        drop(recorder);
-
-        let records = drain.queued_records();
-        let wait = records
-            .iter()
-            .find(|record| record.message() == "lock.wait")
-            .ok_or("the wait closed with a record")?;
-        let wait: serde_json::Value = serde_json::from_str(wait.fields())?;
-        assert_eq!(wait["lock.name"], super::WORKER_PERMIT_LOCK, "{wait}");
-        assert_eq!(wait["outcome"], "refused", "{wait}");
-        assert!(
-            records.iter().all(|record| record.message() != "lock.held"),
-            "a refused wait records no hold"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_preserves_work_error() {
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        let error = executor
-            .run(
-                "refused operation",
-                || -> Result<(), rift_error::RiftError> {
-                    errors::server::read_unsupported()
-                        .capability("probe")
-                        .fail()
-                },
-            )
-            .await
-            .expect_err("work refusal must survive blocking executor");
-        assert_eq!(error.slug(), errors::server::read_unsupported::SLUG);
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_runs_parallel_work_on_named_bounded_pool() {
-        use rayon::prelude::IntoParallelIterator as _;
-        use rayon::prelude::ParallelIterator as _;
-
-        let configuration = rift_protocol::configuration::ServerConfiguration {
-            num_workers: 2,
-            ..Default::default()
-        };
-        let executor = BlockingExecutor::for_configuration(&configuration)
-            .expect("accepted worker configuration must build pool");
-        let workers = executor
-            .run("pool worker count", || Ok(rayon::current_num_threads()))
-            .await
-            .expect("blocking work must run inside configured Rayon pool");
-        assert_eq!(workers, 2, "configured Rayon pool must bound worker count");
-
-        let names = executor
-            .run("pool worker names", || {
-                let names = (0..16)
-                    .into_par_iter()
-                    .map(|_| {
-                        std::thread::current()
-                            .name()
-                            .expect("Rayon worker must have a name")
-                            .to_owned()
-                    })
-                    .collect::<Vec<_>>();
-                Ok(names)
-            })
-            .await
-            .expect("parallel work must run inside configured Rayon pool");
-        assert!(
-            !names.is_empty() && names.iter().all(|name| name.starts_with("rift-index-")),
-            "every parallel task must run on a named configured worker: {names:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_classifies_worker_panic_as_join_failure() {
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        let error = executor
-            .run(
-                "panicking operation",
-                || -> Result<(), rift_server::RiftError> { panic!("test blocking worker panic") },
-            )
-            .await
-            .expect_err("worker panic must become task failure");
-        assert_eq!(error.slug(), errors::server::read_task::SLUG);
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| { key == "operation" && value == "panicking operation" })
-        );
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "detail" && value.contains("panic"))
-        );
-        executor
-            .run("operation after panic", || Ok(()))
-            .await
-            .expect("panicked worker must release its capacity permit");
-    }
-
-    #[tokio::test]
-    async fn blocking_executor_classifies_closed_queue() {
-        let executor = BlockingExecutor::isolated(1, 1_000);
-        executor.operations.close();
-        let error = executor
-            .run("closed queue operation", || Ok(()))
-            .await
-            .expect_err("closed semaphore must fail acceptance");
-        assert_eq!(error.slug(), errors::server::read_task::SLUG);
-    }
-
-    /// A collection reads the blocking pool's available and used permits, until the
-    /// executor drops.
-    #[tokio::test]
-    async fn a_collection_reads_the_worker_permits() -> TestResult {
-        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let executor = BlockingExecutor::isolated(2, 1_000);
-        let held = Arc::clone(&executor.operations).acquire_owned().await?;
-        let snapshot = recorder.metrics();
-        let permits = |state| {
-            snapshot
-                .find(
-                    "worker_pool.permit.count",
-                    &[("worker_pool.permit.state", state)],
-                )
-                .map(|series| series.value().clone())
-        };
-        assert_eq!(
-            permits("available"),
-            Some(rift_tracing::SeriesValue::Sum(1.0))
-        );
-        assert_eq!(permits("used"), Some(rift_tracing::SeriesValue::Sum(1.0)));
-        drop(held);
-        drop(executor);
-        assert!(
-            recorder
-                .metrics()
-                .find(
-                    "worker_pool.permit.count",
-                    &[("worker_pool.permit.state", "available")],
-                )
-                .is_none(),
-            "a dropped executor reports no permit"
         );
         Ok(())
     }
@@ -8650,8 +7907,8 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = '1s'\n")?;
         let mut assembled = unsupervised_server(directory.path()).await?;
-        assembled.server.blocking = super::BlockingExecutor::isolated(1, 2_000);
-        let permit = Arc::clone(&assembled.server.blocking.operations)
+        assembled.server.lanes = super::WorkerLanes::isolated(1, 2_000);
+        let permit = Arc::clone(&assembled.server.lanes.read.operations)
             .acquire_owned()
             .await?;
         tokio::time::pause();
@@ -10851,12 +10108,12 @@ done
             None,
             crate::identity::BuildCheckout::Unversioned,
             super::workspace_watcher,
-            move |index, blocking, cancellation, analyzer_revision| {
+            move |index, collection, cancellation, analyzer_revision| {
                 gate.attach(index);
                 LexicalLane::spawn_over(
                     gate,
                     crate::validation::lexical_double::UNBOUNDED,
-                    blocking,
+                    collection,
                     cancellation,
                     analyzer_revision,
                 )
@@ -10904,12 +10161,12 @@ done
             Some(storage),
             crate::identity::BuildCheckout::Unversioned,
             super::workspace_watcher,
-            move |index, blocking, cancellation, analyzer_revision| {
+            move |index, collection, cancellation, analyzer_revision| {
                 gate.attach(index);
                 LexicalLane::spawn_over(
                     gate,
                     crate::validation::lexical_double::UNBOUNDED,
-                    blocking,
+                    collection,
                     cancellation,
                     analyzer_revision,
                 )
@@ -11259,12 +10516,12 @@ done
             None,
             crate::identity::BuildCheckout::Unversioned,
             super::workspace_watcher,
-            move |index, blocking, cancellation, analyzer_revision| {
+            move |index, collection, cancellation, analyzer_revision| {
                 gate.attach(index);
                 LexicalLane::spawn_over(
                     gate,
                     crate::validation::lexical_double::UNBOUNDED,
-                    blocking,
+                    collection,
                     cancellation,
                     analyzer_revision,
                 )
@@ -11901,14 +11158,16 @@ done
     }
 
     /// Stops the index supervisor and waits until every blocking operation has returned its
-    /// worker permit. Cancelling the supervisor leaves a scan already on the pool running to
+    /// permit to its lane. Cancelling the supervisor leaves a scan already on the pool running to
     /// its end, so only the returned permits say that no scan can still write a record.
     async fn stop_index_work(server: &RiftMcp) -> TestResult {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         server.index_supervisor().shutdown(deadline).await?;
         let workers = u32::try_from(server.server_configuration().await.num_workers)?;
-        let permits = server.blocking.operations.acquire_many(workers);
-        drop(tokio::time::timeout_at(deadline, permits).await??);
+        let reads = server.lanes.read.operations.acquire_many(workers);
+        drop(tokio::time::timeout_at(deadline, reads).await??);
+        let collection = server.lanes.collection.operations.acquire_many(workers);
+        drop(tokio::time::timeout_at(deadline, collection).await??);
         Ok(())
     }
 

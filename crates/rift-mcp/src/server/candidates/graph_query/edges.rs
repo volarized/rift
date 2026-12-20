@@ -788,7 +788,8 @@ impl<'request> AdjacencyWalk<'request> {
         let capture = Arc::clone(&engines);
         let roots = self
             .server
-            .blocking
+            .lanes
+            .read
             .run("graph package roots", move || {
                 Ok(rift_server::CalleeRoots::read(&reads, &capture))
             })
@@ -1173,7 +1174,8 @@ impl<'request> AdjacencyWalk<'request> {
             .cloned()
             .collect();
         self.server
-            .blocking
+            .lanes
+            .read
             .run("verify installed dependency sources", move || {
                 for target in targets {
                     target.verify(&roots, &tree)?;
@@ -1192,7 +1194,8 @@ impl<'request> AdjacencyWalk<'request> {
         let capture = Arc::clone(reads);
         let seeds = self
             .server
-            .blocking
+            .lanes
+            .read
             .run("local reverse caller seeds", move || {
                 capture.local_search_view_input()?.semantic_seeds()
             })
