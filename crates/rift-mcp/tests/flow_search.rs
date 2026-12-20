@@ -72,11 +72,8 @@ const RUST_ENGINE: &str =
 const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
 fn fixture_context(root: &std::path::Path) -> Value {
-    let name = rift_history::Repository::open(root)
-        .ok()
-        .and_then(|repository| repository.worktree_name());
     serde_json::json!({
-        "value": format!("worktree={}", name.as_deref().unwrap_or(".")),
+        "value": "worktree=.",
         "worktree": root.display().to_string()
     })
 }

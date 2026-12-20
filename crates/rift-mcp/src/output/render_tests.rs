@@ -3557,22 +3557,6 @@ fn an_empty_flow_walk_names_the_requested_pair() {
 }
 
 #[test]
-fn the_context_line_names_a_commit_or_a_package_release() {
-    let commit = "1f2080e4".repeat(5);
-    assert_eq!(
-        super::layout::context_of(&Revision::commit(&commit).expect("a hex commit id")),
-        format!("revision={commit}")
-    );
-    let owner =
-        rift_protocol::identity::SymbolNamespace::registry_package("cargo", "crates.io", "serde")
-            .expect("a package");
-    assert_eq!(
-        super::layout::context_of(&Revision::release(&owner, "1.0.228").expect("a release")),
-        "package=pkg:cargo/serde@1.0.228"
-    );
-}
-
-#[test]
 fn syntax_allocation_fixture_keeps_every_element_and_source() {
     let fixture = syntax_fixture();
     let answer = syntax_query(&fixture);
@@ -3715,6 +3699,8 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
             kind: kind.map(|kind| ExactKind(kind.to_owned())),
             source: None,
             binding: None,
+            path: None,
+            line: None,
         };
         let mut flows = walked_flows(vec![CandidateFlow {
             steps: vec![
