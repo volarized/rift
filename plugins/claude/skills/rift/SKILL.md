@@ -13,6 +13,10 @@ Read `rift://map` first for the selected workspace's layout, served languages, a
 
 After creating a named profile, reconnect MCP to use its `local:name` scope. Profiles are defined in the root `rift.toml`. The owner `local@name` selects a project registered under `[projects]`, and `local@name:profile` selects a profile defined in that project's own `rift.toml`.
 
+## Name the worktree
+
+When the repository has more than one checkout, every call that reads code passes `context`, starting with `worktree=` and the worktree name or the folder you work in, for example `worktree=agent-a`. A call without it is refused, and the refusal lists the worktrees. Each answer repeats the context it read.
+
 ## Which tool
 
 | Situation | Tool |

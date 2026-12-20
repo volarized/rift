@@ -121,6 +121,24 @@ rift configure mcp --path <FILE>
    show me the authentication flow using rift via mcp
    ```
 
+## Agents in worktrees [#agents-in-worktrees]
+
+When a repository has more than one checkout, every call that reads code passes `context`, starting
+with `worktree=` and the worktree name or the folder the agent works in. A call without it is
+refused, and the refusal lists the worktrees.
+
+```text
+worktree=agent-a
+worktree=/work/example-project
+worktree=agent-a&revision=HEAD~1
+```
+
+- Codex sends its working folder with each call, so Rift reads the worktree holding it when the
+  call names no `context`. A folder outside every checkout is ignored and the refusal follows.
+- Claude Code gets the same fill from a hook that `rift configure mcp --agent claude` writes into
+  `.claude/settings.json` (see [`rift configure`](/docs/cli#rift-configure)). In the main worktree
+  the hook adds nothing, so the agent names its worktree.
+
 ## Projects and profiles [#projects-and-profiles]
 
 A repository often holds more than one project: a TypeScript frontend, a Python backend, and a
