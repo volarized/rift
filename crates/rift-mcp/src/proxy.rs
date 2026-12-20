@@ -2767,6 +2767,13 @@ mod tests {
             .await?
             .ok_or("a context string names a route")?;
         assert_eq!(route.route, WorktreeRoute::for_root(&agent)?);
+        for path in [&agent, &agent.join("lib.rs")] {
+            let by_path = proxy
+                .call_route(&call(&format!("worktree={}", path.display())))
+                .await?
+                .ok_or("a path context names a route")?;
+            assert_eq!(by_path.route, route.route);
+        }
         let routed = CALL_ROUTE
             .scope(route.clone(), async { proxy.routed(forwarded()) })
             .await;
