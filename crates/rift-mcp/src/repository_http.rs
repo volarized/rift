@@ -1796,14 +1796,15 @@ mod tests {
         }
     }
 
-    /// The source of every syntax element the worktree `context` names holds, asked on
-    /// `client` through a `tools/call` with that context.
+    /// The source of every function the worktree `context` names holds, asked on `client`
+    /// through a `tools/call` with that context. Only functions are asked, so the page of
+    /// rows holds every one of them.
     async fn context_sources(
         client: &rmcp::Peer<rmcp::RoleClient>,
         context: &str,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         let arguments = serde_json::json!({
-            "query": "SELECT ?source { ?symbol a :Symbol . ?element a :SyntaxElement; :of ?symbol; :source ?source }",
+            "query": "SELECT ?source { ?symbol a :Symbol . ?element a :SyntaxElement; :of ?symbol; :source ?source FILTER(STRSTARTS(?source, \"pub fn\")) }",
             "context": context,
         });
         let answer = client
@@ -1877,6 +1878,35 @@ mod tests {
             .ok_or_else(|| format!("a source address: {text}"))?
             .to_owned();
         Ok((text, address))
+    }
+
+    /// The text of a `symbols` read of `cedar` without context, from a Codex client whose
+    /// working folder is `folder`.
+    async fn codex_answer(
+        client: &rmcp::Peer<rmcp::RoleClient>,
+        folder: &Path,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let cwd = reqwest::Url::from_directory_path(folder)
+            .map_err(|()| "an absolute folder is a file URI")?;
+        let mut params = CallToolRequestParams::new("symbols").with_arguments(
+            serde_json::json!({"symbol": "rift://symbol/rust/workspace_fixture#cedar"})
+                .as_object()
+                .cloned()
+                .ok_or("tool arguments must be an object")?,
+        );
+        params.meta = Some(rmcp::model::RequestMetaObject::from(
+            serde_json::json!({"codex/sandbox-state-meta": {"sandboxCwd": cwd.as_str()}})
+                .as_object()
+                .cloned()
+                .ok_or("metadata must be an object")?,
+        ));
+        let answer = client.call_tool(params).await?;
+        Ok(answer
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .map(|block| block.text.clone())
+            .unwrap_or_default())
     }
 
     /// The text `address` reads on a new proxy connection to `server` at `main`.
@@ -1986,6 +2016,8 @@ mod tests {
         )
         .await?;
         assert!(text.contains("context: worktree=agent-a\n"), "{text}");
+        let codex = codex_answer(peer, &agent).await?;
+        assert!(codex.contains("context: worktree=agent-a\n"), "{codex}");
         assert!(
             rift_protocol::identity::SourceAddress::parse(&address)?.selector("worktree")
                 == Some("agent-a")
