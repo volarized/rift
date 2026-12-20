@@ -2324,18 +2324,20 @@ impl RiftMcp {
             Ok(_) => self.call_context(params.context.as_ref()).await,
             Err(error) => Err(error),
         };
-        let result =
-            match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => {
-                    Box::pin(self.read_symbols(request))
-                        .await
-                        .map(|Json(mut answer)| {
-                            answer.context = Some(context);
-                            Json(answer)
-                        })
-                }
-                Err(error) => Err(candidates::read_failure(error)),
-            };
+        let result = match resolved
+            .and_then(|(commit, context)| Ok((params.request(commit)?, context)))
+        {
+            Ok((request, context)) => Box::pin(self.read_symbols(request))
+                .await
+                .map(|Json(mut answer)| {
+                    answer.context = Some(context.clone());
+                    Json(answer)
+                })
+                .map_err(|failure| {
+                    candidates::naming_context(failure, "symbols", params.source.as_ref(), &context)
+                }),
+            Err(error) => Err(candidates::read_failure(error)),
+        };
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
@@ -2358,7 +2360,11 @@ impl RiftMcp {
             .await
             .map_err(candidates::read_failure)?;
         let request = params.request(commit).map_err(candidates::read_failure)?;
-        let Json(mut answer) = Box::pin(self.read_edges(request)).await?;
+        let Json(mut answer) = Box::pin(self.read_edges(request))
+            .await
+            .map_err(|failure| {
+                candidates::naming_context(failure, "edges", params.source.as_ref(), &context)
+            })?;
         answer.context = Some(context);
         Ok(Json(answer))
     }

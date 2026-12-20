@@ -615,6 +615,30 @@ impl RiftMcp {
     }
 }
 
+/// `failure` with a refused source selection naming the worktree and revision the call read:
+/// the source is the one the caller sent, and the context is what the call selected.
+pub(in crate::server) fn naming_context(
+    failure: ToolFailure,
+    operation: &str,
+    source: Option<&rift_protocol::identity::SourceAddress>,
+    context: &rift_protocol::context::AnswerContext,
+) -> ToolFailure {
+    let (ToolFailure::Registered(refused, _), Some(source)) = (&failure, source) else {
+        return failure;
+    };
+    if refused.registered().slug() != errors::server::read_selection::SLUG {
+        return failure;
+    }
+    read_failure(
+        errors::server::read_selection()
+            .operation(operation)
+            .detail(format!(
+                "source {source} is not a source of context {context}"
+            ))
+            .error(),
+    )
+}
+
 pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {
     error.mcp().tool_failure(wire::ErrorPhase::Read)
 }

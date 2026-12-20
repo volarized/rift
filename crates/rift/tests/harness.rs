@@ -2033,15 +2033,33 @@ pub(crate) async fn await_workspace_ready(client: &RunningService<RoleClient, ()
         Some(
             [
                 "row 1 | page 1/1",
-                "context: worktree=. (main worktree)",
+                context,
                 "",
                 "| result |",
                 "| ------ |",
                 "| true   |" | "| false  |",
             ],
-        ) => Ok(()),
+        ) if context.starts_with("context: worktree=") => Ok(()),
         _ => Err(format!("unexpected text graph readiness probe: {result:?}").into()),
     }
+}
+
+/// Runs `reads` with every proxied call that names no `context` reading the worktree at
+/// `folder`: a repository with several worktrees refuses a call that names none.
+pub(crate) async fn in_worktree<T>(folder: &Path, reads: impl Future<Output = T>) -> T {
+    let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    crate::workspace_client::READ_WORKTREE
+        .scope(folder.display().to_string(), reads)
+        .await
+}
+
+/// `call_arguments` naming the worktree of [`in_worktree`] when they name no context.
+fn with_read_worktree(
+    call_arguments: &serde_json::Value,
+) -> TestResult<serde_json::Map<String, serde_json::Value>> {
+    let mut named = arguments(call_arguments)?;
+    crate::workspace_client::name_read_worktree(&mut named);
+    Ok(named)
 }
 
 /// One proxied live-engine call under [`PROXIED_ENGINE_CALL_MAX`].
@@ -2088,7 +2106,8 @@ async fn proxied_result_within(
 ) -> TestResult<CallToolResult> {
     let mut refused = None;
     for _attempt in 0..ACCEPTANCE_ATTEMPTS_MAX {
-        let params = CallToolRequestParams::new(name).with_arguments(arguments(call_arguments)?);
+        let params =
+            CallToolRequestParams::new(name).with_arguments(with_read_worktree(call_arguments)?);
         let called = match tokio::time::timeout(timeout, client.call_tool(params))
             .await
             .map_err(|_elapsed| format!("timed out waiting for {name}"))?

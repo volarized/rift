@@ -438,11 +438,27 @@ fn relative_spelling(target: &Path) -> TestResult<PathBuf> {
 
 /// One tool call's request parameters from a JSON argument object.
 pub(crate) fn tool_request(name: &'static str, arguments: &Value) -> CallToolRequestParams {
-    let arguments = arguments
+    let mut arguments = arguments
         .as_object()
         .cloned()
         .expect("tool arguments are an object");
+    name_read_worktree(&mut arguments);
     CallToolRequestParams::new(name).with_arguments(arguments)
+}
+
+tokio::task_local! {
+    /// The worktree folder the calls of one repository workspace read.
+    pub(crate) static READ_WORKTREE: String;
+}
+
+/// Names the worktree of a surrounding [`READ_WORKTREE`] scope in `arguments` that name no
+/// context: a repository with several worktrees refuses a call that names none.
+pub(crate) fn name_read_worktree(arguments: &mut serde_json::Map<String, Value>) {
+    if let Ok(folder) = READ_WORKTREE.try_with(Clone::clone) {
+        arguments
+            .entry("context")
+            .or_insert_with(|| json!(format!("worktree={folder}")));
+    }
 }
 
 /// Most attempts one request retries before giving up on acceptance.
