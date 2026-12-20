@@ -228,7 +228,7 @@ fn endpoint_error(
             Ok(view) => view,
             Err(error) => return error,
         };
-        let closest = closest_symbols(symbol, view.objects().map(|(id, _)| id));
+        let closest = super::symbol::closest_symbols(symbol, view.objects().map(|(id, _)| id));
         if !closest.is_empty() {
             detail.push_str(". Closest:");
         }
@@ -283,36 +283,6 @@ fn endpoint_error(
         }
     }
     reason.read_error("flows", &SymbolReadErrorContext::new(&detail))
-}
-
-fn closest_symbols<'a>(
-    symbol: &rift_protocol::identity::SymbolAddress,
-    symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
-) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
-    let language = symbol.language();
-    let module = symbol.path().module().to_vec();
-    let mut closest = Vec::with_capacity(2);
-    for id in symbols.filter(|id| id.language() == language && id.path().module() == module) {
-        let rank = id
-            .as_str()
-            .bytes()
-            .zip(symbol.as_str().bytes())
-            .take_while(|(left, right)| left == right)
-            .count();
-        let position = closest
-            .iter()
-            .position(
-                |(other_rank, other): &(usize, &rift_protocol::identity::SymbolAddress)| {
-                    rank > *other_rank || (rank == *other_rank && id < *other)
-                },
-            )
-            .unwrap_or(closest.len());
-        if position < 2 {
-            closest.insert(position, (rank, id));
-            closest.truncate(2);
-        }
-    }
-    closest.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The visits one endpoint selects.
@@ -434,37 +404,7 @@ fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FlowsToolParams, FlowsToolResult, SymbolUnavailableReason, closest_symbols, unwalked,
-    };
-    use rift_protocol::identity::SymbolAddress;
-
-    #[test]
-    fn closest_names_keep_the_same_language_and_module() {
-        let requested =
-            SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
-                .expect("symbol");
-        let names = [
-            "rift://symbol/typescript/example_project/config#load_confg",
-            "rift://symbol/rust/example_project/other#load_confg",
-            "rift://symbol/rust/example_project/config#parse_config",
-            "rift://symbol/rust/example_project/config#load_config",
-            "rift://symbol/rust/example_project/config#load_default_config",
-        ]
-        .map(|name| SymbolAddress::parse(name).expect("symbol"));
-        let expected = vec![&names[3], &names[4]];
-        assert_eq!(closest_symbols(&requested, names.iter()), expected);
-        assert_eq!(closest_symbols(&requested, names.iter().rev()), expected);
-    }
-
-    #[test]
-    fn a_name_outside_every_module_has_no_closest_name() {
-        let requested =
-            SymbolAddress::parse("rift://symbol/rust/example_project/absent#load").expect("symbol");
-        let names = ["rift://symbol/rust/example_project/config#load_config"]
-            .map(|name| SymbolAddress::parse(name).expect("symbol"));
-        assert!(closest_symbols(&requested, names.iter()).is_empty());
-    }
+    use super::{FlowsToolParams, FlowsToolResult, SymbolUnavailableReason, unwalked};
 
     #[test]
     fn no_published_occurrences_answer_no_flow() -> Result<(), Box<dyn std::error::Error>> {

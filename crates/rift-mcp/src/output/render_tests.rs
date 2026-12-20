@@ -2677,6 +2677,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
             }],
             pagination: fixture.pagination.clone(),
             library: None,
+            closest: Vec::new(),
         }],
         warnings: fixture.warnings.clone(),
     }
@@ -3309,16 +3310,34 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
 }
 
 #[test]
-fn canonical_read_render_keeps_an_empty_selection() {
+fn a_missing_symbol_names_the_closest_symbols_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
-    let fqdn = SymbolAddress::parse("rift://symbol/rust/app/a#A").expect("public address");
-    let missing = SymbolCandidatesResult {
-        fqdn: fqdn.clone(),
-        candidates: Vec::new(),
-        pagination: Pagination::new(1, 10, 0),
-        library: None,
+    let address = |text: &str| SymbolAddress::parse(text).expect("public address");
+    let answer = rift_protocol::mcp_symbol::SymbolsResult {
+        context: Some(answer_context("worktree=.")),
+        revision: tree_revision(),
+        symbols: vec![SymbolCandidatesResult {
+            fqdn: address("rift://symbol/rust/docs_example#beacn"),
+            candidates: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            library: None,
+            closest: vec![
+                address("rift://symbol/rust/docs_example#beacon"),
+                address("rift://symbol/rust/docs_example#data_dir"),
+            ],
+        }],
+        warnings: Vec::new(),
     };
-    assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/docs_example#beacn does not exist. Closest:",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/docs_example#beacon",
+            "rift://symbol/rust/docs_example#data_dir",
+        ],
+    );
 }
 
 #[test]
@@ -3336,6 +3355,7 @@ fn a_standard_library_symbol_names_its_library_in_text() {
                 name: "rust".to_owned(),
                 version: Some("1.98.0".to_owned()),
             }),
+            closest: Vec::new(),
         }],
         warnings: Vec::new(),
     };

@@ -1978,6 +1978,10 @@ pub struct SymbolCandidatesResult {
     /// The standard library a symbol address belongs to, when Rift does not read that library
     /// in the project.
     pub library: Option<SymbolLibrary>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    pub closest: Option<Vec<String>>,
 }
 /// Language-established contributions belonging to one independent candidate.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]

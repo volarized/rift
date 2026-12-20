@@ -2,7 +2,7 @@
 
 mod candidates;
 pub use candidates::{
-    CandidateSymbol, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
+    CandidateSymbol, SYMBOL_CLOSEST_MAX, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
     SymbolCandidatesResult, SymbolLibrary, SymbolSource, SymbolSourceInclude, check_page,
 };
 

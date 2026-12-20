@@ -4,7 +4,7 @@ use rift_error::RiftError;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
-use rift_protocol::symbol_read::SymbolUnavailableReason;
+use rift_protocol::symbol_read::{SYMBOL_CLOSEST_MAX, SymbolUnavailableReason};
 
 use rift_index::WorkspaceSymbolView;
 
@@ -119,8 +119,29 @@ impl ReadService {
         }
         if answer.pagination.total == 0 {
             answer.library = self.unread_library(&request.fqdn)?;
+            if answer.library.is_none() {
+                answer.closest = self.closest_to_missing(&request.fqdn)?;
+            }
         }
         Ok(answer)
+    }
+
+    /// The served symbols closest to `id` when the served tree has no symbol at `id`; empty
+    /// when it has one that the request's source or binding selection left out.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    fn closest_to_missing(&self, id: &SymbolAddress) -> Result<Vec<SymbolAddress>, RiftError> {
+        let view = self.index.symbol_view()?;
+        if view.objects().any(|(candidate, _)| candidate == id) {
+            return Ok(Vec::new());
+        }
+        Ok(
+            closest_symbols(id, view.objects().map(|(candidate, _)| candidate))
+                .into_iter()
+                .cloned()
+                .collect(),
+        )
     }
 
     /// The standard library `id` belongs to when the served tree declares nothing in the
@@ -324,6 +345,38 @@ fn symbol_read_error(
         "symbols",
         &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
     )
+}
+
+/// The served symbols of the language and module of `symbol` whose addresses share the longest
+/// prefix with it, nearest first; empty when no served symbol shares that module.
+pub(super) fn closest_symbols<'a>(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
+) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
+    let language = symbol.language();
+    let module = symbol.path().module().to_vec();
+    let mut closest = Vec::with_capacity(SYMBOL_CLOSEST_MAX);
+    for id in symbols.filter(|id| id.language() == language && id.path().module() == module) {
+        let rank = id
+            .as_str()
+            .bytes()
+            .zip(symbol.as_str().bytes())
+            .take_while(|(left, right)| left == right)
+            .count();
+        let position = closest
+            .iter()
+            .position(
+                |(other_rank, other): &(usize, &rift_protocol::identity::SymbolAddress)| {
+                    rank > *other_rank || (rank == *other_rank && id < *other)
+                },
+            )
+            .unwrap_or(closest.len());
+        if position < SYMBOL_CLOSEST_MAX {
+            closest.insert(position, (rank, id));
+            closest.truncate(SYMBOL_CLOSEST_MAX);
+        }
+    }
+    closest.into_iter().map(|(_, id)| id).collect()
 }
 
 #[cfg(test)]

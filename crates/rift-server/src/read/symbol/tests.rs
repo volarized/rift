@@ -712,12 +712,26 @@ fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestR
             version: Some("1.98.0".to_owned()),
         })
     );
+    assert!(standard.closest.is_empty(), "{standard:?}");
     let missing = read("rift://symbol/rust/beacon/config#load_confg")?;
     assert!(missing.candidates.is_empty(), "{missing:?}");
     assert_eq!(missing.library, None);
+    assert_eq!(
+        missing
+            .closest
+            .iter()
+            .map(SymbolAddress::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "rift://symbol/rust/beacon/config#load_config",
+            "rift://symbol/rust/beacon/config",
+        ],
+        "{missing:?}"
+    );
     let found = read("rift://symbol/rust/beacon#load")?;
     assert_eq!(found.candidates.len(), 1, "{found:?}");
     assert_eq!(found.library, None);
+    assert!(found.closest.is_empty(), "{found:?}");
     Ok(())
 }
 
@@ -2320,4 +2334,30 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
     );
     assert_captured_release_revision(&service, &records, release)?;
     Ok(())
+}
+
+#[test]
+fn closest_names_keep_the_same_language_and_module() {
+    let requested = SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
+        .expect("symbol");
+    let names = [
+        "rift://symbol/typescript/example_project/config#load_confg",
+        "rift://symbol/rust/example_project/other#load_confg",
+        "rift://symbol/rust/example_project/config#parse_config",
+        "rift://symbol/rust/example_project/config#load_config",
+        "rift://symbol/rust/example_project/config#load_default_config",
+    ]
+    .map(|name| SymbolAddress::parse(name).expect("symbol"));
+    let expected = vec![&names[3], &names[4]];
+    assert_eq!(closest_symbols(&requested, names.iter()), expected);
+    assert_eq!(closest_symbols(&requested, names.iter().rev()), expected);
+}
+
+#[test]
+fn a_name_outside_every_module_has_no_closest_name() {
+    let requested =
+        SymbolAddress::parse("rift://symbol/rust/example_project/absent#load").expect("symbol");
+    let names = ["rift://symbol/rust/example_project/config#load_config"]
+        .map(|name| SymbolAddress::parse(name).expect("symbol"));
+    assert!(closest_symbols(&requested, names.iter()).is_empty());
 }
