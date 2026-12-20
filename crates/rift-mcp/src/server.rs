@@ -53,7 +53,7 @@ use crate::global::{
     GlobalRoute, GlobalState, ReadContext, callee_declarations, captured_package_search,
     merge_patterns, merge_search, package_patterns,
 };
-use crate::history::{AnalysisGate, HistoryLane};
+use crate::history::{AnalysisGate, HistoryFill, HistoryLane};
 use crate::http::IdleTracker;
 use crate::identity::BuildCheckout;
 use crate::metrics::{
@@ -1398,11 +1398,13 @@ impl DeferredSupervisor {
     }
 }
 
-/// The watcher, the invalidations it feeds, and the supervisor's context.
+/// The watcher, the invalidations it feeds, the supervisor's context, and the history
+/// fill that starts with the supervisor.
 struct SupervisorParts {
     watcher: notify::RecommendedWatcher,
     invalidations: tokio::sync::mpsc::Receiver<()>,
     context: IndexSupervisorContext,
+    history_fill: Option<HistoryFill>,
 }
 
 /// The search tier one server opens at startup: the index and the lanes over it.
@@ -1433,6 +1435,7 @@ struct AssembledServer {
     watcher: notify::RecommendedWatcher,
     invalidations: tokio::sync::mpsc::Receiver<()>,
     context: IndexSupervisorContext,
+    history_fill: Option<HistoryFill>,
 }
 
 impl AssembledServer {
@@ -1450,21 +1453,32 @@ impl AssembledServer {
             watcher: self.watcher,
             invalidations: self.invalidations,
             context: self.context,
+            history_fill: self.history_fill,
         });
         self.server
     }
 }
 
 impl RiftMcp {
-    /// Starts the index supervisor a served workspace deferred, asking the process's
-    /// collection gate to build this worktree first. A request that reads the index, and
-    /// a sync or a compaction, call it before they wait on the index; `initialize` and the
-    /// listings do not, so they start no collection.
+    /// Starts the index supervisor a served workspace deferred, with its history fill,
+    /// asking the process's collection gate to build this worktree first. The one gate
+    /// every index read passes, and a sync or a compaction, call it before they wait on
+    /// the index; `initialize`, the listings, and a tool call that reads no index do not,
+    /// so they start no collection.
     pub(crate) async fn supervise(&self) {
         if self.deferred_supervisor.held().is_none() {
             return;
         }
         self.start_supervisor(true).await;
+    }
+
+    /// Whether the history fill still waits for the supervisor's start.
+    #[cfg(test)]
+    pub(crate) fn history_fill_deferred(&self) -> bool {
+        self.deferred_supervisor
+            .held()
+            .as_ref()
+            .is_some_and(|parts| parts.history_fill.is_some())
     }
 
     /// Starts the supervisor over the deferred parts, once. A server whose supervisor
@@ -1480,6 +1494,9 @@ impl RiftMcp {
         };
         if asked {
             self.lanes.gate.ask(&self.root);
+        }
+        if let Some(fill) = parts.history_fill {
+            fill.start();
         }
         tokio::spawn(sample_preparation(
             Arc::clone(&self.published),
@@ -1769,6 +1786,8 @@ impl RiftMcp {
             )
             .await
         };
+        let (history, history_fill) =
+            history.map_or((None, None), |(lane, fill)| (Some(lane), Some(fill)));
         let SearchTier {
             search_index,
             ranking_weights,
@@ -1851,6 +1870,7 @@ impl RiftMcp {
             watcher,
             invalidations,
             context,
+            history_fill,
         })
     }
 
@@ -1886,7 +1906,8 @@ impl RiftMcp {
     }
 
     /// Opens the history tier: the authorized requests in flight, which every transport
-    /// counts, and the history lane that waits on them before each batch.
+    /// counts, and the history lane that waits on them before each batch, with its fill
+    /// held for the supervisor's start.
     async fn open_history_tier(
         root: &Path,
         owner: &rift_protocol::identity::SymbolNamespace,
@@ -1894,11 +1915,11 @@ impl RiftMcp {
         analyzer_revision: &str,
         cancellation: CancellationToken,
         gate: Option<AnalysisGate>,
-    ) -> (Arc<IdleTracker>, Option<HistoryLane>) {
+    ) -> (Arc<IdleTracker>, Option<(HistoryLane, HistoryFill)>) {
         let activity = Arc::new(IdleTracker::new());
         let task = (Arc::clone(&activity), cancellation, gate);
         let history =
-            HistoryLane::start_with_owner((root, owner), configuration, analyzer_revision, task)
+            HistoryLane::open_with_owner((root, owner), configuration, analyzer_revision, task)
                 .await;
         (activity, history)
     }
@@ -3669,9 +3690,11 @@ impl RiftMcp {
         deadline: RequestDeadline,
         history: HistoryRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        self.supervise().await;
+        // The preparation wait is large; boxing it keeps every caller's future small.
         match tokio::time::timeout_at(
             deadline.at(),
-            self.prepared_workspace(phase, deadline, history),
+            Box::pin(self.prepared_workspace(phase, deadline, history)),
         )
         .await
         {
@@ -4568,7 +4591,6 @@ impl ServerHandler for RiftMcp {
         mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.supervise().await;
         self.address_folders(&mut request).await?;
         // The answer writes each typed address of a live file with its worktree before its
         // text is rendered, so the text and the structured content print one address.
@@ -4772,7 +4794,6 @@ impl ServerHandler for RiftMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        self.supervise().await;
         let span = rift_tracing::info_span!(
             "mcp.request",
             component = "mcp",
@@ -7800,6 +7821,7 @@ done
             watcher: _,
             invalidations,
             context,
+            history_fill,
         } = RiftMcp::assemble_settled(
             super::absolute_root(root)?,
             WorkspaceIndexLimits::default(),
@@ -7810,6 +7832,10 @@ done
             None,
         )
         .await?;
+        // The history fill runs as it does beside a supervisor; only the supervisor waits.
+        if let Some(fill) = history_fill {
+            fill.start();
+        }
         Ok(UnsupervisedServer {
             server,
             context,
