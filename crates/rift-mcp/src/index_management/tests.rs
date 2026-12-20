@@ -48,7 +48,7 @@ async fn sync_writes_documentation_pages_while_source_preparation_is_held() -> T
     let repository = tempfile::tempdir()?;
     let root = repository.path().canonicalize()?;
     fixture(&root)?;
-    let held = crate::validation::source_hold::hold(&root);
+    let held = crate::collection_gate::test_hold::hold(&root);
     let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = std::sync::Arc::clone(&progress);
     let sync_root = root.clone();

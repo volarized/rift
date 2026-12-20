@@ -1,6 +1,7 @@
 //! Model Context Protocol transport boundary.
 
 mod blocking;
+mod collection_gate;
 #[cfg_attr(
     not(test),
     expect(

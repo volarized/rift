@@ -155,6 +155,10 @@ impl BackgroundValidation {
         let root = context.root.clone();
         let limits = context.limits;
         let last = Arc::clone(&self.last);
+        // One turn covers the tick's capture.
+        let Some(turn) = context.collection_turn().await else {
+            return Ok(());
+        };
         let observation = context
             .lanes
             .collection
@@ -226,6 +230,7 @@ impl BackgroundValidation {
                 },
             )
             .await;
+        drop(turn);
         self.deadline = Instant::now() + self.interval;
         let (paths, full, input) = observation?;
         let unchanged = input.is_some() && self.observed_input.as_ref() == input.as_ref();

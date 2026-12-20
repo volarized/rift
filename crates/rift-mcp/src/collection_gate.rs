@@ -1,0 +1,644 @@
+//! The order collection takes its turns in: one build holds the collection lane at a
+//! time, reads come first, and builds wait by priority.
+//!
+//! A build asks for a turn before each batch and keeps it until the batch ends, so it
+//! pauses between batches, never inside one. A turn is withheld while a read waits for a
+//! read lane permit or while a build of higher priority waits, and granted again when
+//! they finish. The build that held the last turn keeps the lane between its batches;
+//! only a waiting build of higher priority takes it from it.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+/// Which collection goes first, lowest to highest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CollectionPriority {
+    /// A worktree indexed without a request.
+    Background,
+    /// The main worktree.
+    Main,
+    /// A worktree a read or a sync waits on.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a read or a sync raises its worktree once it waits on the build"
+        )
+    )]
+    Asked,
+}
+
+/// One process's collection order. Clones share it.
+#[derive(Clone)]
+pub(crate) struct CollectionGate {
+    inner: Arc<GateInner>,
+}
+
+struct GateInner {
+    state: Mutex<GateState>,
+    /// Woken on every change that can grant a turn. Under test every gate shares
+    /// [`test_hold::CHANGED`] instead, which a released hold wakes.
+    #[cfg(not(test))]
+    changed: Notify,
+    /// The main worktree; none when every root the process serves counts as main.
+    main: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct GateState {
+    next_build: u64,
+    /// Orders the roots by their first build: a larger value is newer activity.
+    clock: u64,
+    activity: BTreeMap<PathBuf, u64>,
+    /// The live builds, by id.
+    builds: BTreeMap<u64, BuildEntry>,
+    /// The builds waiting for a turn.
+    waiting: std::collections::BTreeSet<u64>,
+    /// The build that holds the turn now.
+    running: Option<u64>,
+    /// The build that held the last turn and has not ended: it keeps the lane between its
+    /// batches.
+    owner: Option<u64>,
+    /// Read lane runs waiting for a permit.
+    read_waits: usize,
+}
+
+struct BuildEntry {
+    root: PathBuf,
+    priority: CollectionPriority,
+}
+
+impl GateState {
+    fn priority(&self, build: u64) -> Option<CollectionPriority> {
+        self.builds.get(&build).map(|entry| entry.priority)
+    }
+
+    fn activity(&self, build: u64) -> u64 {
+        self.builds
+            .get(&build)
+            .and_then(|entry| self.activity.get(&entry.root))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn held(&self, build: u64) -> bool {
+        self.builds
+            .get(&build)
+            .is_some_and(|entry| test_hold::holds(&entry.root))
+    }
+
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "only a test holds a root; the call keeps one grant rule for both builds"
+    )]
+    const fn held(&self, _build: u64) -> bool {
+        false
+    }
+
+    /// The waiting build the next turn goes to, if one may take it now: highest priority
+    /// first, the build that holds the lane first within a priority, then newest
+    /// activity, then the build that asked first.
+    fn next(&self) -> Option<u64> {
+        if self.running.is_some() || self.read_waits > 0 {
+            return None;
+        }
+        let best = self.waiting.iter().copied().max_by_key(|build| {
+            (
+                self.priority(*build),
+                Some(*build) == self.owner,
+                self.activity(*build),
+                Reverse(*build),
+            )
+        })?;
+        if self.held(best) {
+            return None;
+        }
+        if let Some(owner) = self.owner.filter(|owner| *owner != best)
+            && self.priority(owner) >= self.priority(best)
+        {
+            return None;
+        }
+        Some(best)
+    }
+}
+
+impl std::fmt::Debug for CollectionGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
+        formatter
+            .debug_struct("CollectionGate")
+            .field("builds", &state.builds.len())
+            .field("waiting", &state.waiting.len())
+            .field("running", &state.running)
+            .field("read_waits", &state.read_waits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CollectionGate {
+    /// A gate whose `main` root collects at [`CollectionPriority::Main`]; with none, every
+    /// root does.
+    pub(crate) fn new(main: Option<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(GateInner {
+                state: Mutex::new(GateState::default()),
+                #[cfg(not(test))]
+                changed: Notify::new(),
+                main,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The priority `root` collects at with no request waiting on it.
+    pub(crate) fn priority(&self, root: &Path) -> CollectionPriority {
+        match &self.inner.main {
+            Some(main) if main != root => CollectionPriority::Background,
+            _ => CollectionPriority::Main,
+        }
+    }
+
+    /// Registers one build of `root` at `priority`. The build asks for a turn before each
+    /// batch; dropping it gives up the lane.
+    pub(crate) fn build(&self, root: &Path, priority: CollectionPriority) -> CollectionBuild {
+        let mut state = self.state();
+        let id = state.next_build;
+        state.next_build = state.next_build.wrapping_add(1);
+        if !state.activity.contains_key(root) {
+            state.clock = state.clock.wrapping_add(1);
+            let clock = state.clock;
+            state.activity.insert(root.to_path_buf(), clock);
+        }
+        state.builds.insert(
+            id,
+            BuildEntry {
+                root: root.to_path_buf(),
+                priority,
+            },
+        );
+        drop(state);
+        CollectionBuild {
+            gate: self.clone(),
+            id,
+        }
+    }
+
+    /// One turn for a build of a single batch: [`Self::build`], then
+    /// [`CollectionBuild::turn`]. The build ends with the turn.
+    pub(crate) async fn turn(
+        &self,
+        root: &Path,
+        priority: CollectionPriority,
+        cancellation: &CancellationToken,
+    ) -> Option<CollectionTurn> {
+        let build = self.build(root, priority);
+        let mut turn = build.turn(cancellation).await?;
+        turn.build = Some(build);
+        Some(turn)
+    }
+
+    /// Records one read lane run waiting for a permit until the answer drops; no turn is
+    /// granted meanwhile.
+    pub(crate) fn read_waiting(&self) -> ReadWaiting {
+        self.state().read_waits += 1;
+        ReadWaiting { gate: self.clone() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_waits(&self) -> usize {
+        self.state().read_waits
+    }
+
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::unused_self,
+            reason = "under test every gate wakes on the one notifier a released hold wakes"
+        )
+    )]
+    fn notifier(&self) -> &Notify {
+        #[cfg(not(test))]
+        let notifier = &self.inner.changed;
+        #[cfg(test)]
+        let notifier = &test_hold::CHANGED;
+        notifier
+    }
+
+    fn changed(&self) {
+        self.notifier().notify_waiters();
+    }
+}
+
+/// One registered build. Dropping it ends the build and frees the lane for the next one.
+pub(crate) struct CollectionBuild {
+    gate: CollectionGate,
+    id: u64,
+}
+
+impl std::fmt::Debug for CollectionBuild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CollectionBuild")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CollectionBuild {
+    /// Waits for this build's next turn, or answers none once `cancellation` fires. The
+    /// wait does not borrow the build; a build dropped meanwhile leaves the line.
+    pub(crate) fn turn(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> impl Future<Output = Option<CollectionTurn>> + Send + 'static {
+        let gate = self.gate.clone();
+        let id = self.id;
+        let cancellation = cancellation.clone();
+        async move {
+            let _waiting = Waiting::enter(&gate, id);
+            loop {
+                let notified = gate.notifier().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut state = gate.state();
+                    if state.next() == Some(id) {
+                        state.waiting.remove(&id);
+                        state.running = Some(id);
+                        state.owner = Some(id);
+                        drop(state);
+                        return Some(CollectionTurn {
+                            gate: gate.clone(),
+                            build: None,
+                        });
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return None,
+                    () = &mut notified => {}
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CollectionBuild {
+    fn drop(&mut self) {
+        let mut state = self.gate.state();
+        state.builds.remove(&self.id);
+        state.waiting.remove(&self.id);
+        if state.owner == Some(self.id) {
+            state.owner = None;
+        }
+        drop(state);
+        self.gate.changed();
+    }
+}
+
+/// A build's place among the waiting builds while its turn future lives.
+struct Waiting<'gate> {
+    gate: &'gate CollectionGate,
+    id: u64,
+}
+
+impl<'gate> Waiting<'gate> {
+    fn enter(gate: &'gate CollectionGate, id: u64) -> Self {
+        let mut state = gate.state();
+        // A build that already ended does not queue again.
+        if state.builds.contains_key(&id) {
+            state.waiting.insert(id);
+        }
+        drop(state);
+        Self { gate, id }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let removed = self.gate.state().waiting.remove(&self.id);
+        if removed {
+            // A build that leaves the line can be what kept the best one waiting.
+            self.gate.changed();
+        }
+    }
+}
+
+/// One granted turn: the batch it covers runs while it lives.
+#[must_use = "a turn covers the batch that runs while it lives"]
+pub(crate) struct CollectionTurn {
+    gate: CollectionGate,
+    /// The build a single-batch turn ended with; it drops after the turn.
+    build: Option<CollectionBuild>,
+}
+
+impl std::fmt::Debug for CollectionTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CollectionTurn")
+            .field("build", &self.build)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CollectionTurn {
+    fn drop(&mut self) {
+        self.gate.state().running = None;
+        self.gate.changed();
+    }
+}
+
+/// One read lane run waiting for a permit.
+pub(crate) struct ReadWaiting {
+    gate: CollectionGate,
+}
+
+impl Drop for ReadWaiting {
+    fn drop(&mut self) {
+        let mut state = self.gate.state();
+        state.read_waits = state.read_waits.saturating_sub(1);
+        let last = state.read_waits == 0;
+        drop(state);
+        if last {
+            self.gate.changed();
+        }
+    }
+}
+
+/// A test's hold on the collection turns of one root, across every gate of the process:
+/// a one-shot sync builds its own lanes, so a test reaches its gate only through here.
+#[cfg(test)]
+pub(crate) mod test_hold {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use tokio::sync::Notify;
+
+    static HELD: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+
+    /// Every gate's wake under test: a released hold can grant a turn on any of them.
+    pub(super) static CHANGED: Notify = Notify::const_new();
+
+    /// Holds the turns of every build of `root` and of roots below it until the answer
+    /// drops. A held build that would take the next turn keeps every other build of its
+    /// gate waiting, as a batch that runs long would.
+    pub(crate) fn hold(root: &Path) -> GateHold {
+        *HELD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(root.to_path_buf())
+            .or_default() += 1;
+        GateHold(root.to_path_buf())
+    }
+
+    /// Whether a test holds `root` or a root above it.
+    pub(super) fn holds(root: &Path) -> bool {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .any(|held| root.starts_with(held))
+    }
+
+    /// One hold; dropping it resumes the held builds.
+    pub(crate) struct GateHold(PathBuf);
+
+    impl Drop for GateHold {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = held.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    held.remove(&self.0);
+                }
+            }
+            drop(held);
+            CHANGED.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::{CollectionGate, CollectionPriority, CollectionTurn};
+    use crate::blocking::WorkerLanes;
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    /// Failure bound on one step; never a way to order two events.
+    const STEP_MAX: Duration = Duration::from_secs(10);
+
+    /// Whether `turn` is still waiting after one poll.
+    async fn pending(turn: &mut Pin<&mut impl Future<Output = Option<CollectionTurn>>>) -> bool {
+        std::future::poll_fn(|context| Poll::Ready(turn.as_mut().poll(context).is_pending())).await
+    }
+
+    async fn granted(
+        turn: Pin<&mut impl Future<Output = Option<CollectionTurn>>>,
+    ) -> TestResult<CollectionTurn> {
+        Ok(tokio::time::timeout(STEP_MAX, turn)
+            .await?
+            .ok_or("the turn is granted")?)
+    }
+
+    /// While a read waits for a read permit no turn is granted; once it is admitted the
+    /// waiting build takes its turn.
+    #[tokio::test]
+    async fn a_waiting_read_withholds_the_next_turn() -> TestResult {
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let gate = lanes.gate.clone();
+        let held = Arc::clone(&lanes.read.operations).acquire_owned().await?;
+        let read = tokio::spawn({
+            let read = lanes.read.clone();
+            async move { read.run("current workspace read", || Ok(())).await }
+        });
+        tokio::time::timeout(STEP_MAX, async {
+            while gate.read_waits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let cancellation = CancellationToken::new();
+        let build = gate.build(
+            Path::new("/work/example-project"),
+            CollectionPriority::Asked,
+        );
+        let turn = build.turn(&cancellation);
+        tokio::pin!(turn);
+        assert!(
+            pending(&mut turn).await,
+            "a waiting read withholds the turn"
+        );
+        drop(held);
+        tokio::time::timeout(STEP_MAX, read).await???;
+        let _turn = granted(turn).await?;
+        Ok(())
+    }
+
+    /// With the lane busy, waiting builds take turns asked first, then main, then
+    /// background.
+    #[tokio::test]
+    async fn asked_goes_before_main_before_background() -> TestResult {
+        let gate = CollectionGate::new(Some("/work/example-project".into()));
+        let cancellation = CancellationToken::new();
+        let busy = gate
+            .turn(
+                Path::new("/work/busy"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("an idle gate grants a turn")?;
+        let background = gate.build(Path::new("/work/agent-a"), CollectionPriority::Background);
+        let main = gate.build(
+            Path::new("/work/example-project"),
+            gate.priority(Path::new("/work/example-project")),
+        );
+        let asked = gate.build(Path::new("/work/codex-1"), CollectionPriority::Asked);
+        assert_eq!(
+            gate.priority(Path::new("/work/agent-a")),
+            CollectionPriority::Background
+        );
+        let background_turn = background.turn(&cancellation);
+        let main_turn = main.turn(&cancellation);
+        let asked_turn = asked.turn(&cancellation);
+        tokio::pin!(background_turn, main_turn, asked_turn);
+        for turn in [
+            pending(&mut background_turn).await,
+            pending(&mut main_turn).await,
+            pending(&mut asked_turn).await,
+        ] {
+            assert!(turn, "a busy lane grants no turn");
+        }
+        drop(busy);
+        let first = granted(asked_turn).await?;
+        assert!(pending(&mut main_turn).await, "one turn at a time");
+        drop(first);
+        drop(asked);
+        let second = granted(main_turn).await?;
+        assert!(
+            pending(&mut background_turn).await,
+            "background waits for main"
+        );
+        drop(second);
+        drop(main);
+        let _third = granted(background_turn).await?;
+        Ok(())
+    }
+
+    /// Within one priority the root seen last goes first.
+    #[tokio::test]
+    async fn newest_activity_goes_first_within_a_priority() -> TestResult {
+        let gate = CollectionGate::new(Some("/work/example-project".into()));
+        let cancellation = CancellationToken::new();
+        let busy = gate
+            .turn(
+                Path::new("/work/example-project"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("an idle gate grants a turn")?;
+        let older = gate.build(Path::new("/work/agent-a"), CollectionPriority::Background);
+        let newer = gate.build(Path::new("/work/codex-1"), CollectionPriority::Background);
+        let older_turn = older.turn(&cancellation);
+        let newer_turn = newer.turn(&cancellation);
+        tokio::pin!(older_turn, newer_turn);
+        assert!(pending(&mut older_turn).await);
+        assert!(pending(&mut newer_turn).await);
+        drop(busy);
+        let first = granted(newer_turn).await?;
+        drop(first);
+        assert!(
+            pending(&mut older_turn).await,
+            "the newer build keeps the lane between its batches"
+        );
+        drop(newer);
+        let _second = granted(older_turn).await?;
+        Ok(())
+    }
+
+    /// A held root's build waits for its next turn and keeps the lane; dropping the hold
+    /// resumes it.
+    #[tokio::test]
+    async fn a_released_hold_resumes_the_paused_build() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let cancellation = CancellationToken::new();
+        let root = Path::new("/work/example-project");
+        let build = gate.build(root, gate.priority(root));
+        drop(granted(std::pin::pin!(build.turn(&cancellation))).await?);
+        let hold = super::test_hold::hold(root);
+        let next = build.turn(&cancellation);
+        tokio::pin!(next);
+        assert!(pending(&mut next).await, "a held build pauses");
+        let other = gate.build(Path::new("/work/agent-a"), CollectionPriority::Main);
+        let other_turn = other.turn(&cancellation);
+        tokio::pin!(other_turn);
+        assert!(
+            pending(&mut other_turn).await,
+            "the paused build keeps the lane"
+        );
+        drop(hold);
+        let _resumed = granted(next).await?;
+        Ok(())
+    }
+
+    /// A cancelled wait answers none and leaves the line.
+    #[tokio::test]
+    async fn a_cancelled_wait_leaves_the_line() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let cancellation = CancellationToken::new();
+        let busy = gate
+            .turn(
+                Path::new("/work/agent-a"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("an idle gate grants a turn")?;
+        let cancelled = CancellationToken::new();
+        let waiting = gate.turn(
+            Path::new("/work/codex-1"),
+            CollectionPriority::Asked,
+            &cancelled,
+        );
+        tokio::pin!(waiting);
+        assert!(pending(&mut waiting).await);
+        cancelled.cancel();
+        assert!(tokio::time::timeout(STEP_MAX, waiting).await?.is_none());
+        drop(busy);
+        let _next = gate
+            .turn(
+                Path::new("/work/agent-a"),
+                CollectionPriority::Main,
+                &cancellation,
+            )
+            .await
+            .ok_or("the lane is free again")?;
+        Ok(())
+    }
+}

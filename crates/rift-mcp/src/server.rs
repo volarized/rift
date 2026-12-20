@@ -1647,7 +1647,9 @@ impl RiftMcp {
         let startup_configuration = Self::startup_configuration(&root).await?;
         let mut lanes = match options.lanes {
             Some(lanes) => lanes,
-            None => WorkerLanes::for_configuration(&startup_configuration.server_configuration())?,
+            None => {
+                WorkerLanes::for_configuration(&startup_configuration.server_configuration(), None)?
+            }
         };
         // Every assembled server resolves workspace storage, and a Git workspace's index
         // lives in the repository store, so reads and publications share one repository cache.
