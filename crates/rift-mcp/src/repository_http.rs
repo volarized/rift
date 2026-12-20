@@ -1894,17 +1894,29 @@ mod tests {
             .collect())
     }
 
+    /// Asserts that `sources` hold the function `own` and nothing of the function `other`.
+    fn assert_reads(sources: &[String], own: &str, other: &str, context: &str) {
+        assert!(
+            sources
+                .iter()
+                .any(|source| *source == format!("pub fn {own}() {{}}"))
+                && !sources.iter().any(|source| source.contains(other)),
+            "{context} reads the worktree that holds {own}: {sources:?}"
+        );
+    }
+
     /// The text and the first source address of a `symbols` read of `cedar` in the
     /// worktree `agent-a`.
     async fn live_address(
         client: &rmcp::Peer<rmcp::RoleClient>,
+        context: &str,
     ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
         let answer = client
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
                     serde_json::json!({
                         "symbol": "rift://symbol/rust/workspace_fixture#cedar",
-                        "context": "worktree=agent-a",
+                        "context": context,
                     })
                     .as_object()
                     .cloned()
@@ -1976,8 +1988,7 @@ mod tests {
             "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
         )?;
         rift_history::fixture::commit_all(&main, "add package manifest");
-        let linked_parent = tempfile::tempdir()?;
-        let agent = linked_parent.path().join("agent-a");
+        let agent = main.join(".claude/worktrees/agent-a");
         rift_history::fixture::git(
             &main,
             &[
@@ -2024,21 +2035,19 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        assert!(
-            main_sources
-                .iter()
-                .any(|source| source == "pub fn amber() {}")
-                && !main_sources.iter().any(|source| source.contains("cedar")),
-            "worktree=. reads the main worktree: {main_sources:?}"
-        );
-        assert!(
-            agent_sources
-                .iter()
-                .any(|source| source == "pub fn cedar() {}")
-                && !agent_sources.iter().any(|source| source.contains("amber")),
-            "worktree=agent-a reads its own worktree: {agent_sources:?}"
-        );
-        let (text, address) = live_address(peer).await?;
+        assert_reads(&main_sources, "amber", "cedar", "worktree=.");
+        assert_reads(&agent_sources, "cedar", "amber", "worktree=agent-a");
+        for path in [&agent, &agent.join("lib.rs")] {
+            let context = format!("worktree={}", path.display());
+            let path_sources = context_sources(peer, &context).await?;
+            assert_reads(&path_sources, "cedar", "amber", &context);
+        }
+        let (text, address) = live_address(
+            peer,
+            &format!("worktree={}", agent.join("lib.rs").display()),
+        )
+        .await?;
+        assert!(text.contains("context: worktree=agent-a\n"), "{text}");
         assert!(
             rift_protocol::identity::SourceAddress::parse(&address)?.selector("worktree")
                 == Some("agent-a")

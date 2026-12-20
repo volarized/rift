@@ -544,6 +544,22 @@ mod read_context {
     }
 
     #[test]
+    fn worktree_paths_are_kept_for_resolution_against_the_worktree_list() {
+        for path in [
+            "/work/example-project",
+            "/work/example-project/.claude/worktrees/agent-a/src/lib.rs",
+            "./src/lib.rs",
+            "../agent-a",
+            "src/lib.rs",
+            "..",
+        ] {
+            let context = parsed(&format!("worktree={path}"));
+            assert_eq!(context.worktree(), &Worktree::Path(path.to_owned()));
+            assert_eq!(parsed(&context.value()), context);
+        }
+    }
+
+    #[test]
     fn display_spells_the_default_worktree_and_the_note() {
         let cases = [
             ("", "worktree=. (main worktree)"),
@@ -782,7 +798,6 @@ mod read_context {
             ("profile=Docs", "profile", "profile_name"),
             ("project=Docs", "project", "project_name"),
             ("project=global", "project", "project_name"),
-            ("worktree=src/lib", "worktree", "relative_path"),
             ("revision=%FF", "revision", "encoding"),
             ("revision=a%0Ab", "revision", "control"),
             (

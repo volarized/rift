@@ -357,7 +357,7 @@ pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
 /// Resolves `context` in the repository that holds `start`.
 ///
 /// The worktree is found by its Git worktree name, by `.` for the main worktree, or by an
-/// absolute folder inside it, which names the deepest worktree root that holds it. A
+/// absolute file or folder inside it, which names the deepest worktree root that holds it. A
 /// revision resolves inside that worktree as Git resolves it, so `HEAD` is the worktree's
 /// own and a tag wins over a branch of the same name. A folder outside Git has one
 /// checkout, `.`.
@@ -510,12 +510,16 @@ fn select_worktree<'a>(
         Worktree::Main | Worktree::Name(_) => worktrees
             .iter()
             .find(|worktree| worktree.worktree == *wanted),
-        Worktree::Path(path) => std::fs::canonicalize(path).ok().and_then(|folder| {
-            worktrees
-                .iter()
-                .filter(|worktree| folder.starts_with(&worktree.root))
-                .max_by_key(|worktree| worktree.root.components().count())
-        }),
+        Worktree::Path(path) => Path::new(path)
+            .is_absolute()
+            .then(|| std::fs::canonicalize(path).ok())
+            .flatten()
+            .and_then(|folder| {
+                worktrees
+                    .iter()
+                    .filter(|worktree| folder.starts_with(&worktree.root))
+                    .max_by_key(|worktree| worktree.root.components().count())
+            }),
     };
     found.ok_or_else(|| {
         let name = match wanted {
