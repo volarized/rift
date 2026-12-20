@@ -325,6 +325,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.configure_skill_remove_failed",
                 "rift.cli.configure_skill_template_missing_tool",
                 "rift.cli.configure_write_failed",
+                "rift.cli.mcp_hook_io_failed",
                 "rift.cli.server_already_serving",
                 "rift.cli.server_election_unreleased",
                 "rift.cli.server_holder_unknown",

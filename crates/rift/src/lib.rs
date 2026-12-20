@@ -56,7 +56,10 @@ enum CliCommand {
         command: config::ConfigCommand,
     },
     /// Serve agents over stdio MCP by proxying this workspace's rift server.
+    #[command(args_conflicts_with_subcommands = true)]
     Mcp {
+        #[command(subcommand)]
+        command: Option<mcp::McpCommand>,
         /// Forwards text and structured tool answers with `all`, and text alone with `text`.
         #[arg(long, value_enum, default_value_t = mcp::OutputMode::Text, value_name = "MODE")]
         output: mcp::OutputMode,
@@ -94,6 +97,17 @@ enum CliCommand {
 }
 
 impl CliCommand {
+    /// Whether this is `rift mcp hook`, whose output Claude Code reads.
+    const fn is_hook(&self) -> bool {
+        matches!(
+            self,
+            Self::Mcp {
+                command: Some(mcp::McpCommand::Hook),
+                ..
+            }
+        )
+    }
+
     /// The action printed before command dispatch, using the command tree's variants; none for
     /// `rift config set`, which prints its own once it knows the file changes.
     fn start_line(&self) -> Option<StatusLine> {
@@ -304,7 +318,13 @@ const FAILED_EXIT_STATUS: i32 = 1;
 pub async fn run_process() -> ExitCode {
     let (cli, path) = parse();
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
-    if let Some(line) = cli.command.as_ref().and_then(CliCommand::start_line) {
+    // The hook's stdout and stderr belong to Claude Code, which reads its answer alone.
+    if let Some(line) = cli
+        .command
+        .as_ref()
+        .filter(|command| !command.is_hook())
+        .and_then(CliCommand::start_line)
+    {
         output.start_line(&line);
     }
     let serves = cli.records_logs();
@@ -632,6 +652,7 @@ fn cli_code(error: &rift_error::RiftError) -> String {
         "rift.cli.configure_skill_remove_failed" => "configure_skill_remove_failed",
         "rift.cli.configure_skill_template_missing_tool" => "configure_skill_template_missing_tool",
         "rift.cli.configure_write_failed" => "configure_write_failed",
+        "rift.cli.mcp_hook_io_failed" => "mcp_hook_io_failed",
         "rift.cli.update_binary_invalid" => "update_binary_invalid",
         "rift.cli.update_staging_failed" => "update_staging_failed",
         "rift.cli.update_version_invalid"
@@ -748,7 +769,26 @@ async fn run(
                 .map(Some)
                 .map_err(CliError::Config)
         }
-        Some(CliCommand::Mcp { output, projects }) => {
+        Some(CliCommand::Mcp {
+            command: Some(mcp::McpCommand::Hook),
+            ..
+        }) => {
+            // The hook belongs to what `rift configure mcp` installs, so its failure reports
+            // as one of that command's.
+            mcp::run_hook(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|source| {
+                CliError::Configure(
+                    rift_error::errors::cli::mcp_hook_io_failed()
+                        .source(source)
+                        .error(),
+                )
+            })?;
+            Ok(None)
+        }
+        Some(CliCommand::Mcp {
+            command: None,
+            output,
+            projects,
+        }) => {
             rift_mcp::serve_proxy(
                 Path::new("."),
                 BUILD_CHECKOUT,

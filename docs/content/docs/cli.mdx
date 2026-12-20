@@ -145,7 +145,7 @@ sidecar at `skill://rift/references/tools.md`.
 
 | Agent | `rift configure skill` | `rift configure mcp` |
 | --- | --- | --- |
-| `claude` | `.claude/skills/rift/` | `.mcp.json`, `mcpServers.rift` |
+| `claude` | `.claude/skills/rift/` | `.mcp.json`, `mcpServers.rift`, and the hook in `.claude/settings.json` |
 | `codex` | `.agents/skills/rift/` | `.codex/config.toml`, `[mcp_servers.rift]` |
 | `zed` | `.agents/skills/rift/` | `.zed/settings.json`, `context_servers.rift` |
 | `copilot` | `.github/skills/rift/` | `.mcp.json`, `mcpServers.rift` |
@@ -270,6 +270,28 @@ Omnigent keeps one file per server, so for `omnigent` the command writes the who
 `tools/mcp/rift.yaml` in the Omnigent agent folder it runs in, the one with `config.yaml`.
 `--remove` deletes that file, or the link at that path without its target. In a folder without
 `config.yaml` the command is refused, and so is a `rift.yaml` whose top-level `name` is not `rift`.
+
+For `claude`, the command also writes a `PreToolUse` hook into `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__rift__.*",
+        "hooks": [{ "type": "command", "command": "rift mcp hook" }]
+      }
+    ]
+  }
+}
+```
+
+The hook runs `rift mcp hook` before each Rift tool call. When Claude Code works in a linked
+worktree, for example a subagent started with `isolation: "worktree"` or a session after
+`EnterWorktree`, and the call names no `context`, the hook adds `context` with
+`worktree=<folder>` for the folder Claude Code works in. In the main worktree it leaves the call
+as it is, so the agent still names its worktree. The command keeps every other key and hook in the
+file, a second run changes nothing, and `--remove` deletes the hook with the `rift` entry.
 
 Both commands follow symbolic links only to targets inside the folder they run in, or inside the
 folder of an explicit `--path`, and refuse a link that resolves elsewhere.

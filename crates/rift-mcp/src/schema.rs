@@ -60,7 +60,8 @@ pub(crate) fn takes_context(tool: &rmcp::model::Tool) -> bool {
 }
 
 /// Whether the served tool `name` reads code, by the schema the router declares for it.
-pub(crate) fn tool_takes_context(name: &str) -> bool {
+#[must_use]
+pub fn tool_takes_context(name: &str) -> bool {
     static READING_TOOLS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         RiftMcp::tool_router()
             .list_all()
