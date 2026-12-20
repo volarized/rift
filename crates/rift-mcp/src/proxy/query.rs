@@ -421,7 +421,9 @@ impl RiftProxy {
                     "context".into(),
                     serde_json::to_value(context).map_err(encoding_failure)?,
                 );
-                let route = self.call_route(&routed).await?;
+                let route = self
+                    .call_route(&mut routed, &serde_json::Map::new())
+                    .await?;
                 let context = self.combined_context(&routed).await?;
                 // A release names no tree of the project, so a search under a package
                 // context reads the served files.

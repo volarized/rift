@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -96,6 +96,45 @@ tokio::task_local! {
 struct CallRoute {
     forwarded_by: Option<Arc<Path>>,
     route: WorktreeRoute,
+}
+
+/// The experimental capability under which Codex sends its sandbox state, with its working
+/// folder as `sandboxCwd`, in the `_meta` of every `tools/call`.
+const CODEX_SANDBOX_STATE: &str = "codex/sandbox-state-meta";
+/// The `_meta` entry of every Codex `tools/call` whose `workspaces` map holds the working
+/// folder as its only key.
+const CODEX_TURN_METADATA: &str = "x-codex-turn-metadata";
+
+/// `capabilities` with the experimental capability under which Codex sends its working
+/// folder on every `tools/call`, which [`client_working_folder`] reads.
+fn with_codex_working_folder(mut capabilities: ServerCapabilities) -> ServerCapabilities {
+    capabilities
+        .experimental
+        .get_or_insert_default()
+        .insert(CODEX_SANDBOX_STATE.to_owned(), serde_json::Map::new());
+    capabilities
+}
+
+/// The working folder a Codex client sends in the `_meta` of a `tools/call`, as it was
+/// typed: `sandboxCwd` of its sandbox state, a `file://` URI, or else the only key of the
+/// `workspaces` of its turn metadata, a plain path.
+fn client_working_folder(meta: &serde_json::Map<String, serde_json::Value>) -> Option<PathBuf> {
+    meta.get(CODEX_SANDBOX_STATE)
+        .and_then(|state| state.get("sandboxCwd"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|uri| reqwest::Url::parse(uri).ok())
+        .filter(|uri| uri.scheme() == "file")
+        .and_then(|uri| uri.to_file_path().ok())
+        .or_else(|| {
+            let workspaces = meta
+                .get(CODEX_TURN_METADATA)?
+                .get("workspaces")?
+                .as_object()?;
+            match workspaces.keys().collect::<Vec<_>>().as_slice() {
+                [only] => Some(PathBuf::from(only)),
+                _ => None,
+            }
+        })
 }
 
 /// The route to the root `context` names in the repository that holds `start`: the root of
@@ -575,6 +614,10 @@ impl RiftProxy {
     /// A context that names a registered project resolves its worktree, revision and
     /// profile in that project's repository and routes that project's backend.
     ///
+    /// A call without context that reads code takes the worktree holding the working folder
+    /// the client sends in `meta`, and carries it as its context from here on; a folder
+    /// outside every checkout is ignored.
+    ///
     /// # Errors
     /// Returns `context_required` with one row per worktree for a call that reads code and
     /// names no context in a repository with several checkouts, `context_project_unknown`
@@ -582,7 +625,8 @@ impl RiftProxy {
     /// refusal of [`context_route`] for a context the repository cannot resolve.
     async fn call_route(
         &self,
-        request: &CallToolRequestParams,
+        request: &mut CallToolRequestParams,
+        meta: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<CallRoute>, RiftError> {
         let Some(serde_json::Value::String(value)) = request
             .arguments
@@ -591,6 +635,16 @@ impl RiftProxy {
         else {
             if !crate::schema::tool_takes_context(&request.name) {
                 return Ok(None);
+            }
+            if let Some((context, route)) = self.client_folder_route(meta).await {
+                request
+                    .arguments
+                    .get_or_insert_default()
+                    .insert("context".to_owned(), serde_json::Value::String(context));
+                return Ok(Some(CallRoute {
+                    forwarded_by: Some(Arc::clone(&self.root)),
+                    route,
+                }));
             }
             let root = Arc::clone(&self.root);
             let worktrees =
@@ -657,6 +711,24 @@ impl RiftProxy {
                     .projects(self.registrations.project_rows())
                     .error()
             })
+    }
+
+    /// The context and route of the worktree that holds the working folder the client sends
+    /// in `meta`, resolved through symlinks; `None` without a folder, or for one outside
+    /// every checkout of this repository.
+    async fn client_folder_route(
+        &self,
+        meta: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<(String, WorktreeRoute)> {
+        let folder = client_working_folder(meta)?
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        let context = rift_protocol::context::ReadContext::default()
+            .with_worktree(rift_protocol::context::Worktree::Path(folder));
+        let value = context.value();
+        let (route, _no_profile) = context_route(&self.root, context).await.ok()?;
+        Some((value, route))
     }
 
     /// Reads one `tools/call` through the route its tool and selectors name.
@@ -1802,14 +1874,14 @@ fn forwarded_error(error: ServiceError) -> Result<ErrorData, RiftError> {
 /// The advertisement served before the first successful upstream connect, with the
 /// `instructions` the proxy built from its root.
 fn fallback_info(identity: &ProductIdentity, instructions: &str) -> ServerConfig {
-    let mut info = ServerConfig::new(
+    let mut info = ServerConfig::new(with_codex_working_folder(
         ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
             .enable_resources()
             .enable_skills()
             .build(),
-    )
+    ))
     .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")))
     .with_instructions(instructions);
     info.meta = Some(crate::identity::identity_meta(identity));
@@ -1824,7 +1896,7 @@ fn fallback_info(identity: &ProductIdentity, instructions: &str) -> ServerConfig
 /// it against the downstream client. An upstream that named no
 /// implementation identity falls back to this binary's own.
 fn mirrored_info(peer_info: &ServerPeerInfo, instructions: &str) -> ServerConfig {
-    let mut info = ServerConfig::new(peer_info.capabilities.clone())
+    let mut info = ServerConfig::new(with_codex_working_folder(peer_info.capabilities.clone()))
         .with_protocol_version(peer_info.protocol_version.clone())
         .with_server_info(
             peer_info
@@ -1968,14 +2040,19 @@ impl ServerHandler for RiftProxy {
                     ))),
                     // A call the route refuses never reaches a server: it completes here
                     // as a tool result with `isError`, which steers the agent to a context.
-                    _ => match self.call_route(&request).await {
-                        Err(refusal) => {
-                            operation.record("error.type", refusal.slug().as_str());
-                            Ok(refusal.mcp().tool_failure(phase).into_call_tool_result())
+                    _ => {
+                        let mut request = request;
+                        match self.call_route(&mut request, &context.meta).await {
+                            Err(refusal) => {
+                                operation.record("error.type", refusal.slug().as_str());
+                                Ok(refusal.mcp().tool_failure(phase).into_call_tool_result())
+                            }
+                            Ok(None) => self.read_call(request).await,
+                            Ok(Some(route)) => {
+                                CALL_ROUTE.scope(route, self.read_call(request)).await
+                            }
                         }
-                        Ok(None) => self.read_call(request).await,
-                        Ok(Some(route)) => CALL_ROUTE.scope(route, self.read_call(request)).await,
-                    },
+                    }
                 };
                 if let Err(error) = &registered {
                     operation.record("error.type", error.slug().as_str());
@@ -2717,6 +2794,11 @@ mod tests {
         assert_eq!(info.server_info.name, "rift");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
+        assert_eq!(
+            serde_json::to_value(&info.capabilities).unwrap_or_default()["experimental"],
+            json!({"codex/sandbox-state-meta": {}}),
+            "Codex sends its working folder only to a server that declares its sandbox state"
+        );
         assert_eq!(info.instructions.as_deref(), Some("local instructions"));
     }
 
@@ -2748,6 +2830,7 @@ mod tests {
         );
         let agent = agent.canonicalize()?;
         let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let no_meta = serde_json::Map::new();
         let call = |context: &str| {
             CallToolRequestParams::new("symbols").with_arguments(
                 json!({"symbol": "rift://symbol/rust/app#load", "context": context})
@@ -2763,13 +2846,13 @@ mod tests {
         };
 
         let route = proxy
-            .call_route(&call("worktree=agent-a"))
+            .call_route(&mut call("worktree=agent-a"), &no_meta)
             .await?
             .ok_or("a context string names a route")?;
         assert_eq!(route.route, WorktreeRoute::for_root(&agent)?);
         for path in [&agent, &agent.join("lib.rs")] {
             let by_path = proxy
-                .call_route(&call(&format!("worktree={}", path.display())))
+                .call_route(&mut call(&format!("worktree={}", path.display())), &no_meta)
                 .await?
                 .ok_or("a path context names a route")?;
             assert_eq!(by_path.route, route.route);
@@ -2796,12 +2879,12 @@ mod tests {
         );
 
         let main_route = proxy
-            .call_route(&call("worktree=."))
+            .call_route(&mut call("worktree=."), &no_meta)
             .await?
             .ok_or("a context string names a route")?;
         assert_eq!(main_route.route, WorktreeRoute::for_root(&main)?);
         let unknown = proxy
-            .call_route(&call("worktree=agent-b"))
+            .call_route(&mut call("worktree=agent-b"), &no_meta)
             .await
             .err()
             .ok_or("an unknown worktree is refused")?;
@@ -2809,6 +2892,103 @@ mod tests {
             unknown.slug().as_str(),
             "rift.server.context_worktree_unknown"
         );
+        Ok(())
+    }
+
+    /// A Codex call without context reads the worktree that holds the working folder Codex
+    /// sends, from its sandbox state or else from its turn metadata, through a symlinked
+    /// spelling of the folder; an explicit context wins, and a folder outside every checkout
+    /// leaves the call to the required-context refusal.
+    #[tokio::test]
+    async fn a_codex_call_without_context_reads_the_worktree_of_its_working_folder() -> TestResult {
+        use super::WorktreeRoute;
+
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?.join("main");
+        std::fs::create_dir(&main)?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let agent = main.join(".claude/worktrees/agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let alias = directory.path().join("example project");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&main, &alias)?;
+        #[cfg(not(unix))]
+        let alias = main.clone();
+        let typed = alias.join(".claude/worktrees/agent-a");
+        let sandbox_cwd = reqwest::Url::from_directory_path(&typed)
+            .map_err(|()| "an absolute folder is a file URI")?
+            .to_string();
+        let sandbox_state = |cwd: &str| {
+            json!({"codex/sandbox-state-meta": {"sandboxCwd": cwd}})
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let turn_metadata = json!({"x-codex-turn-metadata": {"workspaces": {
+            typed.display().to_string(): {"has_changes": false},
+        }}})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let call = |context: Option<&str>| {
+            let mut arguments = json!({"symbol": "rift://symbol/rust/app#load"});
+            if let Some(context) = context {
+                arguments["context"] = json!(context);
+            }
+            CallToolRequestParams::new("symbols")
+                .with_arguments(arguments.as_object().cloned().unwrap_or_default())
+        };
+        let agent_route = WorktreeRoute::for_root(&agent)?;
+
+        for meta in [sandbox_state(&sandbox_cwd), turn_metadata] {
+            let mut request = call(None);
+            let route = proxy
+                .call_route(&mut request, &meta)
+                .await?
+                .ok_or("the working folder names a route")?;
+            assert_eq!(route.route, agent_route, "{meta:?}");
+            let context = request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("context"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or("the call carries the context it read")?;
+            let resolved = crate::context::resolve_context(
+                &main,
+                &rift_protocol::context::ReadContext::parse(context)?,
+            )?;
+            assert_eq!(resolved.context().value(), "worktree=agent-a");
+        }
+
+        let explicit = proxy
+            .call_route(&mut call(Some("worktree=.")), &sandbox_state(&sandbox_cwd))
+            .await?
+            .ok_or("an explicit context names a route")?;
+        assert_eq!(explicit.route, WorktreeRoute::for_root(&main)?);
+
+        let outside = tempfile::tempdir()?;
+        let outside_cwd = reqwest::Url::from_directory_path(outside.path())
+            .map_err(|()| "an absolute folder is a file URI")?
+            .to_string();
+        let refused = proxy
+            .call_route(&mut call(None), &sandbox_state(&outside_cwd))
+            .await
+            .err()
+            .ok_or("a folder outside every checkout is ignored")?;
+        assert_eq!(refused.slug().as_str(), "rift.server.context_required");
         Ok(())
     }
 
@@ -2823,6 +3003,7 @@ mod tests {
         std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
         rift_history::fixture::commit_all(&main, "add library");
         let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let no_meta = serde_json::Map::new();
         let call = |tool: &'static str| {
             CallToolRequestParams::new(tool).with_arguments(
                 json!({"symbol": "rift://symbol/rust/app#load"})
@@ -2831,7 +3012,12 @@ mod tests {
                     .unwrap_or_default(),
             )
         };
-        assert!(proxy.call_route(&call("symbols")).await?.is_none());
+        assert!(
+            proxy
+                .call_route(&mut call("symbols"), &no_meta)
+                .await?
+                .is_none()
+        );
 
         let linked_parent = tempfile::tempdir()?;
         let agent = linked_parent.path().join("agent-a");
@@ -2849,7 +3035,7 @@ mod tests {
         );
         let agent = agent.canonicalize()?;
         let refused = proxy
-            .call_route(&call("symbols"))
+            .call_route(&mut call("symbols"), &no_meta)
             .await
             .err()
             .ok_or("a call without context is refused")?;
@@ -2867,7 +3053,10 @@ mod tests {
             )
         );
         assert!(
-            proxy.call_route(&call("change")).await?.is_none(),
+            proxy
+                .call_route(&mut call("change"), &no_meta)
+                .await?
+                .is_none(),
             "a tool that takes no context reads as before"
         );
         Ok(())
@@ -2912,6 +3101,7 @@ mod tests {
                     .unwrap_or_default(),
             )
         };
+        let no_meta = serde_json::Map::new();
         let forwarded = || {
             ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
                 "symbols",
@@ -2927,7 +3117,7 @@ mod tests {
             ),
         ] {
             let route = proxy
-                .call_route(&call(context))
+                .call_route(&mut call(context), &no_meta)
                 .await?
                 .ok_or("a context string names a route")?;
             assert_eq!(route.route, WorktreeRoute::for_root(&folder)?, "{context}");
@@ -2951,7 +3141,7 @@ mod tests {
         }
 
         let unknown = proxy
-            .call_route(&call("project=other&profile=docs"))
+            .call_route(&mut call("project=other&profile=docs"), &no_meta)
             .await
             .err()
             .ok_or("an unknown project is refused")?;
@@ -2967,7 +3157,7 @@ mod tests {
             )
         );
         let profile = proxy
-            .call_route(&call("project=sample&profile=web"))
+            .call_route(&mut call("project=sample&profile=web"), &no_meta)
             .await
             .err()
             .ok_or("an unknown profile of a registered project is refused")?;
@@ -3166,6 +3356,11 @@ mod tests {
             "the proxy keeps the instructions it built"
         );
         assert!(info.capabilities.tools.is_some());
+        assert_eq!(
+            serde_json::to_value(&info.capabilities).unwrap_or_default()["experimental"],
+            json!({"codex/sandbox-state-meta": {}}),
+            "the proxy declares the sandbox state it reads"
+        );
         assert_eq!(
             info.server_info.name, "rift",
             "an upstream without an identity falls back to this binary's own"
