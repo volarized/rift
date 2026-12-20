@@ -305,6 +305,14 @@ pub fn serving_state_directory(workspace_root: &Path) -> PathBuf {
         .join(RIFT_STATE_DIRECTORY)
 }
 
+/// Whether `start` lies in a linked worktree of a Git repository: the checkout that holds
+/// it, found upward the way Git finds it, is not the main worktree.
+#[must_use]
+pub fn in_linked_worktree(start: &Path) -> bool {
+    Repository::open(start)
+        .is_ok_and(|repository| Repository::is_linked_worktree(repository.worktree_root()))
+}
+
 fn readable_common_directory(repository: &Repository) -> Option<PathBuf> {
     std::fs::canonicalize(repository.common_directory())
         .ok()
@@ -320,7 +328,7 @@ mod tests {
     use rift_protocol::configuration::ServerConfiguration;
 
     use super::{
-        CONFIGURATION_HOLD_FILE_NAME, held_configuration, hold_configuration,
+        CONFIGURATION_HOLD_FILE_NAME, held_configuration, hold_configuration, in_linked_worktree,
         other_than_main_worktree, repository_serving, serving_state_directory,
     };
 
@@ -368,6 +376,20 @@ mod tests {
             serving_state_directory(&linked),
             serving_state_directory(&main_root)
         );
+    }
+
+    #[test]
+    fn a_folder_in_a_nested_linked_worktree_is_linked_and_the_main_worktree_is_not() {
+        let (_main, main_root) = repository_fixture();
+        let nested = add_linked_worktree(&main_root, &main_root.join(".claude/worktrees"));
+        fs::create_dir_all(nested.join("src")).expect("nested folder");
+
+        assert!(in_linked_worktree(&nested.join("src")));
+        assert!(in_linked_worktree(&nested));
+        assert!(!in_linked_worktree(&main_root));
+        assert!(!in_linked_worktree(&main_root.join(".claude")));
+        let outside = tempfile::tempdir().expect("folder outside Git");
+        assert!(!in_linked_worktree(outside.path()));
     }
 
     #[test]

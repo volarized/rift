@@ -1,10 +1,11 @@
 //! `rift configure skill` and `rift configure mcp` write the Rift skill and the
-//! `rift` MCP server entry where each coding agent reads them.
+//! `rift` MCP server entry where each coding agent reads them, and for Claude Code
+//! the `PreToolUse` hook that runs `rift mcp hook`.
 //!
-//! [`Agent`] carries every agent's project locations as data: its skills folder
-//! and its MCP configuration file with that file's [`McpFormat`]. The merge of
-//! the `rift` entry is pure and planned for every target before any file is
-//! written, so a refused document leaves no partial install.
+//! [`Agent`] carries every agent's project locations as data: its skills folder,
+//! its MCP configuration file with that file's [`McpFormat`], and the settings
+//! file of its hook. The merge of each entry is pure and planned for every target
+//! before any file is written, so a refused document leaves no partial install.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -34,7 +35,7 @@ pub(super) enum ConfigureCommand {
         #[arg(long)]
         remove: bool,
     },
-    /// Create or update the `rift` MCP server entry in each agent's configuration, `.mcp.json` by default.
+    /// Create or update the `rift` MCP server entry in each agent's configuration, `.mcp.json` by default; for `claude`, also the hook that runs `rift mcp hook`.
     Mcp {
         /// Agents whose MCP configuration receives the entry, comma-separated.
         #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "path")]
@@ -42,7 +43,7 @@ pub(super) enum ConfigureCommand {
         /// A `.json` (`mcpServers`), `opencode.json` (`mcp.servers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
         #[arg(long, value_name = "FILE")]
         path: Option<PathBuf>,
-        /// Delete the `rift` entry instead of writing it.
+        /// Delete the `rift` entry, and the `claude` hook, instead of writing them.
         #[arg(long)]
         remove: bool,
     },
@@ -69,6 +70,8 @@ struct AgentLocations {
     mcp: &'static str,
     /// The shape of `mcp`.
     format: McpFormat,
+    /// The settings file that carries the agent's hook running `rift mcp hook`.
+    hook: Option<&'static str>,
 }
 
 impl Agent {
@@ -78,35 +81,50 @@ impl Agent {
                 skills: ".claude/skills",
                 mcp: DEFAULT_MCP_FILE,
                 format: McpFormat::Json(JsonShape::McpServers),
+                hook: Some(CLAUDE_SETTINGS_FILE),
             },
             Self::Codex => AgentLocations {
                 skills: DEFAULT_SKILLS_DIR,
                 mcp: ".codex/config.toml",
                 format: McpFormat::CodexToml,
+                hook: None,
             },
             Self::Zed => AgentLocations {
                 skills: DEFAULT_SKILLS_DIR,
                 mcp: ".zed/settings.json",
                 format: McpFormat::Json(JsonShape::ZedSettings),
+                hook: None,
             },
             Self::Copilot => AgentLocations {
                 skills: ".github/skills",
                 mcp: DEFAULT_MCP_FILE,
                 format: McpFormat::Json(JsonShape::McpServers),
+                hook: None,
             },
             Self::Omnigent => AgentLocations {
                 skills: DEFAULT_SKILLS_DIR,
                 mcp: OMNIGENT_SERVER_FILE,
                 format: McpFormat::OmnigentYaml,
+                hook: None,
             },
             Self::Opencode => AgentLocations {
                 skills: ".opencode/skills",
                 mcp: OPENCODE_CONFIG_FILE,
                 format: McpFormat::Json(JsonShape::OpenCode),
+                hook: None,
             },
         }
     }
 }
+
+/// Claude Code's project settings, which carry the hook that runs `rift mcp hook`.
+const CLAUDE_SETTINGS_FILE: &str = ".claude/settings.json";
+/// The Claude Code hook event that may change a call's arguments before it runs.
+const HOOK_EVENT: &str = "PreToolUse";
+/// The tool names the hook runs for: every tool of the `rift` server.
+const HOOK_MATCHER: &str = "mcp__rift__.*";
+/// The command the hook runs; it marks the Rift hook among the settings' other hooks.
+const HOOK_COMMAND: &str = "rift mcp hook";
 
 /// Omnigent's server file for the `rift` entry, below its agent folder.
 const OMNIGENT_SERVER_FILE: &str = "tools/mcp/rift.yaml";
@@ -369,6 +387,9 @@ enum McpFormat {
     /// One YAML file per server, `tools/mcp/<name>.yaml` in an Omnigent agent
     /// folder: the whole file is the `rift` entry, and removing it deletes the file.
     OmnigentYaml,
+    /// Claude Code's `settings.json`, whose `hooks.PreToolUse` list carries the hook
+    /// that runs `rift mcp hook`.
+    ClaudeHook,
 }
 
 impl McpFormat {
@@ -398,6 +419,15 @@ impl McpFormat {
             Self::Json(shape) => shape.merge(text, change),
             Self::CodexToml => merge_toml(text, change),
             Self::OmnigentYaml => merge_omnigent(text, change),
+            Self::ClaudeHook => merge_claude_hook(text, change),
+        }
+    }
+
+    /// What the file carries for Rift.
+    const fn entry(self) -> McpEntry {
+        match self {
+            Self::ClaudeHook => McpEntry::Hook,
+            Self::Json(_) | Self::CodexToml | Self::OmnigentYaml => McpEntry::Server,
         }
     }
 
@@ -453,6 +483,104 @@ fn omnigent_server_name(text: &str) -> Option<&str> {
                 .and_then(|value| value.strip_suffix('\''))
         });
     Some(unquoted.unwrap_or(value))
+}
+
+/// The Rift hook group of Claude Code's `hooks.PreToolUse` list.
+fn hook_group() -> Value {
+    json!({"matcher": HOOK_MATCHER, "hooks": [{"type": "command", "command": HOOK_COMMAND}]})
+}
+
+/// Whether `hook`, one item of a group's `hooks` list, runs `rift mcp hook`.
+fn is_rift_hook(hook: &Value) -> bool {
+    hook.get("command").and_then(Value::as_str) == Some(HOOK_COMMAND)
+}
+
+/// Whether `group` carries a hook that runs `rift mcp hook`.
+fn holds_rift_hook(group: &Value) -> bool {
+    group
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| hooks.iter().any(is_rift_hook))
+}
+
+/// Removes every hook that runs `rift mcp hook` from `groups`, and each group the removal
+/// left without hooks; every other hook and group stays. Whether any hook was removed.
+fn strip_rift_hooks(groups: &mut Vec<Value>) -> bool {
+    let mut removed = false;
+    groups.retain_mut(|group| {
+        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = hooks.len();
+        hooks.retain(|hook| !is_rift_hook(hook));
+        if hooks.len() == before {
+            return true;
+        }
+        removed = true;
+        !hooks.is_empty()
+    });
+    removed
+}
+
+/// Writes or strips the Rift hook in Claude Code's `settings.json`, keeping every other
+/// key, hook, and their order. The hook is current when exactly one group carries it and
+/// that group is the Rift group alone; otherwise each Rift hook is removed and the Rift
+/// group is appended.
+fn merge_claude_hook(text: &str, change: Change) -> Result<Merged, MergeError> {
+    let mut config = JsonShape::McpServers.parse(text)?;
+    let Value::Object(root) = &mut config else {
+        return Err(Box::new(McpShape::RootNotObject));
+    };
+    let action = match change {
+        Change::Write => {
+            let hooks =
+                servers_for_write(root, &["hooks"]).ok_or(McpShape::ServersNotTable("hooks"))?;
+            let groups = hooks
+                .entry(HOOK_EVENT)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or(McpShape::NotList("hooks.PreToolUse"))?;
+            let holding: Vec<&Value> = groups
+                .iter()
+                .filter(|group| holds_rift_hook(group))
+                .collect();
+            if holding == [&hook_group()] {
+                McpAction::Unchanged
+            } else {
+                let removed = strip_rift_hooks(groups);
+                groups.push(hook_group());
+                if removed {
+                    McpAction::Updated
+                } else {
+                    McpAction::Created
+                }
+            }
+        }
+        Change::Remove => match root.get_mut("hooks") {
+            None => McpAction::Absent,
+            Some(Value::Object(hooks)) => match hooks.get_mut(HOOK_EVENT) {
+                None => McpAction::Absent,
+                Some(Value::Array(groups)) => {
+                    if strip_rift_hooks(groups) {
+                        if groups.is_empty() {
+                            hooks.remove(HOOK_EVENT);
+                        }
+                        if hooks.is_empty() {
+                            root.remove("hooks");
+                        }
+                        McpAction::Removed
+                    } else {
+                        McpAction::Absent
+                    }
+                }
+                Some(_) => return Err(Box::new(McpShape::NotList("hooks.PreToolUse"))),
+            },
+            Some(_) => return Err(Box::new(McpShape::ServersNotTable("hooks"))),
+        },
+    };
+    let mut rendered = format!("{config:#}");
+    rendered.push('\n');
+    Ok(Merged { rendered, action })
 }
 
 /// The merged text of a configuration file and what the merge did.
@@ -550,6 +678,8 @@ enum McpShape {
     RootNotObject,
     /// The servers key exists and is not an object or table.
     ServersNotTable(&'static str),
+    /// A key that holds a list exists and is not an array.
+    NotList(&'static str),
     /// A `/*` comment never closes.
     UnclosedComment,
     /// An Omnigent server file without exactly one top-level `name: rift`.
@@ -563,6 +693,7 @@ impl fmt::Display for McpShape {
                 formatter.write_str("the document's top level is not a JSON object")
             }
             Self::ServersNotTable(key) => write!(formatter, "the `{key}` key is not an object"),
+            Self::NotList(key) => write!(formatter, "the `{key}` key is not an array"),
             Self::UnclosedComment => formatter.write_str("a `/*` comment never closes"),
             Self::NotRiftServer => {
                 formatter.write_str("the file does not carry exactly one top-level `name: rift`")
@@ -614,15 +745,26 @@ impl McpAction {
     }
 }
 
+/// What a configuration file `rift configure mcp` handled carries for Rift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum McpEntry {
+    /// The `rift` MCP server entry.
+    Server,
+    /// The Claude Code hook that runs `rift mcp hook`.
+    Hook,
+}
+
 /// One configuration file `rift configure mcp` handled.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpFile {
     /// The configuration file as named, as [`shown`] renders it.
     path: String,
+    entry: McpEntry,
     action: McpAction,
 }
 
-/// `rift configure mcp --json`: each configuration file and what happened to its `rift` entry.
+/// `rift configure mcp --json`: each configuration file and what happened to its `rift` entry or hook.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpOutcome {
     files: Vec<McpFile>,
@@ -653,20 +795,39 @@ impl Report for ConfigureOutcome {
                 .files
                 .iter()
                 .map(|file| {
-                    let (glyph, text) = match file.action {
-                        McpAction::Created => (Glyph::Write, "wrote the rift MCP server entry to "),
-                        McpAction::Updated => {
-                            (Glyph::Write, "updated the rift MCP server entry in ")
+                    let (glyph, text) = match (file.entry, file.action) {
+                        (McpEntry::Hook, McpAction::Created) => {
+                            (Glyph::Write, "wrote the rift hook to ")
                         }
-                        McpAction::Unchanged => {
-                            (Glyph::Idle, "the rift MCP server entry is current in ")
+                        (McpEntry::Hook, McpAction::Updated) => {
+                            (Glyph::Write, "updated the rift hook in ")
                         }
-                        McpAction::Removed => {
-                            (Glyph::Clean, "removed the rift MCP server entry from ")
+                        (McpEntry::Hook, McpAction::Unchanged) => {
+                            (Glyph::Idle, "the rift hook is current in ")
                         }
-                        McpAction::Absent => {
-                            (Glyph::Idle, "no rift MCP server entry to remove from ")
+                        (McpEntry::Hook, McpAction::Removed) => {
+                            (Glyph::Clean, "removed the rift hook from ")
                         }
+                        (McpEntry::Hook, McpAction::Absent) => {
+                            (Glyph::Idle, "no rift hook to remove from ")
+                        }
+                        (McpEntry::Server, action) => match action {
+                            McpAction::Created => {
+                                (Glyph::Write, "wrote the rift MCP server entry to ")
+                            }
+                            McpAction::Updated => {
+                                (Glyph::Write, "updated the rift MCP server entry in ")
+                            }
+                            McpAction::Unchanged => {
+                                (Glyph::Idle, "the rift MCP server entry is current in ")
+                            }
+                            McpAction::Removed => {
+                                (Glyph::Clean, "removed the rift MCP server entry from ")
+                            }
+                            McpAction::Absent => {
+                                (Glyph::Idle, "no rift MCP server entry to remove from ")
+                            }
+                        },
                     };
                     StatusLine::new(glyph).text(text).value(file.path.clone())
                 })
@@ -860,9 +1021,14 @@ fn configure_mcp(
         )],
         None => agents
             .iter()
-            .map(|agent| {
+            .flat_map(|agent| {
                 let locations = agent.locations();
-                (PathBuf::from(locations.mcp), locations.format)
+                let hook = locations
+                    .hook
+                    .map(|settings| (PathBuf::from(settings), McpFormat::ClaudeHook));
+                [Some((PathBuf::from(locations.mcp), locations.format)), hook]
+                    .into_iter()
+                    .flatten()
             })
             .collect(),
     };
@@ -888,6 +1054,7 @@ fn configure_mcp(
         }
         files.push(McpFile {
             path: shown(&plan.path),
+            entry: plan.format.entry(),
             action: plan.merged.action,
         });
     }
