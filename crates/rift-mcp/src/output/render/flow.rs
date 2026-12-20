@@ -69,6 +69,23 @@ fn place(step: &CandidateFlowStep) -> Option<String> {
     })
 }
 
+/// Writes the head of an answer without a flow: the requested pair, then its context line.
+///
+/// # Errors
+///
+/// Returns the first failure of the writer.
+pub(super) fn no_flow(
+    out: &mut TextWriter,
+    head: &str,
+    contexts: &[(&str, &rift_protocol::context::AnswerContext)],
+) -> Result<(), TextError> {
+    out.raw_line(0, head)?;
+    for (label, context) in contexts {
+        out.raw_line(0, &format!("{label}: {context}"))?;
+    }
+    Ok(())
+}
+
 /// Writes the sentence for each symbol whose calls have several possible targets.
 ///
 /// # Errors

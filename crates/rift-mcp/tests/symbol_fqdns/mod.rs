@@ -83,7 +83,10 @@ async fn main_only_rust_symbols_answer_search_symbols_edges_and_flows() -> TestR
     let flows = call_retrying_acceptance(&client, tool_request("flows", &request)).await?;
     assert_eq!(
         flows["flows"],
-        json!([{"steps": [{"symbol": main}, {"symbol": print_root, "kind": "calls"}]}]),
+        json!([{"steps": [
+            {"symbol": main, "path": "src/main.rs", "line": 1},
+            {"symbol": print_root, "kind": "calls", "path": "src/main.rs", "line": 2}
+        ]}]),
         "{flows}"
     );
     client.cancel().await?;

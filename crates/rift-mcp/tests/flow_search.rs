@@ -71,11 +71,19 @@ const RUST_ENGINE: &str =
     "[languages.rust.lsp]\ncommand = ['rustup', 'run', '1.98', 'rust-analyzer']\n";
 const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
-fn fixture_context(root: &std::path::Path) -> Value {
-    serde_json::json!({
-        "value": "worktree=.",
-        "worktree": root.display().to_string()
-    })
+/// The context of `answer`, after checking that it reads `value` in the checkout `worktree`.
+fn answer_context(answer: &Value, value: &str, worktree: &std::path::Path) -> TestResult<Value> {
+    let context = answer["context"].clone();
+    assert_eq!(context["value"], value, "{answer}");
+    let named = context["worktree"]
+        .as_str()
+        .ok_or("the context names its worktree")?;
+    assert_eq!(
+        std::fs::canonicalize(named)?,
+        std::fs::canonicalize(worktree)?,
+        "{answer}"
+    );
+    Ok(context)
 }
 
 fn sparql(query: String) -> QueryParams {
@@ -249,7 +257,7 @@ async fn flows_tool_reads_paths_from_a_subfolder_of_a_linked_worktree() -> TestR
 
 async fn flows_from_subfolder(linked: bool) -> TestResult {
     let repository = tempfile::tempdir()?;
-    let root = repository.path().join("packages/app");
+    let root = repository.path().join("packages").join("app");
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join(JAVASCRIPT_PATH), JAVASCRIPT_SOURCE)?;
     std::fs::write(
@@ -262,7 +270,7 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
     rift_history::fixture::init(repository.path());
     rift_history::fixture::commit_all(repository.path(), "fixture");
     let linked_parent = tempfile::tempdir()?;
-    let root = if linked {
+    let (root, checkout) = if linked {
         let worktree = linked_parent.path().join("agent-a");
         rift_history::fixture::git(
             repository.path(),
@@ -275,9 +283,9 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
                 "HEAD",
             ],
         );
-        worktree.join("packages/app")
+        (worktree.join("packages").join("app"), worktree)
     } else {
-        root
+        (root, repository.path().to_path_buf())
     };
     let (client, task) = workspace_client::served_root(&root).await?;
     let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
@@ -308,8 +316,13 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
             "from": entry,
             "to": finish,
             "revision": answer["revision"],
-            "context": {"value": if linked {"worktree=agent-a"} else {"worktree=."}, "worktree": root.display().to_string()},
-            "flows": expected_flows
+            "context": answer_context(
+                &answer,
+                if linked { "worktree=agent-a" } else { "worktree=." },
+                &checkout
+            )?,
+            "flows": expected_flows,
+            "page": 1
         })
     );
     for step in answer["flows"]
@@ -318,14 +331,8 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
         .iter()
         .flat_map(|flow| flow["steps"].as_array().into_iter().flatten())
     {
-        let worktree = answer["context"]["worktree"]
-            .as_str()
-            .ok_or("the context names its root")?;
         let path = step["path"].as_str().ok_or("a step names its path")?;
-        assert_eq!(
-            std::fs::read_to_string(std::path::Path::new(worktree).join(path))?,
-            JAVASCRIPT_SOURCE
-        );
+        assert_eq!(std::fs::read_to_string(root.join(path))?, JAVASCRIPT_SOURCE);
     }
     client.cancel().await?;
     task.await?;
@@ -399,7 +406,7 @@ async fn flows_tool_names_the_caller_of_a_call_with_several_targets() -> TestRes
             "from": caller,
             "to": unreached,
             "revision": answer["revision"],
-            "context": fixture_context(fixture.path()),
+            "context": answer_context(&answer, "worktree=.", fixture.path())?,
             "reason": "no_results_found",
             "several_targets": [{"symbol": caller, "calls": 1}]
         })
@@ -439,12 +446,13 @@ fn unreached() {}
             "from": entry,
             "to": finish,
             "revision": answer["revision"],
-            "context": fixture_context(fixture.path()),
+            "context": answer_context(&answer, "worktree=.", fixture.path())?,
             "flows": [{"steps": [
                 {"symbol": entry, "path": RUST_PATH, "line": 2},
                 {"symbol": middle, "kind": "calls", "path": RUST_PATH, "line": 3},
                 {"symbol": finish, "kind": "calls", "path": RUST_PATH, "line": 7}
-            ]}]
+            ]}],
+            "page": 1
         })
     );
     let tools = client.list_all_tools().await?;
@@ -470,7 +478,7 @@ fn unreached() {}
             "from": entry,
             "to": unreached,
             "revision": answer["revision"],
-            "context": fixture_context(fixture.path()),
+            "context": answer_context(&answer, "worktree=.", fixture.path())?,
             "reason": "no_results_found"
         })
     );

@@ -3718,15 +3718,14 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
                 line,
                 "",
                 "rift://symbol/rust/example_project/config#load_default_config",
-                "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
-                "commit 1f2080e4",
+                "↳ calls | rift://symbol/rust/example_project/config#parse_config",
             ])
         );
         let mut empty = walked_flows(Vec::new());
         *empty.context_mut() = Some(context.clone());
         let no_flow = "no flow from rift://symbol/rust/example_project/config#load_default_config \
                        to rift://symbol/rust/example_project/config#parse_config";
-        assert_element_head("no flow", &rendered(&empty), no_flow, line);
+        assert_eq!(rendered(&empty), format!("{no_flow}\n{line}\n"));
 
         let search: crate::output::QueryOutput = QueryReadResult::Results(Box::new(QueryResult {
             context: Some(context.clone()),
