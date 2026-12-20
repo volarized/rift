@@ -164,9 +164,9 @@ async fn assert_reads_across_projects(
         let request = crate::workspace_client::symbol_source_request(id, &context, "lib.rs")?;
         let answer = proxied_call(client, "edges", &request).await?;
         let entry = &answer["symbols"][0];
-        assert_eq!(entry["fqdn"], request["fqdn"], "{answer}");
+        assert_eq!(entry["fqdn"], request["symbol"], "{answer}");
         let symbols = proxied_call(client, "symbols", &request).await?;
-        assert_eq!(symbols["fqdn"], request["fqdn"]);
+        assert_eq!(symbols["fqdn"], request["symbol"]);
         assert_eq!(
             entry["candidates"][0]["sources"][0], symbols["candidates"][0]["sources"][0]["uri"],
             "edges and symbols select the same project contribution"
@@ -209,7 +209,7 @@ async fn assert_exact_profile_reads(
     let found = proxied_call(
         client,
         "symbols",
-        &json!({"fqdn": profile_id, "context": context}),
+        &crate::workspace_client::symbol_source_request(profile_id, &context, "lib.rs")?,
     )
     .await?;
     let found: SymbolCandidatesResult = serde_json::from_value(found)?;

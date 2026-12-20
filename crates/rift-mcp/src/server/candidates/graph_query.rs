@@ -238,7 +238,7 @@ impl RiftMcp {
 
     pub(in crate::server) async fn graph_query_in_context(
         &self,
-        params: QueryParams,
+        mut params: QueryParams,
         context: Option<rift_protocol::context::ReadContext>,
     ) -> Result<Json<QueryOutput>, ToolFailure> {
         accept_query_page(&params)?;
@@ -271,6 +271,7 @@ impl RiftMcp {
                     .into(),
             ));
         };
+        read_recorded_release(&mut params, &revision);
         let search_configuration = &resolved
             .published
             .configuration
@@ -690,6 +691,18 @@ fn release_selection(
     Ok(Some((owner, source)))
 }
 
+/// Drops a requested release that `selected` replaced: the recorded release reads the
+/// served index, as a read that names no release does.
+fn read_recorded_release(params: &mut QueryParams, selected: &rift_protocol::revision::Revision) {
+    if params
+        .revision
+        .as_ref()
+        .is_some_and(|requested| requested.release_version().is_some() && requested != selected)
+    {
+        params.revision = None;
+    }
+}
+
 /// A collected exact selection uses its dependency publication, while a local query
 /// uses the served index revision. Conflicting release selection remains unavailable.
 fn selected_query_revision(
@@ -707,9 +720,6 @@ fn selected_query_revision(
         resolved.published.reads.accept_revision(requested)?;
         return resolved.published.reads.served_revision().map(Some);
     };
-    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
-        return Ok(None);
-    }
     let configuration = resolved.published.configuration.global_configuration();
     let owner = context.address_namespace();
     let registry = match &owner {
@@ -718,10 +728,20 @@ fn selected_query_revision(
         }
         _ => None,
     };
-    Ok(resolved
-        .published
-        .reads
-        .dependency_context()
+    let dependencies = resolved.published.reads.dependency_context();
+    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
+        // The release the workspace records is the one its served index already reads.
+        let recorded = dependencies
+            .select_release_origin(&owner, registry.as_ref(), None)
+            .ok()
+            .flatten()
+            .is_some_and(|(revision, _)| &revision == requested);
+        if !recorded {
+            return Ok(None);
+        }
+        return resolved.published.reads.served_revision().map(Some);
+    }
+    Ok(dependencies
         .select_release_origin(&owner, registry.as_ref(), Some(requested))
         .ok()
         .flatten()

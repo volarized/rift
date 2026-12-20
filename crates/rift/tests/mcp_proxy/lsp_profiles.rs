@@ -135,11 +135,20 @@ fn hit(answer: &Value) -> TestResult<ProfileSymbol> {
     })
 }
 
+/// A `symbols` request for `id` in the profile `context` names.
+fn profile_request(id: &str, context: &SymbolNamespace) -> Value {
+    let mut request = json!({"symbol": id});
+    if let SymbolNamespace::ProfileLocal { name } = context {
+        request["context"] = json!(format!("profile={name}"));
+    }
+    request
+}
+
 async fn symbol_read(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     hit: &ProfileSymbol,
 ) -> TestResult<Value> {
-    let request = json!({"fqdn": hit.id, "context": hit.context});
+    let request = profile_request(hit.id.as_str(), &hit.context);
     let answer = proxied_call(client, "symbols", &request).await?;
     let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
     let SymbolCandidatesResult {
@@ -147,7 +156,7 @@ async fn symbol_read(
     } = result;
     assert_eq!(
         fqdn.as_str(),
-        request["fqdn"].as_str().ok_or("public address")?,
+        request["symbol"].as_str().ok_or("public address")?,
         "{answer}"
     );
     assert_eq!(candidates.len(), 1, "{answer}");
@@ -202,7 +211,7 @@ async fn named_missing_read(
         &identity.path().with_declarations(declarations),
     )?;
     for _ in 0..2 {
-        let arguments = json!({"fqdn": missing, "context": hit.context});
+        let arguments = profile_request(missing.as_str(), &hit.context);
         let response = within(
             "named missing symbol",
             client.call_tool(
@@ -247,12 +256,8 @@ async fn caller_read(
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let caller = query::iri(&rows[0], "symbol")?;
-    let candidates = proxied_call(
-        client,
-        "symbols",
-        &json!({"fqdn": caller, "context": hit.context}),
-    )
-    .await?;
+    let candidates =
+        proxied_call(client, "symbols", &profile_request(caller, &hit.context)).await?;
     assert_eq!(
         candidates["candidates"]
             .as_array()

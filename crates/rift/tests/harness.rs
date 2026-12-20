@@ -1926,6 +1926,7 @@ pub(crate) async fn await_workspace_ready(client: &RunningService<RoleClient, ()
         Some(
             [
                 "row 1 | page 1/1",
+                "context: worktree=. (main worktree)",
                 "",
                 "| result |",
                 "| ------ |",
