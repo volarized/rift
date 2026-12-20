@@ -68,6 +68,31 @@ impl FlowEndpoint {
             Self::Selection(selection) => selection.source.as_mut(),
         }
     }
+
+    /// Whether this endpoint, as an answer wrote it, is the `requested` one: the same
+    /// endpoint, or the same with the worktree named where `requested` selects the served
+    /// worktree with `worktree=local`.
+    #[must_use]
+    pub fn echoes(&self, requested: &Self) -> bool {
+        if self == requested {
+            return true;
+        }
+        let (Some(answered), Some(selected)) = (self.source(), requested.source()) else {
+            return false;
+        };
+        if !answered.names_served_worktree(selected) {
+            return false;
+        }
+        let mut served = self.clone();
+        match (
+            served.source_mut(),
+            answered.with_selector("worktree", "local"),
+        ) {
+            (Some(source), Ok(local)) => *source = local,
+            _ => return false,
+        }
+        &served == requested
+    }
 }
 
 /// One end of a flow in a `flows` call: a symbol address or a source address.
@@ -373,7 +398,9 @@ impl FlowsToolResult {
     #[must_use]
     pub fn is_valid_for_request(&self, request: &FlowsToolParams) -> bool {
         let (Self::Unavailable { revision, .. } | Self::Flows { revision, .. }) = self;
-        let echoed = self.endpoints() == (&request.from, &request.to)
+        let (from, to) = self.endpoints();
+        let echoed = from.echoes(&request.from)
+            && to.echoes(&request.to)
             && (revision.answers_for(&request.context)
                 || (request.context.is_local()
                     && request.from.source().is_some_and(|source| {
@@ -473,6 +500,30 @@ mod tests {
         };
         *revision = Revision::parse(TREE)?;
         assert!(!answer.is_valid_for_request(&request));
+        Ok(())
+    }
+
+    #[test]
+    fn a_served_worktree_endpoint_accepts_the_worktree_the_answer_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = |worktree: &str, path: &str| {
+            format!(
+                "rift://source?namespace=local&project=local&worktree={worktree}&path={path}#0-4"
+            )
+        };
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": source("local", "a.rs"), "to": TO
+        }))?;
+        let answer = |from: String| -> Result<FlowsToolResult, serde_json::Error> {
+            serde_json::from_value(json!({"from": from, "to": TO, "revision": TREE, "flows": []}))
+        };
+        assert!(answer(source("local", "a.rs"))?.is_valid_for_request(&request));
+        assert!(answer(source("agent-a", "a.rs"))?.is_valid_for_request(&request));
+        assert!(!answer(source("agent-a", "b.rs"))?.is_valid_for_request(&request));
+        let named: FlowsToolParams = serde_json::from_value(json!({
+            "from": source("agent-a", "a.rs"), "to": TO
+        }))?;
+        assert!(!answer(source("codex-1", "a.rs"))?.is_valid_for_request(&named));
         Ok(())
     }
 
