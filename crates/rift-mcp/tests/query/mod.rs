@@ -127,18 +127,21 @@ fn revision_context(
 pub(crate) fn tool_params(
     parameters: &QueryParams,
 ) -> TestResult<rift_protocol::query::QueryToolParams> {
-    let context = parameters
+    let revision = parameters
         .revision
         .as_ref()
         .map(revision_context)
-        .transpose()?
-        .unwrap_or_default();
+        .transpose()?;
     let profile = match &parameters.context {
         rift_protocol::identity::SymbolNamespace::ProfileLocal { name } => Some(name.as_str()),
         _ => None,
     };
+    // A selection of nothing passes no context, which reads the worktree the connection
+    // serves; a written context names the main worktree unless it names another.
+    let context = (revision.is_some() || profile.is_some())
+        .then(|| revision.unwrap_or_default().with_profile(profile));
     Ok(rift_protocol::query::QueryToolParams {
-        context: Some(context.with_profile(profile)),
+        context,
         query: parameters.query.clone(),
         include: parameters.include.clone(),
         page: parameters.page,

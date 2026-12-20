@@ -2042,7 +2042,7 @@ fn caller_source_range(
 }
 
 #[tokio::test]
-async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
+async fn proxy_query_page_reads_the_files_after_an_edit_and_a_removal() -> TestResult {
     use workspace_client::query;
     let directory = laid_out_workspace(
         &[
@@ -2094,7 +2094,8 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         })
         .ok_or("source bytes")?;
     assert_eq!(returned, source);
-    let pinned = serde_json::to_value(query::tool_params(&query::result_page(&request, 1))?)?;
+    // A page names no stored answer: the same request reads the files as they are now.
+    let page = serde_json::to_value(query::tool_params(&query::result_page(&request, 1))?)?;
     for removed in [false, true] {
         if removed {
             fs::remove_file(root.join("lib.rs"))?;
@@ -2117,19 +2118,14 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         }
         assert!(
             observed,
-            "current index must observe the edit or removal before the held read"
+            "current index must observe the edit or removal before the page read"
         );
-        let failure = workspace_client::failed_call(
-            client
-                .call_tool(
-                    CallToolRequestParams::new("search")
-                        .with_arguments(pinned.as_object().cloned().ok_or("pinned request")?),
-                )
-                .await,
-        )?;
+        let reread = proxied_call(&client, "search", &page).await?;
         assert_eq!(
-            failure.code,
-            rift_protocol::error::ErrorCode::ResourceNotFound
+            query::rows(&reread)?,
+            &[] as &[serde_json::Value],
+            "the page reads the files after the {}: {reread}",
+            if removed { "removal" } else { "edit" }
         );
     }
     client.cancel().await?;
