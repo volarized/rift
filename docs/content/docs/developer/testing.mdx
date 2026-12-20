@@ -175,7 +175,9 @@ just rust-gate
 
 The repository's Git hook runs the quick gate before each commit. The gate checks formatting,
 dashes, generated files, locked workspace metadata, all-target and all-feature compilation, crate
-boundaries, and strict Clippy. Install the hook after syncing the development environment:
+boundaries, and strict Clippy. The generated-files check, `just generate-check`, builds the schema
+exporter and the two docs captures in one Cargo invocation, so a change to a workspace crate
+recompiles it once. Install the hook after syncing the development environment:
 
 ```sh
 uv sync --locked --project dev --group dev
