@@ -17,13 +17,14 @@ impl RiftMcp {
     {
         let mut request = selection.request.clone();
         if let Some(context) = &selection.context {
-            let (_, release) =
-                rift_protocol::identity::candidate_context(Some(context)).map_err(read_failure)?;
+            rift_protocol::identity::candidate_context(Some(context)).map_err(read_failure)?;
             let (commit, _) = self
                 .call_context(Some(context))
                 .await
                 .map_err(read_failure)?;
-            request.revision = release.or(commit);
+            // A release names no tree of the project, so a search under a package context
+            // reads the served files; the query checks the release against the recorded one.
+            request.revision = commit;
             if let Some(profile) = context.profile() {
                 request.scope = rift_protocol::read::SearchScope::ProfileLocal {
                     name: profile.to_owned(),

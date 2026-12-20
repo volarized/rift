@@ -282,7 +282,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         let request = crate::workspace_client::symbol_source_request(&id, &context, source_path)?;
         let answer = proxied_call(&client, "symbols", &request).await?;
         let candidate = &answer["candidates"][0];
-        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{answer}");
+        assert_eq!(candidate["symbol"]["fqdn"], request["symbol"], "{answer}");
         assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
         let expected = container.map(|path| format!("rift://symbol/{path}"));
         let enclosing = proxied_call(
@@ -361,7 +361,6 @@ async fn declaration_pages(
         (
             "symbols",
             {
-                request["revision"] = json!(revision);
                 request["page"] = json!(2);
                 request
             },

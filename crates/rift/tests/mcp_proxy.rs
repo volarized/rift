@@ -971,6 +971,7 @@ fn text_of(result: &CallToolResult) -> TestResult<&str> {
 fn assert_term_kind_text(text: &str) -> TestResult {
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("row 1 | page 1/1"));
+    assert_eq!(lines.next(), Some("context: worktree=. (main worktree)"));
     assert_eq!(lines.next(), Some(""));
     assert!(
         lines
@@ -1137,8 +1138,9 @@ async fn assert_paged_index_text(
 ) -> TestResult {
     let max_results = rift_protocol::read::MAX_RESULTS_DEFAULT;
     let total = max_results + 1;
-    let mut expected =
-        format!("rows 1-{max_results} of {total} | page 1/2\n\n| ?index |\n| ------ |\n");
+    let mut expected = format!(
+        "rows 1-{max_results} of {total} | page 1/2\ncontext: worktree=. (main worktree)\n\n| ?index |\n| ------ |\n"
+    );
     for index in 0..max_results {
         writeln!(expected, "| {index:<6} |")?;
     }
@@ -1156,7 +1158,7 @@ async fn assert_paged_index_text(
     assert_eq!(
         text_of(&held)?,
         format!(
-            "row {total} of {total} | page 2/2\n\n| ?index |\n| ------ |\n| {max_results:<6} |\n"
+            "row {total} of {total} | page 2/2\ncontext: worktree=. (main worktree)\n\n| ?index |\n| ------ |\n| {max_results:<6} |\n"
         )
     );
     Ok(())
@@ -1222,7 +1224,7 @@ async fn a_failing_tool_call_returns_the_same_error_text_through_both_proxies() 
         ),
         (
             "edges",
-            json!({"fqdn": entry, "source": "rift://source?namespace=local&path=other.mjs"}),
+            json!({"symbol": entry, "source": "rift://source?namespace=local&path=other.mjs"}),
             ErrorCode::InvalidRequest,
         ),
         (
@@ -2076,7 +2078,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         "lib.rs",
     )?;
     let exact = proxied_call(&client, "symbols", &candidate_request).await?;
-    assert_eq!(exact["fqdn"], candidate_request["fqdn"]);
+    assert_eq!(exact["fqdn"], candidate_request["symbol"]);
     let uri = exact["candidates"][0]["sources"][0]["uri"]
         .as_str()
         .ok_or("candidate source address")?;

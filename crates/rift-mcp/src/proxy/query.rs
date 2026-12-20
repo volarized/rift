@@ -410,7 +410,7 @@ impl RiftProxy {
         for service in query.retrieval_requests() {
             let mut request = service.request.clone();
             let route = if let Some(context) = &service.context {
-                let (_, release) = rift_protocol::identity::candidate_context(Some(context))?;
+                rift_protocol::identity::candidate_context(Some(context))?;
                 let mut routed = producer_request("search_retrieval", &request)?;
                 routed.arguments.get_or_insert_default().insert(
                     "context".into(),
@@ -418,11 +418,13 @@ impl RiftProxy {
                 );
                 let route = self.call_route(&routed).await?;
                 let context = self.combined_context(&routed).await?;
-                request.revision = release.or(context
+                // A release names no tree of the project, so a search under a package
+                // context reads the served files.
+                request.revision = context
                     .commit
                     .as_deref()
                     .map(Revision::commit)
-                    .transpose()?);
+                    .transpose()?;
                 if let Some(profile) = service
                     .context
                     .as_ref()
