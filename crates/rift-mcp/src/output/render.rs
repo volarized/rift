@@ -269,10 +269,7 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 several_targets,
                 ..
             } => {
-                out.raw_line(0, &no_flow)?;
-                for (label, context) in &context {
-                    out.raw_line(0, &format!("{label}: {context}"))?;
-                }
+                flow::no_flow(out, &no_flow, &context)?;
                 if !several_targets.is_empty() {
                     out.blank_line()?;
                     flow::several_targets(out, several_targets)?;
@@ -286,7 +283,7 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 flows, page, more, ..
             } => {
                 if flows.is_empty() {
-                    layout::element(out, &no_flow, &context)?;
+                    flow::no_flow(out, &no_flow, &context)?;
                 }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
