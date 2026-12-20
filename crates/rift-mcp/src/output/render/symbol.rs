@@ -21,6 +21,7 @@ pub(super) fn canonical(
         candidates,
         pagination,
         library,
+        closest,
     } = result;
     if let Some(library) = library {
         super::layout::element(
@@ -29,6 +30,18 @@ pub(super) fn canonical(
             &super::layout::context_label(context),
         )?;
         return out.raw_line(0, UNREAD_LIBRARY);
+    }
+    if pagination.total == 0 {
+        let sentence = if closest.is_empty() {
+            format!("{fqdn} does not exist.")
+        } else {
+            format!("{fqdn} does not exist. Closest:")
+        };
+        super::layout::element(out, &sentence, &super::layout::context_label(context))?;
+        for address in closest {
+            out.raw_line(0, address.as_str())?;
+        }
+        return Ok(());
     }
     super::layout::element(out, fqdn.as_str(), &super::layout::context_label(context))?;
     if pagination.pages > 0 || pagination.page > 1 {

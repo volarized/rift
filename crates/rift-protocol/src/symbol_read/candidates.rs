@@ -284,7 +284,16 @@ pub struct SymbolCandidatesResult {
     /// Rift does not read that library, so it cannot check whether the symbol exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = SYMBOL_CLOSEST_MAX))]
+    pub closest: Vec<SymbolAddress>,
 }
+
+/// Most closest addresses one missing symbol answers.
+pub const SYMBOL_CLOSEST_MAX: usize = 2;
 
 impl SymbolCandidatesResult {
     /// Checks the selected address, complete binding, source metadata and source page.
@@ -295,9 +304,12 @@ impl SymbolCandidatesResult {
             candidates,
             pagination,
             library,
+            closest,
         } = self;
         fqdn == &request.fqdn
             && (library.is_none() || candidates.is_empty())
+            && (closest.is_empty() || (candidates.is_empty() && library.is_none()))
+            && closest.len() <= SYMBOL_CLOSEST_MAX
             && request.accepts_page(
                 pagination,
                 candidates
@@ -365,6 +377,7 @@ impl SymbolCandidatesResult {
             candidates: page,
             pagination,
             library: None,
+            closest: Vec::new(),
         }
     }
 }

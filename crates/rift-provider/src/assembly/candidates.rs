@@ -255,6 +255,7 @@ impl SymbolCandidateCatalog {
             candidates: page,
             pagination,
             library: None,
+            closest: Vec::new(),
         })
     }
     fn selected<'catalog>(

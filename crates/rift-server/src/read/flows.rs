@@ -227,7 +227,7 @@ fn endpoint_error(
             Err(error) => return error,
         };
         detail.push_str(". Closest:");
-        for id in closest_symbols(symbol, view.objects().map(|(id, _)| id)) {
+        for id in super::symbol::closest_symbols(symbol, view.objects().map(|(id, _)| id)) {
             detail.push_str("\n  ");
             detail.push_str(id.as_str());
         }
@@ -276,38 +276,6 @@ fn endpoint_error(
         "flows",
         &SymbolReadErrorContext::new(&detail, "max_results"),
     )
-}
-
-fn closest_symbols<'a>(
-    symbol: &rift_protocol::identity::SymbolAddress,
-    symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
-) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
-    let language = symbol.language();
-    let module = symbol.path().module().to_vec();
-    let mut closest = Vec::with_capacity(2);
-    for id in symbols.filter(|id| id.language() == language) {
-        let rank = (
-            id.path().module() == module,
-            id.as_str()
-                .bytes()
-                .zip(symbol.as_str().bytes())
-                .take_while(|(left, right)| left == right)
-                .count(),
-        );
-        let position = closest
-            .iter()
-            .position(
-                |(other_rank, other): &(_, &rift_protocol::identity::SymbolAddress)| {
-                    rank > *other_rank || (rank == *other_rank && id < *other)
-                },
-            )
-            .unwrap_or(closest.len());
-        if position < 2 {
-            closest.insert(position, (rank, id));
-            closest.truncate(2);
-        }
-    }
-    closest.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The visits one endpoint selects.
@@ -425,28 +393,4 @@ fn walk_warnings(walked: &FlowWalk) -> Vec<ReadWarning> {
 
 fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
     (!binding.is_empty()).then(|| binding.clone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::closest_symbols;
-    use rift_protocol::identity::SymbolAddress;
-
-    #[test]
-    fn closest_names_prefer_the_same_language_and_module() {
-        let requested =
-            SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
-                .expect("symbol");
-        let names = [
-            "rift://symbol/typescript/example_project/config#load_confg",
-            "rift://symbol/rust/example_project/other#load_confg",
-            "rift://symbol/rust/example_project/config#parse_config",
-            "rift://symbol/rust/example_project/config#load_config",
-            "rift://symbol/rust/example_project/config#load_default_config",
-        ]
-        .map(|name| SymbolAddress::parse(name).expect("symbol"));
-        let expected = vec![&names[3], &names[4]];
-        assert_eq!(closest_symbols(&requested, names.iter()), expected);
-        assert_eq!(closest_symbols(&requested, names.iter().rev()), expected);
-    }
 }
