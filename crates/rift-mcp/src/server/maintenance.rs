@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AssembleOptions, RiftMcp, absolute_root};
 use crate::blocking::WorkerLanes;
+use crate::collection_gate::{CollectionBuild, CollectionPriority, CollectionTurn};
 use crate::index_management::{
     IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind, sync_warnings,
     unavailable,
@@ -238,6 +239,7 @@ pub(crate) async fn sync_workspace(
             (mode, max_revisions),
             None,
             (&pages, &report),
+            None,
         )
         .await?;
         let mut warnings = sync_warnings(&published.reads);
@@ -284,6 +286,7 @@ impl RiftMcp {
     pub(crate) async fn sync_served(
         &self,
         (mode, max_revisions): (SyncMode, Option<u64>),
+        ticket: &CollectionBuild,
         progress: &(impl Fn(IndexProgress) + Sync),
     ) -> Result<SyncResult, RiftError> {
         let root = self.root.clone();
@@ -297,6 +300,12 @@ impl RiftMcp {
         let pages = PagesReport::default();
         let work = async {
             let published = self.prepared("sync index").await?;
+            let mut admission = Admission {
+                ticket,
+                cancellation: cancellation.clone(),
+                held: None,
+            };
+            admission.held = Some(admission.admit().await?);
             let files = start_writing(&published, &writing);
             progress(IndexCounts::capture(&published.reads).prepared());
             let index = self.search_index_handle();
@@ -314,6 +323,7 @@ impl RiftMcp {
                     (mode, max_revisions),
                     Some(&*self.published),
                     (&pages, progress),
+                    Some(&mut admission),
                 ),
                 history
             );
@@ -334,13 +344,11 @@ impl RiftMcp {
         })
     }
 
-    /// The place of this worktree's build in the line for the collection lane, `1` for
-    /// the next one, while its preparation waits for its first turn: none once the build
-    /// held a turn or no preparation is pending.
-    pub(crate) async fn collection_place(&self) -> Option<u64> {
-        let (published, _) = self.published.read().await.snapshot();
-        published.preparation.as_ref()?;
-        self.lanes.gate.place(&self.root)
+    /// Registers a sync of this worktree in the line for the collection lane at asked
+    /// priority. The sync keeps the ticket until it ends: its place counts from the
+    /// request, through the workspace preparation, until its first turn.
+    pub(crate) fn sync_ticket(&self) -> CollectionBuild {
+        self.lanes.gate.build(&self.root, CollectionPriority::Asked)
     }
 
     /// The publication once the server's workspace preparation finished, waiting at most
@@ -429,6 +437,7 @@ async fn write_publication(
     (mode, max_revisions): (SyncMode, Option<u64>),
     current: Option<&RwLock<IndexState>>,
     (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
+    mut admission: Option<&mut Admission<'_>>,
 ) -> Result<(Arc<PublishedWorkspace>, Vec<SyncWarning>), RiftError> {
     let content_cache = lanes.content_cache();
     let commits_max = max_revisions.map_or_else(
@@ -445,6 +454,10 @@ async fn write_publication(
     let seed_visibility = visibility.clone();
     let fill_policy = derivation.clone();
     let seed_files = Arc::clone(files);
+    let turn = match admission.as_deref_mut() {
+        Some(admission) => Some(admission.admit().await?),
+        None => None,
+    };
     lanes
         .collection
         .run_with_cancellation(
@@ -461,6 +474,7 @@ async fn write_publication(
             },
         )
         .await?;
+    drop(turn);
     let write = match mode {
         SyncMode::Initial => LexicalWrite::Whole,
         SyncMode::Full => LexicalWrite::Refresh,
@@ -486,6 +500,10 @@ async fn write_publication(
     let fill_cache = content_cache.clone();
     let fill_cancellation = cancellation.clone();
     let syntax_files = Arc::clone(files);
+    let turn = match admission {
+        Some(admission) => Some(admission.admit().await?),
+        None => None,
+    };
     lanes
         .collection
         .run_with_cancellation(
@@ -502,6 +520,7 @@ async fn write_publication(
             },
         )
         .await?;
+    drop(turn);
     files.finish();
     let (done, total) = files.read();
     progress(IndexProgress::Files { done, total });
@@ -514,6 +533,29 @@ async fn write_publication(
     )
     .await;
     Ok((published, warnings))
+}
+
+/// A served sync's turns of the collection lane: its ticket asks for each, and the first
+/// one is taken before the sync reports its first step, so the sync is queued until then.
+struct Admission<'ticket> {
+    ticket: &'ticket CollectionBuild,
+    cancellation: CancellationToken,
+    /// The turn taken ahead for the next collection run.
+    held: Option<CollectionTurn>,
+}
+
+impl Admission<'_> {
+    /// Takes the next turn for this sync, or the one already taken, and answers it for the
+    /// collection run it covers.
+    async fn admit(&mut self) -> Result<CollectionTurn, RiftError> {
+        if let Some(turn) = self.held.take() {
+            return Ok(turn);
+        }
+        self.ticket
+            .turn(&self.cancellation)
+            .await
+            .ok_or_else(stopped)
+    }
 }
 
 /// Fills search rows for file versions of retained commits the served tree no longer

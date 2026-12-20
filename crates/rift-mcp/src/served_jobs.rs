@@ -406,19 +406,14 @@ mod tests {
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
         let job = tokio::spawn({
             let status = Arc::clone(&status);
-            let gate = gate.clone();
             async move {
-                let place = || {
-                    let gate = gate.clone();
-                    async move { gate.place(root) }
-                };
-                let _ = run_in_line(&status, place, finished).await;
+                let _ = run_in_line(&status, || std::future::ready(own.place()), finished).await;
                 locked(&status).state = IndexJobState::Succeeded;
             }
         });
 
         // The build of agent-a registered last, so it goes first after the busy one.
-        reaches(&status, (IndexJobState::Queued, Some(3))).await?;
+        reaches(&status, (IndexJobState::Queued, Some(2))).await?;
         assert!(
             slots
                 .start(|id| Job {
@@ -433,7 +428,7 @@ mod tests {
         let other_held = tokio::time::timeout(STEP_MAX, other_turn)
             .await??
             .ok_or("agent-a takes its turn")?;
-        reaches(&status, (IndexJobState::Queued, Some(2))).await?;
+        reaches(&status, (IndexJobState::Queued, Some(1))).await?;
         drop(other_held);
         drop(other);
         let own_held = tokio::time::timeout(STEP_MAX, own_turn)
@@ -444,7 +439,6 @@ mod tests {
         tokio::time::timeout(STEP_MAX, job).await??;
         reaches(&status, (IndexJobState::Succeeded, None)).await?;
         drop(own_held);
-        drop(own);
         Ok(())
     }
 }

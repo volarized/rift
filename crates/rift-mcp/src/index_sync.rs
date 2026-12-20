@@ -13,6 +13,7 @@ use rift_protocol::lock::{
 };
 
 use crate::RiftMcp;
+use crate::collection_gate::CollectionBuild;
 use crate::http::{INDEX_SYNC_PATH, IdleTracker};
 use crate::index_management::{IndexProgress, SyncMode};
 use crate::served_jobs::{
@@ -32,22 +33,17 @@ impl JobStatus for IndexSyncStatus {
 
 impl LinedJobStatus for IndexSyncStatus {
     fn place(&mut self, place: Option<u64>) {
-        if self.state.ended() {
+        // A sync that ran does not queue again.
+        if self.state != IndexJobState::Queued {
             return;
         }
-        if let Some(place) = place.filter(|_| !started(self)) {
-            self.state = IndexJobState::Queued;
-            self.position = Some(place);
+        if place.is_some() {
+            self.position = place;
         } else {
             self.state = IndexJobState::Running;
             self.position = None;
         }
     }
-}
-
-/// Whether the sync passed a step or counted a finished file: its build held a turn.
-fn started(status: &IndexSyncStatus) -> bool {
-    !status.reached.is_empty() || status.files > 0
 }
 
 /// The recent index syncs one server ran, shared by its route handlers.
@@ -72,29 +68,27 @@ impl ServedSyncs {
     /// build holds the collection lane, or the one that waits or runs when it refreshes at
     /// least the rows asked for. A full sync asked for while an initial one waits or runs
     /// is refused with that sync's status.
-    async fn start(
-        &self,
-        request: IndexSyncRequest,
-    ) -> Result<IndexSyncStatus, Box<IndexSyncStatus>> {
-        let place = self.server.collection_place().await;
-        let started = self.jobs.start(|id| {
-            let mut status = IndexSyncStatus {
-                id,
-                mode: request.mode,
-                state: IndexJobState::Running,
-                position: None,
-                reached: Vec::new(),
-                files: 0,
-                files_total: 0,
-                symbols: 0,
-                edges: 0,
-                pages: 0,
-                revisions: 0,
-                failure: None,
-                warnings: Vec::new(),
-            };
-            status.place(place);
-            status
+    fn start(&self, request: IndexSyncRequest) -> Result<IndexSyncStatus, Box<IndexSyncStatus>> {
+        let ticket = self.server.sync_ticket();
+        let place = ticket.place();
+        let started = self.jobs.start(|id| IndexSyncStatus {
+            id,
+            mode: request.mode,
+            state: if place.is_some() {
+                IndexJobState::Queued
+            } else {
+                IndexJobState::Running
+            },
+            position: place,
+            reached: Vec::new(),
+            files: 0,
+            files_total: 0,
+            symbols: 0,
+            edges: 0,
+            pages: 0,
+            revisions: 0,
+            failure: None,
+            warnings: Vec::new(),
         });
         match started {
             Ok(status) => {
@@ -104,6 +98,7 @@ impl ServedSyncs {
                     Arc::clone(&self.idle),
                     request,
                     status,
+                    ticket,
                 ));
                 Ok(first)
             }
@@ -138,6 +133,7 @@ async fn run(
     idle: Arc<IdleTracker>,
     request: IndexSyncRequest,
     status: Arc<Mutex<IndexSyncStatus>>,
+    ticket: CollectionBuild,
 ) {
     let _active = idle.begin();
     let mode = match request.mode {
@@ -147,8 +143,8 @@ async fn run(
     let record = |progress: IndexProgress| record_step(&mut locked(&status), progress);
     let result = run_in_line(
         &status,
-        || server.collection_place(),
-        server.sync_served((mode, request.max_revisions), &record),
+        || std::future::ready(ticket.place()),
+        server.sync_served((mode, request.max_revisions), &ticket, &record),
     )
     .await;
     let mut held = locked(&status);
@@ -184,9 +180,7 @@ fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
         IndexProgress::Files { done, total } => {
             status.files = done;
             status.files_total = total;
-            if started(status) {
-                status.place(None);
-            }
+            status.place(None);
             return;
         }
         IndexProgress::SourcePrepared { symbols, edges } => {
@@ -221,7 +215,7 @@ pub(crate) async fn start_sync(State(syncs): State<ServedSyncs>, body: Bytes) ->
     if let Err(error) = crate::index_management::accept_revisions(request.max_revisions) {
         return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response();
     }
-    match syncs.start(request).await {
+    match syncs.start(request) {
         Ok(status) => json(StatusCode::ACCEPTED, &status),
         Err(running) => json(StatusCode::CONFLICT, &running),
     }

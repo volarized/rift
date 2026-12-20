@@ -2128,6 +2128,70 @@ mod tests {
         Ok(())
     }
 
+    /// Three worktrees are synced at once: each sync is accepted, none is refused, and
+    /// each ends as asked, one build after another through the collection lane. A second
+    /// round on the indexed worktrees runs through the same line.
+    #[tokio::test]
+    async fn three_concurrent_syncs_are_accepted_and_each_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
+
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let second_parent = tempfile::tempdir()?;
+        let second = add_linked_worktree(&main, second_parent.path())?;
+        let server = repository_server(&main).await?;
+        let lock = recorded_lock(&server);
+        for mode in [IndexSyncMode::Initial, IndexSyncMode::Full] {
+            let mut accepted = Vec::new();
+            for root in [&linked, &main, &second] {
+                let status = crate::request_index_sync(
+                    &lock,
+                    root,
+                    IndexSyncRequest {
+                        mode,
+                        max_revisions: Some(1),
+                    },
+                )
+                .await
+                .map_err(|failure| failure.to_string())?;
+                assert_eq!(
+                    status.position.is_some(),
+                    status.state == IndexJobState::Queued,
+                    "a sync names its place exactly while it is queued: {status:?}"
+                );
+                accepted.push((root, status));
+            }
+            for (root, mut status) in accepted {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                while !status.state.ended() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!("the sync of {} did not end", root.display()).into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    status = crate::read_index_sync(&lock, root, status.id)
+                        .await
+                        .map_err(|failure| failure.to_string())?;
+                    assert_eq!(
+                        status.position.is_some(),
+                        status.state == IndexJobState::Queued,
+                        "a sync names its place exactly while it is queued: {status:?}"
+                    );
+                }
+                assert_eq!(
+                    (status.state, &status.failure),
+                    (IndexJobState::Succeeded, &None),
+                    "the sync of {} ends as asked: {status:?}",
+                    root.display()
+                );
+            }
+        }
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// One process serves the main worktree and a linked worktree, each with its own
     /// `local` scope and tree revision, and a sync handed to it for one worktree ends
     /// without a refusal while the other is served.

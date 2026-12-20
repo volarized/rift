@@ -192,30 +192,29 @@ impl CollectionGate {
         }
     }
 
-    /// The place of `root`'s build in the line for the collection lane, `1` for the next
-    /// one: the builds of other roots that hold the lane or go before it, plus one. None
-    /// once a build of `root` held a turn. A root with no waiting build takes the place a
-    /// new asked build would, which goes before every waiting build.
-    pub(crate) fn place(&self, root: &Path) -> Option<u64> {
+    /// The place of build `id` in the line for the collection lane, `1` for the next one:
+    /// the builds of other roots that go before it in the order turns are granted, plus
+    /// one. The build that holds the lane is not counted: it is what the line waits on.
+    /// None once a build of the same root held a turn, or when `id` ended.
+    fn place(&self, id: u64) -> Option<u64> {
         let state = self.state();
-        let own = || state.builds.iter().filter(|(_, entry)| entry.root == root);
-        if own().any(|(_, entry)| entry.started) {
+        let root = &state.builds.get(&id)?.root;
+        if state
+            .builds
+            .values()
+            .any(|entry| entry.started && entry.root == *root)
+        {
             return None;
         }
-        let rank = own()
-            .map(|(build, _)| *build)
-            .filter(|build| state.waiting.contains(build))
-            .map(|build| state.rank(build))
-            .max();
+        let rank = state.rank(id);
         let ahead = state
             .builds
             .iter()
             .filter(|(build, entry)| {
-                entry.root != root
-                    && (Some(**build) == state.owner
-                        || Some(**build) == state.running
-                        || (state.waiting.contains(build)
-                            && rank.is_some_and(|rank| state.rank(**build) > rank)))
+                entry.root != *root
+                    && Some(**build) != state.owner
+                    && Some(**build) != state.running
+                    && state.rank(**build) > rank
             })
             .count();
         Some(u64::try_from(ahead).unwrap_or(u64::MAX).saturating_add(1))
@@ -308,6 +307,13 @@ impl std::fmt::Debug for CollectionBuild {
 }
 
 impl CollectionBuild {
+    /// This build's place in the line for the collection lane, `1` for the next one; none
+    /// once a build of its root held a turn. The build counts in the line from its
+    /// registration, before it asks for a turn.
+    pub(crate) fn place(&self) -> Option<u64> {
+        self.gate.place(self.id)
+    }
+
     /// Waits for this build's next turn, or answers none once `cancellation` fires. The
     /// wait does not borrow the build; a build dropped meanwhile leaves the line.
     pub(crate) fn turn(

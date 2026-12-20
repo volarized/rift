@@ -4837,6 +4837,10 @@ async fn prepare_initial_workspace_steps(
     let validation = Arc::clone(&context.validation);
     let cancellation = validation.cancellation.clone();
     let total = initial.total;
+    // Registered before the wait for the peers' index, so the line for the collection lane
+    // counts this build while it waits; it keeps the lane between its batches and pauses
+    // before a batch while a read or a build of higher priority waits.
+    let build = context.collection_build();
     // Held until this preparation ends: while it derives its whole index, the other
     // checkouts of the repository wait for that index instead of deriving their own.
     let (_whole, seeded) = match &context.peers {
@@ -4856,9 +4860,6 @@ async fn prepare_initial_workspace_steps(
         phase = "start",
         "index preparation started"
     );
-    // One build for the whole loop: it keeps the collection lane between its batches and
-    // pauses before a batch while a read or a build of higher priority waits.
-    let build = context.collection_build();
     while let Some(target) = initial.preparation.next_checkpoint() {
         let Some(turn) = build.turn(&cancellation).await else {
             return Ok(());
