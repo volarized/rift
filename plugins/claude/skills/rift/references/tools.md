@@ -2,6 +2,10 @@
 
 Generated from the served tool surface.
 
+## Name the worktree
+
+When the repository has more than one checkout, every call that reads code passes `context`, starting with `worktree=` and the worktree name or the folder you work in, for example `worktree=agent-a`. A call without it is refused, and the refusal lists the worktrees. Each answer repeats the context it read.
+
 ## change
 
 Lists the symbols that differ between two states of the repository.
