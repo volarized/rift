@@ -118,7 +118,7 @@ impl ServedSyncs {
     }
 
     /// The status of the retained sync `id`.
-    fn status(&self, id: u64) -> Option<IndexSyncStatus> {
+    pub(crate) fn status(&self, id: u64) -> Option<IndexSyncStatus> {
         self.jobs.status(id)
     }
 }
