@@ -3690,6 +3690,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
         history: HistoryRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        self.validation.mark_read();
         self.supervise().await;
         // The preparation wait is large; boxing it keeps every caller's future small.
         match tokio::time::timeout_at(

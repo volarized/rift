@@ -883,6 +883,8 @@ pub(crate) struct IndexValidation {
     superseded_epoch: AtomicU64,
     /// The pending rebuild a read already waited out before it answered stale.
     stale_fallback: SyncMutex<Option<StaleFallback>>,
+    /// When the last read passed the index gate; none before the first one.
+    last_read: SyncMutex<Option<Instant>>,
     /// The publication linearization point, holding the work the next rebuild owes.
     /// Observation and publication both take it, so a path observed between a rebuild's
     /// capture and its publication cannot be lost.
@@ -974,6 +976,19 @@ impl IndexSupervisorContext {
             &self.validation.cancellation,
         )
         .await
+    }
+
+    /// As [`Self::collection_turn`], at background priority: the tick of a workspace no
+    /// read reached keeps no place ahead of a worktree that is read.
+    pub(crate) async fn background_collection_turn(&self) -> Option<CollectionTurn> {
+        self.lanes
+            .gate
+            .turn(
+                &self.root,
+                crate::collection_gate::CollectionPriority::Background,
+                &self.validation.cancellation,
+            )
+            .await
     }
 }
 
@@ -1272,6 +1287,7 @@ impl IndexValidation {
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
                 stale_fallback: SyncMutex::new(None),
+                last_read: SyncMutex::new(None),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 paths_max,
                 serves_reads,
@@ -1286,6 +1302,22 @@ impl IndexValidation {
             }),
             receiver,
         )
+    }
+
+    /// Records that a read reached the index now.
+    pub(crate) fn mark_read(&self) {
+        *self
+            .last_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Whether no read reached the index within the last `window`.
+    pub(crate) fn unread_for(&self, window: Duration) -> bool {
+        self.last_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none_or(|read| read.elapsed() >= window)
     }
 
     /// Gives the supervisor the one preparation created for this workspace.

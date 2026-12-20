@@ -1332,7 +1332,8 @@ fn unauthorized() -> Response {
 /// Authorized-request state used by the idle watcher.
 #[derive(Debug)]
 struct IdleState {
-    /// Instant when server started or last authorized request completed.
+    /// Instant when server started or last authorized request completed. Background work
+    /// that ends never moves it.
     last_activity: Instant,
     /// Authorized requests that started but have not completed.
     active_requests: usize,
@@ -1362,6 +1363,13 @@ impl IdleTracker {
         ActiveRequest { idle: self }
     }
 
+    /// Starts one background job: a sync or a compaction. It keeps the server from going
+    /// idle while it runs, and its end is no read, so it moves no idle deadline.
+    pub(crate) fn begin_background(&self) -> ActiveBackground<'_> {
+        self.start();
+        ActiveBackground { idle: self }
+    }
+
     pub(crate) fn start(&self) {
         let mut state = self.lock_state();
         state.active_requests = state
@@ -1379,9 +1387,18 @@ impl IdleTracker {
             .active_requests
             .checked_sub(1)
             .expect("an active authorized request must complete once");
-        if state.active_requests == 0 {
-            state.last_activity = Instant::now();
-        }
+        state.last_activity = Instant::now();
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    /// Records one background job's end: the job leaves no mark on the idle deadline.
+    fn finish_background(&self) {
+        let mut state = self.lock_state();
+        state.active_requests = state
+            .active_requests
+            .checked_sub(1)
+            .expect("an active background job must complete once");
         drop(state);
         self.changed.notify_waiters();
     }
@@ -1431,6 +1448,17 @@ impl IdleTracker {
 /// One active authorized request. Completion is cancellation-safe.
 pub(crate) struct ActiveRequest<'a> {
     idle: &'a IdleTracker,
+}
+
+/// One background job counted active until it drops, without a mark on the idle deadline.
+pub(crate) struct ActiveBackground<'a> {
+    idle: &'a IdleTracker,
+}
+
+impl Drop for ActiveBackground<'_> {
+    fn drop(&mut self) {
+        self.idle.finish_background();
+    }
 }
 
 impl Drop for ActiveRequest<'_> {

@@ -135,7 +135,7 @@ async fn run(
     status: Arc<Mutex<IndexSyncStatus>>,
     ticket: CollectionBuild,
 ) {
-    let _active = idle.begin();
+    let _active = idle.begin_background();
     let mode = match request.mode {
         IndexSyncMode::Initial => SyncMode::Initial,
         IndexSyncMode::Full => SyncMode::Full,
