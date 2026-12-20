@@ -2,6 +2,7 @@
 //! resolves them.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use gix::bstr::ByteSlice as _;
 use rift_error::{RiftError, errors};
@@ -19,6 +20,7 @@ pub struct GitWorktree {
     root: PathBuf,
     branch: Option<String>,
     head: Option<ResolvedRevision>,
+    created: Option<SystemTime>,
 }
 
 impl GitWorktree {
@@ -60,6 +62,14 @@ impl GitWorktree {
     #[must_use]
     pub const fn head(&self) -> Option<&ResolvedRevision> {
         self.head.as_ref()
+    }
+
+    /// When `git worktree add` made a linked worktree: the time of the folder Git keeps
+    /// for it under `worktrees/`; `None` for the main worktree, or when the file system
+    /// records no such time.
+    #[must_use]
+    pub const fn created(&self) -> Option<SystemTime> {
+        self.created
     }
 }
 
@@ -116,6 +126,7 @@ impl Repository {
                 .map_err(|error| storage("read a worktree's name", &error))?
                 .to_str_lossy()
                 .into_owned();
+            let created = created(proxy.git_dir());
             let Some(root) = proxy
                 .base()
                 .ok()
@@ -127,7 +138,9 @@ impl Repository {
             let repository = proxy
                 .into_repo_with_possibly_inaccessible_worktree()
                 .map_err(|error| storage("open a linked worktree", &error))?;
-            named.push(checkout(&repository, Some(name), root)?);
+            let mut worktree = checkout(&repository, Some(name), root)?;
+            worktree.created = created;
+            named.push(worktree);
         }
         named.sort_by(|left, right| left.name.cmp(&right.name));
         worktrees.extend(named);
@@ -203,7 +216,20 @@ fn checkout(
         root,
         branch,
         head,
+        created: None,
     })
+}
+
+/// The time Git made the private folder of a linked worktree: its birth time, or the
+/// modification time of its `gitdir` file, which `git worktree add` writes once, where the
+/// file system records no birth time.
+fn created(git_dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(git_dir)
+        .and_then(|metadata| metadata.created())
+        .or_else(|_| {
+            std::fs::metadata(git_dir.join("gitdir")).and_then(|metadata| metadata.modified())
+        })
+        .ok()
 }
 
 fn storage(operation: &'static str, detail: &dyn std::fmt::Display) -> RiftError {

@@ -249,6 +249,7 @@ where
     Transport: rmcp::transport::IntoTransport<RoleServer, TransportError, Adapter>,
     TransportError: std::error::Error + Send + Sync + 'static,
 {
+    let root = Arc::clone(&proxy.root);
     let service = crate::output::ServedResults(proxy)
         .serve(transport)
         .await
@@ -257,6 +258,11 @@ where
                 .source(error)
                 .error()
         })?;
+    let peer = service.peer().clone();
+    let watcher = tokio::spawn(watch_checkouts(root, CHECKOUT_POLL_INTERVAL, move || {
+        let peer = peer.clone();
+        async move { peer.notify_tool_list_changed().await.is_ok() }
+    }));
     rift_tracing::info!(
         component = "mcp",
         transport = "stdio",
@@ -264,6 +270,7 @@ where
         "MCP proxy ready"
     );
     let reason = service.waiting().await;
+    watcher.abort();
     let outcome = reason
         .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())
         .and_then(quit_reason_result);
@@ -274,6 +281,43 @@ where
         "MCP proxy stopped"
     );
     outcome
+}
+
+/// How often a connection looks at the number of checkouts of its repository.
+const CHECKOUT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Calls `changed` each time the repository that holds `root` crosses between one checkout
+/// and several, looked at every `interval`: `tools/list` then lists `context` as required,
+/// or optional again, so the client reads the tools again. Ends when `changed` answers
+/// `false`, the connection being closed.
+async fn watch_checkouts<Changed, Sent>(root: Arc<Path>, interval: Duration, mut changed: Changed)
+where
+    Changed: FnMut() -> Sent,
+    Sent: std::future::Future<Output = bool>,
+{
+    let count = |root: Arc<Path>| async move {
+        tokio::task::spawn_blocking(move || crate::context::checkout_count(&root))
+            .await
+            .ok()
+    };
+    let Some(mut several) = count(Arc::clone(&root)).await.map(|count| count > 1) else {
+        return;
+    };
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks.tick().await;
+    loop {
+        ticks.tick().await;
+        let Some(now) = count(Arc::clone(&root)).await.map(|count| count > 1) else {
+            continue;
+        };
+        if now != several {
+            several = now;
+            if !changed().await {
+                return;
+            }
+        }
+    }
 }
 
 /// Maps a service quit reason to its outcome.
@@ -522,8 +566,8 @@ impl RiftProxy {
     }
 
     /// The worktree the `context` string of `request` names, resolved in the repository
-    /// that holds this proxy's root; `None` for a call without one, which reads the
-    /// worktree its connection names.
+    /// that holds this proxy's root; `None` for a call without one, which reads the only
+    /// checkout.
     ///
     /// A context that names a profile routes the profile's backend to that profile's root
     /// inside the named worktree; one without a profile routes this proxy to the worktree.
@@ -531,8 +575,10 @@ impl RiftProxy {
     /// profile in that project's repository and routes that project's backend.
     ///
     /// # Errors
-    /// Returns `context_project_unknown` with one row per registered project for a project
-    /// no registration names, and the refusal of [`context_route`].
+    /// Returns `context_required` with one row per worktree for a call that reads code and
+    /// names no context in a repository with several checkouts, `context_project_unknown`
+    /// with one row per registered project for a project no registration names, and the
+    /// refusal of [`context_route`] for a context the repository cannot resolve.
     async fn call_route(
         &self,
         request: &CallToolRequestParams,
@@ -542,7 +588,18 @@ impl RiftProxy {
             .as_ref()
             .and_then(|arguments| arguments.get("context"))
         else {
-            return Ok(None);
+            if !crate::schema::tool_takes_context(&request.name) {
+                return Ok(None);
+            }
+            let root = Arc::clone(&self.root);
+            let worktrees =
+                tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
+                    .await
+                    .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?;
+            return match worktrees {
+                Some(worktrees) => Err(worktrees.context_required()),
+                None => Ok(None),
+            };
         };
         let context = rift_protocol::context::ReadContext::parse(value)?;
         let start = self.context_start(&context)?;
@@ -1748,6 +1805,7 @@ fn fallback_info(identity: &ProductIdentity, instructions: &str) -> ServerConfig
     let mut info = ServerConfig::new(
         ServerCapabilities::builder()
             .enable_tools()
+            .enable_tool_list_changed()
             .enable_resources()
             .enable_skills()
             .build(),
@@ -2742,6 +2800,67 @@ mod tests {
         Ok(())
     }
 
+    /// With one checkout a call without context reads it; once a linked worktree exists the
+    /// same call is refused with one row per worktree, by Git worktree name and absolute
+    /// folder.
+    #[tokio::test]
+    async fn a_call_without_context_names_every_worktree_once_there_are_two() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let call = |tool: &'static str| {
+            CallToolRequestParams::new(tool).with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        assert!(proxy.call_route(&call("symbols")).await?.is_none());
+
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/toml-errors",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = agent.canonicalize()?;
+        let refused = proxy
+            .call_route(&call("symbols"))
+            .await
+            .err()
+            .ok_or("a call without context is refused")?;
+        assert_eq!(refused.slug().as_str(), "rift.server.context_required");
+        let main_folder = main.display().to_string();
+        let agent_folder = agent.display().to_string();
+        let width = main_folder.len().max(agent_folder.len());
+        assert_eq!(
+            refused.message(),
+            format!(
+                "context is required: this repository has several worktrees. Pass the context \
+                 of the worktree whose folder holds your working directory:\n\n\
+                 context: worktree=.        | {main_folder:<width$}  | main\n\
+                 context: worktree=agent-a  | {agent_folder:<width$}  | feat/toml-errors"
+            )
+        );
+        assert!(
+            proxy.call_route(&call("change")).await?.is_none(),
+            "a tool that takes no context reads as before"
+        );
+        Ok(())
+    }
+
     /// A context that names a registered project resolves its worktree and profile in that
     /// project's repository and routes the backend of that project or profile; a project no
     /// registration names is refused with one row per registered project.
@@ -2901,6 +3020,44 @@ mod tests {
             super::identity::backend_key(&super::candidates::candidate_route(Some(&replayed))?),
             Some("sample:docs".to_owned())
         );
+        Ok(())
+    }
+
+    /// The watcher of a connection reports the crossing from one checkout to several when a
+    /// worktree is added, and back when it is removed; a look that finds no change sends
+    /// nothing.
+    #[tokio::test]
+    async fn the_checkout_watcher_reports_a_worktree_added_and_removed() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let watcher = tokio::spawn(super::watch_checkouts(
+            Arc::from(main.as_path()),
+            Duration::from_millis(20),
+            move || {
+                let sent = sent.clone();
+                async move { sent.send(()).is_ok() }
+            },
+        ));
+        let quiet = tokio::time::timeout(Duration::from_millis(200), received.recv()).await;
+        assert!(quiet.is_err(), "one checkout and no change send nothing");
+
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        let agent_path = agent.to_str().ok_or("temporary path is UTF-8")?;
+        rift_history::fixture::git(&main, &["worktree", "add", "-q", "--detach", agent_path]);
+        tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await?
+            .ok_or("list_changed after the worktree was added")?;
+
+        rift_history::fixture::git(&main, &["worktree", "remove", "--force", agent_path]);
+        tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await?
+            .ok_or("list_changed after the worktree was removed")?;
+        watcher.abort();
         Ok(())
     }
 

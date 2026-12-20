@@ -4743,6 +4743,9 @@ impl ServerHandler for RiftMcp {
             tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let worktrees_listed = worktrees
+            .as_ref()
+            .map(crate::context::AddressWorktrees::context_required);
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -4767,6 +4770,13 @@ impl ServerHandler for RiftMcp {
             answered = span
                 .instrument(crate::output::naming_worktrees(worktrees, async {
                     rift_tracing::debug!("tool request started");
+                    if let Some(error) = context_missing(&request, worktrees_listed) {
+                        operation.record("error.type", error.slug().as_str());
+                        return error
+                            .mcp()
+                            .tool_failure(wire::ErrorPhase::Read)
+                            .into_call_tool_result();
+                    }
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
                         let limit = 2;
@@ -4824,7 +4834,8 @@ impl ServerHandler for RiftMcp {
     }
 
     /// Lists the served tools. A workspace whose `[search] default_scope` is `global` lists
-    /// examples that read a package release in place of the project examples.
+    /// examples that read a package release in place of the project examples. A repository
+    /// with several checkouts lists `context` as required on every tool that reads code.
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -4842,10 +4853,16 @@ impl ServerHandler for RiftMcp {
                     published.configuration.search_configuration().default_scope
                         == SearchScope::Global
                 };
+                let root = self.root.clone();
+                let checkouts =
+                    tokio::task::spawn_blocking(move || crate::context::checkout_count(&root))
+                        .await
+                        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
                 let mut tools = self.tool_router.list_all();
                 if reads_global {
                     crate::schema::serve_global_examples(&mut tools);
                 }
+                crate::schema::require_context(&mut tools, checkouts);
                 let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
                 result.ttl_ms = supports_cache_hints.then_some(crate::output::LISTING_TTL_MS);
                 result.cache_scope =
@@ -5044,6 +5061,7 @@ impl ServerHandler for RiftMcp {
         let mut info = ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .enable_resources()
                 .enable_skills()
                 .build(),
@@ -5072,6 +5090,20 @@ pub(crate) fn instructions(root: &Path) -> String {
          linked one. Each answer repeats the context it read.",
         root = root.display()
     )
+}
+
+/// The refusal of `request` when it reads code and names no context in a repository with
+/// several checkouts, whose `refusal` lists them; `None` for any other call.
+fn context_missing(
+    request: &CallToolRequestParams,
+    refusal: Option<RiftError>,
+) -> Option<RiftError> {
+    let named = request
+        .arguments
+        .as_ref()
+        .and_then(|arguments| arguments.get("context"))
+        .is_some_and(|context| !context.is_null());
+    refusal.filter(|_| !named && crate::schema::tool_takes_context(&request.name))
 }
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.

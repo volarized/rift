@@ -48,6 +48,50 @@ impl RiftMcp {
     }
 }
 
+/// The argument that names what a tool reads.
+const CONTEXT_FIELD: &str = "context";
+
+/// Whether `tool` reads code: its input takes a `context`.
+pub(crate) fn takes_context(tool: &rmcp::model::Tool) -> bool {
+    tool.input_schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|properties| properties.contains_key(CONTEXT_FIELD))
+}
+
+/// Whether the served tool `name` reads code, by the schema the router declares for it.
+pub(crate) fn tool_takes_context(name: &str) -> bool {
+    static READING_TOOLS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        RiftMcp::tool_router()
+            .list_all()
+            .iter()
+            .filter(|tool| takes_context(tool))
+            .map(|tool| tool.name.to_string())
+            .collect()
+    });
+    READING_TOOLS.iter().any(|tool| tool == name)
+}
+
+/// The tools `tools/list` serves for a repository with `checkouts` checkouts: with more
+/// than one, every tool that reads code lists `context` as required, since a call must
+/// name the worktree it reads.
+pub(crate) fn require_context(tools: &mut [rmcp::model::Tool], checkouts: usize) {
+    if checkouts < 2 {
+        return;
+    }
+    for tool in tools.iter_mut().filter(|tool| takes_context(tool)) {
+        let schema = Arc::make_mut(&mut tool.input_schema);
+        let required = schema
+            .entry("required")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let serde_json::Value::Array(required) = required
+            && !required.iter().any(|field| field == CONTEXT_FIELD)
+        {
+            required.push(json!(CONTEXT_FIELD));
+        }
+    }
+}
+
 /// The search example of a server reading the global scope by default. Its `SERVICE :search`
 /// names no `:scope`, so the workspace's default scope selects the package it names.
 const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
@@ -525,5 +569,65 @@ mod tests {
                 "{name} keeps every original union constraint"
             );
         }
+    }
+
+    /// The names of the listed tools whose input lists `context` as required.
+    fn context_required_in(tools: &[rmcp::model::Tool]) -> Vec<String> {
+        tools
+            .iter()
+            .filter(|tool| {
+                tool.input_schema
+                    .get("required")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|required| required.iter().any(|field| field == "context"))
+            })
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    /// With one checkout a call may leave `context` out; with two, every tool that reads code
+    /// requires it, and the rest of each schema is the one the router declares.
+    #[test]
+    fn context_is_required_on_every_reading_tool_with_two_checkouts() {
+        let mut one = tool_listing();
+        super::require_context(&mut one, 1);
+        assert_eq!(context_required_in(&one), Vec::<String>::new());
+        assert_eq!(one, tool_listing());
+
+        let mut two = tool_listing();
+        super::require_context(&mut two, 2);
+        let mut reading: Vec<String> = tool_listing()
+            .iter()
+            .filter(|tool| super::takes_context(tool))
+            .map(|tool| tool.name.to_string())
+            .collect();
+        reading.sort();
+        let mut required = context_required_in(&two);
+        required.sort();
+        assert_eq!(required, ["edges", "flows", "search", "symbols"]);
+        assert_eq!(required, reading);
+        for name in &reading {
+            assert!(super::tool_takes_context(name), "{name}");
+        }
+        assert!(!super::tool_takes_context("change"));
+        let declared = tool_listing();
+        for tool in &two {
+            let original = declared
+                .iter()
+                .find(|declared| declared.name == tool.name)
+                .ok_or("declared tool")
+                .unwrap_or_else(|missing| panic!("{missing} {}", tool.name));
+            let mut listed = tool.input_schema.as_ref().clone();
+            if let Some(serde_json::Value::Array(required)) = listed.get_mut("required") {
+                required.retain(|field| field != "context");
+                if required.is_empty() && !original.input_schema.contains_key("required") {
+                    listed.remove("required");
+                }
+            }
+            assert_eq!(&listed, original.input_schema.as_ref(), "{}", tool.name);
+        }
+        let mut again = two.clone();
+        super::require_context(&mut again, 3);
+        assert_eq!(again, two, "context is listed once");
     }
 }
