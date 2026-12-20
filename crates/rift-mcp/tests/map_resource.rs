@@ -134,7 +134,7 @@ async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestRe
         server.port(),
     ));
     let client = ().serve(StreamableHttpClientTransport::from_config(config.clone())).await?;
-    workspace_client::await_workspace_ready(&client).await?;
+    workspace_client::await_worktree_ready(&client, "worktree=.").await?;
     let first = client
         .read_resource(ReadResourceRequestParams::new("rift://map"))
         .await?;
@@ -146,7 +146,7 @@ async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestRe
         reqwest::header::HeaderValue::from_str(agent.to_str().ok_or("temporary path is UTF-8")?)?,
     );
     let agent_client = ().serve(StreamableHttpClientTransport::from_config(agent_config)).await?;
-    workspace_client::await_workspace_ready(&agent_client).await?;
+    workspace_client::await_worktree_ready(&agent_client, "worktree=agent-a").await?;
     let answer = client
         .read_resource(ReadResourceRequestParams::new("rift://map"))
         .await?;

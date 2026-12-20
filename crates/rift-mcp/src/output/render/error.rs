@@ -11,8 +11,12 @@ use crate::output::text::{TextError, TextWriter, visible};
 /// Writes one actionable failure with any accompanying evidence.
 pub(super) fn answer(out: &mut TextWriter, error: &ErrorData) -> Result<(), TextError> {
     head_line(out, "error", error.code)?;
+    // A message that lists choices, such as the worktrees a context may name, prints one
+    // line per row; each line keeps its own control characters visible.
     if !error.message.is_empty() {
-        out.raw_line(0, &visible(&error.message))?;
+        for line in error.message.split('\n') {
+            out.raw_line(0, &visible(line))?;
+        }
     }
     if let Some(LimitEvidence {
         field,

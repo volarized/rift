@@ -1387,6 +1387,26 @@ mod tests {
         }
     }
 
+    /// The context that names the checkout at `root`: `worktree=.` for the main worktree, the
+    /// Git worktree name for a linked one.
+    fn worktree_context(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()?;
+        let git_dir = std::path::PathBuf::from(String::from_utf8(output.stdout)?.trim());
+        let linked = git_dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|parent| parent == "worktrees");
+        let name = match git_dir.file_name().and_then(|name| name.to_str()) {
+            Some(name) if linked => name.to_owned(),
+            _ => ".".to_owned(),
+        };
+        Ok(format!("worktree={name}"))
+    }
+
     struct RepositorySymbol {
         entry: serde_json::Value,
         revision: serde_json::Value,
@@ -1407,6 +1427,7 @@ mod tests {
             HeaderValue::from_str(&std::fs::canonicalize(root)?.to_string_lossy())?,
         );
         let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let context = worktree_context(root)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let lexical = oxrdf::Literal::from(name);
         let statement = format!("SELECT ?id {{ ?id a :Symbol; :name {lexical} }}");
@@ -1414,7 +1435,7 @@ mod tests {
             let response = service
                 .call_tool(
                     CallToolRequestParams::new("search").with_arguments(
-                        serde_json::json!({"query": statement})
+                        serde_json::json!({"query": statement, "context": context})
                             .as_object()
                             .cloned()
                             .ok_or("tool arguments must be an object")?,
@@ -1447,7 +1468,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"symbol": selected})
+                    serde_json::json!({"symbol": selected, "context": context})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,

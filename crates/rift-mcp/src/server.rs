@@ -12987,7 +12987,7 @@ done
 
         let output = server
             .search_query(Parameters(QueryToolParams {
-                context: None,
+                context: Some(ReadContext::parse("context: worktree=agent-a")?),
                 include: rift_protocol::query::QueryInclude::default(),
                 page: 1,
                 max_results: 10,
@@ -13008,6 +13008,45 @@ done
         )?;
         assert_eq!(replayed.worktree().root(), agent.as_path());
         assert_eq!(replayed.answer(), context);
+
+        // A call through tools/call that names no context is refused: two checkouts exist.
+        let wired = server.clone();
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = wired
+                .serve(server_transport)
+                .await
+                .expect("server initializes");
+            service.waiting().await.expect("server stops")
+        });
+        let client = ().serve(client_transport).await?;
+        let refused = client
+            .call_tool(
+                CallToolRequestParams::new("search")
+                    .with_arguments(arguments(&json!({"query": "amber"}))?),
+            )
+            .await?;
+        assert_eq!(refused.is_error, Some(true));
+        let text = refused
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+            .collect::<String>();
+        let main_folder = main.display().to_string();
+        let agent_folder = agent.display().to_string();
+        let width = main_folder.len().max(agent_folder.len());
+        assert_eq!(
+            text,
+            format!(
+                "error - invalid request\n\
+                 context is required: this repository has several worktrees. Pass the context \
+                 of the worktree whose folder holds your working directory:\n\n\
+                 context: worktree=.        | {main_folder:<width$}  | main\n\
+                 context: worktree=agent-a  | {agent_folder:<width$}  | feat/agent\n"
+            )
+        );
+        client.cancel().await?;
+        serving.await?;
         Ok(())
     }
 

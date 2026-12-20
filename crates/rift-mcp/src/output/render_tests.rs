@@ -2801,14 +2801,21 @@ fn a_failure_with_one_cause_and_no_limit_writes_two_entries_and_no_limit_line() 
     );
 }
 
+/// A message that lists rows, such as the worktrees a context may name, prints one line per
+/// row; other control characters stay visible inside their line.
 #[test]
-fn a_failure_message_with_a_line_feed_stays_on_one_line() {
-    let error = error_data(ErrorCode::InternalError, "first\nerror cancelled\t \u{1b}");
+fn a_failure_message_prints_one_line_per_line_feed() {
+    let error = error_data(
+        ErrorCode::InternalError,
+        "first\n\nerror cancelled\t \u{1b}",
+    );
     golden(
         &error,
         &[
             "error - internal error",
-            "first\\nerror cancelled\\t \\u{1b}",
+            "first",
+            "",
+            "error cancelled\\t \\u{1b}",
         ],
     );
 }

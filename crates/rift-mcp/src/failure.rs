@@ -124,9 +124,13 @@ impl WireFailure for McpFailure {
         ));
         wire::ErrorData {
             code,
+            // A message of several lines ends in the rows a caller picks from, such as the
+            // worktrees a context may name: the rows are the guidance, and an action appended
+            // to the last row would read as part of it.
             message: self.message.clone().unwrap_or_else(|| {
-                if self.error.action().is_empty() {
-                    self.error.detail()
+                let detail = self.error.detail();
+                if self.error.action().is_empty() || detail.contains('\n') {
+                    detail
                 } else {
                     self.error.to_string()
                 }
