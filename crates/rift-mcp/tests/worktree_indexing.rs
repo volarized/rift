@@ -1,6 +1,7 @@
 //! A repository of nineteen worktrees under the default limit of sixteen: the newest are
 //! indexed after the start without a request, a new worktree is indexed and the oldest held
-//! one leaves, and a read of a worktree beyond the limit is served. The files are one line
+//! one leaves, a worktree with a read in progress stays, and a read of a worktree beyond the
+//! limit is served. The files are one line
 //! each, so every build is short.
 
 use crate::global_api;
@@ -129,6 +130,67 @@ fn expected(numbers: impl IntoIterator<Item = usize>) -> BTreeSet<String> {
         .collect()
 }
 
+/// The body of the request [`HeldRead`] sends: a whole `initialize`.
+const BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"held-read","version":"0"}}}"#;
+
+/// One request of a worktree whose body is sent in two parts: it is a read in progress from
+/// the head to the end of the body, ordered by the test alone.
+struct HeldRead {
+    stream: tokio::net::TcpStream,
+}
+
+impl HeldRead {
+    async fn start(port: u16, worktree: &Path) -> TestResult<Self> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let head = format!(
+            "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             x-rift-workspace-root: {}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            worktree.to_str().ok_or("temporary path is UTF-8")?,
+            BODY.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&BODY.as_bytes()[..10]).await?;
+        stream.flush().await?;
+        Ok(Self { stream })
+    }
+
+    /// Sends the rest of the body and checks the answer is a served one.
+    async fn finish(&mut self) -> TestResult {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        self.stream.write_all(&BODY.as_bytes()[10..]).await?;
+        self.stream.flush().await?;
+        let mut answer = Vec::new();
+        tokio::time::timeout(WAIT_MAX, self.stream.read_to_end(&mut answer)).await??;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("\"result\""), "{answer}");
+        Ok(())
+    }
+}
+
+/// Waits until the server counts `count` requests in progress, by its status.
+async fn await_running(port: u16, count: u64) -> TestResult {
+    let deadline = tokio::time::Instant::now() + WAIT_MAX;
+    loop {
+        let status: serde_json::Value = reqwest::get(format!("http://127.0.0.1:{port}/api/status"))
+            .await?
+            .json()
+            .await?;
+        if status["tasks"]["running"] == count {
+            return Ok(());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "running requests: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn the_newest_worktrees_stay_indexed_as_worktrees_come_and_reads_arrive() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -170,6 +232,31 @@ async fn the_newest_worktrees_stay_indexed_as_worktrees_come_and_reads_arrive() 
     roots.push(add_worktree(&main, &parent, LINKED + 1)?);
     await_held(&client, &expected(LINKED - (LIMIT - 1) + 2..=LINKED + 1)).await?;
 
+    // A worktree with a read in progress never leaves. The oldest held one is read by a
+    // request whose body stays unsent: the server counts the read until the body ends.
+    let reading = LINKED - (LIMIT - 1) + 2;
+    let reader_root = &roots[reading - 1];
+    let mut read = HeldRead::start(port, reader_root).await?;
+    await_running(port, 1).await?;
+    // A second, whole read of that worktree is served meanwhile: the held one is routed.
+    let probe = ()
+        .serve(StreamableHttpClientTransport::from_config(client_config(
+            port,
+            Some(reader_root),
+        )?))
+        .await?;
+    workspace_client::await_worktree_ready(&probe, &format!("worktree={}", name(reading))).await?;
+    probe.cancel().await?;
+    // Another worktree is admitted: the oldest one without a read leaves, not the one read.
+    roots.push(add_worktree(&main, &parent, LINKED + 2)?);
+    let kept: BTreeSet<_> = std::iter::once(reading)
+        .chain(reading + 2..=LINKED + 2)
+        .collect();
+    await_held(&client, &expected(kept)).await?;
+    // The read ends once its body does, and the worktree is still indexed.
+    read.finish().await?;
+    assert!(held(&client).await?.contains(&name(reading)));
+
     // A read of a worktree beyond the limit is served, and the oldest held one leaves.
     let oldest = ()
         .serve(StreamableHttpClientTransport::from_config(client_config(
@@ -181,10 +268,7 @@ async fn the_newest_worktrees_stay_indexed_as_worktrees_come_and_reads_arrive() 
     let after_read = held(&client).await?;
     assert!(after_read.contains(&name(1)), "{after_read:?}");
     assert_eq!(after_read.len(), LIMIT, "{after_read:?}");
-    assert!(
-        !after_read.contains(&name(LINKED - (LIMIT - 1) + 2)),
-        "{after_read:?}"
-    );
+    assert!(!after_read.contains(&name(reading + 2)), "{after_read:?}");
     oldest.cancel().await?;
 
     client.cancel().await?;
