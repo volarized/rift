@@ -1291,8 +1291,30 @@ fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResul
     Ok(())
 }
 
+/// `text` as the CLI reference writes it: the folder of the fixture as `/work`, the time of
+/// each line as `TIME`, each short head as `HEAD`, and the counts and seconds of a build as
+/// `BUILT`.
+fn as_documented(text: &str, directory: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let folder = std::fs::canonicalize(directory)?;
+    let text = text.replace(folder.to_str().ok_or("temporary path is UTF-8")?, "/work");
+    let time = regex::Regex::new(r"^\[rift\]\[\d\d:\d\d:\d\d\]")?;
+    let head = regex::Regex::new(r"HEAD [0-9a-f]{8}")?;
+    let built = regex::Regex::new(r"\d+ symbols?, \d+ edges?, \d+\.\d s")?;
+    let date = regex::Regex::new(r"last active \d{4}-\d\d-\d\d")?;
+    Ok(text
+        .lines()
+        .map(|line| {
+            let line = time.replace(line, "[rift][TIME]");
+            let line = head.replace_all(&line, "HEAD <head>");
+            let line = built.replace_all(&line, "<built>");
+            date.replace_all(&line, "last active <date>").into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 /// `--worktree codex-1` indexes a worktree no read named, `info --projects` then lists its
-/// index with symbols, and the answer lists the worktree with its state.
+/// index with symbols, and the answer is the specified JSON object, with no other member.
 #[test]
 fn sync_worktree_indexes_the_named_worktree() -> TestResult {
     let (_directory, main, worktrees) = repository_with_worktrees()?;
@@ -1303,7 +1325,28 @@ fn sync_worktree_indexes_the_named_worktree() -> TestResult {
         home.path(),
         &["index", "sync", "--worktree", "codex-1", "--json"],
     )?)?;
+    let object = synced.as_object().ok_or("an object")?;
+    assert_eq!(
+        object.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["worktrees", "indexed", "total"],
+        "{synced}"
+    );
     let row = &synced["worktrees"][0];
+    let members = row.as_object().ok_or("a row")?;
+    assert_eq!(
+        members.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "context",
+            "path",
+            "branch",
+            "head",
+            "state",
+            "symbols",
+            "edges",
+            "elapsed_ms"
+        ],
+        "{synced}"
+    );
     assert_eq!(row["context"], "worktree=codex-1", "{synced}");
     assert_eq!(row["state"], "indexed", "{synced}");
     assert_eq!(row["branch"], serde_json::Value::Null, "{synced}");
@@ -1330,70 +1373,92 @@ fn sync_worktree_indexes_the_named_worktree() -> TestResult {
     Ok(())
 }
 
-/// `one worktree`: the start line, the built line with the head, and the count.
+/// `one worktree`: the opening line, the starting index with the files that differ from it,
+/// the built line with the head, and the count.
 #[test]
 fn sync_worktree_prints_the_lines_of_one_worktree() -> TestResult {
-    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
     let home = tempfile::tempdir()?;
+    let first = rift(&main, home.path(), &["index", "sync", "--worktree", "."])?;
+    assert!(first.status.success(), "{first:?}");
     let output = rift(
         &main,
         home.path(),
         &["index", "sync", "--worktree", "codex-1"],
     )?;
     assert!(output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(
-        stderr.contains(&format!("Indexing worktree codex-1 of {}", main.display())),
-        "{stderr}"
+    assert_eq!(
+        as_documented(&String::from_utf8(output.stderr)?, directory.path())?,
+        concat!(
+            "[rift][TIME] 📚 Indexing worktree codex-1 of /work/example-project\n",
+            "[rift][TIME] 🔍 Starts from the index of worktree ., 0 files differ\n",
+            "[rift][TIME] ✅ Worktree codex-1 indexed at HEAD <head>: <built>"
+        )
     );
-    let built = stderr
-        .lines()
-        .find(|line| line.contains("Worktree codex-1 indexed at HEAD "))
-        .ok_or_else(|| format!("the built line: {stderr}"))?;
-    assert!(
-        built.contains(" symbol") && built.contains(" edges, "),
-        "{built}"
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim_end(),
+        "Worktrees: 2/4 indexed"
     );
-    assert!(built.trim_end().ends_with(" s"), "{built}");
-    assert_eq!(stdout.trim_end(), "Worktrees: 1/4 indexed", "{stdout}");
     Ok(())
 }
 
-/// `all worktrees`: every worktree builds once, and a second run skips each one indexed at
-/// its head.
+/// `all worktrees`: a worktree indexed at its head with no changed file is skipped, the one
+/// whose file changed builds again, and `--full` skips none.
 #[test]
-fn sync_worktrees_skips_the_worktrees_indexed_at_their_head() -> TestResult {
-    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+fn sync_worktrees_skips_only_the_worktrees_that_match_their_files() -> TestResult {
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
     let home = tempfile::tempdir()?;
     let first = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
     assert!(first.status.success(), "{first:?}");
-    let stderr = String::from_utf8(first.stderr)?;
-    assert!(stderr.contains("Indexing 4 worktrees of "), "{stderr}");
-    for name in [".", "agent-a", "codex-1", "agent-b"] {
-        assert!(
-            stderr.contains(&format!("Worktree {name} indexed at HEAD ")),
-            "{name}: {stderr}"
-        );
-    }
+    let stderr = as_documented(&String::from_utf8(first.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with("[rift][TIME] 📚 Indexing 4 worktrees of /work/example-project\n"),
+        "{stderr}"
+    );
     assert_eq!(
         String::from_utf8(first.stdout)?.trim_end(),
         "Worktrees: 4/4 indexed"
     );
     let second = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
     assert!(second.status.success(), "{second:?}");
-    let stderr = String::from_utf8(second.stderr)?;
+    let stderr = as_documented(&String::from_utf8(second.stderr)?, directory.path())?;
+    let skipped = |name: &str| format!("[rift][TIME] ⏭️ Worktree {name} is indexed at HEAD <head>");
     for name in [".", "agent-a", "codex-1", "agent-b"] {
-        assert!(
-            stderr.contains(&format!("Worktree {name} is indexed at HEAD ")),
-            "{name}: {stderr}"
-        );
+        assert!(stderr.contains(&skipped(name)), "{name}: {stderr}");
     }
-    assert!(!stderr.contains(" edges, "), "{stderr}");
-    assert_eq!(
-        String::from_utf8(second.stdout)?.trim_end(),
-        "Worktrees: 4/4 indexed"
+    assert!(stderr.starts_with("[rift][TIME] 📚 Indexing 0 worktrees of "));
+
+    // A changed file leaves the head equal and the index stale: the worktree builds again.
+    std::fs::write(
+        main.join("lib.rs"),
+        "pub fn beacon() {}\npub fn more() {}\n",
+    )?;
+    let edited = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(edited.status.success(), "{edited:?}");
+    let stderr = as_documented(&String::from_utf8(edited.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with(concat!(
+            "[rift][TIME] 📚 Indexing worktree . of /work/example-project\n",
+            "[rift][TIME] 🔍 Starts from the index of . on disk, 1 file differs\n",
+            "[rift][TIME] ✅ Worktree . indexed at HEAD <head>: <built>\n",
+        )),
+        "{stderr}"
     );
+    assert!(!stderr.contains(&skipped(".")), "{stderr}");
+
+    let full = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktrees", "--full"],
+    )?;
+    assert!(full.status.success(), "{full:?}");
+    let stderr = as_documented(&String::from_utf8(full.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with("[rift][TIME] 📚 Indexing 4 worktrees of "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("⏭️"), "{stderr}");
+    assert_eq!(stderr.matches("indexed at HEAD <head>: <built>").count(), 4);
     Ok(())
 }
 
@@ -1401,58 +1466,80 @@ fn sync_worktrees_skips_the_worktrees_indexed_at_their_head() -> TestResult {
 /// the count carries the star and the note, and an older worktree makes the oldest leave.
 #[test]
 fn sync_worktrees_beyond_the_limit_prints_the_note_and_the_leaving_worktree() -> TestResult {
-    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
     let home = tempfile::tempdir()?;
     std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 2\n")?;
     let newest = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
     assert!(newest.status.success(), "{newest:?}");
-    let stderr = String::from_utf8(newest.stderr)?;
+    let stderr = as_documented(&String::from_utf8(newest.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with(
+            "[rift][TIME] 📚 Indexing the 2 newest of 4 worktrees of /work/example-project\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with("[rift][TIME] ⚠️ 2 older worktrees are not indexed."),
+        "{stderr}"
+    );
     let stdout = String::from_utf8(newest.stdout)?;
-    assert!(
-        stderr.contains("Indexing the 2 newest of 4 worktrees of "),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("2 older worktrees are not indexed."),
-        "{stderr}"
-    );
-    assert!(stdout.starts_with("Worktrees: 2/4 indexed *\n"), "{stdout}");
-    for text in [
-        "* This server keeps the 2 newest worktrees indexed. Raise the limit in rift.toml by running:",
-        "    rift config set server.workspaces 4",
-        "  This restarts the server, so that it uses the new limit, and reads in progress fail.",
-        "  To restart later, add --no-restart and run rift server restart when it suits you.",
-        "  Or index a specific worktree by running (the oldest indexed worktree leaves the index):",
-    ] {
-        assert!(stdout.contains(text), "{text}: {stdout}");
-    }
     let older = stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("rift index sync --worktree "))
         .ok_or_else(|| format!("the sync hint: {stdout}"))?
         .to_owned();
+    assert_eq!(
+        stdout,
+        format!(
+            "Worktrees: 2/4 indexed *\n\n\
+             * This server keeps the 2 newest worktrees indexed. Raise the limit in rift.toml by running:\n\n\
+             \x20   rift config set server.workspaces 4\n\n\
+             \x20 This restarts the server, so that it uses the new limit, and reads in progress fail.\n\
+             \x20 To restart later, add --no-restart and run rift server restart when it suits you.\n\n\
+             \x20 Or index a specific worktree by running (the oldest indexed worktree leaves the index):\n\n\
+             \x20   rift index sync --worktree {older}\n"
+        )
+    );
     let output = rift(&main, home.path(), &["index", "sync", "--worktree", &older])?;
     assert!(output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
+    let stderr = as_documented(&String::from_utf8(output.stderr)?, directory.path())?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 4, "{stderr}");
+    assert_eq!(
+        lines[0],
+        format!("[rift][TIME] 📚 Indexing worktree {older} of /work/example-project")
+    );
+    let leaver = lines[1]
+        .strip_prefix("[rift][TIME] ⏏️ Worktree ")
+        .and_then(|rest| {
+            rest.strip_suffix(" leaves the index: the oldest of the 2, last active <date>")
+        })
+        .ok_or_else(|| format!("the leaving line: {stderr}"))?;
     assert!(
-        stderr.contains(" leaves the index: the oldest of the 2, last active "),
-        "{stderr}"
+        ["agent-a", "codex-1", "agent-b"].contains(&leaver),
+        "{leaver}"
     );
     assert!(
-        stderr.contains(&format!("Worktree {older} indexed at HEAD ")),
+        lines[2].starts_with("[rift][TIME] 🔍 Starts from the index of worktree ")
+            && lines[2].ends_with(" files differ"),
         "{stderr}"
     );
     assert_eq!(
-        String::from_utf8(output.stdout)?.trim_end(),
-        "Worktrees: 2/4 indexed *"
+        lines[3],
+        format!("[rift][TIME] ✅ Worktree {older} indexed at HEAD <head>: <built>")
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim_end().lines().next(),
+        Some("Worktrees: 2/4 indexed *")
     );
     Ok(())
 }
 
-/// `unknown worktree`: the refusal names the worktree and lists the available ones.
+/// `unknown worktree`: the refusal names the worktree and lists the available ones, as the
+/// reference shows it, with no code and no hint line.
 #[test]
 fn sync_of_an_unknown_worktree_lists_the_available_ones() -> TestResult {
-    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
     let home = tempfile::tempdir()?;
     let refused = rift(
         &main,
@@ -1460,23 +1547,21 @@ fn sync_of_an_unknown_worktree_lists_the_available_ones() -> TestResult {
         &["index", "sync", "--worktree", "codex-9"],
     )?;
     assert!(!refused.status.success(), "{refused:?}");
-    let stderr = String::from_utf8(refused.stderr)?;
-    assert!(
-        stderr.contains(&format!(
-            "there is no worktree codex-9 in {}. Available worktrees are:",
-            main.display()
-        )),
-        "{stderr}"
+    let stderr = as_documented(&String::from_utf8(refused.stderr)?, directory.path())?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines[0],
+        "error: there is no worktree codex-9 in /work/example-project. Available worktrees are:"
     );
-    for row in [
-        "worktree=.       |",
-        "worktree=agent-a |",
-        "worktree=codex-1 |",
-        "| detached",
-    ] {
-        assert!(stderr.contains(row), "{row}: {stderr}");
-    }
-    assert!(!stderr.contains("index_sync_served"), "{stderr}");
+    let rows: std::collections::BTreeSet<&str> = lines[1..].iter().copied().collect();
+    let expected: std::collections::BTreeSet<&str> = [
+        "  worktree=.       | /work/example-project | main",
+        "  worktree=agent-a | /work/agent-a         | detached",
+        "  worktree=codex-1 | /work/codex-1         | detached",
+        "  worktree=agent-b | /work/agent-b         | detached",
+    ]
+    .into();
+    assert_eq!(rows, expected, "{stderr}");
     Ok(())
 }
 

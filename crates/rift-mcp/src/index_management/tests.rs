@@ -975,6 +975,7 @@ fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -
                 created,
                 activity: *activity,
                 state: state.clone(),
+                built: None,
             },
         )?;
     }
@@ -1007,6 +1008,7 @@ fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_li
             created: super::worktree_states(&root)?[1].created,
             activity: 5,
             state: WorktreeState::Queued,
+            built: None,
         },
     )?;
     let from_main = super::worktree_states(&root)?;
@@ -1033,6 +1035,7 @@ fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> T
             created: old.created,
             activity: 5,
             state: WorktreeState::Queued,
+            built: None,
         },
     )?;
     git(
@@ -1066,6 +1069,7 @@ fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
         created: None,
         activity: 1,
         state: WorktreeState::Indexing { percent: 101 },
+        built: None,
     };
     assert!(super::write_worktree_record(&root, &record).is_err());
     let folder = root.join(".git/.rift/worktree-state");
