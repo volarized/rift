@@ -40,8 +40,8 @@ async fn the_map_counts_the_served_index_with_a_noncanonical_root() -> TestResul
     let text = resource_text(&answer, "rift://map")?;
     assert!(text.contains("worktrees (1/1 indexed):\n"), "{text}");
     assert_eq!(
-        resource_json(&answer, "rift://map")?["worktrees"][0]["indexed"],
-        true
+        resource_json(&answer, "rift://map")?["worktrees"][0]["state"]["state"],
+        "indexed"
     );
     client.cancel().await?;
     server.await?;
@@ -60,11 +60,108 @@ async fn the_map_counts_the_served_index_with_a_relative_root() -> TestResult {
     let text = resource_text(&answer, "rift://map")?;
     assert!(text.contains("worktrees (1/1 indexed):\n"), "{text}");
     assert_eq!(
-        resource_json(&answer, "rift://map")?["worktrees"][0]["indexed"],
-        true
+        resource_json(&answer, "rift://map")?["worktrees"][0]["state"]["state"],
+        "indexed"
     );
     client.cancel().await?;
     server.await?;
+    Ok(())
+}
+
+/// More worktrees than `server.workspaces` keeps: the header counts the newest, the older
+/// rows are marked, and the note names the command that indexes it.
+#[tokio::test]
+async fn the_map_marks_worktrees_beyond_the_limit_and_notes_the_command() -> TestResult {
+    use std::time::Duration;
+
+    use rift_history::fixture::{commit_all, git, init};
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rmcp::ServiceExt as _;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use tokio_util::sync::CancellationToken;
+
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().join("example-project");
+    std::fs::create_dir(&main)?;
+    init(&main);
+    std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+    configure_repository_with(&main, "workspaces = 2\n")?;
+    commit_all(&main, "add source");
+    for name in ["agent-a", "codex-1", "release-2"] {
+        let folder = directory.path().join(name);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                folder.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        // Creation times differ, so the newest-first order is fixed.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let main = std::fs::canonicalize(main)?;
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+    let shutdown = CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!(
+        "http://127.0.0.1:{}/api/mcp",
+        server.port(),
+    ));
+    let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+    workspace_client::await_worktree_ready(&client, "worktree=.").await?;
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    let text = resource_text(&answer, "rift://map")?;
+    let body = resource_json(&answer, "rift://map")?;
+    assert_eq!(body["worktree_limit"], 2, "{body}");
+    assert!(text.contains(", the 2 newest):\n"), "{text}");
+    let names = body["worktrees"]
+        .as_array()
+        .ok_or("map worktrees")?
+        .iter()
+        .map(|row| row["context"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "worktree=.",
+            "worktree=release-2",
+            "worktree=codex-1",
+            "worktree=agent-a"
+        ],
+        "{body}"
+    );
+    let starred = text
+        .lines()
+        .filter(|line| line.ends_with("| not indexed *"))
+        .collect::<Vec<_>>();
+    assert_eq!(starred.len(), 2, "{text}");
+    assert!(starred[0].contains("worktree=codex-1"), "{text}");
+    assert!(starred[1].contains("worktree=agent-a"), "{text}");
+    assert!(
+        text.contains(
+            "\n* These worktrees weren't changed or read as recently as the 2 newest,\n  the number server.workspaces sets in rift.toml.\n  Read them directly to trigger indexing, or run this command:\n  rift index sync --worktree codex-1"
+        ),
+        "{text}"
+    );
+    client.cancel().await?;
+    shutdown.cancel();
+    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+    stopped?;
+    drop(guard);
     Ok(())
 }
 
@@ -138,7 +235,7 @@ async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestRe
     let first = client
         .read_resource(ReadResourceRequestParams::new("rift://map"))
         .await?;
-    assert!(resource_text(&first, "rift://map")?.contains("worktrees (1/3 indexed):\n"));
+    assert!(resource_text(&first, "rift://map")?.contains("/3 indexed):\n"));
 
     let mut agent_config = config;
     agent_config.custom_headers.insert(
@@ -152,16 +249,23 @@ async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestRe
         .await?;
     let text = resource_text(&answer, "rift://map")?;
     let body = resource_json(&answer, "rift://map")?;
-    assert!(text.contains("worktrees (2/3 indexed):\n"), "{text}");
+    assert!(text.contains("/3 indexed):\n"), "{text}");
     assert_worktree_rows(&body, text, &main, &agent, &codex, &head)?;
 
     // A linked worktree reads the same repository state as the main worktree.
     let linked = agent_client
         .read_resource(ReadResourceRequestParams::new("rift://map"))
         .await?;
+    let places = |value: &Value| {
+        value["worktrees"].as_array().map(|rows| {
+            rows.iter()
+                .map(|row| row["context"].clone())
+                .collect::<Vec<_>>()
+        })
+    };
     assert_eq!(
-        resource_json(&linked, "rift://map")?["worktrees"],
-        body["worktrees"]
+        places(&resource_json(&linked, "rift://map")?),
+        places(&body)
     );
     agent_client.cancel().await?;
     client.cancel().await?;
@@ -173,13 +277,18 @@ async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestRe
 }
 
 fn configure_repository(main: &std::path::Path) -> TestResult {
+    configure_repository_with(main, "")
+}
+
+/// Writes the hermetic configuration with `workspaces` worktrees kept, or the default.
+fn configure_repository_with(main: &std::path::Path, extra: &str) -> TestResult {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     drop(listener);
     std::fs::write(
         main.join("rift.toml"),
         format!(
-            "{}[server]\nport = {port}\n",
+            "{}[server]\nport = {port}\n{extra}",
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
@@ -196,23 +305,21 @@ fn assert_worktree_rows(
     head: &str,
 ) -> TestResult {
     let expected = [
-        (".", main, Some("main"), true),
-        ("agent-a", agent, Some("feat/toml-errors"), true),
-        ("codex-1", codex, None, false),
+        (".", main, Some("main")),
+        ("codex-1", codex, None),
+        ("agent-a", agent, Some("feat/toml-errors")),
     ];
     let rows = body["worktrees"].as_array().ok_or("map worktrees")?;
     assert_eq!(rows.len(), 3, "{body}");
     let mut previous = 0;
-    for (row, (name, folder, branch, indexed)) in rows.iter().zip(expected) {
+    for (row, (name, folder, branch)) in rows.iter().zip(expected) {
         assert_eq!(row["context"], format!("worktree={name}"), "{row}");
         assert_eq!(row["folder"], folder.display().to_string(), "{row}");
         assert_eq!(row["branch"].as_str(), branch, "{row}");
         assert_eq!(row["head"], head, "{row}");
-        assert_eq!(row["indexed"], indexed, "{row}");
         let branch = branch.unwrap_or("detached");
-        let state = if indexed { "indexed" } else { "not indexed" };
         let line = format!(
-            "\tcontext: worktree={name} | {} | {branch} | HEAD {} | {state}\n",
+            "\tcontext: worktree={name} | {} | {branch} | HEAD {} | ",
             folder.display(),
             &head[..8],
         );

@@ -1,7 +1,7 @@
 //! Text of the workspace orientation snapshot.
 
 use rift_protocol::dependencies::PackageAvailability;
-use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, WorkspaceMap};
+use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeState, WorkspaceMap};
 use rift_protocol::read::PathPattern;
 
 use super::facts::{quoted_value, wire_name};
@@ -11,8 +11,13 @@ use crate::output::text::{TextError, TextWriter};
 /// Languages, directories, and entry points that help locate a starting point.
 pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
+    let mut older = Vec::new();
+    {
+        let mut sections = Sections::new(out);
+        worktree_lines(&mut sections, &mut older, map)?;
+    }
+    worktree_note(out, &older, map.worktree_limit)?;
     let mut sections = Sections::new(out);
-    worktree_lines(&mut sections, map)?;
     if !map.languages.is_empty() {
         sections.open("languages")?;
         let mut unused = Vec::new();
@@ -99,36 +104,83 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     Ok(())
 }
 
-fn worktree_lines(sections: &mut Sections<'_>, map: &WorkspaceMap) -> Result<(), TextError> {
-    if !map.worktrees.is_empty() {
-        let indexed = map
-            .worktrees
-            .iter()
-            .filter(|worktree| worktree.indexed)
-            .count();
-        sections.open(&format!(
-            "worktrees ({indexed}/{} indexed)",
-            map.worktrees.len()
-        ))?;
-        for worktree in &map.worktrees {
-            let branch = worktree.branch.as_deref().unwrap_or("detached");
-            let head = worktree.head.as_deref().unwrap_or("-");
-            let head = &head[..head.len().min(8)];
-            let state = if worktree.indexed {
-                "indexed"
-            } else {
-                "not indexed"
-            };
-            sections.entry(
-                0,
-                &format!(
-                    "context: {} | {} | {branch} | HEAD {head} | {state}",
-                    worktree.context, worktree.folder,
-                ),
-            )?;
-        }
+fn worktree_lines(
+    sections: &mut Sections<'_>,
+    out_note: &mut Vec<String>,
+    map: &WorkspaceMap,
+) -> Result<(), TextError> {
+    if map.worktrees.is_empty() {
+        return Ok(());
+    }
+    let total = map.worktrees.len();
+    let indexed = map
+        .worktrees
+        .iter()
+        .filter(|worktree| worktree.state == MapWorktreeState::Indexed)
+        .count();
+    let limit = map
+        .worktree_limit
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(usize::MAX);
+    let newest = if total > limit {
+        format!(", the {limit} newest")
+    } else {
+        String::new()
+    };
+    sections.open(&format!("worktrees ({indexed}/{total} indexed{newest})"))?;
+    for (position, worktree) in map.worktrees.iter().enumerate() {
+        let branch = worktree.branch.as_deref().unwrap_or("detached");
+        let head = worktree.head.as_deref().unwrap_or("-");
+        let head = &head[..head.len().min(8)];
+        let state = match worktree.state {
+            MapWorktreeState::Indexed => "indexed".to_owned(),
+            MapWorktreeState::Indexing { percent } => format!("indexing {percent}%"),
+            MapWorktreeState::Queued => "queued".to_owned(),
+            MapWorktreeState::NotIndexed if position >= limit => {
+                out_note.push(worktree_name(&worktree.context));
+                "not indexed *".to_owned()
+            }
+            MapWorktreeState::NotIndexed => "not indexed".to_owned(),
+        };
+        sections.entry(
+            0,
+            &format!(
+                "context: {} | {} | {branch} | HEAD {head} | {state}",
+                worktree.context, worktree.folder,
+            ),
+        )?;
     }
     Ok(())
+}
+
+/// The worktree name a `worktree=<name>` context value holds.
+fn worktree_name(context: &str) -> String {
+    context
+        .strip_prefix("worktree=")
+        .unwrap_or(context)
+        .to_owned()
+}
+
+/// The note under the worktree rows that names the rows marked `*`.
+fn worktree_note(
+    out: &mut TextWriter,
+    older: &[String],
+    limit: Option<u32>,
+) -> Result<(), TextError> {
+    let (Some(first), Some(limit)) = (older.first(), limit) else {
+        return Ok(());
+    };
+    out.raw_line(0, "")?;
+    out.raw_line(
+        0,
+        &format!("* These worktrees weren't changed or read as recently as the {limit} newest,"),
+    )?;
+    out.raw_line(0, "  the number server.workspaces sets in rift.toml.")?;
+    out.raw_line(
+        0,
+        "  Read them directly to trigger indexing, or run this command:",
+    )?;
+    out.raw_line(0, &format!("  rift index sync --worktree {first}"))
 }
 
 fn language_lines(sections: &mut Sections<'_>, language: &MapLanguage) -> Result<(), TextError> {
