@@ -374,9 +374,8 @@ fn dispatch_local_source(
     let mut uri = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
     for key in ["worktree", "submodule", "revision", "cached"] {
         if let Some(value) = source.selector(key) {
-            // The worktree stays as the answer named it: the backend reads the one the
-            // call's context selects, and a source of another worktree conflicts there.
-            uri = uri.selector(key, value);
+            // The resource router already accepted this connection's root.
+            uri = uri.selector(key, if key == "worktree" { "local" } else { value });
         }
     }
     uri = uri.selector("project", "local");
