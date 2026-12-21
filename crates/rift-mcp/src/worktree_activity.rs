@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use notify::{RecursiveMode, Watcher as _};
@@ -30,6 +31,8 @@ const SETTLE: Duration = Duration::from_millis(100);
 struct Seen {
     created: Option<u64>,
     head: Option<String>,
+    /// The reference `HEAD` names, so a switch to a branch at the same commit counts.
+    branch: Option<String>,
 }
 
 /// The worktrees seen so far, by Git worktree name (`None` for the main worktree).
@@ -54,6 +57,7 @@ impl Seeing {
                 head: worktree
                     .head()
                     .map(rift_history::ResolvedRevision::commit_id),
+                branch: worktree.branch_ref().map(str::to_owned),
             };
             let name = worktree.name().map(str::to_owned);
             let moved = self.worktrees.get(&name) != Some(&seen);
@@ -118,12 +122,30 @@ pub(crate) async fn watch_worktree_activity(
     };
     let wake = Arc::new(Notify::new());
     let signal = Arc::clone(&wake);
-    let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-        signal.notify_one();
+    let lost: Arc<[AtomicBool; 3]> = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+    let folders = watched_folders(&common_directory);
+    let mut watcher = notify::recommended_watcher({
+        let lost = Arc::clone(&lost);
+        move |outcome: notify::Result<notify::Event>| {
+            // Reading a control file reports an access; it never wakes a look.
+            if let Ok(event) = &outcome {
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    return;
+                }
+                if matches!(event.kind, notify::EventKind::Remove(_)) {
+                    for ((folder, _), gone) in folders.iter().zip(lost.iter()) {
+                        if event.paths.iter().any(|path| path == folder) {
+                            gone.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            signal.notify_one();
+        }
     })
     .map_err(|error| refused(error.to_string()))?;
     let mut armed = [false; 3];
-    watch_present(&mut watcher, &common_directory, &mut armed)
+    watch_present(&mut watcher, &common_directory, &mut armed, &lost)
         .map_err(|error| refused(error.to_string()))?;
     let mut seeing = Seeing::default();
     let (seeing, first) = tokio::task::spawn_blocking({
@@ -147,7 +169,7 @@ pub(crate) async fn watch_worktree_activity(
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(SETTLE) => {}
             }
-            if let Err(error) = watch_present(&mut watcher, &common_directory, &mut armed) {
+            if let Err(error) = watch_present(&mut watcher, &common_directory, &mut armed, &lost) {
                 warn_failed(&root, &error);
             }
             let look_root = root.clone();
@@ -171,13 +193,24 @@ pub(crate) async fn watch_worktree_activity(
 }
 
 /// Watches each control folder that exists and is not watched yet; the `worktrees` folder
-/// appears with the first linked worktree.
+/// appears with the first linked worktree and goes with the last one. A folder reported
+/// removed drops its registration, so a folder made again is watched again.
 fn watch_present(
     watcher: &mut notify::RecommendedWatcher,
     common_directory: &Path,
     armed: &mut [bool; 3],
+    lost: &[AtomicBool; 3],
 ) -> notify::Result<()> {
-    for (slot, (folder, mode)) in armed.iter_mut().zip(watched_folders(common_directory)) {
+    for ((slot, gone), (folder, mode)) in armed
+        .iter_mut()
+        .zip(lost)
+        .zip(watched_folders(common_directory))
+    {
+        if gone.swap(false, Ordering::SeqCst) && *slot {
+            // The watch may already be gone with the folder.
+            let _ = watcher.unwatch(&folder);
+            *slot = false;
+        }
         if !*slot && folder.is_dir() {
             watcher.watch(&folder, mode)?;
             *slot = true;
@@ -260,12 +293,64 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         rift_history::fixture::git(&agent, &["switch", "-q", "-c", "feat/b"]);
+        let switched =
+            until(|| activity_of(&main, "agent-a").filter(|activity| *activity > created))
+                .await
+                .ok_or("a switch in the worktree did not move its activity within two seconds")?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::write(agent.join("extra.rs"), "pub fn extra() {}\n")?;
         rift_history::fixture::commit_all(&agent, "extra");
-        let moved = until(|| activity_of(&main, "agent-a").filter(|activity| *activity > created))
+        let moved = until(|| activity_of(&main, "agent-a").filter(|activity| *activity > switched))
             .await
             .ok_or("a commit in the worktree did not move its activity within two seconds")?;
-        assert!(moved > created);
+        assert!(moved > switched);
+
+        stop.cancel();
+        task.await?;
+        Ok(())
+    }
+
+    /// The last linked worktree goes and its folder with it; a worktree added later and a
+    /// commit in it are still noticed.
+    #[tokio::test]
+    async fn a_worktree_added_after_the_last_one_was_removed_is_noticed() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let common = main.join(".git");
+        let parent = tempfile::tempdir()?;
+        let first = parent.path().join("agent-a");
+        let first_path = first.to_str().ok_or("temporary path is UTF-8")?;
+        rift_history::fixture::git(
+            &main,
+            &["worktree", "add", "-q", "-b", "feat/a", first_path],
+        );
+        let stop = CancellationToken::new();
+        let task = watch_worktree_activity(main.clone(), common.clone(), stop.clone()).await?;
+        rift_history::fixture::git(&main, &["worktree", "remove", "--force", first_path]);
+        until(|| (!common.join("worktrees").exists()).then_some(()))
+            .await
+            .ok_or("Git kept the worktree list")?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let second = parent.path().join("codex-1");
+        let second_path = second.to_str().ok_or("temporary path is UTF-8")?;
+        rift_history::fixture::git(
+            &main,
+            &["worktree", "add", "-q", "-b", "feat/c", second_path],
+        );
+        until(|| stored_record(&common, "codex-1").then_some(()))
+            .await
+            .ok_or("the worktree added later has no record within two seconds")?;
+        let created = activity_of(&main, "codex-1").ok_or("activity of the new worktree")?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(second.join("extra.rs"), "pub fn extra() {}\n")?;
+        rift_history::fixture::commit_all(&second, "extra");
+        until(|| activity_of(&main, "codex-1").filter(|activity| *activity > created))
+            .await
+            .ok_or("a commit in the later worktree did not move its activity within two seconds")?;
 
         stop.cancel();
         task.await?;
