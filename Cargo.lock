@@ -4649,6 +4649,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "toml_edit",
  "ty_ide",
  "ty_project",

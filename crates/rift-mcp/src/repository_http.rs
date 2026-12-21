@@ -174,6 +174,7 @@ async fn serve_repository(
         idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
         workspaces_max: usize::try_from(server_configuration.workspaces).unwrap_or(1),
         build_gate: AsyncMutex::new(()),
+        release_gate: AsyncMutex::new(()),
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
         stopped_readings: std::sync::Mutex::default(),
         restart: ServerRestart::default(),
@@ -313,6 +314,10 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     /// prepares beside.
     peers: crate::peers::PeerIndexes,
     build_gate: AsyncMutex<()>,
+    /// Held for one release pass, so two passes never stop the same workspace at once: the
+    /// loser would fail on the closed databases and return while the winner still holds the
+    /// workspace in the registry.
+    release_gate: AsyncMutex<()>,
     workspaces: AsyncMutex<
         std::collections::BTreeMap<std::path::PathBuf, Arc<OnceCell<RepositoryWorkspace>>>,
     >,
@@ -1336,6 +1341,7 @@ impl RepositoryWorkspaceRegistry {
     /// workspace with a request in progress are never released for idleness. A release
     /// drops the server and its in-memory index; the index on disk stays.
     async fn evict_released(&self) {
+        let _pass = self.release_gate.lock().await;
         // A failed initializer can leave waiters that retry through the same cell.
         // Remove empty cells only after every caller has released its reference.
         self.workspaces
@@ -4127,6 +4133,7 @@ mod tests {
             checkout: BuildCheckout::Unversioned,
             stop: CancellationToken::new(),
             build_gate: tokio::sync::Mutex::new(()),
+            release_gate: tokio::sync::Mutex::new(()),
             workspaces: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped_readings: std::sync::Mutex::default(),
             restart: super::ServerRestart::default(),
