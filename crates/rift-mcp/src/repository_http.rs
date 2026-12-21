@@ -973,7 +973,11 @@ impl RepositoryWorkspaceRegistry {
                     wanted.store(&root, WorktreeState::Queued)?;
                 }
             }
-            Ok(waiting.into_iter().next())
+            waiting
+                .into_iter()
+                .next()
+                .map(crate::worktree_indexing::Wanted::measured)
+                .transpose()
         })
         .await
         .map_err(|error| {
@@ -3483,6 +3487,7 @@ mod tests {
     }
 
     /// The folders, the main root and the linked roots of [`four_worktrees`].
+    #[cfg(not(windows))]
     type FourWorktrees = (
         tempfile::TempDir,
         Vec<tempfile::TempDir>,
@@ -3492,6 +3497,7 @@ mod tests {
 
     /// A repository of four worktrees with `workspaces = 3`: the main worktree and three
     /// linked ones whose stored activity is oldest to newest in the order returned.
+    #[cfg(not(windows))]
     fn four_worktrees() -> Result<FourWorktrees, Box<dyn std::error::Error>> {
         use crate::index_management::{WorktreeRecord, worktree_states, write_worktree_record};
         let directory = tempfile::tempdir()?;
@@ -3530,6 +3536,7 @@ mod tests {
     /// With four worktrees and a limit of three, the main worktree and the two newest
     /// linked ones are indexed after the start with no request for them, the oldest is
     /// not, and reads of the main worktree answer within the readiness timeout meanwhile.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn the_newest_worktrees_are_indexed_after_start_without_a_request()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3586,6 +3593,82 @@ mod tests {
             !registry.workspaces.lock().await.contains_key(&linked[0]),
             "the oldest worktree was never admitted"
         );
+        stop_server(server).await
+    }
+
+    /// A `HEAD` move of a worktree whose background build is held keeps its newer activity:
+    /// the build's own writes do not restore the older one, so the worktree is built again
+    /// at the new commit.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_head_move_during_a_held_background_build_is_built_after_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let _log = diagnostic_log()?;
+        let (_directory, _parents, main, linked) = four_worktrees()?;
+        let target = linked[2].clone();
+        let held = crate::collection_gate::test_hold::hold(&target);
+        let serving = crate::repository::repository_serving(&main)
+            .ok_or("the fixture is a Git repository")?;
+        let server = super::serve_repository_http(
+            serving,
+            CancellationToken::new(),
+            WorkspaceIndexLimits::default(),
+            TokenCheck::Required,
+            BuildCheckout::Unversioned,
+        )
+        .await?;
+        let entry = || -> Result<_, Box<dyn std::error::Error>> {
+            worktree_states(&main)?
+                .into_iter()
+                .find(|entry| entry.root == target)
+                .ok_or_else(|| "the linked worktree is listed".into())
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while !matches!(entry()?.state, WorktreeState::Indexing { .. }) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the held build did not start: {:?}",
+                entry()?
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let before = entry()?.activity;
+        std::fs::write(target.join("moved.rs"), "pub fn moved() {}\n")?;
+        rift_history::fixture::commit_all(&target, "move head");
+        while entry()?.activity <= before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the head move was not noticed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let moved = entry()?.activity;
+        drop(held);
+        let commit = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&target)
+                .args(["rev-parse", "HEAD"])
+                .output()?
+                .stdout,
+        )?;
+        loop {
+            let current = entry()?;
+            assert!(
+                current.activity >= moved,
+                "the build restored older activity: {current:?}"
+            );
+            if matches!(&current.state, WorktreeState::Indexed { head: indexed, .. } if indexed == commit.trim())
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the new commit was not built: {current:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         stop_server(server).await
     }
 

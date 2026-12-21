@@ -149,33 +149,64 @@ impl Repository {
         &self.root
     }
 
-    /// Whether the working tree equals its `HEAD` commit: no staged change, no edit of a
-    /// tracked file, and no untracked file that is not ignored.
+    /// An identity of the working tree's difference from its `HEAD` commit: equal for two
+    /// reads while no staged change, edit of a tracked file, or untracked file that is not
+    /// ignored changed, whatever `status.showUntrackedFiles` says. It names each differing
+    /// path with the size and modification time of its file, and reads no content.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the status cannot be read.
-    pub fn is_clean(&self) -> Result<bool, RiftError> {
+    pub fn working_tree_identity(&self) -> Result<String, RiftError> {
         let unreadable = |error: &dyn std::fmt::Display| {
             errors::history::storage()
                 .operation("read working tree status")
                 .detail(error)
                 .error()
         };
-        if self.inner.is_dirty().map_err(|error| unreadable(&error))? {
-            return Ok(false);
+        // `status.showUntrackedFiles` is read when the platform is built, and `no` leaves
+        // no directory walk to enable, so the setting is overridden on a copy first.
+        let mut repository = self.inner.clone();
+        {
+            let mut config = repository.config_snapshot_mut();
+            config
+                .set_value(&gix::config::tree::Status::SHOW_UNTRACKED_FILES, "all")
+                .map_err(|error| unreadable(&error))?;
         }
-        let mut changes = self
-            .inner
+        let changes = repository
             .status(gix::progress::Discard)
             .map_err(|error| unreadable(&error))?
-            .into_index_worktree_iter(Vec::new())
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .into_iter(Vec::new())
             .map_err(|error| unreadable(&error))?;
-        match changes.next() {
-            None => Ok(true),
-            Some(Ok(_)) => Ok(false),
-            Some(Err(error)) => Err(unreadable(&error)),
+        let mut paths = std::collections::BTreeSet::new();
+        for change in changes {
+            let change = change.map_err(|error| unreadable(&error))?;
+            paths.insert(change.location().to_owned());
         }
+        let mut described = Vec::new();
+        for path in paths {
+            described.extend_from_slice(&path);
+            described.push(0);
+            let metadata = gix::path::from_bstr(&path)
+                .map_err(|error| unreadable(&error))
+                .map(|relative| std::fs::symlink_metadata(self.root.join(relative)))?;
+            match metadata {
+                Ok(metadata) => {
+                    let modified = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |elapsed| elapsed.as_nanos());
+                    described
+                        .extend_from_slice(format!("{}\0{modified}\n", metadata.len()).as_bytes());
+                }
+                Err(_) => described.extend_from_slice(b"gone\n"),
+            }
+        }
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &described)
+            .map(|id| id.to_string())
+            .map_err(|error| unreadable(&error))
     }
 
     /// The existing canonical root of this repository's main worktree.
@@ -640,31 +671,40 @@ mod tests {
     }
 
     #[test]
-    fn a_working_tree_is_clean_until_a_file_changes_or_appears() {
+    fn the_working_tree_identity_moves_with_each_difference_from_head() {
         let main = repository_fixture();
-        let linked_parent = tempfile::tempdir().expect("linked parent");
-        let linked = add_linked_worktree(main.path(), linked_parent.path());
-        let clean = |root: &Path| {
+        let identity = |root: &Path| {
             Repository::open(root)
                 .expect("open")
-                .is_clean()
+                .working_tree_identity()
                 .expect("status")
         };
-        assert!(clean(main.path()));
-        assert!(clean(&linked));
-        fs::write(
-            linked.join("lib.rs"),
-            "pub fn beacon() {}\npub fn cedar() {}\n",
-        )
-        .expect("edit");
-        assert!(!clean(&linked), "an edited tracked file");
-        assert!(clean(main.path()), "the edit is the linked worktree's");
+        let clean = identity(main.path());
+        assert_eq!(identity(main.path()), clean, "reads of one tree agree");
         fs::write(main.path().join("extra.rs"), "pub fn extra() {}\n").expect("source");
-        assert!(!clean(main.path()), "an untracked file");
+        let untracked = identity(main.path());
+        assert_ne!(untracked, clean, "an untracked file");
+        assert_eq!(identity(main.path()), untracked, "an unchanged dirty tree");
+        git(main.path(), &["config", "status.showUntrackedFiles", "no"]);
+        assert_eq!(
+            identity(main.path()),
+            untracked,
+            "status.showUntrackedFiles does not hide it"
+        );
         git(main.path(), &["add", "extra.rs"]);
-        assert!(!clean(main.path()), "a staged file");
+        let staged = identity(main.path());
+        assert_ne!(staged, clean, "a staged file");
         commit_all(main.path(), "add extra");
-        assert!(clean(main.path()));
+        assert_eq!(
+            identity(main.path()),
+            clean,
+            "a commit leaves no difference"
+        );
+        fs::write(main.path().join("extra.rs"), "pub fn extra() { }\n").expect("edit");
+        let edited = identity(main.path());
+        fs::write(main.path().join("extra.rs"), "pub fn extra() {}\n").expect("reset");
+        git(main.path(), &["checkout", "-q", "--", "extra.rs"]);
+        assert_ne!(identity(main.path()), edited, "an edit reset to clean");
     }
 
     #[test]

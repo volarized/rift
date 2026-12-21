@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
@@ -19,6 +20,10 @@ const RECORD_BYTES_MAX: u64 = 1024;
 /// Most record files one read lists.
 const RECORDS_MAX: usize = 4096;
 
+/// Serializes every read-modify-write of a record within this process, so a state write
+/// and an activity write never replace each other's newer field.
+static RECORDS: Mutex<()> = Mutex::new(());
+
 /// Where one worktree stands in the index.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "state")]
@@ -29,6 +34,9 @@ pub enum WorktreeState {
         head: String,
         /// When the build finished, in milliseconds since the Unix epoch.
         indexed_at: u64,
+        /// The identity of the working tree the build read: equal while no file differs
+        /// from what was indexed.
+        tree: String,
         /// Symbols the index holds.
         symbols: u64,
         /// Edges the index holds.
@@ -120,6 +128,64 @@ fn refuse(path: &Path, message: &str) -> RiftError {
 /// # Errors
 /// Reports a name that is not one folder name, or an unwritable state folder.
 pub fn write_worktree_record(root: &Path, record: &WorktreeRecord) -> Result<(), RiftError> {
+    let _held = RECORDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_record(root, record)
+}
+
+/// Stores `state` for the worktree `name` created at `created`, keeping the activity the
+/// record holds now: an activity stored since the caller last read the record stays.
+///
+/// # Errors
+/// Reports a name that is not one folder name, or an unwritable state folder.
+pub fn set_worktree_state(
+    root: &Path,
+    (name, created): (Option<&str>, Option<u64>),
+    state: WorktreeState,
+) -> Result<(), RiftError> {
+    update_record(root, name, created, |record| record.state = state)
+}
+
+/// Stores `activity` for the worktree `name` created at `created`, keeping the state the
+/// record holds now.
+///
+/// # Errors
+/// Reports a name that is not one folder name, or an unwritable state folder.
+pub fn set_worktree_activity(
+    root: &Path,
+    (name, created): (Option<&str>, Option<u64>),
+    activity: u64,
+) -> Result<(), RiftError> {
+    update_record(root, name, created, |record| record.activity = activity)
+}
+
+fn update_record(
+    root: &Path,
+    name: Option<&str>,
+    created: Option<u64>,
+    change: impl FnOnce(&mut WorktreeRecord),
+) -> Result<(), RiftError> {
+    let Some(repository) = open_repository(root)? else {
+        return Ok(());
+    };
+    let _held = RECORDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = records_directory(&repository).join(record_file(name));
+    let mut record = read_record(&path)?
+        .filter(|record| record.created == created)
+        .unwrap_or_else(|| WorktreeRecord {
+            name: name.map(str::to_owned),
+            created,
+            activity: created.unwrap_or(0),
+            state: WorktreeState::NotIndexed,
+        });
+    change(&mut record);
+    write_record(root, &record)
+}
+
+fn write_record(root: &Path, record: &WorktreeRecord) -> Result<(), RiftError> {
     let Some(repository) = open_repository(root)? else {
         return Ok(());
     };
