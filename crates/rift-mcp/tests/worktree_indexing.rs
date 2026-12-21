@@ -95,7 +95,7 @@ async fn held(client: &Client) -> TestResult<BTreeSet<String>> {
     let body = resource_json(&answer, "rift://map")?;
     let mut names = BTreeSet::new();
     for row in body["worktrees"].as_array().ok_or("map worktrees")? {
-        if row["indexed"] == true {
+        if row["state"]["state"] == "indexed" {
             let folder = row["folder"].as_str().ok_or("worktree folder")?;
             names.insert(
                 Path::new(folder)
