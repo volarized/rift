@@ -383,6 +383,23 @@ const WORKSPACE_OUTSIDE: (StatusCode, &str) = (
 const WORKSPACE_LIMIT: (StatusCode, &str) =
     (StatusCode::CONFLICT, "repository workspace limit reached");
 
+/// The refusal of a background build that finds no held worktree older than its own.
+const WORKSPACE_NOT_OLDER: (StatusCode, &str) = (
+    StatusCode::CONFLICT,
+    "no held worktree is older than the worktree to index",
+);
+
+/// What a request for a place may do when every place is taken.
+#[derive(Clone, Copy)]
+enum Admission {
+    /// A read: the oldest worktree with no read leaves; a place in transition is waited for
+    /// until `deadline`.
+    Read { deadline: Instant },
+    /// A background build of a worktree of `activity`: a worktree of older activity leaves;
+    /// a place in transition is waited for until `deadline`.
+    Background { activity: u64, deadline: Instant },
+}
+
 impl RepositoryWorkspaceRegistry {
     /// The answer of one refusal. The workspace refusals carry the header and the JSON body
     /// a job client and a proxy classify, the limit refusal with the limit and the held
@@ -556,7 +573,11 @@ impl RepositoryWorkspaceRegistry {
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
             self.validate_membership(root.clone()).await?;
-            cell = self.workspace_cell(&root, true).await?;
+            let deadline = Instant::now()
+                + Duration::from_millis(self.server_configuration.readiness_timeout.milliseconds());
+            cell = self
+                .workspace_cell(&root, Admission::Read { deadline })
+                .await?;
             let named = root.display().to_string();
             workspace = rift_tracing::traced!(
                 component = "mcp",
@@ -654,44 +675,148 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// The cell of the workspace at `root`, registered at once when a place is free. With
-    /// every place taken, `leave_oldest` makes the oldest read worktree leave, never the
-    /// main worktree and never one with a read in progress; its index on disk stays. With
-    /// none able to leave, or none allowed to, the answer is the limit refusal.
+    /// every place taken, `admission` lets the held worktree of the oldest activity leave:
+    /// the activity is the later of the stored one (creation, `HEAD` moves) and the last
+    /// read that ended. The main worktree never leaves, nor does one with a read in
+    /// progress; its index on disk stays. A held worktree still initializing or stopping
+    /// is a place that frees or fills at once, so the wait for it ends at the admission's
+    /// deadline, and the limit refusal means every held worktree has a read in progress.
     async fn workspace_cell(
         &self,
         root: &Path,
-        leave_oldest: bool,
+        admission: Admission,
     ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
+        const TRANSITION_POLL: Duration = Duration::from_millis(20);
         loop {
-            let mut workspaces = self.workspaces.lock().await;
-            if let Some(cell) = workspaces.get(root) {
-                return Ok(Arc::clone(cell));
+            if self.stop.is_cancelled() {
+                return Err(Self::stopping());
             }
-            if workspaces.len() < self.workspaces_max {
-                let cell = Arc::new(OnceCell::new());
-                workspaces.insert(root.to_path_buf(), Arc::clone(&cell));
-                return Ok(cell);
-            }
-            let oldest = workspaces
-                .iter()
-                .filter(|(held, _)| **held != self.authority_root)
-                .filter_map(|(held, cell)| {
-                    let workspace = cell.get()?;
-                    let read = workspace.activity.last_read_when_unread()?;
-                    (!workspace.stop.is_cancelled()).then(|| (read, held.clone(), Arc::clone(cell)))
-                })
-                .min_by_key(|(read, _, _)| *read);
-            let (true, Some((_, leaving, cell))) = (leave_oldest, oldest) else {
-                return Err(WORKSPACE_LIMIT);
+            let held = {
+                let mut workspaces = self.workspaces.lock().await;
+                if let Some(cell) = workspaces.get(root) {
+                    return Ok(Arc::clone(cell));
+                }
+                if workspaces.len() < self.workspaces_max {
+                    let cell = Arc::new(OnceCell::new());
+                    workspaces.insert(root.to_path_buf(), Arc::clone(&cell));
+                    return Ok(cell);
+                }
+                let mut held = Vec::new();
+                let mut transitioning = false;
+                for (path, cell) in workspaces
+                    .iter()
+                    .filter(|(path, _)| **path != self.authority_root)
+                {
+                    let Some(workspace) = cell.get() else {
+                        transitioning = true;
+                        continue;
+                    };
+                    if workspace.stop.is_cancelled() {
+                        transitioning = true;
+                        continue;
+                    }
+                    if !workspace.activity.is_reading() {
+                        held.push((
+                            path.clone(),
+                            Arc::clone(cell),
+                            workspace.activity.last_read(),
+                        ));
+                    }
+                }
+                (held, transitioning)
             };
-            let Some(workspace) = cell.get() else {
+            let (held, transitioning) = held;
+            let leaving = self.oldest_to_leave(held, admission).await;
+            if let Some((leaving, cell)) = leaving {
+                let workspaces = self.workspaces.lock().await;
+                let still_held = workspaces
+                    .get(&leaving)
+                    .is_some_and(|current| Arc::ptr_eq(current, &cell));
+                let Some(workspace) = cell.get().filter(|_| still_held) else {
+                    continue;
+                };
+                if workspace.stop.is_cancelled() || workspace.activity.is_reading() {
+                    continue;
+                }
+                // The stop is requested under the lock that admits a request, which checks it.
+                workspace.stop.cancel();
+                drop(workspaces);
+                self.release_oldest(&leaving, &cell).await?;
                 continue;
-            };
-            // The stop is requested under the lock that admits a request, which checks it.
-            workspace.stop.cancel();
-            drop(workspaces);
-            self.release_oldest(&leaving, &cell).await?;
+            }
+            if !transitioning {
+                return Err(match admission {
+                    Admission::Background { .. } if !self.has_busy_held().await => {
+                        WORKSPACE_NOT_OLDER
+                    }
+                    _ => WORKSPACE_LIMIT,
+                });
+            }
+            if let Admission::Read { deadline } | Admission::Background { deadline, .. } = admission
+                && Instant::now() >= deadline
+            {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "repository admission timed out",
+                ));
+            }
+            tokio::select! {
+                () = self.stop.cancelled() => {}
+                () = tokio::time::sleep(TRANSITION_POLL) => {}
+            }
         }
+    }
+
+    /// Whether a held worktree other than the main one has a read in progress.
+    async fn has_busy_held(&self) -> bool {
+        self.workspaces
+            .lock()
+            .await
+            .iter()
+            .filter(|(path, _)| **path != self.authority_root)
+            .filter_map(|(_, cell)| cell.get())
+            .any(|workspace| workspace.activity.is_reading())
+    }
+
+    /// The held worktree of the oldest activity among those with no read in progress that
+    /// `admission` lets leave. A background admission replaces only a worktree older than
+    /// its own activity.
+    async fn oldest_to_leave(
+        &self,
+        held: Vec<(PathBuf, Arc<OnceCell<RepositoryWorkspace>>, Option<Instant>)>,
+        admission: Admission,
+    ) -> Option<(PathBuf, Arc<OnceCell<RepositoryWorkspace>>)> {
+        if held.is_empty() {
+            return None;
+        }
+        let root = self.authority_root.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            crate::index_management::worktree_states(&root).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let now = crate::index_management::unix_millis(std::time::SystemTime::now());
+        held.into_iter()
+            .map(|(path, cell, read)| {
+                let stored = stored
+                    .iter()
+                    .find(|entry| entry.root == path)
+                    .map_or(0, |entry| entry.activity);
+                let read = read.map_or(0, |read| {
+                    now.saturating_sub(
+                        u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    )
+                });
+                (stored.max(read), path, cell)
+            })
+            .filter(|(activity, _, _)| match admission {
+                Admission::Background {
+                    activity: wanted, ..
+                } => *activity < wanted,
+                Admission::Read { .. } => true,
+            })
+            .min_by_key(|(activity, _, _)| *activity)
+            .map(|(_, path, cell)| (path, cell))
     }
 
     /// Stops the workspace at `root` that leaves for a newer worktree and drops its place.
@@ -1017,8 +1142,19 @@ impl RepositoryWorkspaceRegistry {
             if self.stop.is_cancelled() {
                 return;
             }
-            tried.insert(wanted.root().to_path_buf(), wanted.activity());
-            self.index_in_background(&wanted).await;
+            match self.index_in_background(&wanted).await {
+                // Every held worktree has a read in progress: ask again once reads end.
+                Err(refusal) if refusal != WORKSPACE_NOT_OLDER => {
+                    tokio::select! {
+                        () = self.stop.cancelled() => return,
+                        () = changed.notified() => {}
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+                _ => {
+                    tried.insert(wanted.root().to_path_buf(), wanted.activity());
+                }
+            }
         }
     }
 
@@ -1066,21 +1202,33 @@ impl RepositoryWorkspaceRegistry {
 
     /// Admits the worktree, starts its build with no read behind it, and stores its
     /// progress and result until the build ends or the server stops.
+    ///
+    /// # Errors
+    /// The refusal of a place: no held worktree is older, or reads hold them all.
     #[cfg(not(windows))]
-    async fn index_in_background(&self, wanted: &crate::worktree_indexing::Wanted) {
+    async fn index_in_background(
+        &self,
+        wanted: &crate::worktree_indexing::Wanted,
+    ) -> Result<(), (StatusCode, &'static str)> {
         use crate::index_management::WorktreeState;
         use crate::server::maintenance::BackgroundProgress;
         const POLL: Duration = Duration::from_millis(100);
         let root = wanted.root().to_path_buf();
-        let Ok(cell) = self.workspace_cell(&root, false).await else {
-            return;
+        let admission = Admission::Background {
+            activity: wanted.activity(),
+            deadline: Instant::now() + WORKSPACE_STOP_BOUND,
+        };
+        let cell = match self.workspace_cell(&root, admission).await {
+            Ok(cell) => cell,
+            Err(_) if self.stop.is_cancelled() => return Ok(()),
+            Err(refusal) => return Err(refusal),
         };
         let built = cell
             .get_or_try_init(|| self.build_workspace(root.clone()))
             .await;
         let Ok(workspace) = built else {
             self.remove_failed_cell(&root, &cell).await;
-            return;
+            return Ok(());
         };
         let _active = workspace.activity.begin_background();
         workspace.server.supervise_unasked().await;
@@ -1090,12 +1238,12 @@ impl RepositoryWorkspaceRegistry {
             let state = match progress {
                 BackgroundProgress::Failed => {
                     self.store_state(wanted, WorktreeState::NotIndexed).await;
-                    return;
+                    return Ok(());
                 }
                 BackgroundProgress::Ready(counts) => {
                     let totals = (counts.symbols, counts.edges);
                     self.store_indexed(wanted, totals).await;
-                    return;
+                    return Ok(());
                 }
                 BackgroundProgress::Preparing { percent } => WorktreeState::Indexing { percent },
             };
@@ -1104,8 +1252,8 @@ impl RepositoryWorkspaceRegistry {
                 stored = Some(state);
             }
             tokio::select! {
-                () = self.stop.cancelled() => return,
-                () = workspace.stop.cancelled() => return,
+                () = self.stop.cancelled() => return Ok(()),
+                () = workspace.stop.cancelled() => return Ok(()),
                 () = tokio::time::sleep(POLL) => {}
             }
         }
@@ -1588,6 +1736,13 @@ async fn repository_stop_server(State(state): State<RepositoryRouterState>) -> S
 
 #[cfg(test)]
 mod tests {
+    /// An admission that may replace the oldest worktree and waits a few seconds.
+    fn asked() -> super::Admission {
+        super::Admission::Read {
+            deadline: super::Instant::now() + super::Duration::from_secs(5),
+        }
+    }
+
     use super::{BackgroundIndexing, serve_repository};
 
     /// Serves the repository with no background indexing, so a test starts from workspaces
@@ -1831,7 +1986,7 @@ mod tests {
                 .ok_or("workspace registry exists")?,
         );
         let cell = registry
-            .workspace_cell(&root, false)
+            .workspace_cell(&root, asked())
             .await
             .map_err(|error| format!("{error:?}"))?;
         let retry_cell = Arc::clone(&cell);
@@ -3190,7 +3345,7 @@ mod tests {
     > {
         let held = crate::collection_gate::test_hold::hold(root);
         let cell = registry
-            .workspace_cell(root, false)
+            .workspace_cell(root, asked())
             .await
             .map_err(|error| format!("{error:?}"))?;
         cell.get_or_try_init(|| registry.build_workspace(root.to_path_buf()))
@@ -4079,7 +4234,7 @@ mod tests {
         // The main worktree is never released for idleness, so the stuck one is another.
         registry.authority_root = directory.path().join("main");
         let cell = registry
-            .workspace_cell(&root, false)
+            .workspace_cell(&root, asked())
             .await
             .map_err(|error| format!("{error:?}"))?;
         let workspace = cell
@@ -4152,7 +4307,7 @@ mod tests {
         let mut cells = Vec::new();
         for root in [&held_root, &ready_root] {
             let cell = registry
-                .workspace_cell(root, false)
+                .workspace_cell(root, asked())
                 .await
                 .map_err(|error| format!("{error:?}"))?;
             cell.get_or_try_init(|| registry.build_workspace(root.clone()))
@@ -4231,7 +4386,7 @@ mod tests {
         let mut cells = Vec::new();
         for root in [&main_root, &other_root] {
             let cell = registry
-                .workspace_cell(root, false)
+                .workspace_cell(root, asked())
                 .await
                 .map_err(|error| format!("{error:?}"))?;
             cell.get_or_try_init(|| registry.build_workspace(root.clone()))
@@ -4434,7 +4589,7 @@ mod tests {
         let mut cells = Vec::new();
         for root in roots {
             let cell = registry
-                .workspace_cell(root, false)
+                .workspace_cell(root, asked())
                 .await
                 .map_err(|error| format!("{error:?}"))?;
             cell.get_or_try_init(|| registry.build_workspace(root.to_path_buf()))
@@ -4468,7 +4623,7 @@ mod tests {
         let new = cells[2].get().ok_or("new is built")?;
         drop(new.activity.begin());
         registry
-            .workspace_cell(&roots[3], true)
+            .workspace_cell(&roots[3], asked())
             .await
             .map_err(|error| format!("{error:?}"))?;
         {
@@ -4486,7 +4641,7 @@ mod tests {
             new.activity.begin(),
         ];
         let refusal = registry
-            .workspace_cell(&roots[1], true)
+            .workspace_cell(&roots[1], asked())
             .await
             .map(drop)
             .expect_err("no worktree can leave");
@@ -4505,6 +4660,159 @@ mod tests {
             (body["limit"].as_u64(), body["held"].as_u64()),
             (Some(3), Some(3))
         );
+        Ok(())
+    }
+
+    /// The folders, main root, linked roots, and registry of [`registry_of_linked`].
+    type LinkedRegistry = (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Vec<std::path::PathBuf>,
+        super::RepositoryWorkspaceRegistry,
+    );
+
+    /// A committed main worktree and `count` linked worktrees of it, built, with the
+    /// registry that holds them all (limit `count + 1`).
+    fn registry_of_linked(names: &[&str]) -> Result<LinkedRegistry, Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        let mut linked = Vec::new();
+        for name in names {
+            let path = parent.path().join(name);
+            rift_history::fixture::git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    path.to_str().ok_or("temporary path is UTF-8")?,
+                    "HEAD",
+                ],
+            );
+            let path = std::fs::canonicalize(path)?;
+            crate::server::hermetic_workspace(&path, "")?;
+            linked.push(path);
+        }
+        let mut registry = unserved_registry(&main)?;
+        registry.workspaces_max = 3;
+        Ok((directory, parent, main, linked, registry))
+    }
+
+    fn store_activity(
+        main: &Path,
+        root: &Path,
+        activity: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let entry = crate::index_management::worktree_states(main)?
+            .into_iter()
+            .find(|entry| entry.root == root)
+            .ok_or("the worktree is listed")?;
+        crate::index_management::set_worktree_activity(
+            main,
+            (entry.name.as_deref(), entry.created),
+            activity,
+        )?;
+        Ok(())
+    }
+
+    /// The oldest worktree is chosen by the stored activity (creation, `HEAD` moves) and
+    /// the reads together, not by the order the reads ended.
+    #[tokio::test]
+    async fn a_head_move_keeps_a_worktree_the_reads_alone_would_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_dir, _parent, main, linked, registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        let cells = built_cells(&registry, &[&main, &linked[0], &linked[1]]).await?;
+        // agent-a was read first, codex-1 last; agent-a's HEAD moved after both reads.
+        drop(cells[1].get().ok_or("built")?.activity.begin());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(cells[2].get().ok_or("built")?.activity.begin());
+        let future = crate::index_management::unix_millis(std::time::SystemTime::now()) + 60_000;
+        store_activity(&main, &linked[0], future)?;
+        let extra = tempfile::tempdir()?;
+        let newest = extra.path().join("newest");
+        registry
+            .workspace_cell(&newest, asked())
+            .await
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))?;
+        let held = registry.workspaces.lock().await;
+        assert!(held.contains_key(&linked[0]), "the HEAD move keeps agent-a");
+        assert!(!held.contains_key(&linked[1]), "codex-1 leaves");
+        Ok(())
+    }
+
+    /// A held worktree that is still initializing is no reason to refuse: the request
+    /// waits for it, and takes the place of the oldest once it is built.
+    #[tokio::test]
+    async fn an_initializing_worktree_is_waited_for_not_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_dir, _parent, main, linked, registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        let registry = Arc::new(registry);
+        let cells = built_cells(&registry, &[&main]).await?;
+        drop(cells);
+        let initializing = registry
+            .workspace_cell(&linked[0], asked())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let other = registry
+            .workspace_cell(&linked[1], asked())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(initializing.get().is_none() && other.get().is_none());
+        let extra = tempfile::tempdir()?;
+        let newest = extra.path().join("newest");
+        let waiting = {
+            let registry = Arc::clone(&registry);
+            let newest = newest.clone();
+            tokio::spawn(async move { registry.workspace_cell(&newest, asked()).await.map(drop) })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "waits while the places initialize");
+        for (root, cell) in [(&linked[0], &initializing), (&linked[1], &other)] {
+            cell.get_or_try_init(|| registry.build_workspace(root.clone()))
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        waiting.await?.map_err(|error| format!("{error:?}"))?;
+        assert!(registry.workspaces.lock().await.contains_key(&newest));
+        Ok(())
+    }
+
+    /// A background build replaces a worktree older than its own activity, and finds no
+    /// place when every held one is newer or has a read in progress.
+    #[tokio::test]
+    async fn a_background_build_replaces_only_an_older_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_dir, _parent, main, linked, registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        built_cells(&registry, &[&main, &linked[0], &linked[1]]).await?;
+        store_activity(&main, &linked[0], 5_000)?;
+        store_activity(&main, &linked[1], 9_000)?;
+        let extra = tempfile::tempdir()?;
+        let newest = extra.path().join("newest");
+        let background = |activity| super::Admission::Background {
+            activity,
+            deadline: super::Instant::now() + Duration::from_secs(1),
+        };
+        let refusal = registry
+            .workspace_cell(&newest, background(4_000))
+            .await
+            .map(drop)
+            .expect_err("every held worktree is newer");
+        assert_eq!(refusal, super::WORKSPACE_NOT_OLDER);
+        registry
+            .workspace_cell(&newest, background(7_000))
+            .await
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))?;
+        let held = registry.workspaces.lock().await;
+        assert!(!held.contains_key(&linked[0]), "the older one leaves");
+        assert!(held.contains_key(&linked[1]), "the newer one stays");
         Ok(())
     }
 }
