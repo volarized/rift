@@ -1371,3 +1371,67 @@ fn sync_worktrees_answers_one_entry_per_worktree() -> TestResult {
     assert_eq!(newest["failed"], 0, "{newest}");
     Ok(())
 }
+
+/// `--worktrees` counts the repository's limit from its main worktree, not from the linked
+/// worktree the command runs in.
+#[test]
+fn sync_worktrees_uses_the_main_worktree_limit() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 2\n")?;
+    git(&main, &["add", "rift.toml"])?;
+    git(&main, &["commit", "-qm", "limit two"])?;
+    std::fs::write(worktrees[0].join("rift.toml"), "[server]\nworkspaces = 4\n")?;
+    let synced = json(&rift(
+        &worktrees[0],
+        home.path(),
+        &["index", "sync", "--worktrees", "--json"],
+    )?)?;
+    let count = synced["indexes"].as_array().ok_or("entries")?.len();
+    assert_eq!(count, 2, "{synced}");
+    Ok(())
+}
+
+/// A registration that points nowhere does not stop a sync of the current project's worktree.
+#[test]
+fn sync_worktree_ignores_unrelated_registrations() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        main.join("rift.toml"),
+        "[projects]\nmissing = \"missing\"\n",
+    )?;
+    let synced = json(&rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-1", "--json"],
+    )?)?;
+    assert_eq!(synced["outcome"], "synced", "{synced}");
+    assert!(worktrees[1].join(".rift").exists());
+    Ok(())
+}
+
+/// Without a server, `--background` over several worktrees starts one detached driver, not
+/// one process per worktree.
+#[test]
+fn sync_worktrees_in_the_background_launch_one_driver() -> TestResult {
+    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let launched = json(&rift(
+        &main,
+        home.path(),
+        &[
+            "index",
+            "sync",
+            "--worktree",
+            "agent-a",
+            "--worktree",
+            "codex-1",
+            "--background",
+            "--json",
+        ],
+    )?)?;
+    assert_eq!(launched["outcome"], "launched", "{launched}");
+    assert!(launched["pid"].is_u64(), "{launched}");
+    Ok(())
+}

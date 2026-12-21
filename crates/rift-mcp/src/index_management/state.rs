@@ -377,7 +377,7 @@ pub(super) fn sync_running(directory: &Path) -> Result<bool, RiftError> {
 pub(super) fn spawn(
     root: &Path,
     directory: &Path,
-    sync: (&'static str, Option<u64>, bool),
+    sync: (&'static str, Option<u64>, &[String]),
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
     let path = directory.join(SYNC_LOG);

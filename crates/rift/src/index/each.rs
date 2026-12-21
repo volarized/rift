@@ -82,6 +82,19 @@ pub(super) struct Target {
     pub(super) label: String,
 }
 
+impl Target {
+    /// The current project's own index.
+    pub(super) fn current() -> Self {
+        Self {
+            project: None,
+            profile: None,
+            path: PathBuf::from("."),
+            root: PathBuf::from("."),
+            label: IndexScope::Current.to_string(),
+        }
+    }
+}
+
 /// The current project and every index it serves, as targets.
 pub(super) async fn served_targets() -> Result<Vec<Target>, RiftError> {
     let home = std::env::home_dir();
