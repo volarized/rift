@@ -4452,6 +4452,52 @@ impl RiftMcp {
     }
 }
 
+/// The map rows of the repository worktrees: the stored records order them (the main
+/// worktree, then the newest first) and a served index counts as indexed.
+fn map_worktree_rows(
+    worktrees: Vec<rift_history::GitWorktree>,
+    stored: Vec<crate::index_management::WorktreeEntry>,
+    indexed: &std::collections::BTreeSet<PathBuf>,
+) -> Vec<rift_protocol::map::MapWorktree> {
+    use crate::index_management::WorktreeState;
+    use rift_protocol::map::MapWorktreeState;
+
+    let mut worktrees = worktrees
+        .into_iter()
+        .map(|worktree| (worktree.root().to_path_buf(), worktree))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    stored
+        .into_iter()
+        .filter_map(|entry| {
+            let worktree = worktrees.remove(&entry.root)?;
+            let state = match entry.state {
+                _ if indexed.contains(&entry.root) => MapWorktreeState::Indexed,
+                WorktreeState::Indexed { .. } => MapWorktreeState::Indexed,
+                WorktreeState::Indexing { percent } => MapWorktreeState::Indexing { percent },
+                WorktreeState::Queued => MapWorktreeState::Queued,
+                WorktreeState::NotIndexed => MapWorktreeState::NotIndexed,
+            };
+            Some(rift_protocol::map::MapWorktree {
+                context: rift_protocol::context::ReadContext::default()
+                    .with_worktree(
+                        worktree
+                            .name()
+                            .map_or(rift_protocol::context::Worktree::Main, |name| {
+                                rift_protocol::context::Worktree::Name(name.to_owned())
+                            }),
+                    )
+                    .value(),
+                folder: worktree.root().display().to_string(),
+                branch: worktree.branch().map(str::to_owned),
+                head: worktree
+                    .head()
+                    .map(rift_history::ResolvedRevision::commit_id),
+                state,
+            })
+        })
+        .collect()
+}
+
 impl RiftMcp {
     /// Answers with cached counts and settings from one publication, updating any live
     /// language server state from the engine pool serving that configuration.
@@ -4480,16 +4526,17 @@ impl RiftMcp {
         }
         let mut map = current.workspace_map().clone();
         let root = self.root.clone();
-        let worktrees = self
+        let (worktrees, stored) = self
             .lanes
             .read
-            .run(
-                "map worktrees",
-                move || match rift_history::Repository::open(&root) {
-                    Ok(repository) => repository.worktrees(),
-                    Err(_) => Ok(Vec::new()),
-                },
-            )
+            .run("map worktrees", move || {
+                let worktrees = match rift_history::Repository::open(&root) {
+                    Ok(repository) => repository.worktrees()?,
+                    Err(_) => return Ok((Vec::new(), Vec::new())),
+                };
+                let stored = crate::index_management::worktree_states(&root)?;
+                Ok((worktrees, stored))
+            })
             .await
             .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
         let indexed = match &self.peers {
@@ -4501,26 +4548,10 @@ impl RiftMcp {
                 .filter(|_| current.preparation.is_none())
                 .collect(),
         };
-        map.worktrees = worktrees
-            .into_iter()
-            .map(|worktree| rift_protocol::map::MapWorktree {
-                context: rift_protocol::context::ReadContext::default()
-                    .with_worktree(
-                        worktree
-                            .name()
-                            .map_or(rift_protocol::context::Worktree::Main, |name| {
-                                rift_protocol::context::Worktree::Name(name.to_owned())
-                            }),
-                    )
-                    .value(),
-                folder: worktree.root().display().to_string(),
-                branch: worktree.branch().map(str::to_owned),
-                head: worktree
-                    .head()
-                    .map(rift_history::ResolvedRevision::commit_id),
-                indexed: indexed.contains(worktree.root()),
-            })
-            .collect();
+        map.worktrees = map_worktree_rows(worktrees, stored, &indexed);
+        if !map.worktrees.is_empty() {
+            map.worktree_limit = u32::try_from(self.server_configuration().await.workspaces).ok();
+        }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
             return resource::map_answer(uri, &map);
         }

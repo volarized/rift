@@ -32,6 +32,10 @@ pub struct WorkspaceMap {
     /// Git state and index state when it answers. Absent outside a Git repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worktrees: Vec<MapWorktree>,
+    /// The number of newest worktrees the server keeps indexed, the `server.workspaces`
+    /// value of `rift.toml`. Absent when the server states no worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_limit: Option<u32>,
     /// Per-language totals and effective settings. Indexed languages come first; each
     /// group is sorted by language identity. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -86,8 +90,25 @@ pub struct MapWorktree {
     /// Full commit id that `HEAD` names. Absent on an unborn branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// Whether the serving process holds a complete index for this worktree.
-    pub indexed: bool,
+    /// Where this worktree stands in the index.
+    pub state: MapWorktreeState,
+}
+
+/// Where one worktree stands in the index.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "state")]
+pub enum MapWorktreeState {
+    /// The index matches the live files.
+    Indexed,
+    /// A build runs.
+    Indexing {
+        /// Share of the build that is done, from 0 to 100.
+        percent: u8,
+    },
+    /// The worktree waits for its build.
+    Queued,
+    /// The worktree has no index.
+    NotIndexed,
 }
 
 /// One package the workspace depends on, with the kind of version stated for it and the
@@ -312,6 +333,7 @@ mod tests {
         WorkspaceMap {
             revision: TreeRevision("4e1b6c1ab5d6ddbd.1764460800000123".to_owned()),
             worktrees: Vec::new(),
+            worktree_limit: None,
             languages: vec![MapLanguage::indexed(
                 Language::from_identity_segment("rust").expect("rust language"),
                 214,

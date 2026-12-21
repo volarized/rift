@@ -86,6 +86,7 @@ mod tests {
         WorkspaceMap {
             revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
             worktrees: Vec::new(),
+            worktree_limit: None,
             languages: Vec::new(),
             modules: Vec::new(),
             hubs: Vec::new(),
