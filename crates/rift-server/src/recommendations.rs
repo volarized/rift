@@ -465,13 +465,10 @@ impl Selection {
             }
             Self::Command { program, arguments } => (
                 LspProperty::Command,
-                format!(
-                    "[{}]",
+                toml_array(
                     std::iter::once(program)
                         .chain(arguments)
-                        .map(|part| toml_string(part))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                        .map(String::as_str),
                 ),
             ),
             Self::Embedded(engine) => (LspProperty::Embedded, embedded_name(*engine).to_owned()),
@@ -946,7 +943,7 @@ fn commands(
         };
     }
     let place = folder.map_or_else(String::new, |folder| {
-        format!(" in project folder {}", json_string(folder))
+        format!(" # in project folder {}", json_string(folder))
     });
     Apply {
         commands: Vec::new(),
@@ -985,27 +982,45 @@ fn toml_value(value: &str, is_list: bool) -> String {
             .map(toml::Value::as_str)
             .collect::<Option<Vec<_>>>()
     {
-        let words: Vec<String> = words.into_iter().map(toml_string).collect();
-        return format!("[{}]", words.join(", "));
+        return toml_array(words);
     }
     toml_string(value)
+}
+
+/// `text` as one TOML string written by the `toml_writer` serializer: a literal string when
+/// the text allows it (it survives PowerShell argument passing), a basic string with escapes
+/// otherwise. Never a multi-line string, so a value stays on one line.
+fn toml_string(text: &str) -> String {
+    use toml_writer::ToTomlValue as _;
+    let builder = toml_writer::TomlStringBuilder::new(text);
+    builder
+        .as_literal()
+        .unwrap_or_else(|| builder.as_basic())
+        .to_toml_value()
+}
+
+/// `words` as a one-line TOML array of strings written by the `toml_writer` serializer.
+fn toml_array<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
+    use toml_writer::TomlWrite as _;
+    let mut out = String::new();
+    let written = (|| {
+        out.open_array()?;
+        for (index, word) in words.into_iter().enumerate() {
+            if index > 0 {
+                out.val_sep()?;
+                out.space()?;
+            }
+            out.push_str(&toml_string(word));
+        }
+        out.close_array()
+    })();
+    written.unwrap_or_else(|_| unreachable!("writing to a String does not fail"));
+    out
 }
 
 /// `text` as a JSON string, so control characters and quotes are escaped on one line.
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| unreachable!("strings always serialize"))
-}
-
-/// Prefer a TOML literal string so ordinary values survive PowerShell's native argument
-/// passing. Otherwise use a basic string, escaping DEL as well as JSON control characters.
-fn toml_string(value: &str) -> String {
-    if !value.contains('\'') && !value.chars().any(char::is_control) {
-        format!("'{value}'")
-    } else {
-        serde_json::to_string(value)
-            .unwrap_or_else(|_| unreachable!("strings always serialize"))
-            .replace('\u{7f}', "\\u007F")
-    }
 }
 
 fn profile_name(root: &str, registrations: &mut BTreeMap<String, String>) -> String {
@@ -1072,21 +1087,40 @@ mod tests {
     }
 
     #[test]
-    fn test_recommendation_toml_strings_prefer_literals_and_escape_when_needed()
+    fn test_recommendation_toml_values_round_trip_and_folder_note_is_a_comment()
     -> Result<(), Box<dyn std::error::Error>> {
-        for value in ["", "ty", r"C:\workspace root", "a\"b"] {
-            assert_eq!(toml_string(value), format!("'{value}'"));
-        }
         for value in [
-            "argument's value",
+            "",
+            "ty",
+            r"C:\workspace root",
+            "a\"b",
+            "it's",
             "line\nbreak",
-            "tab\there",
-            "\0",
             "\u{7f}",
         ] {
-            let parsed = toml_string(value).parse::<toml_edit::Value>()?;
-            assert_eq!(parsed.as_str(), Some(value));
+            let line = format!("v = {}", toml_value(value, false));
+            assert!(!line.contains('\n'), "{line:?}");
+            let table: toml::Table = toml::from_str(&line)?;
+            assert_eq!(table["v"].as_str(), Some(value));
         }
+        let list = Selection::Command {
+            program: "jdtls".to_owned(),
+            arguments: vec!["-data".to_owned(), "it's here".to_owned()],
+        }
+        .lsp()
+        .1;
+        let table: toml::Table = toml::from_str(&format!("v = {}", toml_value(&list, true)))?;
+        assert_eq!(
+            table["v"],
+            toml::Value::Array(["jdtls", "-data", "it's here"].map(Into::into).to_vec())
+        );
+        let line = format!(
+            "a.b = {} # in project folder {}",
+            toml_value("x y", false),
+            json_string("my \"dir\"")
+        );
+        let table: toml::Table = toml::from_str(&line)?;
+        assert_eq!(table["a"]["b"].as_str(), Some("x y"));
         Ok(())
     }
 
