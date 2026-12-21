@@ -1,33 +1,31 @@
-//! Quoting of text for the POSIX shell commands Rift prints.
+//! The words Rift prints inside a command line a person can run.
 
-use std::borrow::Cow;
-
-/// `text` as one POSIX shell word: unchanged when it holds only `[A-Za-z0-9._/-]` and does
-/// not start with `-`, else between single quotes with each `'` written as `'\''`.
+/// Whether `text` may stand in a printed command: it holds only `[A-Za-z0-9._/-]` and does
+/// not start with `-`. No shell, POSIX or Windows, reads such a word as anything but one
+/// argument; any other text gets no command line.
 #[must_use]
-pub fn shell_word(text: &str) -> Cow<'_, str> {
-    let safe = !text.is_empty()
+pub fn is_command_word(text: &str) -> bool {
+    !text.is_empty()
         && !text.starts_with('-')
         && text
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'));
-    if safe {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(format!("'{}'", text.replace('\'', "'\\''")))
-    }
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::shell_word;
+    use super::is_command_word;
 
     #[test]
-    fn plain_words_stay_unquoted() {
-        assert_eq!(shell_word("codex-1"), "codex-1");
-        assert_eq!(shell_word("feat/a.b_c"), "feat/a.b_c");
-        assert_eq!(shell_word("-rf"), "'-rf'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
-        assert_eq!(shell_word(""), "''");
+    fn only_plain_words_may_enter_a_command() {
+        for word in ["codex-1", "feat/a.b_c", "19", "/work/example-project"] {
+            assert!(is_command_word(word), "{word}");
+        }
+        for word in [
+            "", "-rf", "a b", "it's", "a;b", "$(id)", "a&b", "a|b", "a%b", "a\nb", "\"x\"", "a`b",
+            "ä",
+        ] {
+            assert!(!is_command_word(word), "{word:?}");
+        }
     }
 }
