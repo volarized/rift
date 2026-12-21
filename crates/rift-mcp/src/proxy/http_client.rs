@@ -53,6 +53,11 @@ impl WorktreeRoute {
             .map_err(|_| refused())
     }
 
+    /// The canonical root of the worktree this route reads.
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.0.to_str().ok().map(Path::new)
+    }
+
     /// The route `message` carries; `None` for a message that reads the worktree its
     /// connection names.
     fn of_message(message: &ClientJsonRpcMessage) -> Option<&Self> {
