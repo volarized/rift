@@ -98,7 +98,7 @@ impl GateState {
     fn held(&self, build: u64) -> bool {
         self.builds
             .get(&build)
-            .is_some_and(|entry| test_hold::holds(&entry.root))
+            .is_some_and(|entry| test_hold::holds(&entry.root, entry.started))
     }
 
     #[cfg(not(test))]
@@ -468,13 +468,33 @@ impl Drop for ReadWaiting {
 /// a one-shot sync builds its own lanes, so a test reaches its gate only through here.
 #[cfg(test)]
 pub(crate) mod test_hold {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, PoisonError};
 
     use tokio::sync::Notify;
 
-    static HELD: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+    /// Roots whose builds a test holds before their first turn, and roots it holds once
+    /// a build took its first turn.
+    static HELD: LazyLock<Mutex<Held>> = LazyLock::new(Mutex::default);
+
+    #[derive(Default)]
+    struct Held {
+        always: BTreeMap<PathBuf, usize>,
+        after_first_turn: BTreeMap<PathBuf, usize>,
+        /// Roots whose started build waited on an `after_first_turn` hold.
+        blocked: BTreeSet<PathBuf>,
+    }
+
+    impl Held {
+        const fn map(&mut self, after_first_turn: bool) -> &mut BTreeMap<PathBuf, usize> {
+            if after_first_turn {
+                &mut self.after_first_turn
+            } else {
+                &mut self.always
+            }
+        }
+    }
 
     /// Every gate's wake under test: a released hold can grant a turn on any of them.
     pub(super) static CHANGED: Notify = Notify::const_new();
@@ -483,32 +503,64 @@ pub(crate) mod test_hold {
     /// drops. A held build that would take the next turn keeps every other build of its
     /// gate waiting, as a batch that runs long would.
     pub(crate) fn hold(root: &Path) -> GateHold {
+        take(root, false)
+    }
+
+    /// Like [`hold`], once a build of `root` took its first turn: that build keeps the
+    /// lane and waits for its next turn, so every other build waits behind it.
+    pub(crate) fn hold_after_first_turn(root: &Path) -> GateHold {
+        take(root, true)
+    }
+
+    fn take(root: &Path, after_first_turn: bool) -> GateHold {
         *HELD
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .map(after_first_turn)
             .entry(root.to_path_buf())
             .or_default() += 1;
-        GateHold(root.to_path_buf())
+        GateHold(root.to_path_buf(), after_first_turn)
     }
 
-    /// Whether a test holds `root` or a root above it.
-    pub(super) fn holds(root: &Path) -> bool {
+    /// Whether a test holds `root` or a root above it, for a build that `started` or not.
+    pub(super) fn holds(root: &Path, started: bool) -> bool {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.always.keys().any(|held| root.starts_with(held)) {
+            return true;
+        }
+        if started
+            && held
+                .after_first_turn
+                .keys()
+                .any(|held| root.starts_with(held))
+        {
+            held.blocked.insert(root.to_path_buf());
+            return true;
+        }
+        false
+    }
+
+    /// Whether a started build of `root` waits on a hold taken after its first turn: it
+    /// keeps the lane.
+    pub(crate) fn blocked(root: &Path) -> bool {
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .any(|held| root.starts_with(held))
+            .blocked
+            .contains(root)
     }
 
     /// One hold; dropping it resumes the held builds.
-    pub(crate) struct GateHold(PathBuf);
+    pub(crate) struct GateHold(PathBuf, bool);
 
     impl Drop for GateHold {
         fn drop(&mut self) {
             let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(count) = held.get_mut(&self.0) {
+            let map = held.map(self.1);
+            if let Some(count) = map.get_mut(&self.0) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    held.remove(&self.0);
+                    map.remove(&self.0);
+                    held.blocked.retain(|root| !root.starts_with(&self.0));
                 }
             }
             drop(held);

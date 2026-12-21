@@ -2197,6 +2197,88 @@ mod tests {
         Ok(())
     }
 
+    /// Three worktrees are synced at once while the first one's build keeps the collection
+    /// lane: the second and third answer queued, each with a place, no request is refused,
+    /// and all three end done, the held one first.
+    #[tokio::test]
+    async fn syncs_over_the_build_limit_queue() -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
+
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let second_parent = tempfile::tempdir()?;
+        let second = add_linked_worktree(&main, second_parent.path())?;
+        let third_parent = tempfile::tempdir()?;
+        let third = add_linked_worktree(&main, third_parent.path())?;
+        let server = repository_server(&main).await?;
+        let lock = recorded_lock(&server);
+        let request = || IndexSyncRequest {
+            mode: IndexSyncMode::Initial,
+            max_revisions: Some(1),
+        };
+
+        let held = crate::collection_gate::test_hold::hold_after_first_turn(&linked);
+        let first = crate::request_index_sync(&lock, &linked, request())
+            .await
+            .map_err(|failure| failure.to_string())?;
+        // The first build keeps the lane once its first turn is over and its next waits.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !crate::collection_gate::test_hold::blocked(&linked) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the held sync must take the lane and wait for its next turn".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut accepted = vec![(&linked, first)];
+        for root in [&second, &third] {
+            let status = crate::request_index_sync(&lock, root, request())
+                .await
+                .map_err(|failure| failure.to_string())?;
+            assert_eq!(
+                status.state,
+                IndexJobState::Queued,
+                "a sync asked while a build holds the lane answers queued: {status:?}"
+            );
+            assert!(
+                matches!(status.position, Some(1 | 2)),
+                "the answer names the place in the line: {status:?}"
+            );
+            accepted.push((root, status));
+        }
+        drop(held);
+
+        let mut ended = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while ended.len() < accepted.len() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the three syncs did not end".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            for (index, (root, status)) in accepted.iter().enumerate() {
+                if ended.contains(&index) {
+                    continue;
+                }
+                let read = crate::read_index_sync(&lock, root, status.id)
+                    .await
+                    .map_err(|failure| failure.to_string())?;
+                if read.state.ended() {
+                    assert_eq!(
+                        (read.state, &read.failure),
+                        (IndexJobState::Succeeded, &None),
+                        "the sync of {} ends as asked: {read:?}",
+                        root.display()
+                    );
+                    ended.push(index);
+                }
+            }
+        }
+        assert_eq!(ended[0], 0, "the held sync ends before the queued ones");
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// One process serves the main worktree and a linked worktree, each with its own
     /// `local` scope and tree revision, and a sync handed to it for one worktree ends
     /// without a refusal while the other is served.

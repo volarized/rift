@@ -1018,9 +1018,17 @@ async fn served_sync(
     let progress = Arc::new(SyncProgress::new(*output, None));
     let ticker = progress.tick_every(READING_INTERVAL);
     let mut reported = 0;
+    let mut placed = None;
     let ended = loop {
         progress.observe(&status, &mut reported);
-        // A queued sync is followed as a running one: it waits for its turn.
+        // A queued sync is followed as a running one: it waits for its turn, and its
+        // place prints each time it moves.
+        if status.position != placed {
+            placed = status.position;
+            if let Some(place) = placed {
+                queued_line(output, place);
+            }
+        }
         if status.state.ended() {
             break status;
         }
@@ -1057,6 +1065,19 @@ async fn served_sync(
         warnings: ended.warnings,
         elapsed: started.elapsed(),
     })
+}
+
+/// Prints on stderr where a sync waits among the builds of the server, where the stage
+/// lines print.
+fn queued_line(output: &Output, place: u64) {
+    let shows =
+        output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
+    if shows {
+        output.write(
+            Stream::Stderr,
+            &[StatusLine::new(Glyph::Wait).value(format!("queued, place {place}"))],
+        );
+    }
 }
 
 /// Names a sync refused because a server holds the workspace election, with the holder's
