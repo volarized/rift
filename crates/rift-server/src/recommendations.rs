@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use rift_core::is_command_word;
 use rift_dependency::{JvmBuildFile, JvmBuildSystem};
 use rift_error::{RiftError, errors};
 use rift_index::WorkspaceSourcePolicy;
@@ -26,6 +27,10 @@ pub struct LspRecommendation {
     pub origin: String,
     /// Existing configuration, executable availability, or an apply command.
     pub status: LspRecommendationStatus,
+    /// The `property = value` lines to write by hand when a name or path in the apply
+    /// commands is not a plain command word: no runnable command is printed then. Values are
+    /// JSON strings, so no control character reaches a line. Empty otherwise.
+    pub settings: Vec<String>,
 }
 
 /// Whether a detected language needs a configuration change.
@@ -45,8 +50,9 @@ pub enum LspRecommendationStatus {
     Missing {
         /// Executable the install command provides.
         program: String,
-        /// Native shell command that installs the executable for the project.
-        install: String,
+        /// Native shell command that installs the executable for the project; absent when a
+        /// folder or toolchain name is not a plain command word.
+        install: Option<String>,
         /// Native shell commands, one `rift config set` per property, that select the
         /// installed executable.
         commands: Vec<String>,
@@ -91,7 +97,7 @@ impl LspRecommendationStatus {
     #[must_use]
     pub fn install(&self) -> Option<&str> {
         match self {
-            Self::Missing { install, .. } => Some(install),
+            Self::Missing { install, .. } => install.as_deref(),
             _ => None,
         }
     }
@@ -443,7 +449,7 @@ enum Selection {
     Missing {
         manager: LspPackageManager,
         program: String,
-        install: String,
+        install: Option<String>,
     },
     /// An engine this build links in.
     Embedded(EmbeddedEngine),
@@ -503,33 +509,29 @@ impl Selection {
 /// is `relative` to the primary project or an absolute registered folder. npm and Bun skip the
 /// workspace's lifecycle scripts and still link `node_modules/.bin`. A Rust project's pinned
 /// toolchain receives the component. uv has none: Python falls back to the embedded engine.
+/// `None` when a folder or toolchain name is not a plain command word: no command is printed
+/// for it.
 fn install_command(manager: LspPackageManager, root: &Path, relative: &str) -> Option<String> {
     let directory = |flag: &str| {
         if relative == "." {
-            String::new()
+            Some(String::new())
         } else {
-            format!(" {flag} {}", quote(relative))
+            is_command_word(relative).then(|| format!(" {flag} {relative}"))
         }
     };
     match manager {
-        LspPackageManager::Cargo => Some(
-            crate::package_manager::rust_toolchain_channel(root).map_or_else(
-                || "rustup component add rust-analyzer".to_owned(),
-                |channel| {
-                    format!(
-                        "rustup component add --toolchain {} rust-analyzer",
-                        quote(&channel)
-                    )
-                },
-            ),
-        ),
+        LspPackageManager::Cargo => match crate::package_manager::rust_toolchain_channel(root) {
+            None => Some("rustup component add rust-analyzer".to_owned()),
+            Some(channel) => is_command_word(&channel)
+                .then(|| format!("rustup component add --toolchain {channel} rust-analyzer")),
+        },
         LspPackageManager::Npm => Some(format!(
             "npm install --ignore-scripts{} --save-dev typescript-language-server typescript",
-            directory("--prefix")
+            directory("--prefix")?
         )),
         LspPackageManager::Bun => Some(format!(
             "bun add --ignore-scripts{} --dev typescript-language-server typescript",
-            directory("--cwd")
+            directory("--cwd")?
         )),
         LspPackageManager::Uv => None,
     }
@@ -609,10 +611,13 @@ impl Candidate {
             return None;
         };
         let manager = crate::package_manager::detect(self.language, root)?;
+        if matches!(manager, LspPackageManager::Uv) {
+            return None;
+        }
         Some(Selection::Missing {
             manager,
             program: self.program.to_owned(),
-            install: install_command(manager, root, relative)?,
+            install: install_command(manager, root, relative),
         })
     }
 }
@@ -726,6 +731,7 @@ fn append_pending(
 ) -> Result<(), RiftError> {
     let mut bytes = 0_u64;
     for item in pending {
+        let mut settings = Vec::new();
         let status = match item.outcome {
             Outcome::Decided(status) => status,
             Outcome::Selected {
@@ -748,18 +754,14 @@ fn append_pending(
                 let (property, value) = selected.lsp();
                 let folder = directory
                     .as_deref()
-                    .map(|directory| format!("--path {}", quote(&written_folder(root, directory))));
-                let commands = commands(&item.language, target, property, &value)
-                    .into_iter()
-                    .map(|command| match &folder {
-                        Some(folder) => format!("{command} {folder}"),
-                        None => command,
-                    })
-                    .collect();
-                selected.status(commands, scope)
+                    .map(|directory| written_folder(root, directory));
+                let apply = commands(&item.language, target, property, &value, folder.as_deref());
+                settings = apply.settings;
+                selected.status(apply.commands, scope)
             }
         };
         let recommendation = LspRecommendation {
+            settings,
             language: item.language,
             root: item.relative,
             origin: item.origin,
@@ -780,9 +782,12 @@ fn append_recommendation(
     let command_bytes = match &recommendation.status {
         status @ (LspRecommendationStatus::Available { .. }
         | LspRecommendationStatus::Embedded { .. }
-        | LspRecommendationStatus::Missing { .. }) => {
-            status.steps().iter().map(|step| step.len()).sum()
-        }
+        | LspRecommendationStatus::Missing { .. }) => status
+            .steps()
+            .iter()
+            .map(|step| step.len())
+            .chain(recommendation.settings.iter().map(String::len))
+            .sum(),
         _ if selection == RecommendationSelection::Available => return Ok(()),
         _ => 0,
     };
@@ -893,10 +898,26 @@ enum Outcome {
     },
 }
 
-/// The `rift config set <property> <value>` commands, one per property, that write `property`
-/// of the `lsp` table for `language`; a new profile's `root` comes first, since a profile
-/// without a root is refused.
-fn commands(language: &str, target: Target<'_>, property: LspProperty, value: &str) -> Vec<String> {
+/// How one recommendation's `lsp` property is written.
+struct Apply {
+    /// The `rift config set <property> <value>` commands, one per property; a new profile's
+    /// `root` comes first, since a profile without a root is refused. Empty when a word is
+    /// not plain.
+    commands: Vec<String>,
+    /// The `property = value` lines to write by hand when no command is printed.
+    settings: Vec<String>,
+}
+
+/// The commands, or the settings when any property, value or folder is not a plain command
+/// word, that write `property` of the `lsp` table for `language` in `folder`, the registered
+/// project's `--path`.
+fn commands(
+    language: &str,
+    target: Target<'_>,
+    property: LspProperty,
+    value: &str,
+    folder: Option<&str>,
+) -> Apply {
     let key = property.key();
     let mut writes = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
     let lsp = match target {
@@ -908,10 +929,37 @@ fn commands(language: &str, target: Target<'_>, property: LspProperty, value: &s
         }
     };
     writes.push((lsp, value));
-    writes
-        .into_iter()
-        .map(|(property, value)| format!("rift config set {} {}", quote(&property), quote(value)))
-        .collect()
+    let plain = writes
+        .iter()
+        .all(|(property, value)| is_command_word(property) && is_command_word(value))
+        && folder.is_none_or(is_command_word);
+    if plain {
+        let suffix = folder.map_or_else(String::new, |folder| format!(" --path {folder}"));
+        return Apply {
+            commands: writes
+                .into_iter()
+                .map(|(property, value)| format!("rift config set {property} {value}{suffix}"))
+                .collect(),
+            settings: Vec::new(),
+        };
+    }
+    let place = folder.map_or_else(String::new, |folder| {
+        format!(" in project folder {}", json_string(folder))
+    });
+    Apply {
+        commands: Vec::new(),
+        settings: writes
+            .into_iter()
+            .map(|(property, value)| {
+                format!("{} = {}{place}", json_string(&property), json_string(value))
+            })
+            .collect(),
+    }
+}
+
+/// `text` as a JSON string, so control characters and quotes are escaped on one line.
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| unreachable!("strings always serialize"))
 }
 
 /// Prefer a TOML literal string so ordinary values survive PowerShell's native argument
@@ -962,52 +1010,6 @@ fn slash(path: &Path) -> String {
     }
 }
 
-/// Whether `value` passes through POSIX sh, zsh, and PowerShell unchanged as a bare word:
-/// ASCII letters, digits, and `_-./:=` only, and no leading `=` (zsh expands it to a command
-/// path), `-` (PowerShell 5.1 splits such a word at `.`), or `~` (sh expands it to a home
-/// folder).
-fn plain(value: &str) -> bool {
-    !value.starts_with(['=', '-', '~'])
-        && !value.is_empty()
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_-./:=".contains(character))
-}
-
-/// One shell word for a value: as written when it is [`plain`], else quoted for this
-/// operating system's shell.
-fn quote(value: &str) -> String {
-    if plain(value) {
-        value.to_owned()
-    } else {
-        quote_word(value)
-    }
-}
-
-/// `value` quoted for this operating system's shell.
-fn quote_word(value: &str) -> String {
-    if cfg!(windows) {
-        powershell_quote(value)
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
-/// A PowerShell single-quoted string. PowerShell also ends such a string at the Unicode
-/// single quotes U+2018 to U+201B, so each of them is doubled like `'`.
-fn powershell_quote(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
-    for character in value.chars() {
-        if matches!(character, '\'' | '\u{2018}'..='\u{201B}') {
-            quoted.push(character);
-        }
-        quoted.push(character);
-    }
-    quoted.push('\'');
-    quoted
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,7 +1046,7 @@ mod tests {
                 Selection::Missing {
                     manager: LspPackageManager::Npm,
                     program: "typescript-language-server".to_owned(),
-                    install: "npm install --save-dev typescript-language-server".to_owned(),
+                    install: Some("npm install --save-dev typescript-language-server".to_owned()),
                 },
                 Selection::Command {
                     program: "jdtls".to_owned(),
@@ -1054,18 +1056,15 @@ mod tests {
             ];
             let pending = selections
                 .into_iter()
-                .map(|selected| {
-                    assert!(!powershell_quote(&selected.lsp().1).contains('"'));
-                    Pending {
-                        language: "python".to_owned(),
-                        relative: ".".to_owned(),
-                        origin: "main.py".to_owned(),
-                        outcome: Outcome::Selected {
-                            selected,
-                            scope: SearchScope::Local,
-                            directory: directory.clone(),
-                        },
-                    }
+                .map(|selected| Pending {
+                    language: "python".to_owned(),
+                    relative: ".".to_owned(),
+                    origin: "main.py".to_owned(),
+                    outcome: Outcome::Selected {
+                        selected,
+                        scope: SearchScope::Local,
+                        directory: directory.clone(),
+                    },
                 })
                 .collect();
             let mut batch = Vec::new();
@@ -1078,11 +1077,15 @@ mod tests {
             )?;
             assert_eq!(batch.len(), 4);
             for item in batch {
-                for step in item.status.steps() {
-                    assert!(!step.contains('"'), "{step}");
-                    if step.starts_with("rift config set") {
-                        assert_eq!(step.contains("--path"), directory.is_some(), "{step}");
-                    }
+                if directory.is_some() {
+                    assert!(item.status.commands().is_empty());
+                    assert!(!item.settings.is_empty());
+                }
+                for step in item.status.commands() {
+                    assert!(step.split(' ').skip(3).all(is_command_word), "{step}");
+                }
+                for line in &item.settings {
+                    assert!(!line.contains('\n'), "{line}");
                 }
             }
         }
@@ -1311,6 +1314,7 @@ mod tests {
                 commands: vec![command],
                 scope: SearchScope::Local,
             },
+            settings: Vec::new(),
         }
     }
 
@@ -1514,42 +1518,6 @@ mod tests {
         )?;
         assert_eq!(available, complete);
         Ok(())
-    }
-
-    /// Every single quote PowerShell accepts is doubled, so a value stays one string.
-    #[test]
-    fn test_powershell_quote_doubles_every_single_quote() {
-        assert_eq!(
-            powershell_quote("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f\u{201C}"),
-            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f\u{201C}'"
-        );
-        assert_eq!(powershell_quote(""), "''");
-    }
-
-    #[test]
-    fn test_quote_leaves_plain_words_as_written() {
-        for word in [
-            "languages.typescript:tsx.lsp.package_manager",
-            "fixtures/ts-small",
-            "nightly-2026-10-20",
-            "a=b",
-            "ty",
-        ] {
-            assert_eq!(quote(word), word);
-        }
-        for word in [
-            "",
-            "docs site",
-            "a'b",
-            "$HOME",
-            "['jdtls']",
-            r"C:\work",
-            "=docs",
-            "-a.b",
-            "~x",
-        ] {
-            assert_eq!(quote(word), quote_word(word), "{word}");
-        }
     }
 
     #[test]
@@ -1770,29 +1738,24 @@ mod tests {
             else {
                 unreachable!("installed server is available");
             };
-            let [command] = commands.as_slice() else {
-                unreachable!("the primary project takes one command");
-            };
-            assert!(
-                command.starts_with(&format!(
-                    "rift config set languages.{}.lsp.command ",
-                    server.language_id()
-                )),
-                "{command}"
-            );
+            assert!(commands.is_empty(), "{commands:?}");
             assert_eq!(item.language, server.language_id());
             assert_eq!(program, server.program());
             assert_eq!(scope, SearchScope::Local);
+            let [setting] = item.settings.as_slice() else {
+                unreachable!("the primary project takes one setting");
+            };
             assert!(
-                command.contains(&toml_string(&program).replace('\'', "'\\''")),
-                "{command}"
+                setting.starts_with(&format!(
+                    "\"languages.{}.lsp.command\" = ",
+                    server.language_id()
+                )),
+                "{setting}"
             );
-            for argument in server.arguments(&path).expect("workspace path is text") {
-                assert!(
-                    command.contains(&toml_string(&argument).replace('\'', "'\\''")),
-                    "{command}"
-                );
-            }
+            assert!(
+                setting.contains(&json_string(&program)[..=program.len()]),
+                "{setting}"
+            );
         }
         Ok(())
     }
@@ -1806,46 +1769,96 @@ mod tests {
         .lsp();
         assert_eq!(
             commands(
-                "typescript:tsx",
+                "typescript",
                 Target::NewProfile {
                     name: "docs",
                     root: "docs",
                 },
                 property,
-                &value
-            ),
+                &value,
+                None,
+            )
+            .commands,
             [
                 "rift config set profiles.docs.root docs",
-                "rift config set profiles.docs.languages.typescript:tsx.lsp.package_manager bun",
+                "rift config set profiles.docs.languages.typescript.lsp.package_manager bun",
             ]
         );
-        assert_eq!(
-            commands("rust", Target::Profile { name: "docs" }, property, &value),
-            ["rift config set profiles.docs.languages.rust.lsp.package_manager bun"]
-        );
-        assert_eq!(
-            commands("rust", Target::Project, property, &value),
-            ["rift config set languages.rust.lsp.package_manager bun"]
-        );
-        let (property, value) = Selection::Embedded(EmbeddedEngine::Ty).lsp();
         assert_eq!(
             commands(
-                "python",
-                Target::NewProfile {
-                    name: "project-1",
-                    root: "docs site",
-                },
+                "rust",
+                Target::Profile { name: "docs" },
                 property,
-                &value
-            ),
+                &value,
+                Some("apps/api")
+            )
+            .commands,
             [
-                format!(
-                    "rift config set profiles.project-1.root {}",
-                    quote("docs site")
-                ),
-                "rift config set profiles.project-1.languages.python.lsp.embedded ty".to_owned(),
+                "rift config set profiles.docs.languages.rust.lsp.package_manager bun --path apps/api"
             ]
         );
+        assert_eq!(
+            commands("rust", Target::Project, property, &value, None).commands,
+            ["rift config set languages.rust.lsp.package_manager bun"]
+        );
+    }
+
+    /// A name, value or folder outside the plain set prints no command, only the settings on
+    /// one line each.
+    #[test]
+    fn test_hostile_words_print_settings_and_no_command() {
+        let (property, value) = Selection::Embedded(EmbeddedEngine::Ty).lsp();
+        for hostile in [
+            "docs site",
+            "a;b",
+            "$(id)",
+            "a'b",
+            "a\"b",
+            "a&b",
+            "a|b",
+            "a%b",
+            "-a",
+            "a\nb",
+            "",
+        ] {
+            let target = Target::NewProfile {
+                name: "project-1",
+                root: hostile,
+            };
+            for (apply, folder) in [
+                (commands("python", target, property, &value, None), None),
+                (
+                    commands("python", target, property, &value, Some(hostile)),
+                    Some(hostile),
+                ),
+            ] {
+                assert!(apply.commands.is_empty(), "{hostile:?}");
+                assert_eq!(apply.settings.len(), 2, "{hostile:?}");
+                assert!(
+                    apply.settings.iter().all(|line| !line.contains('\n')),
+                    "{hostile:?}"
+                );
+                assert_eq!(
+                    apply.settings[1].contains("project folder"),
+                    folder.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_install_command_prints_only_for_plain_folders() {
+        let root = Path::new("/work/example-project");
+        assert_eq!(
+            install_command(LspPackageManager::Npm, root, "docs").as_deref(),
+            Some(
+                "npm install --ignore-scripts --prefix docs --save-dev typescript-language-server typescript"
+            )
+        );
+        for hostile in ["docs site", "a;b", "$(id)", "a&b", "-a", "a\nb"] {
+            assert_eq!(install_command(LspPackageManager::Npm, root, hostile), None);
+            assert_eq!(install_command(LspPackageManager::Bun, root, hostile), None);
+        }
     }
 
     #[cfg(unix)]
