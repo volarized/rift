@@ -2436,8 +2436,8 @@ mod tests {
         Ok(())
     }
 
-    /// Three worktrees are synced at once while the first one's build keeps the collection
-    /// lane: the second and third answer queued, each with a place, no request is refused,
+    /// Three worktrees are synced at once while a linked one's build keeps the collection
+    /// lane: the main worktree and the other linked one answer queued, the one asked last first, no request is refused,
     /// and all three end done, the held one first.
     #[tokio::test]
     async fn syncs_over_the_build_limit_queue() -> Result<(), Box<dyn std::error::Error>> {
@@ -2468,35 +2468,38 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let mut accepted = vec![(&linked, first)];
-        for root in [&second, &third] {
-            let status = crate::request_index_sync(&lock, root, request())
-                .await
-                .map_err(|failure| failure.to_string())?;
-            assert_eq!(
-                status.state,
-                IndexJobState::Queued,
-                "a sync asked while a build holds the lane answers queued: {status:?}"
-            );
-            assert!(
-                matches!(status.position, Some(1 | 2)),
-                "the answer names the place in the line: {status:?}"
-            );
-            accepted.push((root, status));
-        }
-        drop(held);
+        // Each queued sync stays held until its turn, so each end is observed alone.
+        let second_held = crate::collection_gate::test_hold::hold(&second);
+        let third_held = crate::collection_gate::test_hold::hold(&third);
+        let mut line = vec![(&linked, first)];
+        // Asked worktrees go newest first: both answer place 1, and the one asked last
+        // runs before the one asked earlier (rank in `CollectionGate::place`).
+        let second_status = crate::request_index_sync(&lock, &second, request())
+            .await
+            .map_err(|failure| failure.to_string())?;
+        assert_eq!(
+            (second_status.state, second_status.position),
+            (IndexJobState::Queued, Some(1)),
+            "{second_status:?}"
+        );
+        let third_status = crate::request_index_sync(&lock, &third, request())
+            .await
+            .map_err(|failure| failure.to_string())?;
+        assert_eq!(
+            (third_status.state, third_status.position),
+            (IndexJobState::Queued, Some(1)),
+            "{third_status:?}"
+        );
+        line.push((&third, third_status));
+        line.push((&second, second_status));
+        let accepted = line;
 
-        let mut ended = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        while ended.len() < accepted.len() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("the three syncs did not end".into());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            for (index, (root, status)) in accepted.iter().enumerate() {
-                if ended.contains(&index) {
-                    continue;
-                }
+        // Each end is awaited while the syncs behind it stay unended: the order is the line.
+        for (turn, hold) in [held, third_held, second_held].into_iter().enumerate() {
+            drop(hold);
+            let (root, status) = &accepted[turn];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
                 let read = crate::read_index_sync(&lock, root, status.id)
                     .await
                     .map_err(|failure| failure.to_string())?;
@@ -2507,11 +2510,24 @@ mod tests {
                         "the sync of {} ends as asked: {read:?}",
                         root.display()
                     );
-                    ended.push(index);
+                    break;
                 }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("the sync of {} did not end", root.display()).into());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for (behind, behind_status) in &accepted[turn + 1..] {
+                let read = crate::read_index_sync(&lock, behind, behind_status.id)
+                    .await
+                    .map_err(|failure| failure.to_string())?;
+                assert!(
+                    !read.state.ended(),
+                    "{} ended before its turn: {read:?}",
+                    behind.display()
+                );
             }
         }
-        assert_eq!(ended[0], 0, "the held sync ends before the queued ones");
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
