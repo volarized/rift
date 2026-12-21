@@ -4489,6 +4489,7 @@ dependencies = [
  "nix",
  "notify",
  "oxrdf",
+ "percent-encoding",
  "rayon",
  "reqwest",
  "rift-analysis",

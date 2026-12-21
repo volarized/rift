@@ -153,7 +153,7 @@ async fn the_map_marks_worktrees_beyond_the_limit_and_notes_the_command() -> Tes
     assert!(starred[1].contains("worktree=agent-a"), "{text}");
     assert!(
         text.contains(
-            "\n* These worktrees weren't changed or read as recently as the 2 newest,\n  the number server.workspaces sets in rift.toml.\n  Read them directly to trigger indexing, or run this command:\n  rift index sync --worktree codex-1"
+            "\n* These worktrees weren't changed or read as recently as the 2 newest,\n  the number server.workspaces sets in rift.toml.\n  Read them directly to trigger indexing, or run this command:\n  rift index sync --worktree=codex-1"
         ),
         "{text}"
     );

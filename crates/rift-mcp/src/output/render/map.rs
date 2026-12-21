@@ -1,5 +1,8 @@
 //! Text of the workspace orientation snapshot.
 
+use std::borrow::Cow;
+
+use percent_encoding::percent_decode_str;
 use rift_protocol::dependencies::PackageAvailability;
 use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeState, WorkspaceMap};
 use rift_protocol::read::PathPattern;
@@ -153,12 +156,31 @@ fn worktree_lines(
     Ok(())
 }
 
-/// The worktree name a `worktree=<name>` context value holds.
+/// The raw worktree name a `worktree=<name>` context value holds, percent-decoded.
 fn worktree_name(context: &str) -> String {
-    context
-        .strip_prefix("worktree=")
-        .unwrap_or(context)
-        .to_owned()
+    let encoded = context.strip_prefix("worktree=").unwrap_or(context);
+    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
+}
+
+/// `text` as one POSIX shell word: unchanged when it holds only `[A-Za-z0-9._/-]` and does
+/// not start with `-`, else between single quotes with each `'` written as `'\''`.
+pub(super) fn shell_word(text: &str) -> Cow<'_, str> {
+    let safe = !text.is_empty()
+        && !text.starts_with('-')
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'));
+    if safe {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("'{}'", text.replace('\'', "'\\''")))
+    }
+}
+
+/// The `rift index sync` command line that indexes the worktree called `name`. The
+/// `--worktree=` form keeps a name that starts with `-` from reading as an option.
+fn index_sync_command(name: &str) -> String {
+    format!("rift index sync --worktree={}", shell_word(name))
 }
 
 /// The note under the worktree rows that names the rows marked `*`.
@@ -180,7 +202,7 @@ fn worktree_note(
         0,
         "  Read them directly to trigger indexing, or run this command:",
     )?;
-    out.raw_line(0, &format!("  rift index sync --worktree {first}"))
+    out.raw_line(0, &format!("  {}", index_sync_command(first)))
 }
 
 fn language_lines(sections: &mut Sections<'_>, language: &MapLanguage) -> Result<(), TextError> {
@@ -248,4 +270,55 @@ fn package_line(package: &MapPackage) -> String {
         line.push_str(&file.0);
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::{index_sync_command, shell_word, worktree_name, worktree_note};
+    use crate::output::text::TextWriter;
+
+    #[test]
+    fn a_hostile_name_reaches_the_shell_as_one_argument() {
+        let dir = std::env::temp_dir().join(format!("rift-shell-word-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for name in ["a;touch x $(id) 'q'", "-rf", "a b", "it's"] {
+            let command = index_sync_command(name);
+            let script = command.replacen("rift", "printf '%s\\n'", 1);
+            let out = Command::new("sh")
+                .current_dir(&dir)
+                .arg("-c")
+                .arg(script)
+                .output()
+                .expect("sh runs");
+            let printed = String::from_utf8(out.stdout).expect("utf8");
+            assert_eq!(
+                printed,
+                format!("index\nsync\n--worktree={name}\n"),
+                "{command}"
+            );
+        }
+        assert!(!dir.join("x").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plain_names_stay_unquoted() {
+        assert_eq!(shell_word("codex-1"), "codex-1");
+        assert_eq!(shell_word("feat/a.b_c"), "feat/a.b_c");
+        assert_eq!(shell_word("-rf"), "'-rf'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn the_note_decodes_the_context_before_quoting() {
+        assert_eq!(worktree_name("worktree=a%3Bb%20%27q%27"), "a;b 'q'");
+        let mut out = TextWriter::new();
+        worktree_note(&mut out, &["codex-1".to_owned()], Some(2)).expect("note");
+        assert!(
+            out.finish()
+                .ends_with("  rift index sync --worktree=codex-1\n")
+        );
+    }
 }
