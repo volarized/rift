@@ -17,6 +17,7 @@ use clap::Subcommand;
 use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration_naming};
 use rift_core::constants::WORKSPACE_CONFIGURATION_FILE;
 use rift_core::line::{LineEnding, lines_inclusive};
+use rift_core::shell_word;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfiguration};
 use rift_server::{LspRecommendation, LspRecommendationStatus};
@@ -199,8 +200,10 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
                 .text("Nothing restarted. The server reads rift.toml of the main worktree only:"),
             StatusLine::bare(),
             StatusLine::bare().plain("    ").command(format!(
-                "rift config set {property} {value} --path {}",
-                main.display()
+                "rift config set {} {} --path {}",
+                shell_word(property),
+                shell_word(value),
+                shell_word(&main.to_string_lossy())
             )),
         ]),
         ServerAction::NotRunning => lines.push(
@@ -1198,6 +1201,7 @@ fn line_ending(raw: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::rendered;
 
     #[test]
     fn test_stopped_build_reports_forty_percent_and_the_next_start() {
@@ -1211,6 +1215,45 @@ mod tests {
             build_stopped_line(&build).render(OutputStyle::plain()),
             "✋ Index build stopped at 40%; the new server starts it again"
         );
+    }
+
+    #[test]
+    fn test_main_worktree_command_reaches_the_shell_as_plain_arguments() {
+        let dir = std::env::temp_dir().join(format!("rift-config-hint-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let main = PathBuf::from("/work/a;touch x $(id) 'q' b");
+        let written = Written {
+            path: main.join("rift.toml"),
+            folder: PathBuf::from("/work/example-project"),
+            property: "telemetry.disabled".to_owned(),
+            value: "\"a b\"".to_owned(),
+            keys: keys(),
+            application: Application::ServerStart,
+        };
+        let server = ServerAction::Skipped {
+            running: None,
+            main: Some(main.clone()),
+        };
+        let text = rendered(
+            &written_lines(&written, &server, OutputStyle::plain()),
+            OutputStyle::plain(),
+        );
+        let command = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("rift config set"))
+            .expect("command line");
+        let out = std::process::Command::new("sh")
+            .current_dir(&dir)
+            .arg("-c")
+            .arg(format!("printf '%s\\n'{command}"))
+            .output()
+            .expect("sh runs");
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("utf8"),
+            format!("telemetry.disabled\n\"a b\"\n--path\n{}\n", main.display())
+        );
+        assert!(!dir.join("x").exists());
+        fs::remove_dir_all(&dir).ok();
     }
 
     fn disable(user: bool) -> ConfigCommand {
