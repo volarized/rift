@@ -51,6 +51,10 @@ pub enum WorktreeState {
 pub struct WorktreeRecord {
     /// The Git worktree name; `None` for the main worktree.
     pub name: Option<String>,
+    /// When the checkout was created, in milliseconds since the Unix epoch, as
+    /// `WorktreeEntry` lists it; `None` for the main worktree. A record whose creation
+    /// differs from the live checkout's belongs to a removed checkout of the same name.
+    pub created: Option<u64>,
     /// The latest activity, in milliseconds since the Unix epoch: the worktree was
     /// created, its `HEAD` moved, a read named it, or a sync ran for it.
     pub activity: u64,
@@ -65,6 +69,9 @@ pub struct WorktreeEntry {
     pub name: Option<String>,
     /// The canonical root folder of the checkout.
     pub root: PathBuf,
+    /// When the checkout was created, in milliseconds since the Unix epoch; `None` for the
+    /// main worktree or where the file system records no time.
+    pub created: Option<u64>,
     /// The latest activity, in milliseconds since the Unix epoch.
     pub activity: u64,
     /// The state of the worktree.
@@ -161,7 +168,8 @@ fn read_record(path: &Path) -> Result<Option<WorktreeRecord>, RiftError> {
 
 /// The worktrees of the repository that holds `root` with their stored state, the main
 /// worktree first, then the others from the newest activity to the oldest. A worktree
-/// without a record is not indexed, and its activity is its creation time. A record of a
+/// without a record, or whose record names another creation (a removed checkout of the
+/// same name), is not indexed, and its activity is its creation time. A record of a
 /// worktree that no longer exists is ignored. Reads without starting the server or
 /// creating state. A folder outside any Git repository lists nothing.
 ///
@@ -179,19 +187,16 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
     let mut entries = Vec::with_capacity(worktrees.len());
     for worktree in worktrees {
         let path = directory.join(record_file(worktree.name()));
-        let record = read_record(&path)?;
+        let created = worktree.created().map(unix_millis);
+        let record = read_record(&path)?.filter(|record| record.created == created);
         let (activity, state) = record.map_or_else(
-            || {
-                (
-                    worktree.created().map_or(0, unix_millis),
-                    WorktreeState::NotIndexed,
-                )
-            },
+            || (created.unwrap_or(0), WorktreeState::NotIndexed),
             |record| (record.activity, record.state),
         );
         entries.push(WorktreeEntry {
             name: worktree.name().map(str::to_owned),
             root: worktree.root().to_path_buf(),
+            created,
             activity,
             state,
         });

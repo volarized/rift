@@ -961,11 +961,17 @@ fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -
         (Some("codex-1"), 70, WorktreeState::Indexing { percent: 40 }),
         (Some("agent-b"), 30, WorktreeState::NotIndexed),
     ];
+    let live = super::worktree_states(&root)?;
     for (name, activity, state) in &records {
+        let created = live
+            .iter()
+            .find(|entry| entry.name.as_deref() == *name)
+            .and_then(|entry| entry.created);
         super::write_worktree_record(
             &root,
             &WorktreeRecord {
                 name: name.map(str::to_owned),
+                created,
                 activity: *activity,
                 state: state.clone(),
             },
@@ -997,6 +1003,7 @@ fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_li
         &linked,
         &WorktreeRecord {
             name: Some("agent-a".to_owned()),
+            created: super::worktree_states(&root)?[1].created,
             activity: 5,
             state: WorktreeState::Queued,
         },
@@ -1013,11 +1020,49 @@ fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_li
 }
 
 #[test]
+fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> TestResult {
+    use super::{WorktreeRecord, WorktreeState};
+    let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    let linked = directory.path().canonicalize()?.join("agent-a");
+    let old = super::worktree_states(&root)?[1].clone();
+    super::write_worktree_record(
+        &root,
+        &WorktreeRecord {
+            name: Some("agent-a".to_owned()),
+            created: old.created,
+            activity: 5,
+            state: WorktreeState::Queued,
+        },
+    )?;
+    git(
+        &root,
+        &["worktree", "remove", linked.to_str().expect("utf8")],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent-a-again",
+            linked.to_str().expect("utf8"),
+        ],
+    );
+    let new = super::worktree_states(&root)?[1].clone();
+    assert_ne!(new.created, old.created);
+    assert_eq!(new.state, WorktreeState::NotIndexed);
+    assert_eq!(Some(new.activity), new.created);
+    Ok(())
+}
+
+#[test]
 fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (_directory, root) = linked_worktree_fixture(&[])?;
     let record = WorktreeRecord {
         name: None,
+        created: None,
         activity: 1,
         state: WorktreeState::Indexing { percent: 101 },
     };
@@ -1026,7 +1071,7 @@ fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
     fs::create_dir_all(&folder)?;
     fs::write(
         folder.join("main.json"),
-        r#"{"name":null,"activity":1,"state":{"state":"queued"},"extra":1}"#,
+        r#"{"name":null,"created":null,"activity":1,"state":{"state":"queued"},"extra":1}"#,
     )?;
     assert!(super::worktree_states(&root).is_err());
     Ok(())
