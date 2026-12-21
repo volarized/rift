@@ -271,11 +271,17 @@ pub struct MapRecommendation {
     pub install: Option<String>,
     /// Exact `rift config set` commands, one per property, run in order and quoted for this
     /// server's operating system. A new profile's `root` comes first.
-    #[schemars(
-        length(min = 1, max = MAP_RECOMMENDATION_COMMANDS_MAX),
-        inner(length(min = 1))
-    )]
+    /// Absent when a name or path has a character outside letters, digits, `.`, `_`, `/` and
+    /// `-`, which `settings` carries instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAP_RECOMMENDATION_COMMANDS_MAX), inner(length(min = 1)))]
     pub commands: Vec<String>,
+    /// The `property = value` lines to write into `rift.toml` by hand, values as JSON strings,
+    /// when a name or path is not plain enough for a printed command. No command is printed
+    /// for it. Absent when `commands` applies the recommendation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAP_RECOMMENDATION_COMMANDS_MAX), inner(length(min = 1)))]
+    pub settings: Vec<String>,
 }
 
 /// Resolved references reaching from one listed module into another.
@@ -411,13 +417,14 @@ mod tests {
         let mut snapshot = map();
         let commands = vec![
             "rift config set profiles.docs.root docs".to_owned(),
-            "rift config set profiles.docs.languages.typescript.lsp.command \"['typescript-language-server', '--stdio']\"".to_owned(),
+            "rift config set profiles.docs.languages.typescript.lsp.package_manager npm".to_owned(),
         ];
         snapshot.recommendations.push(MapRecommendation {
             language: Language::from_identity_segment("typescript").expect("language identity"),
             root: "docs".to_owned(),
             install: None,
             commands: commands.clone(),
+            settings: Vec::new(),
         });
         let mut value = serde_json::to_value(&snapshot).expect("map serializes");
         assert_eq!(

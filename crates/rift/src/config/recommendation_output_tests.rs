@@ -41,9 +41,9 @@ fn fixture() -> recommendations::Recommendations {
                 },
                 _ => LspRecommendationStatus::Missing {
                     program: "typescript-language-server".to_owned(),
-                    install: format!(
+                    install: Some(format!(
                         "npm install --ignore-scripts --prefix {root} --save-dev typescript-language-server typescript"
-                    ),
+                    )),
                     commands: vec![command],
                     scope: if root == "app" {
                         SearchScope::ProfileLocal {
@@ -62,6 +62,7 @@ fn fixture() -> recommendations::Recommendations {
                 origin: format!(
                     "{root}/src/deeply/nested/project/components/with/a/long/path/index.tsx"
                 ),
+                settings: Vec::new(),
                 status,
             });
         }

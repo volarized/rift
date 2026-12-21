@@ -1771,7 +1771,8 @@ fn map_recommendation(
 ) -> Option<rift_protocol::map::MapRecommendation> {
     let install = recommendation.status.install().map(str::to_owned);
     let commands = recommendation.status.commands().to_vec();
-    if commands.is_empty() {
+    let settings = recommendation.settings;
+    if commands.is_empty() && settings.is_empty() {
         return None;
     }
     if recommendation.root != "." && CoreProjectPath::new(recommendation.root.as_str()).is_err() {
@@ -1782,6 +1783,7 @@ fn map_recommendation(
         root: recommendation.root,
         install,
         commands,
+        settings,
     })
 }
 
@@ -4834,6 +4836,7 @@ pub(crate) mod tests {
             root: "docs".to_owned(),
             origin: "docs/page.ts".to_owned(),
             status,
+            settings: Vec::new(),
         };
         let scope = SearchScope::ProfileLocal {
             name: "docs".to_owned(),
@@ -4842,7 +4845,7 @@ pub(crate) mod tests {
         assert_eq!(
             super::map_recommendation(recommendation(LspRecommendationStatus::Missing {
                 program: "typescript-language-server".to_owned(),
-                install: install.to_owned(),
+                install: Some(install.to_owned()),
                 commands: commands.clone(),
                 scope: scope.clone(),
             })),
@@ -4851,6 +4854,7 @@ pub(crate) mod tests {
                 root: "docs".to_owned(),
                 install: Some(install.to_owned()),
                 commands: commands.clone(),
+                settings: Vec::new(),
             })
         );
         assert_eq!(
@@ -4864,6 +4868,7 @@ pub(crate) mod tests {
                 root: "docs".to_owned(),
                 install: None,
                 commands,
+                settings: Vec::new(),
             })
         );
         assert_eq!(

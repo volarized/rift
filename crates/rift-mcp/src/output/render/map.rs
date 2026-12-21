@@ -95,6 +95,9 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             for command in &recommendation.commands {
                 sections.entry(1, command)?;
             }
+            for setting in &recommendation.settings {
+                sections.entry(1, &format!("set in rift.toml: {setting}"))?;
+            }
         }
     }
     if !map.languages.iter().any(MapLanguage::has_indexed_content)

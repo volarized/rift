@@ -337,6 +337,9 @@ pub(crate) struct RecommendationDocument {
     /// The `rift config set` commands, one per property, that apply the recommendation, in
     /// order. Empty when nothing is to change.
     commands: Vec<String>,
+    /// The `property = value` lines to write by hand, values as JSON strings, when a name or
+    /// path is not plain enough for a printed command. Empty when `commands` applies.
+    settings: Vec<String>,
 }
 
 impl RecommendationDocument {
@@ -350,6 +353,7 @@ impl RecommendationDocument {
             server,
             install: recommendation.status.install().map(str::to_owned),
             commands: recommendation.status.commands().to_vec(),
+            settings: recommendation.settings.clone(),
         }
     }
 }
@@ -522,10 +526,10 @@ fn grouped_recommendation_lines(
         let mut installs_above = BTreeSet::new();
         // Install every root's server before selecting any engine in this language.
         for member in &members {
-            if let LspRecommendationStatus::Missing { install, .. } = &member.status {
-                if seen.insert(install.as_str()) {
+            if let Some(install) = member.status.install() {
+                if seen.insert(install) {
                     lines.push(StatusLine::bare().plain("    ").command(install));
-                } else if previous_groups.contains(install.as_str()) {
+                } else if previous_groups.contains(install) {
                     installs_above.insert(member.root.as_str());
                 }
             }
@@ -543,6 +547,14 @@ fn grouped_recommendation_lines(
                     lines.push(StatusLine::bare().plain("    ").command(command));
                 } else if previous_groups.contains(command.as_str()) {
                     listed_above.insert(member.root.as_str());
+                }
+            }
+        }
+        for member in &members {
+            for setting in &member.settings {
+                if seen.insert(setting.as_str()) {
+                    lines
+                        .push(StatusLine::bare().plain(format!("    set in rift.toml: {setting}")));
                 }
             }
         }

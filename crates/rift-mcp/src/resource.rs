@@ -245,6 +245,24 @@ mod tests {
     }
 
     #[test]
+    fn map_text_prints_settings_without_a_command_for_hostile_names() {
+        use rift_protocol::map::MapRecommendation;
+        let mut map = empty_map();
+        map.recommendations = vec![MapRecommendation {
+            language: rift_protocol::read::Language::from_identity_segment("typescript")
+                .expect("language identity"),
+            root: ".".to_owned(),
+            install: None,
+            commands: Vec::new(),
+            settings: vec![r#""profiles.project-1.root" = "a&b\nc""#.to_owned()],
+        }];
+        let answer = map_answer(MAP_URI, &map).expect("the map renders");
+        let text = format!("{answer:?}");
+        assert!(text.contains("set in rift.toml: "), "{text}");
+        assert!(!text.contains("rift config set"), "{text}");
+    }
+
+    #[test]
     fn map_text_lists_the_install_step_before_the_commands() {
         use rift_protocol::map::MapRecommendation;
         let mut map = empty_map();
@@ -261,6 +279,7 @@ mod tests {
                 "rift config set profiles.web.languages.typescript.lsp.package_manager npm"
                     .to_owned(),
             ],
+            settings: Vec::new(),
         }];
         let answer = map_answer(MAP_URI, &map).expect("the map renders");
         let (compact, _) = contents(&answer, MAP_URI);
