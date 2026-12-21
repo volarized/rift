@@ -52,6 +52,24 @@ pub(super) struct WorktreeSelection {
 }
 
 impl WorktreeSelection {
+    /// The arguments a detached driver runs this selection with, after `index sync`.
+    fn driver_arguments(&self, projects: bool) -> Vec<String> {
+        let mut arguments = Vec::new();
+        if projects {
+            arguments.push("--projects".to_owned());
+        }
+        if self.worktrees {
+            arguments.push("--worktrees".to_owned());
+        }
+        for value in &self.worktree {
+            arguments.push(format!("--worktree={}", absolute_folder(value)));
+        }
+        if let Some(name) = &self.project {
+            arguments.push(format!("--project={name}"));
+        }
+        arguments
+    }
+
     /// Whether the selection names worktrees.
     const fn names_worktrees(&self) -> bool {
         self.worktrees || !self.worktree.is_empty()
@@ -675,7 +693,7 @@ async fn sync_index(
     if background {
         let launch = root.to_path_buf();
         return super::update::run_blocking(move || {
-            index_management::spawn_sync(&launch, (mode, max_revisions), false)
+            index_management::spawn_sync(&launch, (mode, max_revisions), &[])
         })
         .await
         .map(|pid| SyncOutcome::Launched { pid, served: false })
@@ -741,24 +759,27 @@ async fn sync_worktrees(
     (output, readings): (&Output, Option<Readings>),
 ) -> Result<IndexOutcome, RiftError> {
     let started = Instant::now();
-    let mut bases = each::served_targets()
-        .await?
-        .into_iter()
-        .filter(|target| target.profile.is_none())
-        .collect::<Vec<_>>();
-    if let Some(name) = &worktrees.project {
-        bases.retain(|target| target.project.as_deref() == Some(name.as_str()));
-        if bases.is_empty() {
-            return errors::cli::index_operation_incomplete()
-                .operation("sync")
-                .failed(1_u64)
-                .total(1_u64)
-                .detail(format!("no registered project is named {name}"))
-                .fail();
+    let bases = if projects || worktrees.project.is_some() {
+        let mut bases = each::served_targets()
+            .await?
+            .into_iter()
+            .filter(|target| target.profile.is_none())
+            .collect::<Vec<_>>();
+        if let Some(name) = &worktrees.project {
+            bases.retain(|target| target.project.as_deref() == Some(name.as_str()));
+            if bases.is_empty() {
+                return errors::cli::index_operation_incomplete()
+                    .operation("sync")
+                    .failed(1_u64)
+                    .total(1_u64)
+                    .detail(format!("no registered project is named {name}"))
+                    .fail();
+            }
         }
-    } else if !projects {
-        bases.truncate(1);
-    }
+        bases
+    } else {
+        vec![each::Target::current()]
+    };
     let selection = worktrees.clone();
     let targets =
         super::update::run_blocking(move || selected_worktrees(bases, &selection)).await?;
@@ -769,6 +790,21 @@ async fn sync_worktrees(
         return sync_index(&target.root, sync, background, output, readings)
             .await
             .map(IndexOutcome::from);
+    }
+    // Unserved targets build one after another in one detached driver that carries the whole
+    // selection, never one process each.
+    let driven = background
+        && targets
+            .iter()
+            .any(|target| rift_mcp::read_serving(&target.root).is_none());
+    if driven {
+        let launch = worktrees.driver_arguments(projects);
+        let root = project_root(Path::new("."));
+        return super::update::run_blocking(move || {
+            index_management::spawn_sync(&root, sync, &launch)
+        })
+        .await
+        .map(|pid| IndexOutcome::Launched { pid, served: false });
     }
     let entries = each::for_each_target(output, targets, async |root: &Path| {
         Box::pin(sync_index(root, sync, background, output, readings.clone())).await
@@ -798,9 +834,7 @@ fn selected_worktrees(
         let states = index_management::worktree_states(&base.root)?;
         let mut folders = Vec::new();
         if selection.worktrees {
-            let limit = rift_server::load_configuration(&base.root)?
-                .server
-                .workspaces;
+            let limit = worktree_limit(&base.root, &states)?;
             let limit = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
             folders.extend(states.iter().take(limit).map(|entry| entry.root.clone()));
         }
@@ -831,6 +865,23 @@ fn selected_worktrees(
     Ok(targets)
 }
 
+/// How many worktrees the repository holds at once: the running server's `[server]
+/// workspaces`, else the one the main worktree's configuration sets, never the invoking
+/// linked worktree's own.
+fn worktree_limit(
+    root: &Path,
+    states: &[index_management::WorktreeEntry],
+) -> Result<u64, RiftError> {
+    if let Some(lock) = rift_mcp::read_serving(root) {
+        return Ok(lock.server.workspaces);
+    }
+    let main = states
+        .iter()
+        .find(|entry| entry.name.is_none())
+        .map_or(root, |entry| entry.root.as_path());
+    Ok(rift_server::load_configuration(main)?.server.workspaces)
+}
+
 /// `value` as an absolute folder when it names a relative path that exists, which a
 /// `worktree=` context takes only in absolute form; any other value is unchanged.
 fn absolute_folder(value: &str) -> String {
@@ -848,9 +899,11 @@ fn absolute_folder(value: &str) -> String {
 /// after another rather than all at once.
 async fn launch_projects(sync: (SyncMode, Option<u64>)) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
-    super::update::run_blocking(move || index_management::spawn_sync(&root, sync, true))
-        .await
-        .map(|pid| IndexOutcome::Launched { pid, served: false })
+    super::update::run_blocking(move || {
+        index_management::spawn_sync(&root, sync, &["--projects".to_owned()])
+    })
+    .await
+    .map(|pid| IndexOutcome::Launched { pid, served: false })
 }
 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
