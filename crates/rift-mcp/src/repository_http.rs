@@ -153,6 +153,7 @@ pub(crate) async fn serve_repository_http(
         restart: ServerRestart::default(),
     });
     registry.route_server_records();
+    start_worktree_activity(&registry, &stop).await;
     let router =
         authenticated_repository_router(Arc::clone(&registry), &token, check, &stop, &idle);
     let serving = tokio::spawn(
@@ -195,6 +196,26 @@ pub(crate) async fn serve_repository_http(
         logs: None,
         repository_workspaces: Some(registry),
     })
+}
+
+/// Starts the worktree activity watch. A repository whose control folders cannot be watched
+/// serves without worktree activity; the watch ends with `stop` and nothing joins it.
+async fn start_worktree_activity(registry: &RepositoryWorkspaceRegistry, stop: &CancellationToken) {
+    match crate::worktree_activity::watch_worktree_activity(
+        registry.authority_root.clone(),
+        registry.common_directory.clone(),
+        stop.clone(),
+    )
+    .await
+    {
+        Ok(watch) => drop(watch),
+        Err(error) => rift_tracing::warn!(
+            component = "mcp",
+            operation = "worktree.activity",
+            error = %error,
+            "worktree activity is not watched"
+        ),
+    }
 }
 
 /// One workspace's service and exclusive workspace-election lease.
