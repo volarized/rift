@@ -64,16 +64,28 @@ pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
 /// reads it before the body, which a refusal does not shape as the route's answer.
 pub(crate) const WORKSPACE_REFUSAL_HEADER: &str = "x-rift-workspace-refusal";
 
-/// Why a repository server refuses to serve the workspace a request names. Both answer
-/// `409 Conflict`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Header naming the workspace limit of a repository server that refused a worktree.
+pub(crate) const WORKSPACE_LIMIT_HEADER: &str = "x-rift-workspace-limit";
+/// Header naming how many worktrees a repository server held when it refused one.
+pub(crate) const WORKSPACE_HELD_HEADER: &str = "x-rift-workspace-held";
+
+/// Why a repository server refuses to serve the workspace a request names. Every one
+/// answers `409 Conflict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceRefusal {
     /// Another process holds the workspace's lease on `.rift/server.lock`: a command that
     /// works on its databases, or a server started before the repository shared one.
     Held,
     /// The workspace's common Git directory is not the one the server serves.
     Outside,
+    /// Every place of the server is taken and every worktree it holds has a read in
+    /// progress, so none can leave for the worktree asked.
+    Limit {
+        /// The worktrees the server holds at most.
+        limit: usize,
+        /// The worktrees the server held when it refused.
+        held: usize,
+    },
 }
 
 impl WorkspaceRefusal {
@@ -82,45 +94,52 @@ impl WorkspaceRefusal {
         match self {
             Self::Held => "held",
             Self::Outside => "outside",
-        }
-    }
-
-    /// The refusal `token` names.
-    fn from_token(token: &[u8]) -> Option<Self> {
-        match token {
-            b"held" => Some(Self::Held),
-            b"outside" => Some(Self::Outside),
-            _ => None,
+            Self::Limit { .. } => "limit",
         }
     }
 
     /// The refusal the headers of a `409 Conflict` answer name.
     pub(crate) fn named_by(headers: &reqwest::header::HeaderMap) -> Option<Self> {
-        Self::from_token(headers.get(WORKSPACE_REFUSAL_HEADER)?.as_bytes())
+        let count = |name: &str| headers.get(name)?.to_str().ok()?.parse::<usize>().ok();
+        match headers.get(WORKSPACE_REFUSAL_HEADER)?.as_bytes() {
+            b"held" => Some(Self::Held),
+            b"outside" => Some(Self::Outside),
+            b"limit" => Some(Self::Limit {
+                limit: count(WORKSPACE_LIMIT_HEADER)?,
+                held: count(WORKSPACE_HELD_HEADER)?,
+            }),
+            _ => None,
+        }
     }
 
     /// What was refused and what the operator does about it.
     #[must_use]
-    pub const fn remedy(self) -> &'static str {
+    pub fn remedy(self) -> String {
         match self {
             Self::Held => {
                 "another process holds this worktree's index; a rift server started before \
                  the repository shared one server may still serve it: run `rift server stop` \
                  in this worktree, which stops that server alone, or end that process, then \
                  retry"
+                    .to_owned()
             }
             Self::Outside => {
                 "this folder is outside the repository the server serves; run the command \
                  inside a worktree of that repository"
+                    .to_owned()
             }
+            Self::Limit { limit, held } => format!(
+                "the server holds {held} of {limit} worktrees and each has a read in \
+                 progress; retry once a read ends"
+            ),
         }
     }
 
     /// The `409 Conflict` answer: the header, and a JSON body naming the refusal and its
-    /// remedy.
+    /// remedy, with the limit and the held count of a [`Self::Limit`].
     pub(crate) fn response(self) -> Response {
-        let body = serde_json::json!({ "refusal": self, "detail": self.remedy() });
-        (
+        let mut body = serde_json::json!({ "refusal": self.token(), "detail": self.remedy() });
+        let mut answer = (
             StatusCode::CONFLICT,
             [
                 (
@@ -132,9 +151,23 @@ impl WorkspaceRefusal {
                     HeaderValue::from_static("application/json"),
                 ),
             ],
-            body.to_string(),
         )
-            .into_response()
+            .into_response();
+        if let Self::Limit { limit, held } = self {
+            body["limit"] = limit.into();
+            body["held"] = held.into();
+            let headers = answer.headers_mut();
+            headers.insert(
+                header::HeaderName::from_static(WORKSPACE_LIMIT_HEADER),
+                HeaderValue::from(limit),
+            );
+            headers.insert(
+                header::HeaderName::from_static(WORKSPACE_HELD_HEADER),
+                HeaderValue::from(held),
+            );
+        }
+        *answer.body_mut() = axum::body::Body::from(body.to_string());
+        answer
     }
 }
 
@@ -1432,6 +1465,13 @@ impl IdleTracker {
     pub(crate) fn unread_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
         let state = self.lock_state();
         (state.active_requests == 0).then_some(state.last_activity + idle_timeout)
+    }
+
+    /// The instant of the last read that ended, absent while a request remains active: the
+    /// worktree has no read in progress and was read this long ago.
+    pub(crate) fn last_read_when_unread(&self) -> Option<Instant> {
+        let state = self.lock_state();
+        (state.active_requests == 0).then_some(state.last_activity)
     }
 
     /// Waits until no authorized request or background job is active, at most `bound`. Answers
