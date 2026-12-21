@@ -115,19 +115,19 @@ mod tests {
             {
                 "context": "worktree=.", "folder": "/work/example-project",
                 "branch": "main", "head": "038ba410ffc77064f73241cbb1101cada0c8dd6f",
-                "indexed": true
+                "state": {"state": "indexed"}
             },
             {
                 "context": "worktree=agent-a",
                 "folder": "/work/example-project/.claude/worktrees/agent-a",
                 "branch": "feat/toml-errors", "head": "4e1d2a9000000000000000000000000000000000",
-                "indexed": true
+                "state": {"state": "indexed"}
             },
             {
                 "context": "worktree=codex-1",
                 "folder": "/work/example-project/.codex/worktrees/codex-1",
                 "head": "7c19d0e500000000000000000000000000000000",
-                "indexed": false
+                "state": {"state": "not_indexed"}
             }
         ]))
         .expect("worktree rows deserialize");

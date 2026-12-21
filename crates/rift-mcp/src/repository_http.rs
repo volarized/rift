@@ -864,6 +864,7 @@ impl RepositoryWorkspaceRegistry {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping"));
         }
         self.workspaces.lock().await.remove(root);
+        self.store_left(root).await;
         rift_tracing::info!(
             component = "mcp",
             root = %root.display(),
@@ -1297,7 +1298,26 @@ impl RepositoryWorkspaceRegistry {
             .await;
     }
 
-    #[cfg(not(windows))]
+    /// Stores the worktree at `root` as not indexed: it left the index for a newer one.
+    async fn store_left(&self, root: &Path) {
+        let repository = self.authority_root.clone();
+        let root = root.to_path_buf();
+        self.store_record(move || {
+            let Some(entry) = crate::index_management::worktree_states(&repository)?
+                .into_iter()
+                .find(|entry| entry.root == root)
+            else {
+                return Ok(());
+            };
+            crate::index_management::set_worktree_state(
+                &repository,
+                (entry.name.as_deref(), entry.created),
+                crate::index_management::WorktreeState::NotIndexed,
+            )
+        })
+        .await;
+    }
+
     async fn store_record(&self, write: impl FnOnce() -> Result<(), RiftError> + Send + 'static) {
         if let Ok(Err(error)) = tokio::task::spawn_blocking(write).await {
             rift_tracing::warn!(
@@ -3480,7 +3500,9 @@ mod tests {
 
     /// `initialize` and `tools/list` on a new worktree answer while another worktree
     /// builds, with the new worktree's supervisor and history fill not started and no file
-    /// of it collected; its first read starts both.
+    /// of it collected; its first read starts both. Background indexing, which the server
+    /// starts, is off on Windows.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn initialize_and_tools_list_on_a_new_worktree_start_no_collection()
     -> Result<(), Box<dyn std::error::Error>> {
