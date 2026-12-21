@@ -4440,16 +4440,32 @@ impl RiftMcp {
     }
 }
 
+/// The map state of a worktree: the recorded build or queue entry stands, so a rebuild
+/// keeps its progress, and a served index lifts only a worktree recorded as not indexed.
+fn map_worktree_state(
+    state: &crate::index_management::WorktreeState,
+    served: bool,
+) -> rift_protocol::map::MapWorktreeState {
+    use crate::index_management::WorktreeState;
+    use rift_protocol::map::MapWorktreeState;
+
+    match *state {
+        WorktreeState::Indexing { percent } => MapWorktreeState::Indexing { percent },
+        WorktreeState::Queued => MapWorktreeState::Queued,
+        WorktreeState::Indexed { .. } => MapWorktreeState::Indexed,
+        WorktreeState::NotIndexed if served => MapWorktreeState::Indexed,
+        WorktreeState::NotIndexed => MapWorktreeState::NotIndexed,
+    }
+}
+
 /// The map rows of the repository worktrees: the stored records order them (the main
-/// worktree, then the newest first) and a served index counts as indexed.
+/// worktree, then the newest first); a served index counts as indexed only when no
+/// build or queue entry is recorded, so a rebuild keeps its progress.
 fn map_worktree_rows(
     worktrees: Vec<rift_history::GitWorktree>,
     stored: Vec<crate::index_management::WorktreeEntry>,
     indexed: &std::collections::BTreeSet<PathBuf>,
 ) -> Vec<rift_protocol::map::MapWorktree> {
-    use crate::index_management::WorktreeState;
-    use rift_protocol::map::MapWorktreeState;
-
     let mut worktrees = worktrees
         .into_iter()
         .map(|worktree| (worktree.root().to_path_buf(), worktree))
@@ -4458,13 +4474,7 @@ fn map_worktree_rows(
         .into_iter()
         .filter_map(|entry| {
             let worktree = worktrees.remove(&entry.root)?;
-            let state = match entry.state {
-                _ if indexed.contains(&entry.root) => MapWorktreeState::Indexed,
-                WorktreeState::Indexed { .. } => MapWorktreeState::Indexed,
-                WorktreeState::Indexing { percent } => MapWorktreeState::Indexing { percent },
-                WorktreeState::Queued => MapWorktreeState::Queued,
-                WorktreeState::NotIndexed => MapWorktreeState::NotIndexed,
-            };
+            let state = map_worktree_state(&entry.state, indexed.contains(&entry.root));
             Some(rift_protocol::map::MapWorktree {
                 context: rift_protocol::context::ReadContext::default()
                     .with_worktree(
@@ -5151,6 +5161,31 @@ mod global_api;
 #[cfg(test)]
 mod tests {
     mod source_resources;
+
+    /// A served index keeps the progress of a rebuild and the queue, and lifts only a
+    /// worktree recorded as not indexed.
+    #[test]
+    fn a_served_index_keeps_the_recorded_build_and_queue_states() {
+        use crate::index_management::WorktreeState;
+        use rift_protocol::map::MapWorktreeState;
+
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::Indexing { percent: 40 }, true),
+            MapWorktreeState::Indexing { percent: 40 }
+        );
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::Queued, true),
+            MapWorktreeState::Queued
+        );
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::NotIndexed, true),
+            MapWorktreeState::Indexed
+        );
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::NotIndexed, false),
+            MapWorktreeState::NotIndexed
+        );
+    }
 
     /// `initialize` answers the instructions of the served root, whatever the default scope.
     #[tokio::test]
