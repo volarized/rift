@@ -1,8 +1,9 @@
 //! A repository of nineteen worktrees under the default limit of sixteen: the newest are
 //! indexed after the start without a request, a new worktree is indexed and the oldest held
 //! one leaves, a worktree with a read in progress stays, and a read of a worktree beyond the
-//! limit is served. The files are one line
-//! each, so every build is short.
+//! limit is served. The order of leaving is the latest activity (D13): a read, a sync and a
+//! `HEAD` move each make a worktree newest, and an old worktree an agent reads stays while a
+//! newer idle one leaves. The files are one line each, so every build is short.
 
 use crate::global_api;
 use crate::hermetic_search;
@@ -191,90 +192,230 @@ async fn await_running(port: u16, count: u64) -> TestResult {
     }
 }
 
+/// A served repository of nineteen worktrees, the main one and eighteen linked.
+struct Served {
+    _directory: tempfile::TempDir,
+    main: PathBuf,
+    parent: PathBuf,
+    roots: Vec<PathBuf>,
+    port: u16,
+    client: Client,
+    shutdown: CancellationToken,
+    server: rift_mcp::ElectedServer,
+}
+
+impl Served {
+    async fn start() -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().join("example-project");
+        std::fs::create_dir(&main)?;
+        init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+        configure_repository(&main)?;
+        commit_all(&main, "add source");
+        let main = std::fs::canonicalize(main)?;
+        let parent = directory.path().join("trees");
+        std::fs::create_dir(&parent)?;
+        let mut roots = Vec::new();
+        for number in 1..=LINKED {
+            roots.push(add_worktree(&main, &parent, number)?);
+        }
+        let serving =
+            rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+        let shutdown = CancellationToken::new();
+        let server = serve_repository_elected(
+            serving,
+            shutdown.clone(),
+            rift_index::WorkspaceIndexLimits::default(),
+            TokenCheck::Skipped,
+            BuildCheckout::Unversioned,
+        )
+        .await?;
+        let port = server.port();
+        let client = ()
+            .serve(StreamableHttpClientTransport::from_config(client_config(
+                port, None,
+            )?))
+            .await?;
+        Ok(Self {
+            _directory: directory,
+            main,
+            parent,
+            roots,
+            port,
+            client,
+            shutdown,
+            server,
+        })
+    }
+
+    /// The linked worktree `number`, counted from 1.
+    fn root(&self, number: usize) -> &Path {
+        &self.roots[number - 1]
+    }
+
+    /// Makes the next linked worktree and answers its number.
+    fn add_next(&mut self) -> TestResult<usize> {
+        let number = self.roots.len() + 1;
+        self.roots
+            .push(add_worktree(&self.main, &self.parent, number)?);
+        Ok(number)
+    }
+
+    /// A whole read of linked worktree `number`: its answer ends the request.
+    async fn read(&self, number: usize) -> TestResult {
+        let client = ()
+            .serve(StreamableHttpClientTransport::from_config(client_config(
+                self.port,
+                Some(self.root(number)),
+            )?))
+            .await?;
+        workspace_client::await_worktree_ready(&client, &format!("worktree={}", name(number)))
+            .await?;
+        client.cancel().await?;
+        Ok(())
+    }
+
+    /// A sync request of linked worktree `number`, accepted by the server.
+    async fn sync(&self, number: usize) -> TestResult {
+        let answer = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/api/index/sync", self.port))
+            .header(
+                "x-rift-workspace-root",
+                self.root(number)
+                    .to_str()
+                    .ok_or("temporary path is UTF-8")?,
+            )
+            .json(&serde_json::json!({"mode": "initial"}))
+            .send()
+            .await?;
+        assert!(
+            answer.status().is_success(),
+            "sync of {}: {}",
+            name(number),
+            answer.status()
+        );
+        Ok(())
+    }
+
+    async fn stop(self) -> TestResult {
+        self.client.cancel().await?;
+        self.shutdown.cancel();
+        let (guard, _, stopped) = self.server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        drop(guard);
+        Ok(())
+    }
+}
+
+/// After the start the main worktree and the fifteen newest others are held.
+fn initial() -> BTreeSet<String> {
+    expected(LINKED - (LIMIT - 1) + 1..=LINKED)
+}
+
 #[tokio::test]
 async fn the_newest_worktrees_stay_indexed_as_worktrees_come_and_reads_arrive() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let main = directory.path().join("example-project");
-    std::fs::create_dir(&main)?;
-    init(&main);
-    std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
-    configure_repository(&main)?;
-    commit_all(&main, "add source");
-    let main = std::fs::canonicalize(main)?;
-    let parent = directory.path().join("trees");
-    std::fs::create_dir(&parent)?;
-    let mut roots = Vec::new();
-    for number in 1..=LINKED {
-        roots.push(add_worktree(&main, &parent, number)?);
-    }
-    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
-    let shutdown = CancellationToken::new();
-    let server = serve_repository_elected(
-        serving,
-        shutdown.clone(),
-        rift_index::WorkspaceIndexLimits::default(),
-        TokenCheck::Skipped,
-        BuildCheckout::Unversioned,
-    )
-    .await?;
-    let port = server.port();
-    let client = ()
-        .serve(StreamableHttpClientTransport::from_config(client_config(
-            port, None,
-        )?))
-        .await?;
-
+    let mut served = Served::start().await?;
+    let port = served.port;
     // After the start the main worktree and the fifteen newest others are indexed, with no
     // request naming any of them.
-    await_held(&client, &expected(LINKED - (LIMIT - 1) + 1..=LINKED)).await?;
+    await_held(&served.client, &initial()).await?;
 
     // A new worktree is indexed and the oldest held one leaves.
-    roots.push(add_worktree(&main, &parent, LINKED + 1)?);
-    await_held(&client, &expected(LINKED - (LIMIT - 1) + 2..=LINKED + 1)).await?;
+    served.add_next()?;
+    await_held(
+        &served.client,
+        &expected(LINKED - (LIMIT - 1) + 2..=LINKED + 1),
+    )
+    .await?;
 
     // A worktree with a read in progress never leaves. The oldest held one is read by a
     // request whose body stays unsent: the server counts the read until the body ends.
     let reading = LINKED - (LIMIT - 1) + 2;
-    let reader_root = &roots[reading - 1];
-    let mut read = HeldRead::start(port, reader_root).await?;
+    let mut read = HeldRead::start(port, served.root(reading)).await?;
     await_running(port, 1).await?;
     // A second, whole read of that worktree is served meanwhile: the held one is routed.
-    let probe = ()
-        .serve(StreamableHttpClientTransport::from_config(client_config(
-            port,
-            Some(reader_root),
-        )?))
-        .await?;
-    workspace_client::await_worktree_ready(&probe, &format!("worktree={}", name(reading))).await?;
-    probe.cancel().await?;
+    served.read(reading).await?;
     // Another worktree is admitted: the oldest one without a read leaves, not the one read.
-    roots.push(add_worktree(&main, &parent, LINKED + 2)?);
+    served.add_next()?;
     let kept: BTreeSet<_> = std::iter::once(reading)
         .chain(reading + 2..=LINKED + 2)
         .collect();
-    await_held(&client, &expected(kept)).await?;
+    await_held(&served.client, &expected(kept)).await?;
     // The read ends once its body does, and the worktree is still indexed.
     read.finish().await?;
-    assert!(held(&client).await?.contains(&name(reading)));
+    assert!(held(&served.client).await?.contains(&name(reading)));
 
     // A read of a worktree beyond the limit is served, and the oldest held one leaves.
-    let oldest = ()
-        .serve(StreamableHttpClientTransport::from_config(client_config(
-            port,
-            Some(&roots[0]),
-        )?))
-        .await?;
-    workspace_client::await_worktree_ready(&oldest, &format!("worktree={}", name(1))).await?;
-    let after_read = held(&client).await?;
+    served.read(1).await?;
+    let after_read = held(&served.client).await?;
     assert!(after_read.contains(&name(1)), "{after_read:?}");
     assert_eq!(after_read.len(), LIMIT, "{after_read:?}");
     assert!(!after_read.contains(&name(reading + 2)), "{after_read:?}");
-    oldest.cancel().await?;
 
-    client.cancel().await?;
-    shutdown.cancel();
-    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
-    stopped?;
-    drop(guard);
-    Ok(())
+    served.stop().await
+}
+
+/// The oldest worktree the start holds, and the one an activity makes newest.
+const OLDEST: usize = LINKED - (LIMIT - 1) + 1;
+
+/// After the activity on `OLDEST`, a new worktree is admitted: the oldest idle worktree
+/// leaves, which is the next one, and `OLDEST` stays.
+async fn assert_oldest_stays(served: &mut Served) -> TestResult {
+    let admitted = served.add_next()?;
+    let kept: BTreeSet<_> = std::iter::once(OLDEST)
+        .chain(OLDEST + 2..=admitted)
+        .collect();
+    await_held(&served.client, &expected(kept)).await
+}
+
+#[tokio::test]
+async fn a_read_makes_a_worktree_newest() -> TestResult {
+    let mut served = Served::start().await?;
+    await_held(&served.client, &initial()).await?;
+    served.read(OLDEST).await?;
+    assert_oldest_stays(&mut served).await?;
+    served.stop().await
+}
+
+#[tokio::test]
+async fn a_sync_makes_a_worktree_newest() -> TestResult {
+    let mut served = Served::start().await?;
+    await_held(&served.client, &initial()).await?;
+    served.sync(OLDEST).await?;
+    assert_oldest_stays(&mut served).await?;
+    served.stop().await
+}
+
+#[tokio::test]
+async fn a_head_move_makes_a_worktree_newest() -> TestResult {
+    let mut served = Served::start().await?;
+    await_held(&served.client, &initial()).await?;
+    git(
+        served.root(OLDEST),
+        &["commit", "--allow-empty", "-q", "-m", "move head"],
+    );
+    assert_oldest_stays(&mut served).await?;
+    served.stop().await
+}
+
+#[tokio::test]
+async fn an_old_worktree_that_an_agent_reads_stays_while_a_newer_idle_one_leaves() -> TestResult {
+    let mut served = Served::start().await?;
+    await_held(&served.client, &initial()).await?;
+    // The oldest worktree of all is beyond the limit; its read brings it back and the oldest
+    // held one leaves.
+    served.read(1).await?;
+    let first = held(&served.client).await?;
+    assert!(first.contains(&name(1)), "{first:?}");
+    assert!(!first.contains(&name(OLDEST)), "{first:?}");
+    // Three more worktrees arrive: the idle ones, newer than worktree 1 by creation, leave
+    // in their order, and worktree 1 stays.
+    let mut admitted = 0;
+    for _ in 0..3 {
+        admitted = served.add_next()?;
+    }
+    let kept: BTreeSet<_> = std::iter::once(1).chain(OLDEST + 4..=admitted).collect();
+    await_held(&served.client, &expected(kept)).await?;
+    served.stop().await
 }
