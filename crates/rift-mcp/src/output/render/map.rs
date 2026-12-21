@@ -1,8 +1,7 @@
 //! Text of the workspace orientation snapshot.
 
-use std::borrow::Cow;
-
 use percent_encoding::percent_decode_str;
+use rift_core::shell_word;
 use rift_protocol::dependencies::PackageAvailability;
 use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeState, WorkspaceMap};
 use rift_protocol::read::PathPattern;
@@ -162,21 +161,6 @@ fn worktree_name(context: &str) -> String {
     percent_decode_str(encoded).decode_utf8_lossy().into_owned()
 }
 
-/// `text` as one POSIX shell word: unchanged when it holds only `[A-Za-z0-9._/-]` and does
-/// not start with `-`, else between single quotes with each `'` written as `'\''`.
-pub(super) fn shell_word(text: &str) -> Cow<'_, str> {
-    let safe = !text.is_empty()
-        && !text.starts_with('-')
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'));
-    if safe {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(format!("'{}'", text.replace('\'', "'\\''")))
-    }
-}
-
 /// The `rift index sync` command line that indexes the worktree called `name`. The
 /// `--worktree=` form keeps a name that starts with `-` from reading as an option.
 fn index_sync_command(name: &str) -> String {
@@ -276,7 +260,7 @@ fn package_line(package: &MapPackage) -> String {
 mod tests {
     use std::process::Command;
 
-    use super::{index_sync_command, shell_word, worktree_name, worktree_note};
+    use super::{index_sync_command, worktree_name, worktree_note};
     use crate::output::text::TextWriter;
 
     #[test]
@@ -301,14 +285,6 @@ mod tests {
         }
         assert!(!dir.join("x").exists());
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn plain_names_stay_unquoted() {
-        assert_eq!(shell_word("codex-1"), "codex-1");
-        assert_eq!(shell_word("feat/a.b_c"), "feat/a.b_c");
-        assert_eq!(shell_word("-rf"), "'-rf'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
     }
 
     #[test]
