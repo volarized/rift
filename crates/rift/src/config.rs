@@ -661,7 +661,7 @@ fn recommendation_warning_lines(
     }
     for (message, roots) in warnings {
         let glyph = if style.glyphs {
-            Glyph::Warn.emoji().to_string()
+            Glyph::Warn.emoji().to_owned()
         } else {
             format!("[{}]", Glyph::Warn.name())
         };

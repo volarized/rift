@@ -68,6 +68,9 @@ pub struct WorktreeRecord {
     pub activity: u64,
     /// The state of the worktree.
     pub state: WorktreeState,
+    /// The `HEAD` commit of the latest build of this worktree's own index, kept when the
+    /// worktree leaves the index: the index stays on disk, and a later build starts from it.
+    pub built: Option<String>,
 }
 
 /// One live worktree with its stored state.
@@ -84,6 +87,9 @@ pub struct WorktreeEntry {
     pub activity: u64,
     /// The state of the worktree.
     pub state: WorktreeState,
+    /// The `HEAD` commit of the latest build of the worktree's own index, kept after the
+    /// worktree leaves the index.
+    pub built: Option<String>,
     /// The branch the checkout has; `None` when `HEAD` is detached.
     pub branch: Option<String>,
     /// The commit `HEAD` names, as full hex; `None` on an unborn branch.
@@ -148,7 +154,12 @@ pub fn set_worktree_state(
     (name, created): (Option<&str>, Option<u64>),
     state: WorktreeState,
 ) -> Result<(), RiftError> {
-    update_record(root, name, created, |record| record.state = state)
+    update_record(root, name, created, |record| {
+        if let WorktreeState::Indexed { head, .. } = &state {
+            record.built = Some(head.clone());
+        }
+        record.state = state;
+    })
 }
 
 /// Stores the worktree at `root` as indexed at the commit `HEAD` names and the working tree
@@ -184,18 +195,7 @@ pub fn record_worktree_synced(
         },
     )?;
     set_worktree_activity(&root, identity, now)?;
-    let held = |entry: &WorktreeEntry| matches!(entry.state, WorktreeState::Indexed { .. });
-    let mut others: Vec<WorktreeEntry> = worktree_states(&root)?
-        .into_iter()
-        .filter(|other| other.name.is_some() && other.root != root && held(other))
-        .collect();
-    let reserved = 1 + usize::from(entry.name.is_some());
-    let kept = limit.saturating_sub(reserved);
-    if others.len() <= kept {
-        return Ok(());
-    }
-    others.sort_by_key(|other| std::cmp::Reverse(other.activity));
-    for other in others.into_iter().skip(kept) {
+    for other in leaving_worktrees(&worktree_states(&root)?, &root, limit) {
         set_worktree_state(
             &root,
             (other.name.as_deref(), other.created),
@@ -203,6 +203,29 @@ pub fn record_worktree_synced(
         )?;
     }
     Ok(())
+}
+
+/// The indexed worktrees that leave the index when the worktree at `root` is indexed and
+/// `limit` worktrees fit: the oldest by activity, never the main worktree and never `root`.
+#[must_use]
+pub fn leaving_worktrees(
+    entries: &[WorktreeEntry],
+    root: &Path,
+    limit: usize,
+) -> Vec<WorktreeEntry> {
+    let held = |entry: &WorktreeEntry| matches!(entry.state, WorktreeState::Indexed { .. });
+    let mut others: Vec<WorktreeEntry> = entries
+        .iter()
+        .filter(|other| other.name.is_some() && other.root != root && held(other))
+        .cloned()
+        .collect();
+    let linked = entries
+        .iter()
+        .any(|entry| entry.root == root && entry.name.is_some());
+    let reserved = 1 + usize::from(linked);
+    let kept = limit.saturating_sub(reserved);
+    others.sort_by_key(|other| std::cmp::Reverse(other.activity));
+    others.into_iter().skip(kept).collect()
 }
 
 /// Stores `activity` for the worktree `name` created at `created`, keeping the state the
@@ -238,6 +261,7 @@ fn update_record(
             created,
             activity: created.unwrap_or(0),
             state: WorktreeState::NotIndexed,
+            built: None,
         });
     change(&mut record);
     write_record(root, &record)
@@ -311,9 +335,9 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
         let path = directory.join(record_file(worktree.name()));
         let created = worktree.created().map(unix_millis);
         let record = read_record(&path)?.filter(|record| record.created == created);
-        let (activity, state) = record.map_or_else(
-            || (created.unwrap_or(0), WorktreeState::NotIndexed),
-            |record| (record.activity, record.state),
+        let (activity, state, built) = record.map_or_else(
+            || (created.unwrap_or(0), WorktreeState::NotIndexed, None),
+            |record| (record.activity, record.state, record.built),
         );
         entries.push(WorktreeEntry {
             name: worktree.name().map(str::to_owned),
@@ -321,6 +345,7 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
             created,
             activity,
             state,
+            built,
             branch: worktree.branch().map(str::to_owned),
             head: worktree
                 .head()
@@ -335,4 +360,99 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(entries)
+}
+
+/// Whether the index of `entry` matches the worktree as it is now: indexed at the commit
+/// `HEAD` names, with no file changed since the build read the working tree.
+///
+/// # Errors
+/// Reports a repository or a working tree status that cannot be read.
+pub fn worktree_current(entry: &WorktreeEntry) -> Result<bool, RiftError> {
+    let WorktreeState::Indexed { head, tree, .. } = &entry.state else {
+        return Ok(false);
+    };
+    if entry.head.as_deref() != Some(head.as_str()) {
+        return Ok(false);
+    }
+    Ok(Repository::open(&entry.root)?.working_tree_identity()? == *tree)
+}
+
+/// The index a build of a worktree starts from, and how far the worktree is from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStart {
+    /// The worktree whose index the build starts from, `None` for the main worktree.
+    pub from: Option<String>,
+    /// Whether that is the index the worktree itself left on disk.
+    pub own: bool,
+    /// How many files differ between that index and the worktree.
+    pub files_differ: u64,
+}
+
+/// The index a build of the worktree at `root` starts from: the index it holds or left on
+/// disk, else the index of the main worktree or the most recently active worktree that is
+/// indexed. `None` when no index exists to start from, or the commit it was built at is no
+/// longer in the repository.
+///
+/// # Errors
+/// Reports a repository or a working tree status that cannot be read.
+pub fn sync_start(root: &Path) -> Result<Option<SyncStart>, RiftError> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let entries = worktree_states(&root)?;
+    let Some(target) = entries.iter().find(|entry| entry.root == root) else {
+        return Ok(None);
+    };
+    let own = target.built.clone().map(|head| (target, head, true));
+    let peer = || {
+        entries
+            .iter()
+            .filter(|other| other.root != root)
+            .find_map(|other| match &other.state {
+                WorktreeState::Indexed { head, .. } => Some((other, head.clone(), false)),
+                _ => None,
+            })
+    };
+    let Some((source, built, is_own)) = own.or_else(peer) else {
+        return Ok(None);
+    };
+    let repository = Repository::open(&root)?;
+    let Ok(built) = repository.resolve(&built) else {
+        return Ok(None);
+    };
+    let Some(head) = target.head.as_deref() else {
+        return Ok(None);
+    };
+    let head = repository.resolve(head)?;
+    let blobs = |revision| -> Result<std::collections::BTreeMap<String, String>, RiftError> {
+        Ok(repository
+            .tree_files(revision, &|_| true)?
+            .into_iter()
+            .map(|file| (file.path().to_owned(), file.blob_id()))
+            .collect())
+    };
+    let before = blobs(&built)?;
+    let after = blobs(&head)?;
+    let mut differ: std::collections::BTreeSet<String> = before
+        .iter()
+        .filter(|(path, blob)| after.get(*path) != Some(*blob))
+        .map(|(path, _)| path.clone())
+        .collect();
+    differ.extend(
+        after
+            .keys()
+            .filter(|path| !before.contains_key(*path))
+            .cloned(),
+    );
+    // The state folder holds Rift's own files, which are no change of the worktree.
+    let state_folder = format!("{RIFT_STATE_DIRECTORY}/");
+    differ.extend(
+        repository
+            .working_tree_changes()?
+            .into_iter()
+            .filter(|path| !path.starts_with(&state_folder)),
+    );
+    Ok(Some(SyncStart {
+        from: source.name.clone(),
+        own: is_own,
+        files_differ: u64::try_from(differ.len()).unwrap_or(u64::MAX),
+    }))
 }

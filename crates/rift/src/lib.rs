@@ -120,6 +120,10 @@ impl CliCommand {
             } => (Glyph::Info, "Checking configuration recommendations"),
             Self::Mcp { .. } => (Glyph::Start, "Starting the rift MCP proxy"),
             Self::Index { command } => match command {
+                // A sync of worktrees opens with its own line, which names what builds.
+                index::IndexCommand::Sync { worktrees, .. } if worktrees.names_worktrees() => {
+                    return None;
+                }
                 index::IndexCommand::Sync { .. } => (Glyph::Data, "Syncing the index"),
                 index::IndexCommand::Compact { .. } => (Glyph::Clean, "Compacting the index"),
                 index::IndexCommand::Prune { .. } => {
@@ -443,6 +447,14 @@ impl CliError {
     /// A pipe or a terminal without glyph support reads ASCII branches and `[error]`.
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         let error = self.registered();
+        // A worktree the repository does not have is answered as the CLI reference shows: the
+        // refusal and the list of worktrees, with no code and no hint.
+        if error.slug() == rift_error::errors::cli::index_worktree_unknown::SLUG {
+            return format!("error: {}", error.detail())
+                .lines()
+                .map(|line| StatusLine::bare().plain(line))
+                .collect();
+        }
         let glyphs = style.terminal && style.glyphs;
         let color = style.terminal && style.color;
         let headline = if glyphs {
@@ -1788,6 +1800,28 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&error.document("index sync")).expect("a document"),
             r#"{"command":"index sync","error":{"code":"index_sync_failed","slug":"rift.cli.index_sync_failed","message":"Failed to synchronize workspace; Connect to the running server or stop it first.","causes":["Another process is already serving this workspace.","Could not acquire exclusive server lock."]}}"#
+        );
+    }
+
+    #[test]
+    fn a_worktree_limit_refusal_keeps_its_code_fields_and_action() {
+        let error = CliError::Index(
+            rift_error::errors::cli::index_worktree_limit()
+                .limit(16_u64)
+                .held(16_u64)
+                .error(),
+        );
+        assert_eq!(
+            error.rendered(),
+            concat!(
+                "[error] the server of this repository keeps 16 worktrees and holds 16, and each has a read in progress\n\n",
+                "    code: index_worktree_limit\n",
+                "    hint: retry once a read ends, or raise the limit with `rift config set server.workspaces <count>`\n",
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&error.document("index sync")).expect("a document"),
+            r#"{"command":"index sync","error":{"code":"index_worktree_limit","slug":"rift.cli.index_worktree_limit","message":"the server of this repository keeps 16 worktrees and holds 16, and each has a read in progress; retry once a read ends, or raise the limit with `rift config set server.workspaces <count>`","causes":[]}}"#
         );
     }
 

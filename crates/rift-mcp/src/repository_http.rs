@@ -3816,6 +3816,7 @@ mod tests {
                     created: entry.created,
                     activity: 1_000 * (u64::try_from(rank)? + 1),
                     state: entry.state,
+                    built: entry.built,
                 },
             )?;
         }

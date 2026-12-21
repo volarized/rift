@@ -71,7 +71,7 @@ impl WorktreeSelection {
     }
 
     /// Whether the selection names worktrees.
-    const fn names_worktrees(&self) -> bool {
+    pub(crate) const fn names_worktrees(&self) -> bool {
         self.worktrees || !self.worktree.is_empty()
     }
 }
@@ -835,11 +835,27 @@ fn worktree_name(entry: &index_management::WorktreeEntry) -> &str {
     entry.name.as_deref().unwrap_or(".")
 }
 
-/// Prints `line` on stderr, where the stage lines print.
-fn progress_line(output: &Output, line: StatusLine) {
+/// Prints `line` on stderr, where the stage lines print: with the time where stderr cannot
+/// redraw, as the other stage lines of a log read.
+fn progress_line(output: &Output, line: &StatusLine) {
     if output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet {
-        output.write(Stream::Stderr, &[line]);
+        let prefix = if output.stderr.redraw {
+            String::new()
+        } else {
+            log_prefix()
+        };
+        output.write_text(
+            Stream::Stderr,
+            &format!("{prefix}{}\n", line.render(output.stderr)),
+        );
     }
+}
+
+/// `output` with the stage lines of a sync left out: a worktree sync prints its own lines.
+const fn without_stages(output: &Output) -> Output {
+    let mut quiet = *output;
+    quiet.stderr.verbosity = Verbosity::Quiet;
+    quiet
 }
 
 /// One repository a worktree sync touches, with the worktrees it held when the sync began.
@@ -899,6 +915,7 @@ fn worktree_header(
 /// it is in and whether the sync skips it.
 async fn plan_worktrees(
     selected: Vec<(each::Target, bool)>,
+    reindex: bool,
 ) -> Result<(Vec<SyncedRepository>, Vec<(each::Target, usize, bool)>), RiftError> {
     let mut repositories: Vec<SyncedRepository> = Vec::new();
     let mut plan = Vec::new();
@@ -922,50 +939,66 @@ async fn plan_worktrees(
             });
             repositories.len() - 1
         };
-        let entry = states.iter().find(|entry| entry.root == target.root);
-        let current = entry.is_some_and(|entry| {
-            matches!(&entry.state, index_management::WorktreeState::Indexed { head, .. }
-                if entry.head.as_deref() == Some(head.as_str()))
-        });
-        plan.push((target, index, skippable && current));
+        let entry = states
+            .iter()
+            .find(|entry| entry.root == target.root)
+            .cloned();
+        // A sync skips a worktree only when its index matches the live files and nothing asks
+        // for another build: not a full sync, not a revision window.
+        let current = !reindex
+            && skippable
+            && match entry {
+                Some(entry) => {
+                    super::update::run_blocking(move || index_management::worktree_current(&entry))
+                        .await?
+                }
+                None => false,
+            };
+        plan.push((target, index, current));
     }
     Ok((repositories, plan))
 }
 
-/// Prints a line for each worktree that was indexed in `repository` and is not in `after`:
-/// it left the index for the worktree at `built`.
-fn print_leavers(
-    output: &Output,
-    repository: &SyncedRepository,
-    after: &[index_management::WorktreeEntry],
-    built: &Path,
-) {
-    for left in &repository.states {
-        let held = |states: &[index_management::WorktreeEntry]| {
-            states.iter().any(|entry| {
-                entry.root == left.root
-                    && matches!(entry.state, index_management::WorktreeState::Indexed { .. })
-            })
-        };
-        if held(&repository.states) && !held(after) && left.root != built {
-            progress_line(
-                output,
-                StatusLine::new(Glyph::Clean)
-                    .text("Worktree ")
-                    .value(worktree_name(left).to_owned())
-                    .text(format!(
-                        " leaves the index: the oldest of the {}, last active {}",
-                        repository.limit,
-                        activity_date(left.activity)
-                    )),
-            );
-        }
+/// Prints a line for each worktree that leaves the index of `repository` when the worktree at
+/// `built` is indexed.
+fn print_leavers(output: &Output, repository: &SyncedRepository, built: &Path) {
+    let limit = usize::try_from(repository.limit).unwrap_or(usize::MAX);
+    for left in index_management::leaving_worktrees(&repository.states, built, limit) {
+        progress_line(
+            output,
+            &StatusLine::new(Glyph::Eject)
+                .text("Worktree ")
+                .value(worktree_name(&left).to_owned())
+                .text(format!(
+                    " leaves the index: the oldest of the {}, last active {}",
+                    repository.limit,
+                    activity_date(left.activity)
+                )),
+        );
     }
+}
+
+/// The line that says which index a build starts from and how many files differ from it.
+fn start_line(start: &index_management::SyncStart) -> StatusLine {
+    let name = start.from.as_deref().unwrap_or(".");
+    let line = StatusLine::new(Glyph::Info).text("Starts from the index of ");
+    let line = if start.own {
+        line.value(name.to_owned()).text(" on disk")
+    } else {
+        line.text("worktree ").value(name.to_owned())
+    };
+    line.text(", ")
+        .value(counted(start.files_differ, "file", "files"))
+        .text(if start.files_differ == 1 {
+            " differs"
+        } else {
+            " differ"
+        })
 }
 
 /// The line of a worktree the sync skipped for being indexed at its `HEAD`.
 fn skipped_line(name: &str, head: Option<String>) -> StatusLine {
-    StatusLine::new(Glyph::Idle)
+    StatusLine::new(Glyph::Skip)
         .text("Worktree ")
         .value(name.to_owned())
         .text(" is indexed at HEAD ")
@@ -993,20 +1026,23 @@ fn built_line(
 }
 
 /// Syncs the selected worktrees in the foreground, one after another, and reports each:
-/// the worktree built, the worktrees that left the index for it, and how many of the
-/// repository's worktrees are indexed now. A worktree only the newest selection reached
-/// is skipped while it is indexed at its current `HEAD`.
+/// the worktrees that leave the index, the index the build starts from, the worktree built,
+/// and how many of the repository's worktrees are indexed now. A worktree only the newest
+/// selection reached is skipped while its index matches its files; a full sync or a revision
+/// window skips none.
 async fn sync_listed_worktrees(
     selected: Vec<(each::Target, bool)>,
     worktrees: &WorktreeSelection,
     sync: (SyncMode, Option<u64>),
     (output, readings): (&Output, Option<Readings>),
 ) -> Result<IndexOutcome, RiftError> {
-    let (mut repositories, plan) = plan_worktrees(selected).await?;
+    let reindex = matches!(sync.0, SyncMode::Full) || sync.1.is_some();
+    let (mut repositories, plan) = plan_worktrees(selected, reindex).await?;
     if let Some(first) = repositories.first() {
         let line = worktree_header(first, &plan, worktrees.worktrees, &repositories);
-        progress_line(output, StatusLine::new(Glyph::Data).text(line));
+        progress_line(output, &StatusLine::new(Glyph::Library).text(line));
     }
+    let stages = without_stages(output);
     let mut synced: Vec<(PathBuf, Duration)> = Vec::new();
     let mut failures = Vec::new();
     for (target, index, skipped) in &plan {
@@ -1022,15 +1058,22 @@ async fn sync_listed_worktrees(
         if *skipped {
             progress_line(
                 output,
-                skipped_line(&name, entry.and_then(|entry| entry.head)),
+                &skipped_line(&name, entry.and_then(|entry| entry.head)),
             );
             continue;
+        }
+        print_leavers(output, &repositories[*index], &target.root);
+        let root = target.root.clone();
+        if let Some(start) =
+            super::update::run_blocking(move || index_management::sync_start(&root)).await?
+        {
+            progress_line(output, &start_line(&start));
         }
         let result = Box::pin(sync_index(
             &target.root,
             sync,
             false,
-            output,
+            &stages,
             readings.clone(),
         ))
         .await;
@@ -1044,44 +1087,69 @@ async fn sync_listed_worktrees(
         }
         let after = read_worktrees(target.root.clone()).await?;
         let repository = &mut repositories[*index];
-        print_leavers(output, repository, &after, &target.root);
         repository.states = after;
         match result {
             Ok(SyncOutcome::Synced {
                 symbols,
                 edges,
                 elapsed,
+                warnings,
                 ..
             }) => {
+                warn(output, &warnings);
                 let head = repository
                     .states
                     .iter()
                     .find(|entry| entry.root == target.root)
                     .and_then(|entry| entry.head.clone())
                     .unwrap_or_default();
-                progress_line(output, built_line(&name, &head, (symbols, edges), elapsed));
+                progress_line(output, &built_line(&name, &head, (symbols, edges), elapsed));
                 synced.push((target.root.clone(), elapsed));
             }
             Ok(SyncOutcome::Launched { .. }) => {}
             Err(error) => {
-                progress_line(output, each::failed_line(&name, &error.to_string()));
-                failures.push(format!("{name}: {error}"));
+                if let Some(refusal) = typed_refusal(error, &name, &mut failures, output) {
+                    return Err(refusal);
+                }
             }
         }
     }
+    worktree_outcome(
+        (&plan, &repositories, &synced, failures),
+        worktrees.worktrees,
+        output,
+    )
+}
+
+/// What a worktree sync ends with: the plan, the repositories as they stand, the builds that
+/// finished, and the failures.
+type WorktreeResult<'a> = (
+    &'a [(each::Target, usize, bool)],
+    &'a [SyncedRepository],
+    &'a [(PathBuf, Duration)],
+    Vec<String>,
+);
+
+/// The answer of a worktree sync: the report with the note of the limit, or, when a worktree
+/// failed, the report followed by the incomplete-operation error that names each failure.
+fn worktree_outcome(
+    (plan, repositories, synced, failures): WorktreeResult<'_>,
+    newest: bool,
+    output: &Output,
+) -> Result<IndexOutcome, RiftError> {
     let report = WorktreeSyncReport::read(
         plan.iter()
             .map(|(target, index, _)| (target.root.clone(), *index))
             .collect(),
-        &repositories,
-        &synced,
-        worktrees.worktrees,
+        repositories,
+        synced,
+        newest,
     );
-    if worktrees.worktrees && report.unindexed() > 0 {
+    if newest && report.unindexed() > 0 {
         let older = report.unindexed();
         progress_line(
             output,
-            StatusLine::new(Glyph::Warn).text(format!(
+            &StatusLine::new(Glyph::Caution).text(format!(
                 "{} not indexed.",
                 counted(older, "older worktree is", "older worktrees are")
             )),
@@ -1098,6 +1166,23 @@ async fn sync_listed_worktrees(
         .total(u64::try_from(plan.len()).unwrap_or(u64::MAX))
         .detail(failures.join("; "))
         .fail()
+}
+
+/// Sorts the failure of one worktree's sync: the server's limit refusal is returned as it is,
+/// typed, because it has a message and an action of its own and stops the sync; any other
+/// failure is printed and noted in `failures` for the incomplete-operation error at the end.
+fn typed_refusal(
+    error: RiftError,
+    name: &str,
+    failures: &mut Vec<String>,
+    output: &Output,
+) -> Option<RiftError> {
+    if error.slug() == errors::cli::index_worktree_limit::SLUG {
+        return Some(error);
+    }
+    progress_line(output, &each::failed_line(name, &error.to_string()));
+    failures.push(format!("{name}: {error}"));
+    None
 }
 
 /// The day, as `2026-11-02`, of an activity time in milliseconds since the Unix epoch.
@@ -2244,6 +2329,10 @@ fn reclaimed(line: StatusLine, before: u64, after: u64) -> StatusLine {
 }
 
 impl Report for IndexOutcome {
+    fn names_command(&self) -> bool {
+        !matches!(self, Self::SyncedWorktrees(_))
+    }
+
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
             Self::Synced {
@@ -2382,6 +2471,10 @@ impl Report for IndexOutcome {
     }
 
     fn json(&self) -> serde_json::Value {
+        // The worktree answer is the object the CLI reference shows, with no outcome member.
+        if let Self::SyncedWorktrees(report) = self {
+            return serde_json::to_value(report).unwrap_or_default();
+        }
         let mut document = serde_json::to_value(self).unwrap_or_default();
         if let Self::Info(info) = self
             && let Some(paths) = document["paths"].as_array_mut()
@@ -2737,8 +2830,8 @@ fn counts_text(symbols: u64, edges: u64) -> String {
 mod tests {
     use rift_protocol::identity::SymbolNamespace;
 
-    use super::{IndexCommand, IndexOutcome, IndexSelection};
-    use crate::style::{OutputStyle, Report as _};
+    use super::{IndexCommand, IndexOutcome, IndexSelection, refused_sync, typed_refusal};
+    use crate::style::{Output, OutputStyle, Report as _, Verbosity};
     use crate::{Cli, CliCommand};
     use clap::Parser;
     use rift_error::errors;
@@ -2926,6 +3019,38 @@ mod tests {
 
     /// A sync the server refused for the worktree limit names the limit and the held count,
     /// not the server that did not take it.
+    /// The limit refusal of the server stops a worktree sync as the typed error it is; any
+    /// other failure is noted for the incomplete-operation error.
+    #[test]
+    fn a_worktree_sync_returns_the_limit_refusal_typed() {
+        let output = Output {
+            stdout: OutputStyle::plain(),
+            stderr: OutputStyle {
+                verbosity: Verbosity::Quiet,
+                ..OutputStyle::plain()
+            },
+        };
+        let mut failures = Vec::new();
+        let limit = refused_sync(
+            "127.0.0.1:1".to_owned(),
+            1,
+            &rift_mcp::JobRequestFailure::Workspace(rift_mcp::WorkspaceRefusal::Limit {
+                limit: 16,
+                held: 16,
+            }),
+        );
+        let refusal = typed_refusal(limit, "codex-1", &mut failures, &output).expect("typed");
+        assert_eq!(refusal.slug(), errors::cli::index_worktree_limit::SLUG);
+        assert!(failures.is_empty());
+        let other = errors::cli::index_sync_served()
+            .listening("127.0.0.1:1")
+            .pid(1_u32)
+            .detail("refused")
+            .error();
+        assert!(typed_refusal(other, "codex-1", &mut failures, &output).is_none());
+        assert_eq!(failures.len(), 1);
+    }
+
     #[test]
     fn a_sync_refused_for_the_worktree_limit_names_the_limit() {
         let refused = super::refused_sync(
