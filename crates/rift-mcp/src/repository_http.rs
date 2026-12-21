@@ -378,19 +378,31 @@ const WORKSPACE_OUTSIDE: (StatusCode, &str) = (
     "workspace is outside the served repository",
 );
 
-/// The answer of one refusal. The two workspace refusals carry the header and the JSON
-/// body a job client and a proxy classify; every other one is its status and its text.
-fn refusal_response(refusal: (StatusCode, &'static str)) -> Response {
-    if refusal == WORKSPACE_HELD {
-        crate::http::WorkspaceRefusal::Held.response()
-    } else if refusal == WORKSPACE_OUTSIDE {
-        crate::http::WorkspaceRefusal::Outside.response()
-    } else {
-        refusal.into_response()
-    }
-}
+/// The refusal of a worktree asked while every place is taken and every held worktree has a
+/// read in progress.
+const WORKSPACE_LIMIT: (StatusCode, &str) =
+    (StatusCode::CONFLICT, "repository workspace limit reached");
 
 impl RepositoryWorkspaceRegistry {
+    /// The answer of one refusal. The workspace refusals carry the header and the JSON body
+    /// a job client and a proxy classify, the limit refusal with the limit and the held
+    /// count; every other one is its status and its text.
+    async fn refusal_response(&self, refusal: (StatusCode, &'static str)) -> Response {
+        if refusal == WORKSPACE_HELD {
+            crate::http::WorkspaceRefusal::Held.response()
+        } else if refusal == WORKSPACE_OUTSIDE {
+            crate::http::WorkspaceRefusal::Outside.response()
+        } else if refusal == WORKSPACE_LIMIT {
+            crate::http::WorkspaceRefusal::Limit {
+                limit: self.workspaces_max,
+                held: self.workspaces.lock().await.len(),
+            }
+            .response()
+        } else {
+            refusal.into_response()
+        }
+    }
+
     /// Routes the records of the server itself, which belong to no one workspace, to the
     /// store of the main worktree the server registers at, the authority root. The root is
     /// spelled in its display form, as the `workspace` field and its consumer spell it. A
@@ -406,7 +418,7 @@ impl RepositoryWorkspaceRegistry {
             .await
         {
             Ok(admitted) => admitted,
-            Err(refusal) => return refusal_response(refusal),
+            Err(refusal) => return self.refusal_response(refusal).await,
         };
         if std::future::poll_fn(|context| {
             tower_service::Service::<Request>::poll_ready(&mut service, context)
@@ -544,7 +556,7 @@ impl RepositoryWorkspaceRegistry {
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
             self.validate_membership(root.clone()).await?;
-            cell = self.workspace_cell(&root).await?;
+            cell = self.workspace_cell(&root, true).await?;
             let named = root.display().to_string();
             workspace = rift_tracing::traced!(
                 component = "mcp",
@@ -641,23 +653,87 @@ impl RepositoryWorkspaceRegistry {
         }
     }
 
+    /// The cell of the workspace at `root`, registered at once when a place is free. With
+    /// every place taken, `leave_oldest` makes the oldest read worktree leave, never the
+    /// main worktree and never one with a read in progress; its index on disk stays. With
+    /// none able to leave, or none allowed to, the answer is the limit refusal.
     async fn workspace_cell(
         &self,
         root: &Path,
+        leave_oldest: bool,
     ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
-        let mut workspaces = self.workspaces.lock().await;
-        if let Some(cell) = workspaces.get(root) {
-            return Ok(Arc::clone(cell));
+        loop {
+            let mut workspaces = self.workspaces.lock().await;
+            if let Some(cell) = workspaces.get(root) {
+                return Ok(Arc::clone(cell));
+            }
+            if workspaces.len() < self.workspaces_max {
+                let cell = Arc::new(OnceCell::new());
+                workspaces.insert(root.to_path_buf(), Arc::clone(&cell));
+                return Ok(cell);
+            }
+            let oldest = workspaces
+                .iter()
+                .filter(|(held, _)| **held != self.authority_root)
+                .filter_map(|(held, cell)| {
+                    let workspace = cell.get()?;
+                    let read = workspace.activity.last_read_when_unread()?;
+                    (!workspace.stop.is_cancelled()).then(|| (read, held.clone(), Arc::clone(cell)))
+                })
+                .min_by_key(|(read, _, _)| *read);
+            let (true, Some((_, leaving, cell))) = (leave_oldest, oldest) else {
+                return Err(WORKSPACE_LIMIT);
+            };
+            let Some(workspace) = cell.get() else {
+                continue;
+            };
+            // The stop is requested under the lock that admits a request, which checks it.
+            workspace.stop.cancel();
+            drop(workspaces);
+            self.release_oldest(&leaving, &cell).await?;
         }
-        if workspaces.len() >= self.workspaces_max {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "repository workspace limit reached",
-            ));
+    }
+
+    /// Stops the workspace at `root` that leaves for a newer worktree and drops its place.
+    async fn release_oldest(
+        &self,
+        root: &Path,
+        cell: &Arc<OnceCell<RepositoryWorkspace>>,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        let Some(workspace) = cell.get() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        rift_tracing::info!(
+            component = "mcp",
+            root = %root.display(),
+            cause = "oldest",
+            "workspace shutdown started"
+        );
+        if let Err(error) =
+            stop_repository_workspace(workspace, started + WORKSPACE_STOP_BOUND).await
+        {
+            rift_tracing::warn!(
+                component = "mcp",
+                %error,
+                root = %root.display(),
+                cause = "oldest",
+                elapsed_ms = started.elapsed().as_millis(),
+                "workspace shutdown failed"
+            );
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping"));
         }
-        let cell = Arc::new(OnceCell::new());
-        workspaces.insert(root.to_path_buf(), Arc::clone(&cell));
-        Ok(cell)
+        self.workspaces.lock().await.remove(root);
+        rift_tracing::info!(
+            component = "mcp",
+            root = %root.display(),
+            cause = "oldest",
+            elapsed_ms = started.elapsed().as_millis(),
+            "workspace released"
+        );
+        let cell = Arc::clone(cell);
+        drop(tokio::task::spawn_blocking(move || drop(cell)));
+        Ok(())
     }
 
     /// Warns when a linked worktree's `[server]` table differs from the one this process
@@ -996,7 +1072,7 @@ impl RepositoryWorkspaceRegistry {
         use crate::server::maintenance::BackgroundProgress;
         const POLL: Duration = Duration::from_millis(100);
         let root = wanted.root().to_path_buf();
-        let Ok(cell) = self.workspace_cell(&root).await else {
+        let Ok(cell) = self.workspace_cell(&root, false).await else {
             return;
         };
         let built = cell
@@ -1451,7 +1527,7 @@ async fn repository_start_sync(
 ) -> Response {
     let (syncs, request, _activity) = match state.registry.job(request, |held| &held.syncs).await {
         Ok(job) => job,
-        Err(refusal) => return refusal_response(refusal),
+        Err(refusal) => return state.registry.refusal_response(refusal).await,
     };
     match axum::body::to_bytes(request.into_body(), JOB_REQUEST_BYTES_MAX).await {
         Ok(body) => crate::index_sync::start_sync(State(syncs), body).await,
@@ -1468,7 +1544,7 @@ async fn repository_sync_status(
         Ok((syncs, _, _activity)) => {
             crate::index_sync::sync_status(State(syncs), AxumPath(id)).await
         }
-        Err(refusal) => refusal_response(refusal),
+        Err(refusal) => state.registry.refusal_response(refusal).await,
     }
 }
 
@@ -1480,7 +1556,7 @@ async fn repository_start_compact(
         Ok((compactions, _, _activity)) => {
             crate::index_compact::start_compact(State(compactions)).await
         }
-        Err(refusal) => refusal_response(refusal),
+        Err(refusal) => state.registry.refusal_response(refusal).await,
     }
 }
 
@@ -1493,7 +1569,7 @@ async fn repository_compact_status(
         Ok((compactions, _, _activity)) => {
             crate::index_compact::compact_status(State(compactions), AxumPath(id)).await
         }
-        Err(refusal) => refusal_response(refusal),
+        Err(refusal) => state.registry.refusal_response(refusal).await,
     }
 }
 
@@ -1755,7 +1831,7 @@ mod tests {
                 .ok_or("workspace registry exists")?,
         );
         let cell = registry
-            .workspace_cell(&root)
+            .workspace_cell(&root, false)
             .await
             .map_err(|error| format!("{error:?}"))?;
         let retry_cell = Arc::clone(&cell);
@@ -3114,7 +3190,7 @@ mod tests {
     > {
         let held = crate::collection_gate::test_hold::hold(root);
         let cell = registry
-            .workspace_cell(root)
+            .workspace_cell(root, false)
             .await
             .map_err(|error| format!("{error:?}"))?;
         cell.get_or_try_init(|| registry.build_workspace(root.to_path_buf()))
@@ -4003,7 +4079,7 @@ mod tests {
         // The main worktree is never released for idleness, so the stuck one is another.
         registry.authority_root = directory.path().join("main");
         let cell = registry
-            .workspace_cell(&root)
+            .workspace_cell(&root, false)
             .await
             .map_err(|error| format!("{error:?}"))?;
         let workspace = cell
@@ -4076,7 +4152,7 @@ mod tests {
         let mut cells = Vec::new();
         for root in [&held_root, &ready_root] {
             let cell = registry
-                .workspace_cell(root)
+                .workspace_cell(root, false)
                 .await
                 .map_err(|error| format!("{error:?}"))?;
             cell.get_or_try_init(|| registry.build_workspace(root.clone()))
@@ -4155,7 +4231,7 @@ mod tests {
         let mut cells = Vec::new();
         for root in [&main_root, &other_root] {
             let cell = registry
-                .workspace_cell(root)
+                .workspace_cell(root, false)
                 .await
                 .map_err(|error| format!("{error:?}"))?;
             cell.get_or_try_init(|| registry.build_workspace(root.clone()))
@@ -4321,7 +4397,7 @@ mod tests {
                 "workspace already has a serving process"
             )
         );
-        let answer = super::refusal_response(refusal);
+        let answer = registry.refusal_response(refusal).await;
         assert_eq!(answer.status(), axum::http::StatusCode::CONFLICT);
         assert_eq!(
             crate::http::WorkspaceRefusal::named_by(answer.headers()),
@@ -4344,6 +4420,91 @@ mod tests {
             "{fields}"
         );
         drop(held);
+        Ok(())
+    }
+
+    /// Builds the workspace at each of `roots` in `registry`, in order.
+    async fn built_cells(
+        registry: &super::RepositoryWorkspaceRegistry,
+        roots: &[&Path],
+    ) -> Result<
+        Vec<Arc<tokio::sync::OnceCell<super::RepositoryWorkspace>>>,
+        Box<dyn std::error::Error>,
+    > {
+        let mut cells = Vec::new();
+        for root in roots {
+            let cell = registry
+                .workspace_cell(root, false)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            cell.get_or_try_init(|| registry.build_workspace(root.to_path_buf()))
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
+
+    /// With every place taken, a newer worktree makes the oldest read one leave; the main
+    /// worktree stays, and so does a worktree with a read in progress.
+    #[tokio::test]
+    async fn a_newer_worktree_makes_the_oldest_one_leave() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let mut roots = Vec::new();
+        for name in ["a-main", "b-old", "c-new", "d-newest"] {
+            let root = directory.path().join(name);
+            std::fs::create_dir_all(&root)?;
+            roots.push(committed_workspace(&root)?);
+        }
+        let mut registry = unserved_registry(&roots[0])?;
+        registry.workspaces_max = 3;
+        let cells = built_cells(&registry, &[&roots[0], &roots[1], &roots[2]]).await?;
+
+        // The read of the older worktree ended before the read of the newer one.
+        let old = cells[1].get().ok_or("old is built")?;
+        drop(old.activity.begin());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let new = cells[2].get().ok_or("new is built")?;
+        drop(new.activity.begin());
+        registry
+            .workspace_cell(&roots[3], true)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        {
+            let held = registry.workspaces.lock().await;
+            assert!(held.contains_key(&roots[0]), "the main worktree stays");
+            assert!(!held.contains_key(&roots[1]), "the oldest leaves");
+            assert!(held.contains_key(&roots[2]), "the newer stays");
+            assert!(held.contains_key(&roots[3]), "the asked worktree is placed");
+        }
+
+        // A worktree with a read in progress stays: here every other one is read.
+        let cells = built_cells(&registry, &[&roots[3]]).await?;
+        let _reads = [
+            cells[0].get().ok_or("newest is built")?.activity.begin(),
+            new.activity.begin(),
+        ];
+        let refusal = registry
+            .workspace_cell(&roots[1], true)
+            .await
+            .map(drop)
+            .expect_err("no worktree can leave");
+        assert_eq!(refusal, super::WORKSPACE_LIMIT);
+        let answer = registry.refusal_response(refusal).await;
+        assert_eq!(answer.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            crate::http::WorkspaceRefusal::named_by(answer.headers()),
+            Some(crate::http::WorkspaceRefusal::Limit { limit: 3, held: 3 }),
+            "a client reads the limit and the held count"
+        );
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["refusal"], "limit", "{body}");
+        assert_eq!(
+            (body["limit"].as_u64(), body["held"].as_u64()),
+            (Some(3), Some(3))
+        );
         Ok(())
     }
 }

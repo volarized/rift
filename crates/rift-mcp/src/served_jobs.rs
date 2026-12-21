@@ -97,7 +97,7 @@ impl std::fmt::Display for JobRequestFailure {
                 }
             ),
             Self::Unreadable(detail) => write!(formatter, "the answer was unreadable: {detail}"),
-            Self::Workspace(refusal) => formatter.write_str(refusal.remedy()),
+            Self::Workspace(refusal) => formatter.write_str(&refusal.remedy()),
         }
     }
 }

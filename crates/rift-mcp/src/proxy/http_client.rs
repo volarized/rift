@@ -246,7 +246,9 @@ async fn decode_response(
     if status == reqwest::StatusCode::CONFLICT
         && let Some(refusal) = crate::http::WorkspaceRefusal::named_by(response.headers())
     {
-        return Err(refused(refusal.remedy()));
+        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+            refusal.remedy(),
+        )));
     }
     if status == reqwest::StatusCode::NOT_FOUND && session_attached {
         if matches!(
