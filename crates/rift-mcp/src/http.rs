@@ -1369,6 +1369,9 @@ struct IdleState {
     /// Instant when server started or last authorized request completed. Background work
     /// that ends never moves it.
     last_activity: Instant,
+    /// Instant the last authorized request completed: absent until one did. Unlike
+    /// `last_activity`, the start of the server is no read.
+    last_read: Option<Instant>,
     /// Authorized requests that started but have not completed.
     active_requests: usize,
     /// Background jobs (syncs, compactions) that started but have not ended.
@@ -1387,6 +1390,7 @@ impl IdleTracker {
         Self {
             state: Mutex::new(IdleState {
                 last_activity: Instant::now(),
+                last_read: None,
                 active_requests: 0,
                 active_background: 0,
             }),
@@ -1431,6 +1435,7 @@ impl IdleTracker {
             .checked_sub(1)
             .expect("an active authorized request must complete once");
         state.last_activity = Instant::now();
+        state.last_read = Some(state.last_activity);
         drop(state);
         self.changed.notify_waiters();
     }
@@ -1467,11 +1472,14 @@ impl IdleTracker {
         (state.active_requests == 0).then_some(state.last_activity + idle_timeout)
     }
 
-    /// The instant of the last read that ended, absent while a request remains active: the
-    /// worktree has no read in progress and was read this long ago.
-    pub(crate) fn last_read_when_unread(&self) -> Option<Instant> {
-        let state = self.lock_state();
-        (state.active_requests == 0).then_some(state.last_activity)
+    /// Whether an authorized request is in progress: a read is under way.
+    pub(crate) fn is_reading(&self) -> bool {
+        self.lock_state().active_requests > 0
+    }
+
+    /// When the last authorized request ended, absent when none ever did.
+    pub(crate) fn last_read(&self) -> Option<Instant> {
+        self.lock_state().last_read
     }
 
     /// Waits until no authorized request or background job is active, at most `bound`. Answers
