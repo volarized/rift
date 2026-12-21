@@ -285,6 +285,33 @@ impl Repository {
         )
     }
 
+    /// The initialized submodule folders inside this workspace.
+    ///
+    /// # Errors
+    /// Reports unreadable submodule configuration.
+    pub fn submodule_paths(&self) -> Result<Vec<PathBuf>, RiftError> {
+        let failure = |error: &dyn std::fmt::Display| {
+            errors::history::storage()
+                .operation("read submodules")
+                .detail(error)
+                .error()
+        };
+        let mut paths = Vec::new();
+        if let Some(modules) = self.inner.submodules().map_err(|error| failure(&error))? {
+            for module in modules {
+                let relative = module.path().map_err(|error| failure(&error))?;
+                let path = self
+                    .worktree_root
+                    .join(gix::path::from_bstr(&relative).map_err(|error| failure(&error))?);
+                if path.starts_with(&self.root) && path.join(".git").exists() {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
     /// Resolves one revision spelling - a branch, tag, or commit id - to
     /// the commit it names.
     ///

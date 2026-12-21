@@ -115,6 +115,18 @@ pub fn served_indexes(
     Ok(indexes)
 }
 
+/// The initialized submodule folders inside `root`.
+///
+/// # Errors
+/// Reports unreadable submodule configuration.
+pub fn submodule_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, RiftError> {
+    match rift_history::Repository::open(root) {
+        Ok(repository) => repository.submodule_paths(),
+        Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// The folder of the worktree `value` names in the repository that holds `start`: the
 /// value a `worktree=` context takes, `.` for the main worktree, a Git worktree name, or a
 /// folder inside a worktree.
