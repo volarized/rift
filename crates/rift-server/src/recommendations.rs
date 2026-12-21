@@ -919,26 +919,28 @@ fn commands(
     folder: Option<&str>,
 ) -> Apply {
     let key = property.key();
-    let mut writes = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
+    let mut writes: Vec<(Vec<String>, &str)> = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
     let lsp = match target {
-        Target::Project => format!("languages.{language}.lsp.{key}"),
-        Target::Profile { name } => format!("profiles.{name}.languages.{language}.lsp.{key}"),
+        Target::Project => vec!["languages", language, "lsp", key],
+        Target::Profile { name } => vec!["profiles", name, "languages", language, "lsp", key],
         Target::NewProfile { name, root } => {
-            writes.push((format!("profiles.{name}.root"), root));
-            format!("profiles.{name}.languages.{language}.lsp.{key}")
+            writes.push((["profiles", name, "root"].map(str::to_owned).to_vec(), root));
+            vec!["profiles", name, "languages", language, "lsp", key]
         }
     };
-    writes.push((lsp, value));
+    writes.push((lsp.into_iter().map(str::to_owned).collect(), value));
     let plain = writes
         .iter()
-        .all(|(property, value)| is_command_word(property) && is_command_word(value))
+        .all(|(parts, value)| is_command_word(&parts.join(".")) && is_command_word(value))
         && folder.is_none_or(is_command_word);
     if plain {
         let suffix = folder.map_or_else(String::new, |folder| format!(" --path {folder}"));
         return Apply {
             commands: writes
                 .into_iter()
-                .map(|(property, value)| format!("rift config set {property} {value}{suffix}"))
+                .map(|(parts, value)| {
+                    format!("rift config set {} {value}{suffix}", parts.join("."))
+                })
                 .collect(),
             settings: Vec::new(),
         };
@@ -950,11 +952,43 @@ fn commands(
         commands: Vec::new(),
         settings: writes
             .into_iter()
-            .map(|(property, value)| {
-                format!("{} = {}{place}", json_string(&property), json_string(value))
+            .map(|(parts, value)| {
+                let is_list = parts
+                    .last()
+                    .is_some_and(|last| last == LspProperty::Command.key());
+                format!(
+                    "{} = {}{place}",
+                    toml_key(&parts),
+                    toml_value(value, is_list)
+                )
             })
             .collect(),
     }
+}
+
+/// The dotted TOML key of `parts`, each part quoted only when it is not a bare key.
+fn toml_key(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| toml_edit::Key::new(part.as_str()).to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// `value` as the TOML value of a `rift.toml` line, on one line: an array of strings for a
+/// list property, whose text is already an array literal, and a string otherwise.
+fn toml_value(value: &str, is_list: bool) -> String {
+    if is_list
+        && let Ok(toml::Value::Array(items)) = value.parse::<toml::Value>()
+        && let Some(words) = items
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+    {
+        let words: Vec<String> = words.into_iter().map(toml_string).collect();
+        return format!("[{}]", words.join(", "));
+    }
+    toml_string(value)
 }
 
 /// `text` as a JSON string, so control characters and quotes are escaped on one line.
@@ -1013,6 +1047,29 @@ fn slash(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_recommendation_settings_are_pasteable_toml_lines()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let list = toml_value("['jdtls', '-data', 'a b']", true);
+        let string = toml_value("it's", false);
+        let line = format!(
+            "{} = {list}\n{} = {string}",
+            toml_key(&[
+                "languages".to_owned(),
+                "typescript:tsx".to_owned(),
+                "command".to_owned()
+            ]),
+            toml_key(&["profiles".to_owned(), "docs".to_owned(), "root".to_owned()]),
+        );
+        let table: toml::Table = toml::from_str(&line)?;
+        assert_eq!(
+            table["languages"]["typescript:tsx"]["command"],
+            toml::Value::Array(["jdtls", "-data", "a b"].map(Into::into).to_vec())
+        );
+        assert_eq!(table["profiles"]["docs"]["root"].as_str(), Some("it's"));
+        Ok(())
+    }
 
     #[test]
     fn test_recommendation_toml_strings_prefer_literals_and_escape_when_needed()
@@ -1745,17 +1802,20 @@ mod tests {
             let [setting] = item.settings.as_slice() else {
                 unreachable!("the primary project takes one setting");
             };
-            assert!(
-                setting.starts_with(&format!(
-                    "\"languages.{}.lsp.command\" = ",
-                    server.language_id()
-                )),
-                "{setting}"
-            );
-            assert!(
-                setting.contains(&json_string(&program)[..=program.len()]),
-                "{setting}"
-            );
+            let key = format!("languages.{}.lsp.command = ", server.language_id());
+            let line = setting
+                .strip_prefix(&key)
+                .unwrap_or_else(|| unreachable!("{setting}"));
+            let table: toml::Table = toml::from_str(setting)?;
+            let parsed = table
+                .get("languages")
+                .and_then(|languages| languages.get(server.language_id()))
+                .and_then(|language| language.get("lsp"))
+                .and_then(|lsp| lsp.get("command"))
+                .cloned()
+                .unwrap_or_else(|| unreachable!("{setting}"));
+            let list = parsed.as_array().unwrap_or_else(|| unreachable!("{line}"));
+            assert_eq!(list[0].as_str(), Some(program.as_str()), "{setting}");
         }
         Ok(())
     }

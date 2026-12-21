@@ -53,6 +53,8 @@ ruff_text_size.workspace = true
 ty_site_packages.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
 
 # A dependency probe's child runs inside a Job object of its own, created with the child,
 # so a cancellation or a timeout ends every process the child started.
@@ -67,7 +69,6 @@ rusqlite.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-toml_edit.workspace = true
 
 [[test]]
 name = "it"
