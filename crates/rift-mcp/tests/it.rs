@@ -22,6 +22,7 @@ mod search_traversal;
 mod skills_extension;
 mod source_exclusion;
 mod surface_validation;
+mod worktree_indexing;
 
 mod announced_work;
 mod fake_engine;
