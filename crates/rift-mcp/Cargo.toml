@@ -64,6 +64,10 @@ nix = { workspace = true, features = ["fs"] }
 windows-spawn.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
+[features]
+# Holds on collection turns, so a suite outside this crate can keep one build on the lane.
+fixtures = []
+
 [dev-dependencies]
 toml_edit.workspace = true
 sha2.workspace = true

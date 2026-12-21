@@ -2,6 +2,9 @@
 
 mod blocking;
 mod collection_gate;
+/// Test holds on collection turns, for suites that serve a repository in their own process.
+#[cfg(any(test, feature = "fixtures"))]
+pub use collection_gate::test_hold;
 #[cfg_attr(
     not(test),
     expect(

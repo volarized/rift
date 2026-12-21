@@ -37,7 +37,7 @@ struct GateInner {
     state: Mutex<GateState>,
     /// Woken on every change that can grant a turn. Under test every gate shares
     /// [`test_hold::CHANGED`] instead, which a released hold wakes.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "fixtures")))]
     changed: Notify,
     /// The main worktree; none when every root the process serves counts as main.
     main: Option<PathBuf>,
@@ -94,14 +94,14 @@ impl GateState {
             .unwrap_or(0)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixtures"))]
     fn held(&self, build: u64) -> bool {
         self.builds
             .get(&build)
             .is_some_and(|entry| test_hold::holds(&entry.root, entry.started))
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "fixtures")))]
     #[expect(
         clippy::unused_self,
         reason = "only a test holds a root; the call keeps one grant rule for both builds"
@@ -154,7 +154,7 @@ impl CollectionGate {
         Self {
             inner: Arc::new(GateInner {
                 state: Mutex::new(GateState::default()),
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "fixtures")))]
                 changed: Notify::new(),
                 main,
             }),
@@ -299,16 +299,16 @@ impl CollectionGate {
     }
 
     #[cfg_attr(
-        test,
+        any(test, feature = "fixtures"),
         expect(
             clippy::unused_self,
             reason = "under test every gate wakes on the one notifier a released hold wakes"
         )
     )]
     fn notifier(&self) -> &Notify {
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "fixtures")))]
         let notifier = &self.inner.changed;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fixtures"))]
         let notifier = &test_hold::CHANGED;
         notifier
     }
@@ -466,8 +466,8 @@ impl Drop for ReadWaiting {
 
 /// A test's hold on the collection turns of one root, across every gate of the process:
 /// a one-shot sync builds its own lanes, so a test reaches its gate only through here.
-#[cfg(test)]
-pub(crate) mod test_hold {
+#[cfg(any(test, feature = "fixtures"))]
+pub mod test_hold {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, PoisonError};
@@ -502,13 +502,15 @@ pub(crate) mod test_hold {
     /// Holds the turns of every build of `root` and of roots below it until the answer
     /// drops. A held build that would take the next turn keeps every other build of its
     /// gate waiting, as a batch that runs long would.
-    pub(crate) fn hold(root: &Path) -> GateHold {
+    #[must_use]
+    pub fn hold(root: &Path) -> GateHold {
         take(root, false)
     }
 
     /// Like [`hold`], once a build of `root` took its first turn: that build keeps the
     /// lane and waits for its next turn, so every other build waits behind it.
-    pub(crate) fn hold_after_first_turn(root: &Path) -> GateHold {
+    #[must_use]
+    pub fn hold_after_first_turn(root: &Path) -> GateHold {
         take(root, true)
     }
 
@@ -542,7 +544,7 @@ pub(crate) mod test_hold {
 
     /// Whether a started build of `root` waits on a hold taken after its first turn: it
     /// keeps the lane.
-    pub(crate) fn blocked(root: &Path) -> bool {
+    pub fn blocked(root: &Path) -> bool {
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .blocked
@@ -550,7 +552,7 @@ pub(crate) mod test_hold {
     }
 
     /// One hold; dropping it resumes the held builds.
-    pub(crate) struct GateHold(PathBuf, bool);
+    pub struct GateHold(PathBuf, bool);
 
     impl Drop for GateHold {
         fn drop(&mut self) {

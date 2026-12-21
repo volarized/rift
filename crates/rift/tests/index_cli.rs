@@ -300,97 +300,142 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     Ok(())
 }
 
-/// A sync handed to a server whose build limit is reached waits in its queue: the CLI
-/// prints the queued line with each place, then the result, and never refuses the sync.
+/// A committed repository with three detached worktrees, all canonical.
+fn repository_with_worktrees() -> Result<
+    (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Vec<std::path::PathBuf>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use rift_history::fixture::{commit_all, git as repository_git, init};
+
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().join("example-project");
+    std::fs::create_dir(&main)?;
+    init(&main);
+    std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+    commit_all(&main, "add source");
+    let mut worktrees = Vec::new();
+    for name in ["agent-a", "codex-1", "agent-b"] {
+        let path = directory.path().join(name);
+        repository_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                path.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        worktrees.push(std::fs::canonicalize(path)?);
+    }
+    let main = std::fs::canonicalize(main)?;
+    Ok((directory, main, worktrees))
+}
+
+/// A sync handed to a repository server that builds another worktree waits in its queue:
+/// the CLI in the third worktree prints the queued line with its place, then the result,
+/// and never refuses the sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_waits_in_the_queue() -> TestResult {
-    use axum::{Router, routing::get};
-    use rift_protocol::lock::{
-        IndexJobState, IndexSyncMode, IndexSyncStatus, ProductIdentity, ServerLock,
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use rift_mcp::test_hold::{blocked, hold, hold_after_first_turn};
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rift_protocol::lock::{IndexSyncMode, IndexSyncRequest};
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let (held_root, queued_root, third_root) = (&worktrees[0], &worktrees[1], &worktrees[2]);
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+    let shutdown = CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let lock = rift_mcp::read_serving(&main).ok_or("the server published its lock")?;
+    let request = || IndexSyncRequest {
+        mode: IndexSyncMode::Initial,
+        max_revisions: Some(1),
     };
 
-    let status = |state, position, symbols| IndexSyncStatus {
-        id: 1,
-        mode: IndexSyncMode::Initial,
-        state,
-        position,
-        reached: Vec::new(),
-        files: 0,
-        files_total: 0,
-        symbols,
-        edges: 0,
-        pages: 0,
-        revisions: 0,
-        failure: None,
-        warnings: Vec::new(),
-    };
-    let document = |status: &IndexSyncStatus| {
-        (
-            [("content-type", "application/json")],
-            serde_json::to_string(status).unwrap_or_default(),
-        )
-    };
-    let queued_second = status(IndexJobState::Queued, Some(2), 0);
-    let queued_first = status(IndexJobState::Queued, Some(1), 0);
-    let succeeded = status(IndexJobState::Succeeded, None, 42);
-    let reads = Arc::new(AtomicUsize::new(0));
-    let read = Arc::clone(&reads);
-    let router = Router::new()
-        .route(
-            "/api/index/sync",
-            axum::routing::post(move || std::future::ready(document(&queued_second))),
-        )
-        .route(
-            "/api/index/sync/1",
-            get(move || {
-                let answer = match read.fetch_add(1, Ordering::SeqCst) {
-                    0 => &queued_first,
-                    _ => &succeeded,
-                };
-                std::future::ready((
-                    [("content-type", "application/json")],
-                    serde_json::to_string(answer).unwrap_or_default(),
-                ))
-            }),
-        );
-    let workspace = tempfile::tempdir()?;
+    // The first worktree's build keeps the lane; the second waits in line behind it.
+    let first_hold = hold_after_first_turn(held_root);
+    let second_hold = hold(queued_root);
+    let third_hold = hold(third_root);
+    rift_mcp::request_index_sync(&lock, held_root, request())
+        .await
+        .map_err(|failure| failure.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !blocked(held_root) {
+        assert!(Instant::now() < deadline, "the first build takes the lane");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let second = rift_mcp::request_index_sync(&lock, queued_root, request())
+        .await
+        .map_err(|failure| failure.to_string())?;
+    assert_eq!(second.position, Some(1), "{second:?}");
+    // Asked worktrees go newest first, so the CLI's sync takes place 1.
+
     let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    std::fs::write(root.join("rift.toml"), "")?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let guard = rift_mcp::claim(&root)?;
-    guard.publish(&ServerLock {
-        pid: std::process::id(),
-        port,
-        token: "s".repeat(43),
-        identity: ProductIdentity {
-            version: "0.0.1".to_owned(),
-        },
-        root: None,
-        namespace: None,
-        server: rift_protocol::configuration::ServerConfiguration::default(),
-    })?;
-    let home_path = home.path().to_path_buf();
-    let output =
-        tokio::task::spawn_blocking(move || rift(&root, &home_path, &["index", "sync"])).await??;
-    server.abort();
-    let stderr = String::from_utf8(output.stderr.clone())?;
-    let stdout = String::from_utf8(output.stdout.clone())?;
-    assert!(output.status.success(), "{output:?}");
-    let places = stderr
-        .lines()
-        .filter(|line| line.contains("queued, place"))
-        .collect::<Vec<_>>();
-    assert_eq!(places.len(), 2, "one line per place: {stderr}");
-    assert!(places[0].ends_with("queued, place 2"), "{stderr}");
-    assert!(places[1].ends_with("queued, place 1"), "{stderr}");
+    let binary = std::env::var_os("CARGO_BIN_EXE_rift").expect("test runner provides rift binary");
+    let mut command = std::process::Command::new(binary);
+    test_case::with_test_case_name(&mut command);
+    let mut child = command
+        .args(["index", "sync"])
+        .current_dir(third_root)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("LANG", "C.UTF-8")
+        .env("WT_SESSION", "rift-index-cli")
+        .env_remove("CI")
+        .env_remove("CLICOLOR_FORCE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().ok_or("piped stderr")?;
+    let (lines, read) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let queued = loop {
+        match read.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) if line.contains("queued, place") => break line,
+            Ok(line) => seen.push(line),
+            Err(_) => return Err(format!("the CLI never printed its place: {seen:?}").into()),
+        }
+    };
+    assert!(queued.ends_with("queued, place 1"), "{queued}");
+
+    drop(first_hold);
+    drop(second_hold);
+    drop(third_hold);
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    reader.join().map_err(|_| "the stderr reader panicked")?;
+    let rest: Vec<String> = read.try_iter().collect();
+    assert!(output.status.success(), "{output:?} {rest:?}");
+    let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.starts_with("✅ Indexed "), "{stdout}");
+    assert!(
+        !rest.iter().any(|line| line.contains("index_sync_served")),
+        "{rest:?}"
+    );
+    shutdown.cancel();
+    drop(server);
     Ok(())
 }
 
