@@ -268,6 +268,17 @@ fn start_writing(
     )
 }
 
+/// How far the build of a worktree's publication stands.
+#[derive(Debug)]
+pub(crate) enum BackgroundProgress {
+    /// The preparation runs; `percent` of its files are prepared, at most 99.
+    Preparing { percent: u8 },
+    /// The publication answers the current tree.
+    Ready(IndexCounts),
+    /// The build failed.
+    Failed,
+}
+
 impl RiftMcp {
     /// Runs a sync in this serving process over the publication it serves: waits for its
     /// preparation, commits the publication's rows in `mode`, and catches the source text
@@ -342,6 +353,27 @@ impl RiftMcp {
             pages: pages.pages().unwrap_or_default(),
             warnings,
         })
+    }
+
+    /// How far the build of the publication stands, for the background indexing of a
+    /// worktree no read waits on.
+    pub(crate) async fn background_progress(&self) -> BackgroundProgress {
+        let (published, failure) = self.published.read().await.snapshot();
+        let observed = self.validation.observed_epoch();
+        if failure.is_some_and(|(epoch, _)| epoch == observed) {
+            return BackgroundProgress::Failed;
+        }
+        if published.preparation.is_none() && published.epoch == observed {
+            return BackgroundProgress::Ready(IndexCounts::capture(&published.reads));
+        }
+        let status = self.index_status().await;
+        let percent = match (status.prepared, status.total) {
+            (Some(done), Some(total)) if total > 0 => {
+                u8::try_from((done.saturating_mul(100) / total).min(99)).unwrap_or(99)
+            }
+            _ => 0,
+        };
+        BackgroundProgress::Preparing { percent }
     }
 
     /// Registers a sync of this worktree in the line for the collection lane at asked

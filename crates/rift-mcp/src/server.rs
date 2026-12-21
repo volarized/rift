@@ -1487,7 +1487,6 @@ impl RiftMcp {
 
     /// Starts the supervisor with no read behind it, so its whole build registers at the
     /// priority its root collects at.
-    #[cfg(test)]
     pub(crate) async fn supervise_unasked(&self) {
         self.start_supervisor(false).await;
     }

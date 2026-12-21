@@ -45,12 +45,13 @@ struct Seeing {
 impl Seeing {
     /// Looks at the worktrees of the repository that holds `root` and stores `now` as the
     /// activity of each one that is new or whose `HEAD` commit moved since the last look.
-    /// The first look only records what exists.
-    fn look(&mut self, root: &Path, now: u64) -> Result<(), RiftError> {
+    /// The first look only records what exists. Answers whether any activity was stored.
+    fn look(&mut self, root: &Path, now: u64) -> Result<bool, RiftError> {
         let repository = Repository::open(root)?;
         let live = repository.worktrees()?;
         let stored = worktree_states(root)?;
         let mut current = BTreeMap::new();
+        let mut touched = false;
         for worktree in &live {
             let seen = Seen {
                 created: worktree.created().map(unix_millis),
@@ -63,12 +64,13 @@ impl Seeing {
             let moved = self.worktrees.get(&name) != Some(&seen);
             if moved && self.seeded {
                 touch(root, &stored, name.as_deref(), &seen, now)?;
+                touched = true;
             }
             current.insert(name, seen);
         }
         self.worktrees = current;
         self.seeded = true;
-        Ok(())
+        Ok(touched)
     }
 }
 
@@ -106,13 +108,14 @@ fn watched_folders(common_directory: &Path) -> [(PathBuf, RecursiveMode); 3] {
 
 /// Starts the watch of the repository at `root` whose Git common directory is
 /// `common_directory`. The watch ends with `stop`; the returned task is the watch itself.
+/// `changed` is notified after each look that stored new activity.
 ///
 /// # Errors
 /// Reports a platform that refuses a watcher, or a common directory that cannot be watched.
 pub(crate) async fn watch_worktree_activity(
     root: PathBuf,
     common_directory: PathBuf,
-    stop: CancellationToken,
+    (stop, changed): (CancellationToken, Arc<Notify>),
 ) -> Result<tokio::task::JoinHandle<()>, RiftError> {
     let refused = |detail: String| {
         errors::server::read_unavailable()
@@ -182,8 +185,10 @@ pub(crate) async fn watch_worktree_activity(
             match joined {
                 Ok((returned, outcome)) => {
                     seeing = returned;
-                    if let Err(error) = outcome {
-                        warn_failed(&root, &error);
+                    match outcome {
+                        Ok(true) => changed.notify_one(),
+                        Ok(false) => {}
+                        Err(error) => warn_failed(&root, &error),
                     }
                 }
                 Err(_) => return,
@@ -277,7 +282,12 @@ mod tests {
         rift_history::fixture::commit_all(&main, "add library");
         let common = main.join(".git");
         let stop = CancellationToken::new();
-        let task = watch_worktree_activity(main.clone(), common.clone(), stop.clone()).await?;
+        let task = watch_worktree_activity(
+            main.clone(),
+            common.clone(),
+            (stop.clone(), Arc::new(Notify::new())),
+        )
+        .await?;
 
         let parent = tempfile::tempdir()?;
         let agent = parent.path().join("agent-a");
@@ -328,7 +338,12 @@ mod tests {
             &["worktree", "add", "-q", "-b", "feat/a", first_path],
         );
         let stop = CancellationToken::new();
-        let task = watch_worktree_activity(main.clone(), common.clone(), stop.clone()).await?;
+        let task = watch_worktree_activity(
+            main.clone(),
+            common.clone(),
+            (stop.clone(), Arc::new(Notify::new())),
+        )
+        .await?;
         rift_history::fixture::git(&main, &["worktree", "remove", "--force", first_path]);
         until(|| (!common.join("worktrees").exists()).then_some(()))
             .await

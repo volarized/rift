@@ -149,6 +149,35 @@ impl Repository {
         &self.root
     }
 
+    /// Whether the working tree equals its `HEAD` commit: no staged change, no edit of a
+    /// tracked file, and no untracked file that is not ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the status cannot be read.
+    pub fn is_clean(&self) -> Result<bool, RiftError> {
+        let unreadable = |error: &dyn std::fmt::Display| {
+            errors::history::storage()
+                .operation("read working tree status")
+                .detail(error)
+                .error()
+        };
+        if self.inner.is_dirty().map_err(|error| unreadable(&error))? {
+            return Ok(false);
+        }
+        let mut changes = self
+            .inner
+            .status(gix::progress::Discard)
+            .map_err(|error| unreadable(&error))?
+            .into_index_worktree_iter(Vec::new())
+            .map_err(|error| unreadable(&error))?;
+        match changes.next() {
+            None => Ok(true),
+            Some(Ok(_)) => Ok(false),
+            Some(Err(error)) => Err(unreadable(&error)),
+        }
+    }
+
     /// The existing canonical root of this repository's main worktree.
     ///
     /// Returns `None` when the repository is bare or its main worktree is
@@ -608,6 +637,34 @@ mod tests {
             ],
         );
         linked
+    }
+
+    #[test]
+    fn a_working_tree_is_clean_until_a_file_changes_or_appears() {
+        let main = repository_fixture();
+        let linked_parent = tempfile::tempdir().expect("linked parent");
+        let linked = add_linked_worktree(main.path(), linked_parent.path());
+        let clean = |root: &Path| {
+            Repository::open(root)
+                .expect("open")
+                .is_clean()
+                .expect("status")
+        };
+        assert!(clean(main.path()));
+        assert!(clean(&linked));
+        fs::write(
+            linked.join("lib.rs"),
+            "pub fn beacon() {}\npub fn cedar() {}\n",
+        )
+        .expect("edit");
+        assert!(!clean(&linked), "an edited tracked file");
+        assert!(clean(main.path()), "the edit is the linked worktree's");
+        fs::write(main.path().join("extra.rs"), "pub fn extra() {}\n").expect("source");
+        assert!(!clean(main.path()), "an untracked file");
+        git(main.path(), &["add", "extra.rs"]);
+        assert!(!clean(main.path()), "a staged file");
+        commit_all(main.path(), "add extra");
+        assert!(clean(main.path()));
     }
 
     #[test]
