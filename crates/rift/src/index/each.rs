@@ -17,7 +17,7 @@ pub(super) enum IndexOperation {
 
 impl IndexOperation {
     /// The operation as its error and its lines name it.
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Sync => "sync",
             Self::Compact => "compaction",

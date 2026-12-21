@@ -1257,7 +1257,7 @@ pub(crate) fn rendered(lines: &[StatusLine], style: OutputStyle) -> String {
 
 /// The one line `--quiet` keeps: the last line led by a glyph other than the hint glyph, or
 /// the last line with text when no line carries a glyph.
-fn quiet(lines: Vec<StatusLine>) -> Vec<StatusLine> {
+pub(crate) fn quiet(lines: Vec<StatusLine>) -> Vec<StatusLine> {
     let outcome = lines
         .iter()
         .rposition(|line| line.glyph().is_some_and(|glyph| glyph != Glyph::Hint))
