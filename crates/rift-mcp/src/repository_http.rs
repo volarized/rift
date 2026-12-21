@@ -715,7 +715,12 @@ impl RepositoryWorkspaceRegistry {
                         transitioning = true;
                         continue;
                     }
-                    if !workspace.activity.is_reading() {
+                    let busy = match admission {
+                        Admission::Read { .. } => workspace.activity.is_reading(),
+                        // A background build of another worktree is work in progress too.
+                        Admission::Background { .. } => workspace.activity.active_requests() > 0,
+                    };
+                    if !busy {
                         held.push((
                             path.clone(),
                             Arc::clone(cell),
@@ -775,7 +780,7 @@ impl RepositoryWorkspaceRegistry {
             .iter()
             .filter(|(path, _)| **path != self.authority_root)
             .filter_map(|(_, cell)| cell.get())
-            .any(|workspace| workspace.activity.is_reading())
+            .any(|workspace| workspace.activity.active_requests() > 0)
     }
 
     /// The held worktree of the oldest activity among those with no read in progress that
