@@ -1,7 +1,7 @@
 //! Text of the workspace orientation snapshot.
 
 use percent_encoding::percent_decode_str;
-use rift_core::shell_word;
+use rift_core::is_command_word;
 use rift_protocol::dependencies::PackageAvailability;
 use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeState, WorkspaceMap};
 use rift_protocol::read::PathPattern;
@@ -161,10 +161,11 @@ fn worktree_name(context: &str) -> String {
     percent_decode_str(encoded).decode_utf8_lossy().into_owned()
 }
 
-/// The `rift index sync` command line that indexes the worktree called `name`. The
-/// `--worktree=` form keeps a name that starts with `-` from reading as an option.
-fn index_sync_command(name: &str) -> String {
-    format!("rift index sync --worktree={}", shell_word(name))
+/// The `rift index sync` command line that indexes the worktree called `name`, or `None`
+/// when the name is not a plain command word. The `--worktree=` form keeps a name that
+/// starts with `-` from reading as an option.
+fn index_sync_command(name: &str) -> Option<String> {
+    is_command_word(name).then(|| format!("rift index sync --worktree={name}"))
 }
 
 /// The note under the worktree rows that names the rows marked `*`.
@@ -182,11 +183,19 @@ fn worktree_note(
         &format!("* These worktrees weren't changed or read as recently as the {limit} newest,"),
     )?;
     out.raw_line(0, "  the number server.workspaces sets in rift.toml.")?;
-    out.raw_line(
-        0,
-        "  Read them directly to trigger indexing, or run this command:",
-    )?;
-    out.raw_line(0, &format!("  {}", index_sync_command(first)))
+    match index_sync_command(first) {
+        Some(command) => {
+            out.raw_line(
+                0,
+                "  Read them directly to trigger indexing, or run this command:",
+            )?;
+            out.raw_line(0, &format!("  {command}"))
+        }
+        None => out.raw_line(
+            0,
+            "  Read them directly to trigger indexing; a read with the worktree's context indexes it.",
+        ),
+    }
 }
 
 fn language_lines(sections: &mut Sections<'_>, language: &MapLanguage) -> Result<(), TextError> {
@@ -258,38 +267,47 @@ fn package_line(package: &MapPackage) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::{index_sync_command, worktree_name, worktree_note};
     use crate::output::text::TextWriter;
 
     #[test]
-    fn a_hostile_name_reaches_the_shell_as_one_argument() {
-        let dir = std::env::temp_dir().join(format!("rift-shell-word-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        for name in ["a;touch x $(id) 'q'", "-rf", "a b", "it's"] {
-            let command = index_sync_command(name);
-            let script = command.replacen("rift", "printf '%s\\n'", 1);
-            let out = Command::new("sh")
-                .current_dir(&dir)
-                .arg("-c")
-                .arg(script)
-                .output()
-                .expect("sh runs");
-            let printed = String::from_utf8(out.stdout).expect("utf8");
-            assert_eq!(
-                printed,
-                format!("index\nsync\n--worktree={name}\n"),
-                "{command}"
-            );
+    fn a_hostile_name_prints_no_command() {
+        for name in [
+            "a;touch x",
+            "$(id)",
+            "it's",
+            "\"q\"",
+            "a&b",
+            "a|b",
+            "a%b",
+            "-rf",
+            "a b",
+            "a\nb",
+        ] {
+            assert_eq!(index_sync_command(name), None, "{name:?}");
         }
-        assert!(!dir.join("x").exists());
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            index_sync_command("codex-1").as_deref(),
+            Some("rift index sync --worktree=codex-1")
+        );
     }
 
     #[test]
-    fn the_note_decodes_the_context_before_quoting() {
-        assert_eq!(worktree_name("worktree=a%3Bb%20%27q%27"), "a;b 'q'");
+    fn an_encoded_newline_adds_no_line_and_no_command() {
+        assert_eq!(worktree_name("worktree=a%0Ab"), "a\nb");
+        let mut out = TextWriter::new();
+        worktree_note(&mut out, &[worktree_name("worktree=a%0Ab")], Some(2)).expect("note");
+        let text = out.finish();
+        assert!(!text.contains("rift index sync"), "{text}");
+        assert!(!text.contains("a\nb"), "{text}");
+        assert!(
+            text.ends_with("a read with the worktree's context indexes it.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_note_names_the_command_of_a_plain_name() {
         let mut out = TextWriter::new();
         worktree_note(&mut out, &["codex-1".to_owned()], Some(2)).expect("note");
         assert!(
