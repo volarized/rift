@@ -114,6 +114,27 @@ pub fn served_indexes(
     Ok(indexes)
 }
 
+/// The folder of the worktree `value` names in the repository that holds `start`: the
+/// value a `worktree=` context takes, `.` for the main worktree, a Git worktree name, or a
+/// folder inside a worktree.
+///
+/// # Errors
+/// Reports a value the repository holds no worktree for, naming the worktrees it holds.
+pub fn worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, RiftError> {
+    let unknown = || {
+        errors::server::context_worktree_unknown()
+            .worktree(value)
+            .worktrees(String::new())
+            .error()
+    };
+    if value.is_empty() || value.contains(['&', '=', '#']) {
+        return Err(unknown());
+    }
+    let context = rift_protocol::context::ReadContext::parse(&format!("worktree={value}"))?;
+    let resolved = crate::context::resolve_context(start, &context)?;
+    Ok(resolved.worktree().root().to_path_buf())
+}
+
 /// Which persisted rows an index sync refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncMode {

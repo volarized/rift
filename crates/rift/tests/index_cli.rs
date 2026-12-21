@@ -1290,3 +1290,84 @@ fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResul
     }
     Ok(())
 }
+
+/// `--worktree codex-1` indexes a worktree no read named, and `info --projects` then lists
+/// its index with symbols; an unknown worktree name is refused.
+#[test]
+fn sync_worktree_indexes_the_named_worktree() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let codex = worktrees[1].clone();
+    let synced = json(&rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-1", "--json"],
+    )?)?;
+    assert_eq!(synced["outcome"], "synced", "{synced}");
+    assert!(
+        synced["symbols"].as_u64().is_some_and(|n| n > 0),
+        "{synced}"
+    );
+    let info = json(&rift(
+        &main,
+        home.path(),
+        &["index", "info", "--projects", "--json"],
+    )?)?;
+    let row = info["paths"]
+        .as_array()
+        .ok_or("rows")?
+        .iter()
+        .find(|row| row["path"].as_str() == codex.to_str())
+        .ok_or_else(|| format!("the worktree is listed: {info}"))?;
+    assert!(row["symbols"].as_u64().is_some_and(|n| n > 0), "{info}");
+    let refused = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "missing-one"],
+    )?;
+    assert!(!refused.status.success(), "{refused:?}");
+    Ok(())
+}
+
+/// `--worktree` repeated and `--worktrees` answer one entry per worktree folder.
+#[test]
+fn sync_worktrees_answers_one_entry_per_worktree() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let two = json(&rift(
+        &main,
+        home.path(),
+        &[
+            "index",
+            "sync",
+            "--worktree",
+            "agent-a",
+            "--worktree",
+            "codex-1",
+            "--json",
+        ],
+    )?)?;
+    let paths: Vec<_> = two["indexes"]
+        .as_array()
+        .ok_or("entries")?
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            worktrees[0].to_str().ok_or("utf8")?,
+            worktrees[1].to_str().ok_or("utf8")?
+        ],
+        "{two}"
+    );
+    let newest = json(&rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktrees", "--json"],
+    )?)?;
+    let count = newest["indexes"].as_array().ok_or("entries")?.len();
+    assert!((1..=4).contains(&count), "{newest}");
+    assert_eq!(newest["failed"], 0, "{newest}");
+    Ok(())
+}

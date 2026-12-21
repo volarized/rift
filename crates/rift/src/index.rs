@@ -35,6 +35,29 @@ pub(super) struct IndexSelection {
     projects: bool,
 }
 
+/// Which worktrees a sync builds, besides the folder it runs in.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub(super) struct WorktreeSelection {
+    /// Sync the worktree this value names, as `worktree=` does in a read context: `.`, a Git
+    /// worktree name, or a folder. Repeat the option for more worktrees.
+    #[arg(long, value_name = "WORKTREE")]
+    worktree: Vec<String>,
+    /// Sync the newest worktrees, up to `[server] workspaces`. With `--projects`, the newest
+    /// worktrees of every project.
+    #[arg(long)]
+    worktrees: bool,
+    /// Sync the registered project this name gives instead of the current project.
+    #[arg(long, value_name = "NAME", conflicts_with = "projects")]
+    project: Option<String>,
+}
+
+impl WorktreeSelection {
+    /// Whether the selection names worktrees.
+    const fn names_worktrees(&self) -> bool {
+        self.worktrees || !self.worktree.is_empty()
+    }
+}
+
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum IndexCommand {
     /// Build source and documentation indexes and analyze recent Git revisions. When a
@@ -60,6 +83,8 @@ pub(super) enum IndexCommand {
         background: bool,
         #[command(flatten)]
         selection: IndexSelection,
+        #[command(flatten)]
+        worktrees: WorktreeSelection,
     },
     /// Remove indexed Git revisions outside the selected history and live checkouts.
     Prune {
@@ -561,6 +586,7 @@ pub(super) async fn run(
             max_revisions,
             background,
             selection,
+            worktrees,
         } => {
             let mode = if full {
                 SyncMode::Full
@@ -568,6 +594,15 @@ pub(super) async fn run(
                 SyncMode::Initial
             };
             let sync = (mode, max_revisions);
+            if worktrees.names_worktrees() || worktrees.project.is_some() {
+                return sync_worktrees(
+                    &worktrees,
+                    selection.projects,
+                    (sync, background),
+                    (output, readings),
+                )
+                .await;
+            }
             if !selection.projects {
                 return sync_index(root, sync, background, output, readings)
                     .await
@@ -694,6 +729,119 @@ async fn sync_projects(
         return Err(failure);
     }
     Ok(outcome)
+}
+
+/// Syncs the worktrees `worktrees` selects in the current project, the project it names, or
+/// with `projects` every project, one after another. One selected folder answers as a plain
+/// sync does; more answer as a report of one entry each.
+async fn sync_worktrees(
+    worktrees: &WorktreeSelection,
+    projects: bool,
+    (sync, background): ((SyncMode, Option<u64>), bool),
+    (output, readings): (&Output, Option<Readings>),
+) -> Result<IndexOutcome, RiftError> {
+    let started = Instant::now();
+    let mut bases = each::served_targets()
+        .await?
+        .into_iter()
+        .filter(|target| target.profile.is_none())
+        .collect::<Vec<_>>();
+    if let Some(name) = &worktrees.project {
+        bases.retain(|target| target.project.as_deref() == Some(name.as_str()));
+        if bases.is_empty() {
+            return errors::cli::index_operation_incomplete()
+                .operation("sync")
+                .failed(1_u64)
+                .total(1_u64)
+                .detail(format!("no registered project is named {name}"))
+                .fail();
+        }
+    } else if !projects {
+        bases.truncate(1);
+    }
+    let selection = worktrees.clone();
+    let targets =
+        super::update::run_blocking(move || selected_worktrees(bases, &selection)).await?;
+    if let [target] = targets.as_slice()
+        && !projects
+        && worktrees.project.is_none()
+    {
+        return sync_index(&target.root, sync, background, output, readings)
+            .await
+            .map(IndexOutcome::from);
+    }
+    let entries = each::for_each_target(output, targets, async |root: &Path| {
+        Box::pin(sync_index(root, sync, background, output, readings.clone())).await
+    })
+    .await;
+    let failure = each::incomplete(IndexOperation::Sync, &entries);
+    let outcome = IndexOutcome::SyncedProjects(SyncReport::read(entries, started.elapsed()));
+    if let Some(failure) = failure {
+        output.report(IndexOperation::Sync.command(), &outcome);
+        return Err(failure);
+    }
+    Ok(outcome)
+}
+
+/// The worktree folders `selection` names in each base project, the newest ones up to the
+/// project's `[server] workspaces` first; a base with no worktree option stays as it is.
+fn selected_worktrees(
+    bases: Vec<each::Target>,
+    selection: &WorktreeSelection,
+) -> Result<Vec<each::Target>, RiftError> {
+    let mut targets: Vec<each::Target> = Vec::new();
+    for base in bases {
+        if !selection.names_worktrees() {
+            targets.push(base);
+            continue;
+        }
+        let states = index_management::worktree_states(&base.root)?;
+        let mut folders = Vec::new();
+        if selection.worktrees {
+            let limit = rift_server::load_configuration(&base.root)?
+                .server
+                .workspaces;
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
+            folders.extend(states.iter().take(limit).map(|entry| entry.root.clone()));
+        }
+        for value in &selection.worktree {
+            let value = absolute_folder(value);
+            folders.push(index_management::worktree_folder(&base.root, &value)?);
+        }
+        for folder in folders {
+            if targets.iter().any(|target| target.root == folder) {
+                continue;
+            }
+            let name = states
+                .iter()
+                .find(|entry| entry.root == folder)
+                .map_or_else(
+                    || folder.display().to_string(),
+                    |entry| entry.name.clone().unwrap_or_else(|| ".".to_owned()),
+                );
+            targets.push(each::Target {
+                label: format!("{} worktree {name}", base.label),
+                project: base.project.clone(),
+                profile: None,
+                path: folder.clone(),
+                root: folder,
+            });
+        }
+    }
+    Ok(targets)
+}
+
+/// `value` as an absolute folder when it names a relative path that exists, which a
+/// `worktree=` context takes only in absolute form; any other value is unchanged.
+fn absolute_folder(value: &str) -> String {
+    if value != "."
+        && value.contains(['/', '\\'])
+        && !Path::new(value).is_absolute()
+        && let Ok(folder) = std::fs::canonicalize(value)
+    {
+        return folder.display().to_string();
+    }
+    value.to_owned()
 }
 
 /// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
@@ -2251,6 +2399,7 @@ mod tests {
                     max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
+                    worktrees: _,
                 }
             })
         ));
@@ -2265,6 +2414,7 @@ mod tests {
                     max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
+                    worktrees: _,
                 }
             })
         ));
@@ -2287,6 +2437,7 @@ mod tests {
                     max_revisions: Some(7),
                     background: true,
                     selection: IndexSelection { projects: true },
+                    worktrees: _,
                 }
             })
         ));
@@ -2295,11 +2446,36 @@ mod tests {
             vec!["--full", "--initial"],
             vec!["--max-revisions=0"],
             vec!["--max-revisions=100001"],
+            vec!["--project=oss", "--projects"],
         ] {
             assert!(
                 Cli::try_parse_from(["rift", "index", "sync"].into_iter().chain(flags)).is_err()
             );
         }
+    }
+
+    #[test]
+    fn sync_takes_worktree_options() {
+        let parsed = Cli::try_parse_from([
+            "rift",
+            "index",
+            "sync",
+            "--worktree=codex-1",
+            "--worktree",
+            ".",
+            "--worktrees",
+            "--project=oss",
+        ])
+        .expect("worktree sync");
+        let Some(CliCommand::Index {
+            command: IndexCommand::Sync { worktrees, .. },
+        }) = parsed.command
+        else {
+            panic!("sync command");
+        };
+        assert_eq!(worktrees.worktree, ["codex-1", "."]);
+        assert!(worktrees.worktrees);
+        assert_eq!(worktrees.project.as_deref(), Some("oss"));
     }
 
     #[test]
