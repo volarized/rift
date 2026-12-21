@@ -902,3 +902,139 @@ fn pruning_refuses_a_locked_worktree_whose_checkout_cannot_be_read() -> TestResu
     assert_eq!(held(&shared)?.len(), 4);
     Ok(())
 }
+
+fn linked_worktree_fixture(
+    names: &[&str],
+) -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?.join("main");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    for name in names {
+        let linked = root.parent().expect("parent").join(name);
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                name,
+                linked.to_str().expect("utf8"),
+            ],
+        );
+    }
+    Ok((directory, root))
+}
+
+#[test]
+fn worktree_state_without_a_record_is_not_indexed_and_creates_nothing() -> TestResult {
+    let (_directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    let entries = super::worktree_states(&root)?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, None);
+    assert_eq!(entries[1].name.as_deref(), Some("agent-a"));
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.state == super::WorktreeState::NotIndexed)
+    );
+    assert!(!root.join(".git/.rift/worktree-state").exists());
+    Ok(())
+}
+
+#[test]
+fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -> TestResult {
+    use super::{WorktreeRecord, WorktreeState};
+    let (_directory, root) = linked_worktree_fixture(&["agent-a", "codex-1", "agent-b"])?;
+    let records = [
+        (
+            None,
+            10,
+            WorktreeState::Indexed {
+                head: "038ba410".to_owned(),
+                indexed_at: 9,
+                symbols: 98402,
+                edges: 301_870,
+            },
+        ),
+        (Some("agent-a"), 50, WorktreeState::Queued),
+        (Some("codex-1"), 70, WorktreeState::Indexing { percent: 40 }),
+        (Some("agent-b"), 30, WorktreeState::NotIndexed),
+    ];
+    for (name, activity, state) in &records {
+        super::write_worktree_record(
+            &root,
+            &WorktreeRecord {
+                name: name.map(str::to_owned),
+                activity: *activity,
+                state: state.clone(),
+            },
+        )?;
+    }
+    let entries = super::worktree_states(&root)?;
+    let read: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_deref(), entry.activity, entry.state.clone()))
+        .collect();
+    assert_eq!(
+        read,
+        vec![
+            (None, 10, records[0].2.clone()),
+            (Some("codex-1"), 70, records[2].2.clone()),
+            (Some("agent-a"), 50, records[1].2.clone()),
+            (Some("agent-b"), 30, records[3].2.clone()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_list() -> TestResult {
+    use super::{WorktreeRecord, WorktreeState};
+    let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    let linked = directory.path().canonicalize()?.join("agent-a");
+    super::write_worktree_record(
+        &linked,
+        &WorktreeRecord {
+            name: Some("agent-a".to_owned()),
+            activity: 5,
+            state: WorktreeState::Queued,
+        },
+    )?;
+    let from_main = super::worktree_states(&root)?;
+    assert_eq!(from_main, super::worktree_states(&linked)?);
+    assert_eq!(from_main[1].state, WorktreeState::Queued);
+    git(
+        &root,
+        &["worktree", "remove", linked.to_str().expect("utf8")],
+    );
+    assert_eq!(super::worktree_states(&root)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
+    use super::{WorktreeRecord, WorktreeState};
+    let (_directory, root) = linked_worktree_fixture(&[])?;
+    let record = WorktreeRecord {
+        name: None,
+        activity: 1,
+        state: WorktreeState::Indexing { percent: 101 },
+    };
+    assert!(super::write_worktree_record(&root, &record).is_err());
+    let folder = root.join(".git/.rift/worktree-state");
+    fs::create_dir_all(&folder)?;
+    fs::write(
+        folder.join("main.json"),
+        r#"{"name":null,"activity":1,"state":{"state":"queued"},"extra":1}"#,
+    )?;
+    assert!(super::worktree_states(&root).is_err());
+    Ok(())
+}
+
+#[test]
+fn worktree_state_outside_git_lists_nothing() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    assert!(super::worktree_states(directory.path())?.is_empty());
+    Ok(())
+}

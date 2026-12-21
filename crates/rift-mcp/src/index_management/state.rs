@@ -390,7 +390,7 @@ pub(super) fn spawn(
     crate::spawn::spawn_detached_index(root, sync, log).map_err(|error| disk(&path, error))
 }
 
-fn disk(path: &Path, error: io::Error) -> RiftError {
+pub(super) fn disk(path: &Path, error: io::Error) -> RiftError {
     errors::index::workspace_filesystem()
         .path(path)
         .source(error)
