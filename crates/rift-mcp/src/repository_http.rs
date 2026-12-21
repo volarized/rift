@@ -572,11 +572,10 @@ impl RepositoryWorkspaceRegistry {
         let cell;
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
-            self.validate_membership(root.clone()).await?;
             let deadline = Instant::now()
                 + Duration::from_millis(self.server_configuration.readiness_timeout.milliseconds());
             cell = self
-                .workspace_cell(&root, Admission::Read { deadline })
+                .admitted_cell(&root, Admission::Read { deadline })
                 .await?;
             let named = root.display().to_string();
             workspace = rift_tracing::traced!(
@@ -672,6 +671,17 @@ impl RepositoryWorkspaceRegistry {
         } else {
             Err(WORKSPACE_OUTSIDE)
         }
+    }
+
+    /// The cell of the workspace at `root` once it is a member of the repository this process
+    /// serves: the one way a cell is built for a root not yet held.
+    async fn admitted_cell(
+        &self,
+        root: &Path,
+        admission: Admission,
+    ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
+        self.validate_membership(root.to_path_buf()).await?;
+        self.workspace_cell(root, admission).await
     }
 
     /// The cell of the workspace at `root`, registered at once when a place is free. With
@@ -1223,9 +1233,13 @@ impl RepositoryWorkspaceRegistry {
             activity: wanted.activity(),
             deadline: Instant::now() + WORKSPACE_STOP_BOUND,
         };
-        let cell = match self.workspace_cell(&root, admission).await {
+        let cell = match self.admitted_cell(&root, admission).await {
             Ok(cell) => cell,
             Err(_) if self.stop.is_cancelled() => return Ok(()),
+            Err(WORKSPACE_OUTSIDE) => {
+                self.store_state(wanted, WorktreeState::NotIndexed).await;
+                return Ok(());
+            }
             Err(refusal) => return Err(refusal),
         };
         let built = cell
@@ -4747,6 +4761,41 @@ mod tests {
         let held = registry.workspaces.lock().await;
         assert!(held.contains_key(&linked[0]), "the HEAD move keeps agent-a");
         assert!(!held.contains_key(&linked[1]), "codex-1 leaves");
+        Ok(())
+    }
+
+    /// A root that is not a member of the served repository gets no cell from the
+    /// background build, and its stored state stays not indexed.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_worktree_of_another_repository_is_not_indexed_in_the_background()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::WorktreeState;
+        let (_main_dir, _parent, main, linked, mut registry) = registry_of_linked(&["agent-a"])?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let wanted = crate::worktree_indexing::wanted(&main, 3)?
+            .into_iter()
+            .find(|wanted| wanted.root() == linked[0])
+            .ok_or("the linked worktree is wanted")?;
+        let other = tempfile::tempdir()?;
+        rift_history::fixture::init(other.path());
+        std::fs::write(other.path().join("lib.rs"), "pub fn other() {}\n")?;
+        rift_history::fixture::commit_all(other.path(), "other");
+        std::fs::write(
+            linked[0].join(".git"),
+            format!("gitdir: {}\n", other.path().join(".git").display()),
+        )?;
+
+        registry
+            .index_in_background(&wanted)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+
+        assert!(!registry.workspaces.lock().await.contains_key(&linked[0]));
+        let state = crate::index_management::worktree_states(&main)?
+            .into_iter()
+            .find(|entry| entry.root == linked[0]);
+        assert!(state.is_none_or(|entry| entry.state == WorktreeState::NotIndexed));
         Ok(())
     }
 

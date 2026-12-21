@@ -165,8 +165,10 @@ impl Repository {
                 .error()
         };
         // `status.showUntrackedFiles` is read when the platform is built, and `no` leaves
-        // no directory walk to enable, so the setting is overridden on a copy first.
-        let mut repository = self.inner.clone();
+        // no directory walk to enable, so the setting is overridden on a copy first. The copy
+        // knows no `filter` driver, so a tracked file whose attributes name one is compared
+        // as stored and no external program runs.
+        let mut repository = self.driver_free()?;
         {
             let mut config = repository.config_snapshot_mut();
             config
@@ -177,6 +179,7 @@ impl Repository {
             .status(gix::progress::Discard)
             .map_err(|error| unreadable(&error))?
             .untracked_files(gix::status::UntrackedFiles::Files)
+            .index_worktree_submodules(None)
             .into_iter(Vec::new())
             .map_err(|error| unreadable(&error))?;
         let mut paths = std::collections::BTreeSet::new();
@@ -705,6 +708,28 @@ mod tests {
         fs::write(main.path().join("extra.rs"), "pub fn extra() {}\n").expect("reset");
         git(main.path(), &["checkout", "-q", "--", "extra.rs"]);
         assert_ne!(identity(main.path()), edited, "an edit reset to clean");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_working_tree_identity_runs_no_filter_driver() {
+        let main = repository_fixture();
+        fs::write(main.path().join(".gitattributes"), "*.txt filter=mark\n").expect("attributes");
+        fs::write(main.path().join("notes.txt"), "notes\n").expect("notes");
+        commit_all(main.path(), "add filtered file");
+        let marker = main.path().join("driver-ran");
+        let command = format!("touch {}; cat", marker.display());
+        git(main.path(), &["config", "filter.mark.clean", &command]);
+        git(main.path(), &["config", "filter.mark.smudge", "cat"]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(main.path().join("notes.txt"), "notes\n").expect("touch");
+
+        Repository::open(main.path())
+            .expect("open")
+            .working_tree_identity()
+            .expect("status");
+
+        assert!(!marker.exists(), "the filter driver ran");
     }
 
     #[test]
