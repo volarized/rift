@@ -160,3 +160,29 @@ fn names_keep_the_full_reference_and_parents_resolve_inside_the_checkout() {
     assert_eq!(short.reference(), None);
     assert_eq!(short.revision().commit_id(), commit(root, "main"));
 }
+
+#[test]
+fn a_linked_entry_whose_folder_belongs_to_another_repository_is_left_out() {
+    let directory = three_checkouts();
+    let root = fs::canonicalize(directory.path()).expect("root");
+    let other = tempfile::tempdir().expect("other repository");
+    init(other.path());
+    write(other.path(), "lib.rs", "pub fn other() {}\n");
+    commit_all(other.path(), "other");
+    let agent = root.join(".claude/worktrees/agent-a");
+    fs::write(
+        agent.join(".git"),
+        format!("gitdir: {}\n", other.path().join(".git").display()),
+    )
+    .expect("repoint");
+
+    let names: Vec<_> = Repository::open(&root)
+        .expect("repository")
+        .worktrees()
+        .expect("worktrees")
+        .iter()
+        .map(|worktree| worktree.name().map(str::to_owned))
+        .collect();
+
+    assert_eq!(names, [None, Some("codex-1".to_owned())]);
+}

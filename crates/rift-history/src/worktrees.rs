@@ -132,6 +132,7 @@ impl Repository {
                 .ok()
                 .and_then(|base| std::fs::canonicalize(base).ok())
                 .filter(|root| root.is_dir())
+                .filter(|root| points_back(root, proxy.git_dir()))
             else {
                 continue;
             };
@@ -188,6 +189,30 @@ impl Repository {
             reference: Some(name),
             revision,
         })
+    }
+}
+
+/// Whether the `.git` file in `root` names `administrative`, the entry this repository keeps
+/// for the worktree. A folder that belongs to another repository, or to none, does not.
+fn points_back(root: &Path, administrative: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join(".git")) else {
+        return false;
+    };
+    let Some(named) = text.lines().find_map(|line| line.strip_prefix("gitdir:")) else {
+        return false;
+    };
+    let named = Path::new(named.trim());
+    let named = if named.is_absolute() {
+        named.to_path_buf()
+    } else {
+        root.join(named)
+    };
+    match (
+        std::fs::canonicalize(named),
+        std::fs::canonicalize(administrative),
+    ) {
+        (Ok(named), Ok(administrative)) => named == administrative,
+        _ => false,
     }
 }
 

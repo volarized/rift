@@ -60,7 +60,7 @@ impl Repository {
 
     /// A copy of this repository whose configuration holds no `filter`
     /// section, so no pipeline built from it knows an external driver.
-    fn driver_free(&self) -> Result<gix::Repository, RiftError> {
+    pub(crate) fn driver_free(&self) -> Result<gix::Repository, RiftError> {
         let mut repository = self.inner.clone();
         let mut snapshot = repository.config_snapshot_mut();
         let names: Vec<Option<gix::bstr::BString>> = snapshot
