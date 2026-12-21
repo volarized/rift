@@ -84,6 +84,10 @@ pub struct WorktreeEntry {
     pub activity: u64,
     /// The state of the worktree.
     pub state: WorktreeState,
+    /// The branch the checkout has; `None` when `HEAD` is detached.
+    pub branch: Option<String>,
+    /// The commit `HEAD` names, as full hex; `None` on an unborn branch.
+    pub head: Option<String>,
 }
 
 /// Milliseconds since the Unix epoch of `time`, zero before it.
@@ -145,6 +149,60 @@ pub fn set_worktree_state(
     state: WorktreeState,
 ) -> Result<(), RiftError> {
     update_record(root, name, created, |record| record.state = state)
+}
+
+/// Stores the worktree at `root` as indexed at the commit `HEAD` names and the working tree
+/// it holds now, with the totals the index holds, and as active now. When more than `limit`
+/// worktrees are indexed, the oldest others leave the index, as they do when a read names a
+/// newer worktree: never the main worktree and never `root`. Their indexes stay on disk.
+///
+/// # Errors
+/// Reports a root that is no worktree of its repository, an unreadable working tree, or an
+/// unwritable state folder.
+pub fn record_worktree_synced(
+    root: &Path,
+    (symbols, edges): (u64, u64),
+    limit: usize,
+) -> Result<(), RiftError> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let entries = worktree_states(&root)?;
+    let Some(entry) = entries.iter().find(|entry| entry.root == root) else {
+        return Ok(());
+    };
+    let now = unix_millis(SystemTime::now());
+    let tree = Repository::open(&entry.root)?.working_tree_identity()?;
+    let identity = (entry.name.as_deref(), entry.created);
+    set_worktree_state(
+        &root,
+        identity,
+        WorktreeState::Indexed {
+            head: entry.head.clone().unwrap_or_default(),
+            indexed_at: now,
+            tree,
+            symbols,
+            edges,
+        },
+    )?;
+    set_worktree_activity(&root, identity, now)?;
+    let held = |entry: &WorktreeEntry| matches!(entry.state, WorktreeState::Indexed { .. });
+    let mut others: Vec<WorktreeEntry> = worktree_states(&root)?
+        .into_iter()
+        .filter(|other| other.name.is_some() && other.root != root && held(other))
+        .collect();
+    let reserved = 1 + usize::from(entry.name.is_some());
+    let kept = limit.saturating_sub(reserved);
+    if others.len() <= kept {
+        return Ok(());
+    }
+    others.sort_by_key(|other| std::cmp::Reverse(other.activity));
+    for other in others.into_iter().skip(kept) {
+        set_worktree_state(
+            &root,
+            (other.name.as_deref(), other.created),
+            WorktreeState::NotIndexed,
+        )?;
+    }
+    Ok(())
 }
 
 /// Stores `activity` for the worktree `name` created at `created`, keeping the state the
@@ -265,6 +323,10 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
             created,
             activity,
             state,
+            branch: worktree.branch().map(str::to_owned),
+            head: worktree
+                .head()
+                .map(rift_history::ResolvedRevision::commit_id),
         });
     }
     entries.sort_by(|left, right| {

@@ -143,6 +143,25 @@ error_namespace! {
         },
     }
 
+    index_worktree_limit {
+        message = "the server of this repository keeps {limit} worktrees and holds {held}, and each has a read in progress",
+        action = "retry once a read ends, or raise the limit with `rift config set server.workspaces <count>`",
+        fields = {
+            held: required(unsigned),
+            limit: required(unsigned),
+        },
+    }
+
+    index_worktree_unknown {
+        message = "there is no worktree {worktree} in {project}. Available worktrees are:\n{worktrees}",
+        action = "pass one of the listed worktree values, `.` for the main worktree, or a folder inside a worktree",
+        fields = {
+            project: required(path),
+            worktree: required(string),
+            worktrees: required(string),
+        },
+    }
+
     mcp_hook_io_failed {
         message = "`rift mcp hook` could not read the Claude Code hook input or write its answer",
         action = "check that Claude Code runs the hook with its input on stdin, then retry the call",
