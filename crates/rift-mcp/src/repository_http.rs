@@ -589,6 +589,24 @@ impl RepositoryWorkspaceRegistry {
         Ok(cell)
     }
 
+    /// Warns when a linked worktree's `[server]` table differs from the one this process
+    /// serves: the main worktree's own change restarts the process through its watch, and a
+    /// linked worktree's table is never read.
+    async fn warn_ignored_server_selection(&self, root: &std::path::Path, server: &RiftMcp) {
+        if root != self.authority_root
+            && server.server_configuration().await != self.server_configuration
+        {
+            rift_tracing::warn!(
+                component = "mcp",
+                operation = "server.selection",
+                root = %root.display(),
+                authority = %self.authority_root.display(),
+                "the linked worktree's [server] settings are ignored: the server reads \
+                 rift.toml of the main worktree only"
+            );
+        }
+    }
+
     async fn build_workspace(
         &self,
         root: PathBuf,
@@ -607,7 +625,7 @@ impl RepositoryWorkspaceRegistry {
             .admit("workspace.election", &self.stop)
             .await
             .map_err(|_| Self::stopping())?;
-        let build = tokio::select! {
+        let gate = tokio::select! {
             () = self.stop.cancelled() => return Err(Self::stopping()),
             acquired = rift_tracing::lock(REPOSITORY_BUILD_GATE_LOCK)
                 .acquire(self.build_gate.lock()) => acquired,
@@ -632,7 +650,7 @@ impl RepositoryWorkspaceRegistry {
         let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease)))
             .await
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
-        drop(build);
+        drop(gate);
         let database = storage.database();
         let logs = storage.logs();
         // A stop wins over a build in progress: the build ends at once and its storage
@@ -660,20 +678,7 @@ impl RepositoryWorkspaceRegistry {
             close_refused_storage(&database, &logs, deadline).await;
             return Err(refusal);
         };
-        // The main worktree's own change restarts the process through its watch; a linked
-        // worktree's [server] table is never read.
-        if root != self.authority_root
-            && server.server_configuration().await != self.server_configuration
-        {
-            rift_tracing::warn!(
-                component = "mcp",
-                operation = "server.selection",
-                root = %root.display(),
-                authority = %self.authority_root.display(),
-                "the linked worktree's [server] settings are ignored: the server reads \
-                 rift.toml of the main worktree only"
-            );
-        }
+        self.warn_ignored_server_selection(&root, &server).await;
         let supervisor = server.index_supervisor();
         let engines = server.engine_hold();
         let service_stop = self.stop.child_token();
