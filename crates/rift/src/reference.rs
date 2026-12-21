@@ -152,6 +152,7 @@ fn outcome_schema(path: &[String]) -> Result<Option<schemars::Schema>, rift_erro
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let schema = match path.as_slice() {
         ["config", _] => Some(schemars::schema_for!(crate::config::ConfigDocument)),
+        ["index", "info"] => Some(schemars::schema_for!(crate::index::InfoReport)),
         ["index", _] => Some(schemars::schema_for!(crate::index::IndexOutcome)),
         ["server", "logs"] => {
             return Ok(Some(schemars::schema_for!(
