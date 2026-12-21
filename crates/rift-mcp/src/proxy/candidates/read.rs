@@ -219,7 +219,21 @@ impl RiftProxy {
     /// address of a live file; `None` with one checkout or outside Git, where an answer
     /// names no worktree.
     async fn served_worktree(&self) -> Result<Option<Worktree>, RiftError> {
-        let root = std::sync::Arc::clone(self.accepted_root.as_ref().unwrap_or(&self.root));
+        let own = std::sync::Arc::clone(self.accepted_root.as_ref().unwrap_or(&self.root));
+        // A call that routes this connection to another worktree reads that one.
+        let root = super::super::CALL_ROUTE
+            .try_with(|call| {
+                (call.forwarded_by.as_ref() == Some(&self.root))
+                    .then(|| {
+                        call.route
+                            .root()
+                            .map(std::sync::Arc::<std::path::Path>::from)
+                    })
+                    .flatten()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(own);
         tokio::task::spawn_blocking(move || {
             crate::context::AddressWorktrees::of(&root).map(|worktrees| worktrees.served().clone())
         })

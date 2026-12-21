@@ -287,8 +287,8 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
     } else {
         (root, repository.path().to_path_buf())
     };
-    let (client, task) = workspace_client::served_root(&root).await?;
     let reads = async {
+        let (client, task) = workspace_client::served_root(&root).await?;
         let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
         let middle = captured_seed(&client, "middle", JAVASCRIPT_PATH).await?;
         let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
