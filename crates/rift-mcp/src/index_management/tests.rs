@@ -953,6 +953,7 @@ fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -
             WorktreeState::Indexed {
                 head: "038ba410".to_owned(),
                 indexed_at: 9,
+                tree: "0000".to_owned(),
                 symbols: 98402,
                 edges: 301_870,
             },

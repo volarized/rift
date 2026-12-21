@@ -17,10 +17,7 @@ use rift_history::Repository;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::index_management::{
-    WorktreeEntry, WorktreeRecord, WorktreeState, unix_millis, worktree_states,
-    write_worktree_record,
-};
+use crate::index_management::{set_worktree_activity, unix_millis};
 
 /// How long the watch waits after the first event before it looks, so one `git commit` or
 /// `git worktree add` is read once.
@@ -49,7 +46,6 @@ impl Seeing {
     fn look(&mut self, root: &Path, now: u64) -> Result<bool, RiftError> {
         let repository = Repository::open(root)?;
         let live = repository.worktrees()?;
-        let stored = worktree_states(root)?;
         let mut current = BTreeMap::new();
         let mut touched = false;
         for worktree in &live {
@@ -63,7 +59,7 @@ impl Seeing {
             let name = worktree.name().map(str::to_owned);
             let moved = self.worktrees.get(&name) != Some(&seen);
             if moved && self.seeded {
-                touch(root, &stored, name.as_deref(), &seen, now)?;
+                touch(root, name.as_deref(), &seen, now)?;
                 touched = true;
             }
             current.insert(name, seen);
@@ -75,26 +71,8 @@ impl Seeing {
 }
 
 /// Stores `now` as the activity of the worktree `name`, keeping its state.
-fn touch(
-    root: &Path,
-    stored: &[WorktreeEntry],
-    name: Option<&str>,
-    seen: &Seen,
-    now: u64,
-) -> Result<(), RiftError> {
-    let state = stored
-        .iter()
-        .find(|entry| entry.name.as_deref() == name)
-        .map_or(WorktreeState::NotIndexed, |entry| entry.state.clone());
-    write_worktree_record(
-        root,
-        &WorktreeRecord {
-            name: name.map(str::to_owned),
-            created: seen.created,
-            activity: now,
-            state,
-        },
-    )
+fn touch(root: &Path, name: Option<&str>, seen: &Seen, now: u64) -> Result<(), RiftError> {
+    set_worktree_activity(root, (name, seen.created), now)
 }
 
 /// The Git control folders one repository's activity depends on.
@@ -239,6 +217,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::index_management::worktree_states;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
