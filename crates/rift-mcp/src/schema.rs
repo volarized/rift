@@ -485,6 +485,32 @@ mod tests {
     }
 
     #[test]
+    fn symbols_and_edges_serve_their_mock_descriptions() {
+        let tools = tool_listing();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref())
+                .expect("tool description")
+                .to_owned()
+        };
+        assert_eq!(
+            description("symbols"),
+            "Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used)."
+        );
+        assert_eq!(
+            description("edges"),
+            "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.\n\nUse `flows` for a path between two symbols."
+        );
+        let edges = tools
+            .iter()
+            .find(|tool| tool.name == "edges")
+            .expect("edges");
+        assert!(edges.input_schema["properties"].get("binding").is_none());
+    }
+
+    #[test]
     fn tool_listing_output_schemas_follow_the_output_policy() {
         // Served tools/list coverage: proxy::tests::
         // text_output_strips_schemas_and_structured_content_through_the_handlers.
@@ -499,16 +525,49 @@ mod tests {
         }
 
         let text = OutputPolicy::default().select_listing(listing);
+        // The text listing writes each input schema in its short form; every other field is the
+        // full listing without `outputSchema`.
         let mut expected = serde_json::to_value(all).expect("listing serializes");
-        for tool in expected["tools"].as_array_mut().expect("tool listing") {
-            tool.as_object_mut()
-                .expect("tool object")
-                .remove("outputSchema");
+        let mut text = serde_json::to_value(text).expect("listing serializes");
+        for listing in [&mut expected, &mut text] {
+            for tool in listing["tools"].as_array_mut().expect("tool listing") {
+                let tool = tool.as_object_mut().expect("tool object");
+                tool.remove("outputSchema");
+                tool.remove("inputSchema");
+            }
         }
-        assert_eq!(
-            serde_json::to_value(text).expect("listing serializes"),
-            expected
+        assert_eq!(text, expected);
+    }
+
+    /// Bytes of the tool array of a default `tools/list` answer, as compact JSON.
+    fn listing_bytes(tools: Vec<rmcp::model::Tool>) -> usize {
+        use crate::output::OutputPolicy;
+
+        let listing = OutputPolicy::default()
+            .select_listing(rmcp::model::ListToolsResult::with_all_items(tools));
+        serde_json::to_string(&listing.tools)
+            .expect("tools serialize")
+            .len()
+    }
+
+    /// The tool array of `tools/list` without `--output all` stays within 12 KB, the size of a
+    /// client's first read.
+    #[test]
+    fn tool_listing_stays_within_twelve_kilobytes() {
+        const LIMIT: usize = 12 * 1024;
+        let bytes = listing_bytes(tool_listing());
+        assert!(
+            bytes <= LIMIT,
+            "tool array has {bytes} bytes, limit {LIMIT}"
         );
+    }
+
+    #[test]
+    fn tool_listing_size_gate_counts_a_long_description() {
+        let mut tools = tool_listing();
+        let base = listing_bytes(tools.clone());
+        tools[0].description = Some(std::borrow::Cow::Owned("x".repeat(6 * 1024)));
+        assert!(listing_bytes(tools) > base + 5 * 1024);
     }
 
     #[test]

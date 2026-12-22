@@ -228,7 +228,11 @@ fn endpoint_error(
             Ok(view) => view,
             Err(error) => return error,
         };
-        let closest = super::symbol::closest_symbols(symbol, view.objects().map(|(id, _)| id));
+        let closest = super::symbol::closest_symbols(
+            symbol,
+            super::symbol::ClosestScope::Module,
+            view.objects().map(|(id, _)| id),
+        );
         if !closest.is_empty() {
             detail.push_str(". Closest:");
         }

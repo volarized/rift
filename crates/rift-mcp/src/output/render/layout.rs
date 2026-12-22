@@ -279,3 +279,59 @@ pub(super) fn context_label(
         .into_iter()
         .collect()
 }
+
+/// Widest column of `aligned_rows`, in characters. A longer cell prints unpadded, so one long
+/// address never pads every other row of its block.
+const COLUMN_WIDTH_MAX: usize = 200;
+
+/// The lines of one block of rows, with the columns lined up.
+///
+/// A cell is `None` when its column has no value for the row. Widths are counted per call in
+/// characters, so pass every row of one block together: one edges block, one change answer, one
+/// flow. A column with no value in any row is left out. A missing cell before a filled one is
+/// blank padding so the next column still lines up. A row stops after its last filled cell,
+/// which is never padded, so no line ends in a separator or spaces. A width is clamped to
+/// `COLUMN_WIDTH_MAX`.
+pub(super) fn aligned_rows(rows: &[Vec<Option<String>>]) -> Vec<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .filter_map(|row| row.get(column)?.as_deref())
+                .map(|cell| cell.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(COLUMN_WIDTH_MAX)
+        })
+        .collect::<Vec<_>>();
+    let used = (0..columns)
+        .filter(|&column| {
+            rows.iter()
+                .any(|row| row.get(column).is_some_and(Option::is_some))
+        })
+        .collect::<Vec<_>>();
+    rows.iter()
+        .map(|row| {
+            let last = used
+                .iter()
+                .rev()
+                .find(|&&column| row.get(column).is_some_and(Option::is_some));
+            let mut line = String::new();
+            let Some(&last) = last else {
+                return line;
+            };
+            for &column in used.iter().filter(|&&column| column <= last) {
+                if !line.is_empty() {
+                    line.push_str(FACT_SEPARATOR);
+                }
+                let cell = row.get(column).and_then(Option::as_deref).unwrap_or("");
+                line.push_str(cell);
+                if column != last {
+                    let pad = widths[column].saturating_sub(cell.chars().count());
+                    line.extend(std::iter::repeat_n(' ', pad));
+                }
+            }
+            line
+        })
+        .collect()
+}

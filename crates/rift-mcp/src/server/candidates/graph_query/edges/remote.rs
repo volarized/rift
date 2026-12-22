@@ -61,6 +61,7 @@ pub(super) async fn acquire(
             candidates,
             pagination,
             next_cursor,
+            ..
         } = result;
         let mut selected = request.clone();
         selected.fqdn = SymbolFqdns::new(vec![fqdn.clone()]).map_err(|_| coverage_failure())?;

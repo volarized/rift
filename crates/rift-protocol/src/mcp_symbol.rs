@@ -33,10 +33,10 @@ pub struct SymbolsParams {
     pub context: Option<ReadContext>,
     /// One symbol address, or a list of up to 100.
     pub symbol: SymbolFqdns,
-    /// One source of the symbol. Absent, every source.
+    /// One source of the symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::identity::SourceAddress>,
-    /// Any of documentation, edges, preview. The default is all three.
+    /// Any of `documentation`, `edges`, `preview`.
     #[serde(
         default,
         deserialize_with = "deserialize_include",

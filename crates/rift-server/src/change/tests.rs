@@ -152,6 +152,30 @@ fn change_reports_an_added_declaration_as_introduced() -> TestResult {
 }
 
 #[test]
+fn change_names_the_line_where_each_side_of_a_moved_declaration_begins() -> TestResult {
+    let base = [("src/lib.rs", "pub fn first() {}\n\npub fn moved() {}\n")];
+    let head = [(
+        "src/lib.rs",
+        "pub fn first() {}\n\n// note\n// more\npub fn moved() { 1; }\n",
+    )];
+    let fixture = Fixture::revisions(&base, &head, &[])?;
+
+    let answer = fixture.baseline_to_head()?;
+
+    let wire = serde_json::to_value(&answer)?;
+    let moved = wire["results"]
+        .as_array()
+        .and_then(|hits| {
+            hits.iter()
+                .find(|hit| hit["hit"]["symbol"]["name"] == "moved")
+        })
+        .ok_or("the moved declaration is a hit")?;
+    assert_eq!(moved["change"]["before"]["line"], 3, "{moved}");
+    assert_eq!(moved["change"]["after"]["line"], 5, "{moved}");
+    Ok(())
+}
+
+#[test]
 fn change_reports_a_removed_declaration_from_its_base_side() -> TestResult {
     let base = [
         ("src/lib.rs", "pub fn kept() {}\n"),

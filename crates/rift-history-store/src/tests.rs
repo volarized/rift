@@ -22,6 +22,7 @@ fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ContributionReco
         )
         .build()
         .expect("source"),
+        line: None,
         binding: None,
     };
     ContributionRecord {

@@ -76,7 +76,7 @@ fn paired_workspace(root: &Path) -> TestResult {
 const MAIN: &str = "worktree=.";
 
 /// The identity of the Rust declaration `name` observed in `path`, after `symbols` answers
-/// it the same at the revision its first answer pinned.
+/// it the same twice.
 async fn identity(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     context: &str,
@@ -107,8 +107,8 @@ async fn identity(
     assert_eq!(identity.as_str(), id);
     let mut request = workspace_client::symbol_request(id)?;
     request["context"] = json!(context);
-    let candidates = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
-    let source = candidates["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+    let answer = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
+    let source = answer["symbols"][0]["sources"][0]["source"]
         .as_str()
         .ok_or("local source identity")?;
     assert_eq!(
@@ -116,13 +116,9 @@ async fn identity(
         rift_protocol::identity::SourceNamespace::Local
     );
 
-    assert_eq!(
-        candidates["symbols"][0]["candidates"][0]["symbol"]["name"],
-        name
-    );
+    assert_eq!(answer["symbols"][0]["name"], name);
     let repeated = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
-    assert_eq!(repeated["revision"], candidates["revision"]);
-    assert_eq!(repeated["symbols"], candidates["symbols"]);
+    assert_eq!(repeated["symbols"], answer["symbols"]);
     Ok(id.to_owned())
 }
 

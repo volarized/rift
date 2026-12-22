@@ -4880,14 +4880,11 @@ mod tests {
             };
             assert_ne!(answer.is_error, Some(true), "{answer:?}");
             let value = answer.structured_content.ok_or("structured symbols")?;
-            assert_eq!(
-                value["symbols"][0]["candidates"][0]["symbol"]["name"], "known",
-                "{value}"
-            );
+            assert_eq!(value["symbols"][0]["name"], "known", "{value}");
             if let Some(previous) = &previous {
                 assert_eq!(&value, previous);
             }
-            let source = value["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+            let source = value["symbols"][0]["sources"][0]["source"]
                 .as_str()
                 .ok_or("known source")?
                 .to_owned();
@@ -5073,12 +5070,21 @@ mod tests {
                     "the answer echoes the requested endpoint: {value}"
                 );
             } else if tool == "edges" {
-                let candidate = &value["symbols"][0]["candidates"][0];
-                assert_eq!(
-                    candidate["sources"][0]
+                let places = ["in", "out"]
+                    .into_iter()
+                    .flat_map(|direction| {
+                        value["symbols"][0]["edges"][direction]["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                    })
+                    .flat_map(|edge| edge["at"].as_array().into_iter().flatten())
+                    .collect::<Vec<_>>();
+                assert!(!places.is_empty(), "{value}");
+                assert!(
+                    places.iter().all(|place| place["source"]
                         .as_str()
-                        .map(|source| source.contains("project=sample")),
-                    Some(true),
+                        .is_some_and(|source| source.contains("project=sample"))),
                     "{value}"
                 );
             } else {
@@ -5453,13 +5459,22 @@ mod tests {
             let context = json!({"value": "worktree=.", "worktree": self.worktree});
             let revision = "aaaaaaaaaaaaaaaa.1";
             let answer = match request.name.as_ref() {
-                "symbols" | "edges" => json!({
+                "symbols" => json!({
                     "context": context,
-                    "revision": revision,
                     "symbols": [{
-                        "fqdn": arguments["symbol"],
-                        "candidates": [],
-                        "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                        "symbol": arguments["symbol"],
+                        "sources": [],
+                        "closest": []
+                    }]
+                }),
+                "edges" => json!({
+                    "context": context,
+                    "symbols": [{
+                        "symbol": arguments["symbol"],
+                        "edges": {"in": {"total": 0, "items": []}, "out": {"total": 0, "items": []}},
+                        "closest": [],
+                        "page": 1,
+                        "pages": 1
                     }]
                 }),
                 "flows" => json!({
@@ -5756,10 +5771,10 @@ mod tests {
         else {
             panic!("one requested id answers one entry: {first_value}");
         };
-        assert_eq!(first_value["fqdn"], arguments["symbol"]);
-        let source = &first_value["candidates"][0]["sources"][0];
+        assert_eq!(first_value["symbol"], arguments["symbol"]);
+        let source = &first_value["sources"][0];
         let uri = rift_protocol::identity::SourceAddress::parse(
-            source["uri"].as_str().expect("source address"),
+            source["source"].as_str().expect("source address"),
         )
         .expect("source address");
         assert_eq!(
@@ -5803,10 +5818,12 @@ mod tests {
                 request["params"]["arguments"]["context"],
                 format!("worktree=.&revision={HEAD}")
             );
-            let answer = json!({"content":[],"structuredContent":{"revision":COMMIT_REVISION,"symbols":[{
-                "fqdn":"rift://symbol/rust/app#load",
-                "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&project=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
+            let answer = json!({"content":[],"structuredContent":{"symbols":[{
+                "symbol":"rift://symbol/rust/app#load",
+                "name":"load",
+                "page":1,
+                "pages":1,
+                "sources":[{"source":format!("rift://source?namespace=local&project=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION),"path":"lib.rs","line":1,"kind":"function"}]
             }]}});
             let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
             writing
@@ -5852,7 +5869,7 @@ mod tests {
         let first_value = first_response.structured_content.ok_or("typed result")?;
         assert_named_get(&first_value, &arguments, &proxy);
         let source = rift_protocol::identity::SourceAddress::parse(
-            first_value["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+            first_value["symbols"][0]["sources"][0]["source"]
                 .as_str()
                 .ok_or("source address")?,
         )?;

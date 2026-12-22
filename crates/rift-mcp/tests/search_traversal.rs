@@ -1998,7 +1998,7 @@ fn callee_hit(structured: &Value, name: &str) -> TestResult<Value> {
 }
 
 /// Follows the dependency hit `hit` through `symbols` with its public address and the
-/// collected source of the release it names: one candidate, `greet`'s exact source, and
+/// collected source of the release it names: one source, `greet`'s exact source, and
 /// its bytes.
 async fn read_dependency_hit(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
@@ -2012,7 +2012,7 @@ async fn read_dependency_hit(
     let id = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("hit identity")?;
-    let candidate = workspace_client::follow_release_symbol(
+    let entry = workspace_client::follow_release_symbol(
         client,
         id,
         &package,
@@ -2021,12 +2021,8 @@ async fn read_dependency_hit(
         declaration,
     )
     .await?;
-    assert_eq!(candidate["symbol"]["name"], "greet", "{candidate}");
-    assert_eq!(candidate["symbol"]["kind"], "function", "{candidate}");
-    assert_eq!(
-        candidate["sources"][0]["origin"]["package"], hit["hit"]["symbol"]["origin"]["package"],
-        "{candidate}"
-    );
+    assert_eq!(entry["name"], "greet", "{entry}");
+    assert_eq!(entry["sources"][0]["kind"], "function", "{entry}");
     Ok(())
 }
 

@@ -7,7 +7,6 @@ use std::path::Path;
 use crate::workspace_client::query;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::query::{QueryLanguage, QueryParams};
-use rift_protocol::symbol_read::SymbolCandidatesResult;
 use serde_json::{Value, json};
 
 use crate::harness::{
@@ -150,18 +149,12 @@ async fn symbol_read(
 ) -> TestResult<Value> {
     let request = profile_request(hit.id.as_str(), &hit.context);
     let answer = proxied_call(client, "symbols", &request).await?;
-    let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
-    let SymbolCandidatesResult {
-        fqdn, candidates, ..
-    } = result;
-    assert_eq!(
-        fqdn.as_str(),
-        request["symbol"].as_str().ok_or("public address")?,
-        "{answer}"
-    );
-    assert_eq!(candidates.len(), 1, "{answer}");
-    assert_eq!(candidates[0].sources.len(), 1, "{answer}");
-    let source = &candidates[0].sources[0].uri;
+    assert_eq!(answer["symbol"], request["symbol"], "{answer}");
+    let sources = answer["sources"].as_array().ok_or("sources")?;
+    assert_eq!(sources.len(), 1, "{answer}");
+    let source = rift_protocol::identity::SourceAddress::parse(
+        sources[0]["source"].as_str().ok_or("source address")?,
+    )?;
     assert_eq!(
         source.target(),
         &rift_protocol::identity::SourceTarget::Path("lib.rs".into()),
@@ -225,8 +218,8 @@ async fn named_missing_read(
             .structured_content
             .as_ref()
             .ok_or("candidate result")?;
-        assert_eq!(answer["symbols"][0]["fqdn"], missing.as_str());
-        assert_eq!(answer["symbols"][0]["candidates"], json!([]));
+        assert_eq!(answer["symbols"][0]["symbol"], missing.as_str());
+        assert_eq!(answer["symbols"][0]["sources"], json!([]));
     }
     Ok(())
 }
@@ -259,9 +252,9 @@ async fn caller_read(
     let candidates =
         proxied_call(client, "symbols", &profile_request(caller, &hit.context)).await?;
     assert_eq!(
-        candidates["candidates"]
+        candidates["sources"]
             .as_array()
-            .ok_or("caller candidates")?
+            .ok_or("caller sources")?
             .len(),
         1
     );

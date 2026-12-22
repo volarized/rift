@@ -63,9 +63,9 @@ pub(crate) fn symbol_source_request(
 }
 
 /// Follows a collected package or runtime declaration `id` through `symbols`: its public
-/// address with the collected `requested` source. Asserts the one candidate it answers names
-/// `id`'s declaration at exactly `range` of the `answered` source, and that `resources/read`
-/// returns `text` at that source. Returns the answered candidate.
+/// address with the collected `requested` source. Asserts the entry it answers names
+/// `id`'s declaration with the one source at exactly `range` of the `answered` source, and
+/// that `resources/read` returns `text` at that source. Returns the answered entry.
 pub(crate) async fn follow_release_symbol(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     id: &str,
@@ -74,40 +74,31 @@ pub(crate) async fn follow_release_symbol(
     range: std::ops::Range<u64>,
     text: &str,
 ) -> TestResult<Value> {
-    let fqdn = symbol_request(id)?["symbol"].clone();
+    let symbol = symbol_request(id)?["symbol"].clone();
     let read = call_retrying_acceptance(
         client,
-        tool_request("symbols", &json!({"symbol": fqdn, "source": requested})),
+        tool_request("symbols", &json!({"symbol": symbol, "source": requested})),
     )
     .await?;
     let answer = &read["symbols"][0];
-    assert_eq!(answer["fqdn"], fqdn, "{read}");
+    assert_eq!(answer["symbol"], symbol, "{read}");
     assert_eq!(
-        answer["pagination"],
-        json!({"page": 1, "pages": 1, "max_results": 10, "total": 1}),
+        (answer["page"].as_u64(), answer["pages"].as_u64()),
+        (Some(1), Some(1)),
         "{read}"
     );
-    let [candidate] = answer["candidates"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    else {
-        return Err(format!("one candidate: {read}").into());
-    };
-    assert_eq!(candidate["symbol"]["fqdn"], fqdn, "{read}");
     let exact = answered.with_range(rift_protocol::read::TextRange {
         start: range.start,
         end: range.end,
     })?;
-    assert_eq!(
-        candidate["sources"],
-        json!([{
-            "uri": exact,
-            "language": candidate["sources"][0]["language"],
-            "origin": candidate["sources"][0]["origin"],
-        }]),
-        "{read}"
-    );
+    let [source] = answer["sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(format!("one source: {read}").into());
+    };
+    assert_eq!(source["source"], json!(exact), "{read}");
     let resource = client
         .read_resource(rmcp::model::ReadResourceRequestParams::new(
             exact.to_string(),
@@ -122,7 +113,7 @@ pub(crate) async fn follow_release_symbol(
         return Err(format!("text bytes at {exact}").into());
     };
     assert_eq!(read_text, text, "{exact}");
-    Ok(candidate.clone())
+    Ok(answer.clone())
 }
 
 /// Builds one workspace of `files`, optionally with LSP configuration, and

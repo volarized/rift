@@ -87,6 +87,8 @@ impl CandidateContribution {
                 visibility: facts.visibility_spelling().map(str::to_owned),
                 signatures: facts.signatures_slice().to_vec(),
                 documentation: facts.documentation_blocks().to_vec(),
+                preview: None,
+                lines: None,
             },
         }
     }
@@ -337,6 +339,8 @@ fn project(
             visibility: source.visibility.clone(),
             signatures: Vec::new(),
             documentation: Vec::new(),
+            preview: None,
+            lines: None,
         };
         for contribution in contributions {
             let source = &contribution.source;

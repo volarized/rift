@@ -2293,15 +2293,11 @@ mod tests {
         answer: &RepositorySymbol,
         name: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            answer.entry["candidates"][0]["symbol"]["name"], name,
-            "{:?}",
-            answer.entry
-        );
+        assert_eq!(answer.entry["name"], name, "{:?}", answer.entry);
         assert!(answer.entry.get("outcome").is_none());
-        assert_eq!(answer.entry["candidates"].as_array().map(Vec::len), Some(1));
+        assert_eq!(answer.entry["sources"].as_array().map(Vec::len), Some(1));
         let uri: rift_protocol::identity::SourceAddress =
-            serde_json::from_value(answer.entry["candidates"][0]["sources"][0]["uri"].clone())?;
+            serde_json::from_value(answer.entry["sources"][0]["source"].clone())?;
         assert_eq!(
             uri.target(),
             &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
@@ -2462,9 +2458,7 @@ mod tests {
         let address = answer
             .structured_content
             .as_ref()
-            .and_then(|structured| {
-                structured["symbols"][0]["candidates"][0]["sources"][0]["uri"].as_str()
-            })
+            .and_then(|structured| structured["symbols"][0]["sources"][0]["source"].as_str())
             .ok_or_else(|| format!("a source address: {text}"))?
             .to_owned();
         Ok((text, address))

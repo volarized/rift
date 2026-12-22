@@ -1,6 +1,7 @@
 //! Result metadata and the representations of a tool answer a proxy forwards.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use rmcp::model::{
     CallToolResult, ClientNotification, ClientRequest, CustomResult, JsonObject, ListToolsResult,
@@ -104,6 +105,91 @@ fn set_server_info(meta: &mut JsonObject) {
 /// The media type of the JSON content of a resource read.
 const JSON_MEDIA_TYPE: &str = "application/json";
 
+/// The short form of a tool input schema: its dialect, type, required names, and for each
+/// property its types and description. Definitions, references, examples, formats and bounds
+/// stay out, because the server checks each argument when it reads the call. A schema without
+/// `properties` stays as it is.
+fn compact_input_schema(schema: &JsonObject) -> JsonObject {
+    let Some(serde_json::Value::Object(properties)) = schema.get("properties") else {
+        return schema.clone();
+    };
+    let definitions = schema.get("$defs");
+    let mut compact = JsonObject::new();
+    for key in ["$schema", "type"] {
+        if let Some(value) = schema.get(key) {
+            compact.insert(key.to_owned(), value.clone());
+        }
+    }
+    let properties = properties
+        .iter()
+        .map(|(name, property)| {
+            let mut short = JsonObject::new();
+            let mut types = Vec::new();
+            schema_types(property, definitions, &mut types);
+            match types.as_slice() {
+                [] => {}
+                [one] => {
+                    short.insert("type".to_owned(), json!(one));
+                }
+                several => {
+                    short.insert("type".to_owned(), json!(several));
+                }
+            }
+            if let Some(description) = property.get("description") {
+                short.insert("description".to_owned(), description.clone());
+            }
+            (name.clone(), serde_json::Value::Object(short))
+        })
+        .collect();
+    compact.insert(
+        "properties".to_owned(),
+        serde_json::Value::Object(properties),
+    );
+    if let Some(required) = schema.get("required") {
+        compact.insert("required".to_owned(), required.clone());
+    }
+    compact
+}
+
+/// Collects the distinct types of `schema` in order, following references into `definitions`
+/// and alternatives, and leaving `null` out.
+fn schema_types(
+    schema: &serde_json::Value,
+    definitions: Option<&serde_json::Value>,
+    types: &mut Vec<String>,
+) {
+    if let Some(name) = schema
+        .get("$ref")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|reference| reference.strip_prefix("#/$defs/"))
+        && let Some(target) = definitions.and_then(|definitions| definitions.get(name))
+    {
+        schema_types(target, definitions, types);
+    }
+    match schema.get("type") {
+        Some(serde_json::Value::String(name)) => push_type(types, name),
+        Some(serde_json::Value::Array(names)) => {
+            for name in names.iter().filter_map(serde_json::Value::as_str) {
+                push_type(types, name);
+            }
+        }
+        _ => {}
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(serde_json::Value::Array(alternatives)) = schema.get(key) {
+            for alternative in alternatives {
+                schema_types(alternative, definitions, types);
+            }
+        }
+    }
+}
+
+fn push_type(types: &mut Vec<String>, name: &str) {
+    if name != "null" && !types.iter().any(|known| known == name) {
+        types.push(name.to_owned());
+    }
+}
+
 /// The representations of answers that one proxy forwards.
 ///
 /// A proxy holds one policy for its whole lifetime, so the surface it
@@ -122,8 +208,9 @@ pub enum OutputPolicy {
 impl OutputPolicy {
     /// One page of the tool listing, as this policy advertises it.
     ///
-    /// `Text` removes `output_schema` from every tool; all other fields of
-    /// the page and of its tools stay as received.
+    /// `Text` removes `output_schema` from every tool and shortens each input schema to its
+    /// dialect, type, required names and the types and description of each property; all
+    /// other fields of the page and of its tools stay as received.
     #[must_use]
     pub fn select_listing(self, mut listing: ListToolsResult) -> ListToolsResult {
         match self {
@@ -131,6 +218,7 @@ impl OutputPolicy {
             Self::Text => {
                 for tool in &mut listing.tools {
                     tool.output_schema = None;
+                    tool.input_schema = Arc::new(compact_input_schema(&tool.input_schema));
                 }
             }
         }
@@ -330,6 +418,47 @@ mod tests {
         );
         assert_eq!(selected.next_cursor.as_deref(), Some("page-2"));
         assert_eq!(selected.meta, Some(meta("page")));
+    }
+
+    #[test]
+    fn text_writes_an_input_schema_as_types_and_descriptions() {
+        let schema = object(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"Address": {"type": "string", "pattern": "^rift:"}},
+            "examples": [{"symbol": "rift://symbol/a"}],
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "description": "One address, or a list.",
+                    "oneOf": [
+                        {"$ref": "#/$defs/Address"},
+                        {"type": "array", "items": {"$ref": "#/$defs/Address"}}
+                    ]
+                },
+                "source": {
+                    "description": "One source.",
+                    "anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}]
+                },
+                "page": {"description": "Page.", "type": "integer", "minimum": 1}
+            },
+            "additionalProperties": false,
+            "required": ["symbol"]
+        }));
+        let tool = Tool::new("symbols", "describes the tool", schema);
+        let selected = OutputPolicy::Text.select_listing(listing(vec![tool]));
+        assert_eq!(
+            serde_json::Value::Object((*selected.tools[0].input_schema).clone()),
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": ["string", "array"], "description": "One address, or a list."},
+                    "source": {"type": "string", "description": "One source."},
+                    "page": {"type": "integer", "description": "Page."}
+                },
+                "required": ["symbol"]
+            })
+        );
     }
 
     #[test]
