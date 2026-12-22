@@ -651,10 +651,7 @@ pub(crate) async fn captured_seed(
     let identity = query::iri(row, "symbol")?;
     let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity);
-    assert!(
-        answer["view"]["id"].is_string(),
-        "captured query selection: {answer}"
-    );
+    assert!(answer["total"].is_u64(), "query page counts: {answer}");
     Ok(identity.to_owned())
 }
 
@@ -721,10 +718,8 @@ pub(crate) async fn syntax_rows(
     let mut pages = None;
     loop {
         let answer = query_after_population(client, &params).await?;
-        let page = answer["pagination"]["page"].as_u64().ok_or("syntax page")?;
-        let total_pages = answer["pagination"]["pages"]
-            .as_u64()
-            .ok_or("syntax pages")?;
+        let page = answer["page"].as_u64().ok_or("syntax page")?;
+        let total_pages = answer["pages"].as_u64().ok_or("syntax pages")?;
         assert_eq!(page, params.page, "syntax page preserves selection");
         if let Some(expected) = pages {
             assert_eq!(total_pages, expected, "syntax page count is stable");
@@ -735,13 +730,5 @@ pub(crate) async fn syntax_rows(
             return Ok(rows);
         }
         params.page += 1;
-        let revision = answer["revision"].as_str().ok_or("syntax revision")?;
-        if let Some(selected) = &params.revision {
-            assert_eq!(
-                selected.to_string(),
-                revision,
-                "syntax pages preserve state"
-            );
-        }
     }
 }

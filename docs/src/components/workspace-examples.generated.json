@@ -502,13 +502,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 5
-        }
+        "total": 5,
+        "page": 1,
+        "pages": 1
       }
     },
     "name-prefix": {
@@ -555,13 +551,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 2
-        }
+        "total": 2,
+        "page": 1,
+        "pages": 1
       }
     },
     "symbol-name": {
@@ -597,13 +589,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "full-text": {
@@ -677,13 +665,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 3
-        }
+        "total": 3,
+        "page": 1,
+        "pages": 1
       }
     },
     "regex": {
@@ -732,13 +716,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "edge-provider": {
@@ -757,8 +737,7 @@
         "answer": {
           "result": "boolean",
           "value": true
-        },
-        "revision": "0000000000000001.0"
+        }
       }
     },
     "physical-usages": {
@@ -800,13 +779,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "references": {
@@ -836,13 +811,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "calls": {
@@ -884,13 +855,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 3
-        }
+        "total": 3,
+        "page": 1,
+        "pages": 1
       }
     },
     "binary-calls": {
@@ -925,13 +892,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "transitive-references": {
@@ -973,13 +936,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 3
-        }
+        "total": 3,
+        "page": 1,
+        "pages": 1
       }
     },
     "changes": {
@@ -1015,13 +974,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "commits": {
@@ -1070,13 +1025,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 2
-        }
+        "total": 2,
+        "page": 1,
+        "pages": 1
       }
     },
     "edge-provider-set": {
@@ -1121,13 +1072,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 2
-        }
+        "total": 2,
+        "page": 1,
+        "pages": 1
       }
     },
     "local-symbol": {
@@ -1514,30 +1461,27 @@
         "to": {
           "value": "worktree=.&revision=HEAD",
           "worktree": "/work/example-project",
-          "ref": "HEAD",
           "commit": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "changes": [
           {
             "kind": "modified",
+            "symbol": "rift://symbol/rust/example_project/config#load_config",
             "before": {
-              "fqdn": "rift://symbol/rust/example_project/config#load_config",
               "source": "rift://source?namespace=local&revision=d8bc99be30575088d7f2088934a281819ce3635e&path=src/config.rs#218-361",
+              "path": "src/config.rs",
               "line": 11
             },
             "after": {
-              "fqdn": "rift://symbol/rust/example_project/config#load_config",
               "source": "rift://source?namespace=local&revision=b51a65d983433485b72ceff124d75ccf6bf9c6fb&path=src/config.rs#218-361",
+              "path": "src/config.rs",
               "line": 11
             }
           }
         ],
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 1
-        }
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "source-bytes": {
@@ -1748,13 +1692,9 @@
             }
           ]
         },
-        "revision": "0000000000000001.0",
-        "pagination": {
-          "page": 1,
-          "pages": 4,
-          "max_results": 10,
-          "total": 31
-        }
+        "total": 31,
+        "page": 1,
+        "pages": 4
       }
     },
     "flows": {
@@ -2142,13 +2082,9 @@
             }
           ]
         },
-        "revision": "0000000000000002.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 2
-        }
+        "total": 2,
+        "page": 1,
+        "pages": 1
       }
     },
     "pinned-package": {
@@ -2215,13 +2151,9 @@
             }
           ]
         },
-        "revision": "0000000000000002.0",
-        "pagination": {
-          "page": 1,
-          "pages": 1,
-          "max_results": 10,
-          "total": 3
-        }
+        "total": 3,
+        "page": 1,
+        "pages": 1
       }
     },
     "missing-symbol": {

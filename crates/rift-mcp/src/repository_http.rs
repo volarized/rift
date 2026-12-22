@@ -1993,7 +1993,7 @@ mod tests {
             if let [id] = ids.as_slice() {
                 break (
                     rift_protocol::read::SymbolAddress::parse(id)?,
-                    response.structured_content.as_ref().ok_or("query result")?["revision"].clone(),
+                    response.structured_content.as_ref().ok_or("query result")?["context"]["worktree"].clone(),
                 );
             }
             if ids.len() > 1 || tokio::time::Instant::now() >= deadline {
@@ -2861,7 +2861,7 @@ mod tests {
         let cedar = repository_symbol(&server, &linked, "cedar").await?;
         assert_ne!(
             amber.revision, cedar.revision,
-            "each worktree keeps its own tree revision"
+            "each worktree answers from its own folder"
         );
         let registry = server
             .repository_workspaces

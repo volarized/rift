@@ -932,17 +932,15 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
     };
     let first = query_after_population(&client, &params).await?;
     assert_eq!(
-        first["pagination"],
-        json!({"page": 1, "pages": 2, "max_results": 1, "total": 2}),
+        (&first["page"], &first["pages"], &first["total"]),
+        (&json!(1), &json!(2), &json!(2)),
         "{first}"
     );
-    let revision = first["revision"].clone();
     params.page = 2;
     let second = query_after_population(&client, &params).await?;
-    assert_eq!(second["revision"], revision);
     assert_eq!(
-        second["pagination"],
-        json!({"page": 2, "pages": 2, "max_results": 1, "total": 2}),
+        (&second["page"], &second["pages"], &second["total"]),
+        (&json!(2), &json!(2), &json!(2)),
         "{second}"
     );
     let first_target =
@@ -952,11 +950,10 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
     assert!(first_target < second_target, "{first}; {second}");
     params.page = 3;
     let empty = query_after_population(&client, &params).await?;
-    assert_eq!(empty["revision"], revision);
     assert!(workspace_client::query::rows(&empty)?.is_empty(), "{empty}");
     assert_eq!(
-        empty["pagination"],
-        json!({"page": 3, "pages": 2, "max_results": 1, "total": 2}),
+        (&empty["page"], &empty["pages"], &empty["total"]),
+        (&json!(3), &json!(2), &json!(2)),
         "{empty}"
     );
     client.cancel().await?;
@@ -1103,7 +1100,7 @@ async fn test_python_static_inventory_survives_dependency_context_and_many_symbo
             let params = QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local, query: format!("SELECT ?from ?to {{ ?from :{predicate} ?to }}"), language: QueryLanguage::Sparql, ..Default::default() };
             let answer = query_after_population(&client, &params).await?;
-            assert_eq!(answer["pagination"]["total"], json!(70), "{predicate}: {answer}");
+            assert_eq!(answer["total"], json!(70), "{predicate}: {answer}");
         }
         client.cancel().await?;
         task.await?;

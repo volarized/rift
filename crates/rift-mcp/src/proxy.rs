@@ -4271,8 +4271,9 @@ mod tests {
                 }
                 "search" => Ok(CallToolResult::structured(json!({
                     "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
-                    "view": {"id":"claims.primary", "expires_at":"2099-01-01T00:00:00Z"},
-                    "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                    "total": 0,
+                    "page": 1,
+                    "pages": 0
                 }))
                 .into()),
                 "failing" => Ok(CallToolResult::structured_error(json!({"code": "failed"})).into()),
@@ -4677,7 +4678,7 @@ mod tests {
                 )?),
             )
             .await?;
-        let primary: rift_protocol::query::QueryResult = serde_json::from_value(
+        let primary: rift_protocol::query::QueryToolPage = serde_json::from_value(
             primary
                 .structured_content
                 .ok_or("primary search returns structured content")?,
@@ -4689,13 +4690,7 @@ mod tests {
                 bindings: Vec::new()
             }
         );
-        assert_eq!(primary.pagination.as_ref().expect("pagination").page, 1);
-        assert_eq!(primary.pagination.as_ref().expect("pagination").pages, 0);
-        let view = primary
-            .view
-            .ok_or("primary search retains its captured view")?;
-        assert_eq!(view.id.as_str(), "claims.primary");
-        assert_eq!(view.expires_at, "2099-01-01T00:00:00Z");
+        assert_eq!((primary.page, primary.pages), (Some(1), Some(0)));
         let records = drain.queued_records();
         let completed = records
             .iter()
@@ -5229,10 +5224,9 @@ mod tests {
     }
 
     fn assert_selected_pattern(answer: CallToolResult, identity: &str) -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryResult, RdfTerm};
-        let result: QueryResult =
+        use rift_protocol::query::{QueryAnswer, QueryToolPage, RdfTerm};
+        let result: QueryToolPage =
             serde_json::from_value(answer.structured_content.ok_or("typed query result")?)?;
-        assert!(result.view.is_some());
         let QueryAnswer::Bindings { bindings, .. } = result.answer else {
             return Err("expected bindings".into());
         };
@@ -6135,7 +6129,8 @@ mod tests {
             .structured_content
             .as_ref()
             .ok_or("structured search result")?;
-        let result_view: rift_protocol::query::QueryResult = serde_json::from_value(value.clone())?;
+        let result_view: rift_protocol::query::QueryToolPage =
+            serde_json::from_value(value.clone())?;
         assert_eq!(
             result_view.answer,
             rift_protocol::query::QueryAnswer::Bindings {
@@ -6143,11 +6138,6 @@ mod tests {
                 bindings: Vec::new()
             }
         );
-        let view = result_view
-            .view
-            .ok_or("search preserves its captured view")?;
-        assert_eq!(view.id.as_str(), "claims.primary");
-        assert_eq!(view.expires_at, "2099-01-01T00:00:00Z");
         assert_eq!(result.content.len(), 1, "content must stay: {result:?}");
         Ok(())
     }

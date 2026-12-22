@@ -106,7 +106,7 @@ between symbols, resolved types, diagnostics, and history. A family no provider 
 refuses with `capability_unavailable`. Signatures and documentation travel on the symbol itself,
 covered under the `types` family.
 
-A search result carries the answer and `pagination` for paged results. An exact symbol
+A search result carries the answer, with `total`, `page` and `pages` for paged results. An exact symbol
 lookup carries each requested `symbol` and its `sources`, with `page` and `pages` when sources
 exist. Each read repeats its `context`. See [Reads](/docs/mcp#reads) for
 paging and the diagnostic records available through `rift server logs`.

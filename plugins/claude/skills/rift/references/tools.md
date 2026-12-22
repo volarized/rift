@@ -17,8 +17,8 @@ Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, `
 ## change
 
 Lists the symbols that differ between two states of the repository.
-`from` and `to` are contexts, written as in the other tools. Each names its worktree as
-in the other tools; with one checkout, each defaults to its live files.
+
+`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files.
 
 Parameters:
 
@@ -45,22 +45,20 @@ Parameters:
 
 ## feedback
 
-Sends a feedback report over HTTPS to the Rift intake, which collects and aggregates
-reports. The server sends the caller's text and any diagnostic fields named in `include`.
-The caller MUST omit secrets, personal data, and private source material. Before including
-an exact excerpt from the conversation, the caller MUST show the user that excerpt and get
-approval to send it in this report.
+Sends a report about Rift to its developers over HTTPS.
+
+Leave out secrets, personal data and private source. Show the user any exact excerpt from the conversation, and ask before you send it.
 
 Parameters:
 
-- `text` (required) - Report text sent verbatim.
-- `include` - Diagnostic fields to send alongside `text`.
+- `text` (required) - The report, up to 4,096 bytes.
+- `include` - `os`, `rift_version`.
 
 ## flows
 
 Finds the paths from one symbol to another along their edges, shortest first.
-Each step names the kind of the edge that reaches it. `page` and `max_results` page the
-flows.
+
+Each step names the kind of the edge that reaches it.
 
 Parameters:
 
@@ -72,18 +70,9 @@ Parameters:
 
 ## search
 
-The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
-and flows between them. Search supports queries in SPARQL language, and follows the
-[SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
-In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
-`:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
-`exclude` lists for several globs.
-The `context` argument supplies the default for every service. A service's
-`:context "worktree=agent-a&revision=HEAD~1"` selects its own worktree and commit.
-A query answers from the facts the selected analyses established, and `page` and
-`max_results` page every row of the answer. A read that finds no answer reports
-`no_results_found`. A query that outlasts its deadline fails and returns no rows. The
-server records missing source evidence in its operator logs.
+Runs a SPARQL query over symbols, sources, edges and commits.
+
+`SERVICE :search` finds text and names. Pass an address from the answer to `symbols`.
 
 Parameters:
 

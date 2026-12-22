@@ -255,6 +255,12 @@ impl RiftProxy {
             .backends
             .get(backend)
             .ok_or_else(|| self.registrations.refusal(backend, "search", "scope"))?;
+        let max_results = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("max_results"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(rift_protocol::read::MAX_RESULTS_DEFAULT);
         let response = owner.forward_read(request).await?;
         let Ok(CallToolResponse::Complete(result)) = &response else {
             return Ok(response);
@@ -262,7 +268,8 @@ impl RiftProxy {
         if result.is_error == Some(true) {
             return Ok(response);
         }
-        let mut answer: QueryReadResult = decode(result)?;
+        let mut answer =
+            decode::<rift_protocol::query::QueryToolResult>(result)?.into_result(max_results);
         if let QueryReadResult::Results(result) = &mut answer {
             super::candidates::restore_owner(&mut result.context, backend);
         }

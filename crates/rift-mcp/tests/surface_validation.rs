@@ -876,9 +876,10 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 structured
             };
             arms.observe(&structured);
-            let Some(page) = structured.get("pagination") else {
+            if !matches!(name, "search" | "change") || structured.get("pages").is_none() {
                 break;
-            };
+            }
+            let page = &structured;
             let page_number = page["page"].as_u64().ok_or("page number")?;
             let pages = page["pages"].as_u64().ok_or("page count")?;
             assert_eq!(page_number, expected_page, "requested page number");
@@ -1771,8 +1772,8 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
                 continue;
             }
             assert_eq!(
-                answer["pagination"],
-                json!({"page":page,"pages":total,"max_results":1,"total":total})
+                (&answer["page"], &answer["pages"], &answer["total"]),
+                (&json!(page), &json!(total), &json!(total))
             );
             assert_eq!(
                 answer["answer"]["bindings"]
@@ -1807,12 +1808,12 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
         assert_validates(input, &request, "query request");
         assert_validates(output, &answer, "query answer");
         if answer["answer"]["result"] == "boolean" {
-            assert!(answer.get("pagination").is_none());
+            assert!(answer.get("total").is_none());
         } else {
             let total = u64::from(query.contains("LIMIT 2")) * 2;
             assert_eq!(
-                answer["pagination"],
-                json!({"page":1,"pages":u64::from(total > 0),"max_results":2,"total":total})
+                (&answer["page"], &answer["pages"], &answer["total"]),
+                (&json!(1), &json!(u64::from(total > 0)), &json!(total))
             );
         }
     }

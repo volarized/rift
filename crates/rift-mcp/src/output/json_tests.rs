@@ -370,7 +370,14 @@ async fn a_query_row_names_the_worktree_of_an_iri_and_keeps_its_literals()
 
     let result = named_result(worktrees, output(LIVE)?).await?;
 
-    assert_eq!(result.structured_content, Some(row(NAMED)));
+    let mut wire = row(NAMED);
+    wire.as_object_mut()
+        .ok_or("answer object")?
+        .remove("pagination");
+    wire["total"] = 1.into();
+    wire["page"] = 1.into();
+    wire["pages"] = 1.into();
+    assert_eq!(result.structured_content, Some(wire));
     let text = text_of_result(&result).ok_or("answer text")?;
     assert_eq!(text, expected_text);
     assert_eq!(text.matches(NAMED).count(), 2, "{text}");

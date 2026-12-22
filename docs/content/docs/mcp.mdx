@@ -253,7 +253,7 @@ author, timestamp, revision, and ordered paths. SPARQL chooses which fields to p
 ### Paging
 
 `page` starts at 1 and defaults to 1. `max_results` defaults to 10. The response carries
-`pagination: { page, pages, max_results, total }`. A page past the last returns an empty list.
+`total`, `page` and `pages`. A page past the last returns an empty list.
 Keep the same context on later pages. Live files can change between pages, so an entry can
 repeat or be missed. SPARQL `LIMIT` and `OFFSET` bound the result set before paging.
 `ASK` returns a boolean without pagination.

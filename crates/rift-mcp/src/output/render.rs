@@ -86,9 +86,15 @@ pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextErro
     Ok(out.finish())
 }
 
-impl Render for rift_protocol::change::ChangeResult {
+impl Render for rift_protocol::change::ChangeToolResult {
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
-        Some(serde::Deserialize::deserialize(structured))
+        let max_results = self.max_results;
+        Some(
+            <Self as serde::Deserialize>::deserialize(structured).map(|mut answer| {
+                answer.max_results = max_results;
+                answer
+            }),
+        )
     }
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {

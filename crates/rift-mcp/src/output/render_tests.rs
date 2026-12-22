@@ -4012,7 +4012,8 @@ fn a_change_answer_names_both_states_under_its_title() {
         },
     };
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text,
@@ -4106,7 +4107,8 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
         },
     );
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text,
@@ -4138,7 +4140,8 @@ fn a_change_answer_past_its_last_page_names_the_page_and_the_total() {
         },
     );
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text.lines().next(),

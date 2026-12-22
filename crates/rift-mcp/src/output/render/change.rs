@@ -1,7 +1,6 @@
 //! Text of `change` answers.
 
-use rift_protocol::change::{ChangeKind, ChangeResult, ContributionChange};
-use rift_protocol::identity::SourceTarget;
+use rift_protocol::change::{ChangeEntry, ChangeKind, ChangeToolResult};
 
 use super::layout::{aligned_rows, context_lines, counted, page_fact};
 use super::symbol::{indented, place};
@@ -15,8 +14,8 @@ const AFTER: &str = "after";
 /// Writes the answer: the title with its row range and page, the two states, then one head
 /// and its side rows per change. Kinds line up across the heads, and sides and places across
 /// the side rows, over the whole answer.
-pub(super) fn answer(out: &mut TextWriter, answer: &ChangeResult) -> Result<(), TextError> {
-    let pagination = &answer.pagination;
+pub(super) fn answer(out: &mut TextWriter, answer: &ChangeToolResult) -> Result<(), TextError> {
+    let pagination = &answer.pagination();
     let shown = answer.changes.len();
     if pagination.total == 0 {
         title_empty(out, shown, pagination)?;
@@ -99,15 +98,12 @@ struct Side {
 }
 
 /// The sides a change has: `before` when it was present before, `after` when it is after.
-fn sides(change: &ContributionChange) -> Vec<Side> {
+fn sides(change: &ChangeEntry) -> Vec<Side> {
     [(BEFORE, &change.before), (AFTER, &change.after)]
         .into_iter()
         .filter_map(|(label, side)| {
             let side = side.as_ref()?;
-            let path = match side.source.target() {
-                SourceTarget::Path(path) => Some(path.as_str()),
-                _ => None,
-            };
+            let path = (!side.path.is_empty()).then_some(side.path.as_str());
             Some(Side {
                 label,
                 place: place(path, side.line).unwrap_or_default(),
@@ -127,12 +123,16 @@ const fn kind(kind: ChangeKind) -> &'static str {
 }
 
 /// The symbol address of a change, or the source of its first side when it has none.
-fn address(change: &ContributionChange) -> String {
-    let side = change.after.as_ref().or(change.before.as_ref());
-    side.map(|side| {
-        side.fqdn
-            .as_ref()
-            .map_or_else(|| side.source.to_string(), ToString::to_string)
-    })
-    .unwrap_or_default()
+fn address(change: &ChangeEntry) -> String {
+    change.symbol.as_ref().map_or_else(
+        || {
+            change
+                .after
+                .as_ref()
+                .or(change.before.as_ref())
+                .map(|side| side.source.to_string())
+                .unwrap_or_default()
+        },
+        ToString::to_string,
+    )
 }

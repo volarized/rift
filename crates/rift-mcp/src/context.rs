@@ -143,7 +143,10 @@ impl ResolvedContext {
             ContextReads::Commit(named) => (
                 None,
                 None,
-                named.reference().map(str::to_owned),
+                named
+                    .reference()
+                    .filter(|name| name.starts_with("refs/"))
+                    .map(str::to_owned),
                 Some(named.revision().commit_id()),
             ),
         };

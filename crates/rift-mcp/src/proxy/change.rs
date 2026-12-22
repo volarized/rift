@@ -2,7 +2,7 @@
 //! backend of that project compares the two states.
 
 use rift_error::{RiftError, errors};
-use rift_protocol::change::{ChangeParams, ChangeResult};
+use rift_protocol::change::{ChangeParams, ChangeToolResult};
 use rift_protocol::context::ReadContext;
 use rift_protocol::identity::SourceNamespace;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -33,21 +33,21 @@ fn change_project(params: &ChangeParams) -> Result<Option<&str>, RiftError> {
 ///
 /// # Errors
 /// Returns the refusal of a source address that exceeds its encoded limit once qualified.
-fn qualify(answer: &mut ChangeResult, project: &str) -> Result<(), RiftError> {
+fn qualify(answer: &mut ChangeToolResult, project: &str) -> Result<(), RiftError> {
     for context in [answer.from.as_mut(), answer.to.as_mut()]
         .into_iter()
         .flatten()
     {
         context.value = context.value.clone().with_project(Some(project));
     }
-    let identities = answer
+    let sides = answer
         .changes
         .iter_mut()
         .flat_map(|change| [change.before.as_mut(), change.after.as_mut()])
         .flatten();
-    for identity in identities {
-        if identity.source.namespace() == SourceNamespace::Local {
-            identity.source = identity.source.with_selector("project", project)?;
+    for side in sides {
+        if side.source.namespace() == SourceNamespace::Local {
+            side.source = side.source.with_selector("project", project)?;
         }
     }
     Ok(())
@@ -100,8 +100,11 @@ impl RiftProxy {
                 .violation("project response has no structured result")
                 .error()
         })?;
-        let mut answer: ChangeResult = serde_json::from_value(structured)
+        let mut answer: ChangeToolResult = serde_json::from_value(structured)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        answer.max_results = params
+            .max_results
+            .unwrap_or(rift_protocol::read::MAX_RESULTS_DEFAULT);
         qualify(&mut answer, &project)?;
         let response = crate::output::Json(answer)
             .into_call_tool_result()
