@@ -1572,6 +1572,26 @@ fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
         (codex.name.as_deref(), codex.created),
         WorktreeState::Queued,
     )?;
+    let synced = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-1"],
+    )?;
+    assert!(synced.status.success(), "{synced:?}");
+    let views = || -> Result<i64, Box<dyn std::error::Error>> {
+        let database = rift_index::DatabaseName::Index.path(&main.join(".git/.rift"));
+        let connection = rusqlite::Connection::open_with_flags(
+            database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(connection.query_row(
+            "SELECT COUNT(DISTINCT registration) FROM repo_views",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let views_before = views()?;
+    assert!(views_before >= 1, "the sync stored a checkout view");
     let records = main.join(".git/.rift/worktree-state");
     let record = records.join("linked-codex-1.json");
     assert!(record.exists(), "the state is stored: {record:?}");
@@ -1598,6 +1618,10 @@ fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
     assert!(
         !record.exists(),
         "prune deletes the removed worktree's state"
+    );
+    assert!(
+        views()? < views_before,
+        "prune deletes the removed worktree's index views"
     );
     Ok(())
 }

@@ -369,7 +369,7 @@ pub(super) enum ServerOutcome {
 /// How many worktrees a server holds against its limit, and how far their indexes are.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct WorktreeStatus {
-    /// Worktrees the server holds: indexed, indexing or queued.
+    /// Workspace slots the running server holds now.
     held: u64,
     /// The most worktrees the server holds (`server.workspaces`).
     limit: u64,
@@ -391,21 +391,26 @@ pub(crate) struct IndexingWorktree {
 }
 
 impl WorktreeStatus {
-    /// Reads the stored worktree states of the repository at `root`; `None` outside Git or
-    /// when they cannot be read.
-    fn read(root: &Path, limit: u64) -> Option<Self> {
+    /// Reads the stored worktree states of the repository at `root`, with `held` the slots
+    /// the running server holds now; `None` outside Git or when they cannot be read. A
+    /// worktree the server released while idle is no longer held, whatever its stored state.
+    fn read(root: &Path, limit: u64, held: u64) -> Option<Self> {
         let entries = rift_mcp::index_management::worktree_states(root).ok()?;
-        Some(Self::from_entries(&entries, limit)).filter(|status| status.total > 0)
+        Some(Self::from_entries(&entries, limit, held)).filter(|status| status.total > 0)
     }
 
-    fn from_entries(entries: &[rift_mcp::index_management::WorktreeEntry], limit: u64) -> Self {
+    fn from_entries(
+        entries: &[rift_mcp::index_management::WorktreeEntry],
+        limit: u64,
+        held: u64,
+    ) -> Self {
         use rift_mcp::index_management::WorktreeState;
         let count = |keep: &dyn Fn(&WorktreeState) -> bool| {
             u64::try_from(entries.iter().filter(|entry| keep(&entry.state)).count())
                 .unwrap_or(u64::MAX)
         };
         Self {
-            held: count(&|state| !matches!(state, WorktreeState::NotIndexed)),
+            held,
             limit,
             total: u64::try_from(entries.len()).unwrap_or(u64::MAX),
             indexed: count(&|state| matches!(state, WorktreeState::Indexed { .. })),
@@ -606,7 +611,7 @@ pub(super) async fn run(
             output.report("server list", &listing);
             Ok(None)
         }
-        ServerCommand::Status => Ok(Some(status(root))),
+        ServerCommand::Status => Ok(Some(status(root).await)),
         ServerCommand::Logs {
             follow,
             tail,
@@ -645,15 +650,29 @@ fn foreground_root(root: &Path) -> Result<std::path::PathBuf, RiftError> {
 
 /// Reports the workspace's lock state without changing it.
 ///
-/// One probe, no HTTP request, no mutation: a stale document stays in
-/// place for the next `rift mcp` or `rift server start` to replace.
-fn status(root: &Path) -> ServerOutcome {
-    match probe(root) {
+/// One probe and, for a serving process, one status request for the slots it holds, no
+/// mutation: a stale document stays in place for the next `rift mcp` or `rift server start`
+/// to replace.
+async fn status(root: &Path) -> ServerOutcome {
+    let presence = probe(root);
+    let held = match &presence {
+        ServerPresence::Serving(lock) => rift_mcp::request_status(lock, root)
+            .await
+            .and_then(|status| status.held_workspaces),
+        _ => None,
+    };
+    outcome(root, presence, held)
+}
+
+/// The outcome `presence` names; `held` is the workspace slots the serving process reports.
+fn outcome(root: &Path, presence: ServerPresence, held: Option<u64>) -> ServerOutcome {
+    match presence {
         ServerPresence::Serving(lock) => ServerOutcome::Serving {
             port: lock.port,
             pid: lock.pid,
             version: lock.identity.version,
-            worktrees: WorktreeStatus::read(root, lock.server.workspaces),
+            worktrees: held
+                .and_then(|held| WorktreeStatus::read(root, lock.server.workspaces, held)),
         },
         ServerPresence::Starting => ServerOutcome::Starting {
             pid: rift_mcp::election_record(&rift_mcp::repository::serving_state_directory(root))
@@ -2366,7 +2385,7 @@ mod tests {
         await_serving, await_serving_with_probe, await_stopped, await_stopped_with_probe,
         current_executable, discard_stale_document, end_process, foreground_refused,
         later_stages_reserve, log_flush_end_reserve, logs_mode, logs_query, print_logs,
-        request_stop, restricted_query, start_detached, start_mode, status, stop, stop_log_drain,
+        request_stop, restricted_query, start_detached, start_mode, stop, stop_log_drain,
         token_check,
     };
     use rift_error::errors;
@@ -2529,6 +2548,11 @@ mod tests {
             assert_eq!(stage["remaining"], "3.9s", "{stage}");
         }
         Ok(())
+    }
+
+    /// The outcome of one probe, without asking the server for its slots.
+    fn observed(root: &Path) -> ServerOutcome {
+        super::outcome(root, super::probe(root), None)
     }
 
     fn holder() -> ServerLock {
@@ -3058,7 +3082,7 @@ mod tests {
         let (_listener, port) = answering_port()?;
         guard.publish(&holder_on(port))?;
         assert_eq!(
-            status(directory.path()),
+            observed(directory.path()),
             ServerOutcome::Serving {
                 port,
                 pid: 4_242,
@@ -3074,7 +3098,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let _guard = rift_mcp::claim(directory.path())?;
         assert_eq!(
-            status(directory.path()),
+            observed(directory.path()),
             ServerOutcome::Starting {
                 pid: Some(std::process::id())
             }
@@ -3088,7 +3112,7 @@ mod tests {
         let guard = rift_mcp::claim(directory.path())?;
         guard.publish(&holder_on(dead_port()?))?;
         assert_eq!(
-            status(directory.path()),
+            observed(directory.path()),
             ServerOutcome::Stale {
                 reason: super::StaleCause::PortUnreachable { pid: 4_242 }
             }
@@ -3106,7 +3130,7 @@ mod tests {
         let document_path = state_directory.join(rift_protocol::lock::SERVER_LOCK_FILE_NAME);
         std::fs::write(&document_path, serde_json::to_vec(&holder())?)?;
         assert_eq!(
-            status(directory.path()),
+            observed(directory.path()),
             ServerOutcome::Stale {
                 reason: super::StaleCause::ElectionUnheld
             }
@@ -3128,7 +3152,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            status(directory.path()),
+            observed(directory.path()),
             ServerOutcome::NotRunning { folder }
         );
     }

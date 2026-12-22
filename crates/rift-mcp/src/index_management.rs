@@ -399,7 +399,7 @@ pub struct Pruned {
 }
 
 /// Removes stored Git revisions of the repository at `root` and its worktrees, and the
-/// stored state of worktrees that were removed. Every
+/// stored state and index data of worktrees that were removed. Every
 /// worktree's checked-out commit stays, and so do the commits its `[providers.history]`
 /// configuration selects. Reports `progress` as each worktree's history store is visited,
 /// counted out of the worktrees. A project outside Git prunes nothing. A worktree whose
@@ -412,6 +412,9 @@ pub struct Pruned {
 pub fn prune(root: &Path, progress: &dyn Fn(usize, usize)) -> Result<Pruned, RiftError> {
     let pruned = history::prune(root, progress)?;
     prune_removed_worktrees(root)?;
+    // The compaction drops the checkout views of removed worktrees, the generations only they
+    // referenced, and the payloads no generation references any more.
+    rift_index::WorkspaceContentCache::compact_repository(root)?;
     Ok(pruned)
 }
 
