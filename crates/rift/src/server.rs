@@ -435,7 +435,7 @@ impl WorktreeStatus {
         );
         for worktree in &self.indexing {
             text.push_str(", indexing ");
-            text.push_str(&worktree.name);
+            text.push_str(&rift_core::visible(&worktree.name));
             text.push(' ');
             text.push_str(&worktree.percent.to_string());
             text.push('%');
@@ -2689,6 +2689,22 @@ mod tests {
         Err(std::io::Error::other("this wait must not spawn again"))
     }
 
+    #[test]
+    fn worktree_status_line_escapes_the_worktree_name() {
+        let status = super::WorktreeStatus {
+            held: 1,
+            limit: 2,
+            total: 1,
+            indexed: 0,
+            indexing: vec![super::IndexingWorktree {
+                name: "a\u{1b}[31m\u{202e}b".to_owned(),
+                percent: 40,
+            }],
+        };
+        let text = status.line().render(crate::style::OutputStyle::plain());
+        assert!(text.contains("a\\u{1b}[31m\\u{202e}b"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}']));
+    }
     #[test]
     fn poll_attempt_counts_derive_from_their_windows() {
         assert_eq!(
