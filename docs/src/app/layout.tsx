@@ -1,8 +1,8 @@
 import "@/app/global.css";
 
 // Next emits the Fontsource WOFF2 files as same-origin build assets.
-import "@fontsource-variable/instrument-sans";
-import "@fontsource-variable/instrument-sans/wght-italic.css";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist/wght-italic.css";
 import "@fontsource-variable/jetbrains-mono";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";

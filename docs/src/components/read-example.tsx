@@ -1,6 +1,7 @@
 import { CodeBlock, Pre } from "fumadocs-ui/components/codeblock";
 import { ExampleTabs } from "@/components/example-tabs";
 import { TypingCode } from "@/components/typing-code";
+import { checkExampleError, type ExpectedError } from "../../scripts/check-examples";
 import generated from "./workspace-examples.generated.json";
 
 const examples = { ...generated.queries, map: generated.map };
@@ -14,12 +15,19 @@ function ExampleCode({ source, typing = false }: { source: string; typing?: bool
 }
 
 /** Request and both response forms from one MCP capture. */
-export function ReadExample({ name }: { name: keyof typeof examples }) {
+export function ReadExample({
+  name,
+  error,
+}: {
+  name: keyof typeof examples;
+  error?: ExpectedError;
+}) {
   const example: {
     arguments: object;
     text: string;
     json: unknown;
   } = examples[name];
+  checkExampleError(name, example, error);
   const query = "query" in example.arguments ? example.arguments.query : undefined;
 
   return (

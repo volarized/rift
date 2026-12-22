@@ -2,8 +2,8 @@ mod coverage;
 mod errors;
 mod typescript;
 
-use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 const USAGE: &str = "usage: cargo xtask <docs | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | cli-reference <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>... | coverage-merge --output <lcov> <lcov>...>";
 
@@ -139,6 +139,12 @@ fn export_typescript(root: &Path) -> TaskResult {
 /// workspaces into the checkout running the hook, so the capture runs without them.
 fn fixture_cargo(root: &Path) -> TaskResult<Command> {
     let mut process = cargo(root);
+    remove_repository_variables(root, &mut process)?;
+    Ok(process)
+}
+
+/// Removes the repository variables a Git hook exports from `process`.
+fn remove_repository_variables(root: &Path, process: &mut Command) -> TaskResult {
     let variables = Command::new("git")
         .current_dir(root)
         .args(["rev-parse", "--local-env-vars"])
@@ -153,7 +159,7 @@ fn fixture_cargo(root: &Path) -> TaskResult<Command> {
     for variable in String::from_utf8(variables.stdout)?.lines() {
         process.env_remove(variable);
     }
-    Ok(process)
+    Ok(())
 }
 
 /// Runs the ignored `capture_cli_reference` test, which writes or checks
@@ -185,31 +191,75 @@ fn capture_cli_reference(
     Ok(())
 }
 
+/// The only search path of the docs example capture. It holds no language server, so the
+/// map recommendations are the same on every host; a rustup proxy in `~/.cargo/bin` would
+/// count as an installed server.
+const EXAMPLES_PATH: &str = "/usr/bin:/bin";
+
+const DOCS_EXAMPLES_ARGUMENTS: [&str; 8] = [
+    "test",
+    "--locked",
+    "--profile",
+    "dev",
+    "-p",
+    "rift-mcp",
+    "--test",
+    "docs_examples",
+];
+
+/// Builds the docs example test once, then runs the capture from the built executable with
+/// [`EXAMPLES_PATH`] as its search path, so no tool of the host changes the answers.
 fn capture_docs_examples(
     root: &Path,
     mode: &str,
     capture: impl FnOnce(&mut Command) -> std::io::Result<ExitStatus>,
 ) -> TaskResult {
-    let mut process = fixture_cargo(root)?;
-    process.env("RIFT_DOCS_EXAMPLES", mode).args([
-        "test",
-        "--locked",
-        "--profile",
-        "dev",
-        "-p",
-        "rift-mcp",
-        "--test",
-        "docs_examples",
-        "--",
-        "--ignored",
-        "--exact",
-        "capture_docs_examples",
-    ]);
-    let status = capture(&mut process)?;
+    let output = cargo(root)
+        .args(DOCS_EXAMPLES_ARGUMENTS)
+        .args(["--no-run", "--message-format", "json-render-diagnostics"])
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("docs example build failed: {}", output.status).into());
+    }
+    let executable = test_executable(&String::from_utf8(output.stdout)?, "docs_examples")
+        .ok_or("Cargo built no docs_examples test executable")?;
+    let mut process = examples_command(root, mode, &executable);
+    remove_repository_variables(root, &mut process)?;
+    finish(capture(&mut process)?)
+}
+
+/// The capture test run from `executable` in the folder of its crate with the pinned path.
+fn examples_command(root: &Path, mode: &str, executable: &Path) -> Command {
+    let mut process = Command::new(executable);
+    process
+        .current_dir(root.join("crates/rift-mcp"))
+        .env("PATH", EXAMPLES_PATH)
+        .env("RIFT_DOCS_EXAMPLES", mode)
+        .args(["--ignored", "--exact", "capture_docs_examples"]);
+    process
+}
+
+fn finish(status: ExitStatus) -> TaskResult {
     if !status.success() {
         return Err(format!("docs example capture failed: {status}").into());
     }
     Ok(())
+}
+
+/// The executable of the test target `name` in Cargo's JSON build messages.
+fn test_executable(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| {
+            message["target"]["name"] == name
+                && message["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "test"))
+        })
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
 #[cfg(test)]
@@ -223,7 +273,9 @@ mod tests {
     use std::path::Path;
     use std::process::ExitStatus;
 
-    use super::{USAGE, capture_cli_reference, capture_docs_examples, export_errors, run};
+    use super::{
+        USAGE, capture_cli_reference, examples_command, export_errors, finish, run, test_executable,
+    };
 
     #[test]
     fn cli_reference_dispatches_both_modes_to_the_capture() {
@@ -285,41 +337,43 @@ mod tests {
     }
 
     #[test]
-    fn docs_examples_dispatches_both_modes_to_the_capture() {
-        let directory = tempfile::tempdir().expect("a workspace");
+    fn docs_examples_run_the_built_test_with_the_pinned_path() {
+        let root = Path::new("/work/example-project");
         for mode in ["generate", "check"] {
-            capture_docs_examples(directory.path(), mode, |process| {
-                assert_eq!(process.get_current_dir(), Some(directory.path()));
-                let environment = process.get_envs().collect::<BTreeMap<_, _>>();
-                assert_eq!(
-                    environment.get(OsStr::new("RIFT_DOCS_EXAMPLES")),
-                    Some(&Some(OsStr::new(mode)))
-                );
-                for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-                    assert_eq!(environment.get(OsStr::new(variable)), Some(&None));
-                }
-                assert!(!environment.contains_key(OsStr::new("PATH")));
-                assert_eq!(
-                    process.get_args().collect::<Vec<_>>(),
-                    [
-                        "test",
-                        "--locked",
-                        "--profile",
-                        "dev",
-                        "-p",
-                        "rift-mcp",
-                        "--test",
-                        "docs_examples",
-                        "--",
-                        "--ignored",
-                        "--exact",
-                        "capture_docs_examples",
-                    ]
-                );
-                Ok(ExitStatus::from_raw(0))
-            })
-            .expect("successful capture");
+            let process = examples_command(root, mode, Path::new("/target/docs_examples-1"));
+            assert_eq!(process.get_program(), "/target/docs_examples-1");
+            assert_eq!(
+                process.get_current_dir(),
+                Some(Path::new("/work/example-project/crates/rift-mcp"))
+            );
+            let environment = process.get_envs().collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                environment.get(OsStr::new("RIFT_DOCS_EXAMPLES")),
+                Some(&Some(OsStr::new(mode)))
+            );
+            assert_eq!(
+                environment.get(OsStr::new("PATH")),
+                Some(&Some(OsStr::new("/usr/bin:/bin")))
+            );
+            assert_eq!(
+                process.get_args().collect::<Vec<_>>(),
+                ["--ignored", "--exact", "capture_docs_examples"]
+            );
         }
+    }
+
+    #[test]
+    fn test_executable_is_the_named_test_artifact() {
+        let messages = [
+            r#"{"reason":"compiler-artifact","target":{"name":"docs_examples","kind":["lib"]},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"docs_examples","kind":["test"]},"executable":"/target/docs_examples-1"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            test_executable(&messages, "docs_examples"),
+            Some("/target/docs_examples-1".into())
+        );
+        assert_eq!(test_executable(&messages, "other"), None);
     }
 
     #[test]
@@ -328,24 +382,13 @@ mod tests {
             let error = run(&[group.to_owned(), "bad".to_owned()]).expect_err("invalid command");
             assert_eq!(error.to_string(), USAGE);
         }
-
-        let root = Path::new(".");
-        let error = capture_docs_examples(root, "check", |_| Ok(ExitStatus::from_raw(1 << 8)))
-            .expect_err("nonzero capture exit");
+        let error = finish(ExitStatus::from_raw(1 << 8)).expect_err("nonzero capture exit");
         assert!(
             error
                 .to_string()
                 .starts_with("docs example capture failed:")
         );
-        let error =
-            capture_docs_examples(root, "check", |_| Err(std::io::ErrorKind::NotFound.into()))
-                .expect_err("capture could not start");
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .map(std::io::Error::kind),
-            Some(std::io::ErrorKind::NotFound)
-        );
+        finish(ExitStatus::from_raw(0)).expect("successful capture");
     }
 
     /// The MCP tool reference shows each tool's example requests and responses and no

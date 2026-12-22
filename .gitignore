@@ -49,7 +49,6 @@ docs/public/schemas/
 /docs/public/rift.schema.json
 /docs/src/components/cli-reference.generated.d.ts
 /docs/src/components/mcp.generated.d.ts
-/docs/src/components/workspace-examples.generated.json
 
 AGENTS.md
 CLAUDE.md

@@ -1,7 +1,7 @@
 //! The server's filesystem-backed context inputs, and the dependency context read through them.
 
 use std::borrow::Cow;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,6 +59,7 @@ impl Default for ResolutionPolicy {
 /// The context inputs that answer from this machine: its files and its `PATH`.
 pub(crate) struct FilesystemInputs<'cancel> {
     policy: ResolutionPolicy,
+    search: Option<OsString>,
     /// Returns true when the read that owns these inputs should stop: no probe starts
     /// after it does, and a running probe's child is killed.
     cancelled: &'cancel (dyn Fn() -> bool + Sync),
@@ -69,6 +70,7 @@ impl FilesystemInputs<'static> {
     pub(crate) const fn new(policy: ResolutionPolicy) -> Self {
         Self {
             policy,
+            search: None,
             cancelled: &never_cancelled,
         }
     }
@@ -80,7 +82,18 @@ impl<'cancel> FilesystemInputs<'cancel> {
         policy: ResolutionPolicy,
         cancelled: &'cancel (dyn Fn() -> bool + Sync),
     ) -> Self {
-        Self { policy, cancelled }
+        Self {
+            policy,
+            search: None,
+            cancelled,
+        }
+    }
+
+    /// Resolves probes on the same search path used to select the executable.
+    #[must_use]
+    pub(crate) fn with_search_path(mut self, search: Option<&OsStr>) -> Self {
+        self.search = search.map(OsStr::to_owned);
+        self
     }
 }
 
@@ -165,7 +178,15 @@ impl ContextInputs for FilesystemInputs<'_> {
                 "program must be a bare name resolved on PATH",
             ));
         }
-        let mut process = Command::new(program);
+        let mut process = if let Some(search) = &self.search {
+            let executable = which::which_in(program, Some(search), &command.working_directory)
+                .map_err(|error| failure(program, format!("failed to resolve: {error}")))?;
+            let mut process = Command::new(executable);
+            process.env("PATH", search);
+            process
+        } else {
+            Command::new(program)
+        };
         process
             .args(&command.arguments)
             .current_dir(&command.working_directory)

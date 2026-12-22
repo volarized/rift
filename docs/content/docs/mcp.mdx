@@ -109,6 +109,10 @@ collected release answers. This request finds `beacon` in the example package `d
 
 <ReadExample name="package-scope" />
 
+With `version` set to `1.0.0`, the request reads that release alongside the project:
+
+<ReadExample name="pinned-package" />
+
 An entry for a package the workspace already depends on replaces that dependency for this read.
 The server refuses a `:packages` value written as a plain string, an entry that names no
 `registry`, and `:packages` beside the `local` scope or a git revision. A workspace whose [`[search] default_scope`](/docs/developer/configuration#search)
@@ -162,6 +166,10 @@ scope remain separate rows. Its enclosing declaration, when available, is a sepa
 <ReadExample name="references" />
 
 <ReadExample name="calls" />
+
+The binary's `main` calls `load_default_config`:
+
+<ReadExample name="binary-calls" />
 
 A `+` path follows references through any number of steps. `parse_config` is referenced by
 `load_config`, which `load_default_config` references in turn, so both callers appear:
@@ -298,7 +306,7 @@ The result's `revision` names the publication shared by candidates and proven ab
 
 A malformed symbol address fails validation before lookup.
 
-<ReadExample name="malformed-symbol" />
+<ReadExample name="malformed-symbol" error="invalid_request" />
 
 <McpTool name="symbols" />
 
@@ -313,12 +321,7 @@ as base64 `blob`. Unavailable bytes produce a resource error.
 Use `search` to query syntax metadata for a symbol. `:SyntaxElement` records the grammar kind,
 byte range and exact source text. `symbols` reads the symbol's candidates and requested metadata.
 
-```sparql
-SELECT ?kind ?source {
-  ?element a :SyntaxElement ; :of ?symbol ; :kind ?kind ; :source ?source .
-  ?symbol :name "load_config" .
-}
-```
+<ReadExample name="source-syntax" />
 
 ## Edges [#tool-edges]
 

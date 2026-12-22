@@ -3665,8 +3665,37 @@ fn a_flow_names_each_step_with_its_kind_and_place() {
             "context: worktree=. (main worktree)",
             "",
             "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
-            "↳ calls | rift://symbol/rust/example_project/config#load_config | src/config.rs:11",
+            "↳ calls | rift://symbol/rust/example_project/config#load_config  | src/config.rs:11",
             "↳ calls | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
+        ],
+    );
+}
+
+#[test]
+fn a_flow_aligns_its_hops_around_a_standard_library_hop() {
+    use rift_protocol::mcp_flows::CandidateFlow;
+
+    let mut std_step = config_step("read_to_string", Some("calls"), Some(382));
+    std_step.symbol =
+        rift_protocol::read::SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")
+            .expect("address");
+    std_step.path = Some(rift_protocol::read::ProjectPath("std/src/fs.rs".to_owned()));
+    let answer = walked_flows(vec![CandidateFlow {
+        steps: vec![
+            config_step("load_default_config", None, Some(17)),
+            config_step("load_config", Some("calls"), Some(11)),
+            std_step,
+        ],
+    }]);
+    golden(
+        &answer,
+        &[
+            "flow 1 (2 hops):",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
+            "↳ calls | rift://symbol/rust/example_project/config#load_config | src/config.rs:11",
+            "↳ calls | rift://symbol/rust/std/fs#read_to_string              | std/src/fs.rs:382",
         ],
     );
 }
@@ -3702,8 +3731,8 @@ fn two_flows_each_carry_their_context_a_blank_line_between_them() {
             "context: worktree=. (main worktree)",
             "",
             "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
-            "↳ references | rift://symbol/rust/example_project/config#load_config | src/config.rs",
-            "↳ edge | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
+            "↳ references | rift://symbol/rust/example_project/config#load_config  | src/config.rs",
+            "↳ edge       | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
         ],
     );
 }
