@@ -453,6 +453,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.server.context_required",
                 "rift.server.context_revision_range",
                 "rift.server.context_staged_with_revision",
+                "rift.cli.index_worktree_unknown",
                 "rift.server.context_worktree_unknown",
                 "rift.server.read_invalid",
                 "rift.server.read_selection",
@@ -589,6 +590,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.index_operation_incomplete",
                 "rift.cli.index_sync_failed",
                 "rift.cli.index_sync_served",
+                "rift.cli.index_worktree_limit",
             ],
         ),
         (
