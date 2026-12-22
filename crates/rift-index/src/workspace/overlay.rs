@@ -14,7 +14,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use rift_core::ProjectPath;
+use rift_core::{FileKey, ProjectPath};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 
@@ -23,8 +23,8 @@ use rift_analysis::documentation::DocumentationCollection;
 
 use super::widen::Structure;
 use super::{
-    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, SharedFiles, SymbolDeclarations,
-    TextSourceFile, WorkspaceIndex, built_contents_with_owner,
+    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, Resolution, SharedFiles,
+    SymbolDeclarations, TextSourceFile, WorkspaceIndex, built_contents_resolving,
 };
 
 /// The publication of the main checkout that an overlay index builds on.
@@ -435,6 +435,7 @@ impl WorkspaceIndex {
         (root, owner): (PathBuf, SymbolNamespace),
         contents: &IndexContents,
         (composition, limits, language, text_inclusion, (cache, lineage, proof)): IndexParts,
+        prior: Option<&Self>,
     ) -> Result<Self, RiftError> {
         let (contents, frameworks, promoted) =
             contents.reframed_over(base.index(), &language, limits.syntax())?;
@@ -452,7 +453,94 @@ impl WorkspaceIndex {
         )?
         .over(base.clone(), removed)
         .with_shared_reads(reads)
-        .resolve_edges()
+        .resolved_after(prior)
+    }
+
+    /// This overlay with its edges resolved: the edges of `prior`, an earlier build of the
+    /// same tree, when this overlay answers for exactly the tree that build resolved, and
+    /// otherwise a resolution of the invalidated files over the base.
+    fn resolved_after(self, prior: Option<&Self>) -> Result<Self, RiftError> {
+        match prior.filter(|prior| self.holds_tree_resolved_by(prior)) {
+            Some(prior) => Ok(self.carrying_resolution_of(prior)),
+            None => {
+                self.resolve_edges_after(prior.and_then(Self::resolved_edges).map(AsRef::as_ref))
+            }
+        }
+    }
+
+    /// Whether this overlay lies over the tree `prior` resolved: the same base, the same
+    /// shadowed, moved and invalidated paths, the same bytes in every file the overlay
+    /// holds, and the same build observations. The resolution reads nothing else, so its
+    /// result is `prior`'s. A rescan that finds the bytes it read before meets this.
+    fn holds_tree_resolved_by(&self, prior: &Self) -> bool {
+        let (
+            IndexLayer::Overlay {
+                base,
+                shadowed,
+                invalidated,
+                moved,
+                ..
+            },
+            IndexLayer::Overlay {
+                base: prior_base,
+                shadowed: prior_shadowed,
+                invalidated: prior_invalidated,
+                moved: prior_moved,
+                edges: Some(_),
+                ..
+            },
+        ) = (&self.layer, &prior.layer)
+        else {
+            return false;
+        };
+        Arc::ptr_eq(base.index(), prior_base.index())
+            && self.root == prior.root
+            && self.build_path_requests == prior.build_path_requests
+            && self.build_paths == prior.build_paths
+            && (Arc::ptr_eq(shadowed, prior_shadowed) || shadowed == prior_shadowed)
+            && (Arc::ptr_eq(invalidated, prior_invalidated) || invalidated == prior_invalidated)
+            && (Arc::ptr_eq(moved, prior_moved) || moved == prior_moved)
+            && same_held_bytes(self.files.own(), prior.files.own(), |file| {
+                (file.source_content(), file.executable(), file.file_key())
+            })
+            && same_held_bytes(self.text_files.own(), prior.text_files.own(), |file| {
+                (&file.content, file.executable, &file.file_key)
+            })
+            && same_held_bytes(
+                self.framework_sources.own(),
+                prior.framework_sources.own(),
+                |file| (&file.content, file.executable, &file.file_key),
+            )
+            && same_held_bytes(self.left_out.own(), prior.left_out.own(), |state| {
+                (&state.source, state.executable, &state.content)
+            })
+            && self
+                .raw_syntax
+                .own()
+                .keys()
+                .eq(prior.raw_syntax.own().keys())
+            && self.notebooks.own().keys().eq(prior.notebooks.own().keys())
+    }
+
+    /// Takes the resolved edges and the replaced documentation of `prior`, the build of
+    /// the tree this overlay holds again.
+    fn carrying_resolution_of(mut self, prior: &Self) -> Self {
+        if let (
+            IndexLayer::Overlay {
+                edges, replaced, ..
+            },
+            IndexLayer::Overlay {
+                edges: prior_edges,
+                replaced: prior_replaced,
+                ..
+            },
+        ) = (&mut self.layer, &prior.layer)
+        {
+            edges.clone_from(prior_edges);
+            replaced.clone_from(prior_replaced);
+            self.documentation_layer = OnceLock::new();
+        }
+        self
     }
 
     /// Records `reads` as this overlay's own reads of the files it shares with its base.
@@ -463,6 +551,36 @@ impl WorkspaceIndex {
             *reads = Arc::new(shared);
         }
         self
+    }
+
+    /// Whether this index reads the file at `path` from its base: an overlay holds no file
+    /// of its own there. An index that holds every file takes none.
+    #[must_use]
+    pub fn takes_from_base(&self, path: &ProjectPath) -> bool {
+        self.base().is_some()
+            && self.files.get(path).is_some()
+            && !self.files.own().contains_key(path)
+    }
+
+    /// Whether this index takes the file at `path` from its base, and the base holds it as
+    /// exactly the committed blob `blob`. The repository content table already holds the
+    /// syntax facts of such a blob: the base's own build derived and stored them, so a
+    /// repository seed leaves the file out instead of reading, restoring and storing it
+    /// again. An index that holds every file takes none.
+    #[must_use]
+    pub(crate) fn takes_committed_blob_from_base(
+        &self,
+        path: &str,
+        blob: rift_core::GitBlobId,
+    ) -> bool {
+        self.base().is_some()
+            && !self.files.own().contains_key(path)
+            && self.files.get(path).is_some_and(|file| {
+                matches!(
+                    file.file_key().capture_identity(),
+                    Some(rift_core::FileIdentity::Blob { id, .. }) if id == blob
+                )
+            })
     }
 
     /// This tree's own reads of the files it shares with the base, when `path` is one of
@@ -706,7 +824,18 @@ impl WorkspaceIndex {
     /// # Errors
     ///
     /// Returns the build error of the resolution when the tree does not index.
-    pub fn resolve_edges(mut self) -> Result<Self, RiftError> {
+    pub fn resolve_edges(self) -> Result<Self, RiftError> {
+        self.resolve_edges_after(None)
+    }
+
+    /// Resolves the edges of this overlay's tree as [`Self::resolve_edges`] does, taking
+    /// the prepared Rust modules of `prior`, the resolution of an earlier build of this
+    /// overlay, when every file and input they read is as it was: a build that finds the
+    /// tree it published prepares nothing again.
+    fn resolve_edges_after(
+        mut self,
+        prior: Option<&WorkspaceSemantics>,
+    ) -> Result<Self, RiftError> {
         let IndexLayer::Overlay {
             base, invalidated, ..
         } = &self.layer
@@ -731,12 +860,18 @@ impl WorkspaceIndex {
             partial: false,
             shared: SharedFiles::default(),
         };
-        let built = built_contents_with_owner(
+        // Rust namespace lookups use the whole tree even when a module is added or
+        // removed. Only the invalidated files need primary and late Rust passes.
+        let built = built_contents_resolving(
             (&self.root, &self.owner),
             contents.sorted(),
             self.limits,
             Some(base.semantics.as_ref()),
             (&self.content_cache, &|| false),
+            Resolution {
+                paths: Some(invalidated.as_ref()),
+                preparation: prior,
+            },
         )?;
         let replaced = self.replaced_documentation(&built.semantics)?;
         if let IndexLayer::Overlay {
@@ -885,6 +1020,28 @@ impl WorkspaceIndex {
     pub fn owned_bytes(&self) -> usize {
         Self::indexed_bytes(self.files.own(), self.text_files.own(), self.left_out.own())
     }
+}
+
+/// Whether two maps of held files name the same paths and hold the same bytes, executable
+/// bit and file key at each, as `bytes` reads them. The key is what the resolved uses state
+/// as their source, so bytes held again under a new key are not the tree resolved before.
+fn same_held_bytes<Value>(
+    held: &BTreeMap<ProjectPath, Value>,
+    prior: &BTreeMap<ProjectPath, Value>,
+    bytes: impl Fn(&Value) -> (&Arc<String>, bool, &FileKey),
+) -> bool {
+    held.len() == prior.len()
+        && held
+            .iter()
+            .zip(prior)
+            .all(|((path, file), (prior_path, prior_file))| {
+                let ((content, executable, key), (prior_content, prior_executable, prior_key)) =
+                    (bytes(file), bytes(prior_file));
+                path == prior_path
+                    && executable == prior_executable
+                    && key == prior_key
+                    && (Arc::ptr_eq(content, prior_content) || content == prior_content)
+            })
 }
 
 /// The contents a build holds once the base's framework syntax is accounted for, the
@@ -2001,6 +2158,24 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_counts_the_symbols_of_the_tree_it_answers() {
+        let (index, _roots) = overlay();
+        let whole_root = tempfile::tempdir().expect("whole checkout");
+        let whole = indexed(
+            whole_root.path(),
+            &[
+                ("src/added.rs", ADDED),
+                ("src/changed.rs", CHANGED_OVERLAY),
+                ("src/kept.rs", KEPT),
+                ("src/new/renamed.rs", RENAMED),
+            ],
+        );
+
+        assert!(index.symbol_count() > index.normalized_graph().record_count());
+        assert_eq!(index.symbol_count(), whole.symbol_count());
+    }
+
+    #[test]
     fn an_overlay_names_the_generation_of_its_base_as_its_parent() {
         let (index, _roots) = overlay();
         let base = Arc::clone(index.base().expect("an overlay has a base").index());
@@ -2294,10 +2469,11 @@ mod tests {
         assert!(!expected.is_empty(), "the fixture states uses");
         assert_eq!(layered, expected);
         assert_eq!(
-            use_rows(edges.static_uses()),
-            expected,
-            "the resolution of the tree is the whole build's"
+            index.static_use_count(),
+            index.static_uses().count(),
+            "the overlay counts its uses from its base's held count"
         );
+        assert_eq!(whole.static_use_count(), expected.len());
     }
 
     const RUST_MAIN: &[(&str, &str)] = &[
@@ -2450,6 +2626,92 @@ mod tests {
         let expected = use_rows(whole.static_uses());
         assert!(!expected.is_empty(), "the fixture states uses");
         assert_eq!(use_rows(rescanned.static_uses()), expected);
+    }
+
+    #[test]
+    fn an_overlay_rebased_onto_a_new_base_reads_as_a_whole_build_and_frees_the_old_base() {
+        const CHANGED: &str = "pub fn helper() -> u8 {\n    70\n}\n";
+        const MOVED: &str = "pub fn caller() -> u8 {\n    crate::a::callee() + 1\n}\n";
+        const ADDED_BY_MAIN: &str = "pub fn arrived() {}\n";
+        let roots = [(); 4].map(|()| tempfile::tempdir().expect("root"));
+        let old_base = Arc::new(indexed(roots[0].path(), RUST_MAIN));
+        let watch_old_base = Arc::downgrade(&old_base);
+        let delta = indexed(roots[1].path(), &[("src/c.rs", CHANGED)]);
+        for (name, source) in RUST_MAIN.iter().filter(|(name, _)| *name != "src/c.rs") {
+            let file = roots[1].path().join(name);
+            fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+            fs::write(file, source).expect("worktree file");
+        }
+        let overlay = delta
+            .over(WorkspaceBase::new(Some(7), old_base), BTreeSet::new())
+            .resolve_edges()
+            .expect("resolved edges");
+        assert!(watch_old_base.upgrade().is_some(), "the overlay holds it");
+        // Main moves: its commit changes one file and adds one, and the worktree takes
+        // both, as a checkout of the same commit does.
+        let moved = RUST_MAIN
+            .iter()
+            .map(|(name, source)| (*name, if *name == "src/b.rs" { MOVED } else { *source }))
+            .chain([("src/arrived.rs", ADDED_BY_MAIN)])
+            .collect::<Vec<_>>();
+        let new_base = Arc::new(indexed(roots[2].path(), &moved));
+        for (name, source) in [("src/b.rs", MOVED), ("src/arrived.rs", ADDED_BY_MAIN)] {
+            fs::write(roots[1].path().join(name), source).expect("worktree file");
+        }
+        let tree = moved
+            .iter()
+            .map(|(name, source)| {
+                (
+                    *name,
+                    if *name == "src/c.rs" {
+                        CHANGED
+                    } else {
+                        *source
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let whole = indexed(roots[3].path(), &tree);
+
+        let rebased = overlay
+            .rebased_cancellable(
+                &WorkspaceBase::new(Some(8), Arc::clone(&new_base)),
+                &SourceVisibility::default(),
+                &|| false,
+            )
+            .expect("rebased index")
+            .expect("an overlay accepts a base derived under its inputs");
+        drop(overlay);
+
+        // Without Git proofs every file differs from the new base's copy, so the delta is
+        // over half the tree and the build is whole; a base is kept only over a small delta.
+        if let Some(base) = rebased.base() {
+            assert!(Arc::ptr_eq(base.index(), &new_base));
+        }
+        assert!(
+            watch_old_base.upgrade().is_none(),
+            "no reference to the old base remains"
+        );
+        assert_eq!(rebased.file_count(), whole.file_count());
+        assert_eq!(documentation_hits(&rebased), documentation_hits(&whole));
+    }
+
+    #[test]
+    fn a_whole_index_is_not_rebased() {
+        let root = tempfile::tempdir().expect("root");
+        let other = tempfile::tempdir().expect("other root");
+        let whole = indexed(root.path(), RUST_MAIN);
+        let base = Arc::new(indexed(other.path(), RUST_MAIN));
+
+        let rebased = whole
+            .rebased_cancellable(
+                &WorkspaceBase::new(None, base),
+                &SourceVisibility::default(),
+                &|| false,
+            )
+            .expect("no refusal");
+
+        assert!(rebased.is_none());
     }
 
     #[test]

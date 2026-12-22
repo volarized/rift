@@ -70,11 +70,11 @@ impl ReadService {
                 .operation("source syntax")
                 .error()
         };
-        let text = self
-            .index
-            .file(path)
-            .map(rift_index::IndexedFile::source)
-            .ok_or_else(unavailable)?;
+        let indexed = self.index.file(path).ok_or_else(unavailable)?;
+        let shared = self.worktree_source(path)?;
+        let text = shared
+            .as_deref()
+            .map_or_else(|| indexed.source(), String::as_str);
         let file = SourceAddress::builder(
             SourceNamespace::Local,
             SourceTarget::Path(path.as_str().to_owned()),
@@ -102,6 +102,34 @@ impl ReadService {
                 })
             })
             .collect()
+    }
+
+    /// The source of the file at `path` as this tree holds it, when the index reads the file
+    /// from a base: an overlay answers a shared file after its own root's read of it proves
+    /// the text, through the process-wide content cache so equal blobs share one allocation.
+    /// `None` when the index holds the file itself or serves no tree.
+    ///
+    /// # Errors
+    /// Refuses a file that is unreadable or no longer the one this publication holds.
+    fn worktree_source(
+        &self,
+        path: &rift_core::ProjectPath,
+    ) -> Result<Option<std::sync::Arc<String>>, RiftError> {
+        let Some(policy) = self.source_policy.as_deref() else {
+            return Ok(None);
+        };
+        if !self.index.takes_from_base(path) {
+            return Ok(None);
+        }
+        let (bytes, stat) = policy.source_bytes(path.as_str())?;
+        self.index
+            .shared_source(path, &rift_core::FileIdentity::Stat(stat), &bytes)
+            .map(Some)
+            .ok_or_else(|| {
+                errors::server::search_coverage_unavailable()
+                    .operation("source syntax")
+                    .error()
+            })
     }
 
     fn file_syntax(&self, path: &rift_core::ProjectPath) -> Result<Option<FileSyntax>, RiftError> {
@@ -473,6 +501,163 @@ mod tests {
                 .read_source(&ReadSourceParams::bytes(whole), &bounded, &cache)
                 .is_err(),
             "a blob past the file byte bound is refused"
+        );
+        Ok(())
+    }
+
+    /// A main checkout of two committed sources and a linked worktree of it whose `other.rs`
+    /// differs, with the worktree's publication laid over main's.
+    fn overlay_fixture() -> Result<
+        (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            std::path::PathBuf,
+            ReadService,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use rift_history::fixture::{commit_all, git, init};
+
+        let main = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("linked");
+        init(main.path());
+        std::fs::write(
+            main.path().join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='1.0.0'\n",
+        )?;
+        std::fs::write(main.path().join("lib.rs"), TEXT)?;
+        std::fs::write(main.path().join("other.rs"), "pub fn other() {}\n")?;
+        commit_all(main.path(), "overlay source bytes");
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("linked path")?,
+                "HEAD",
+            ],
+        );
+        std::fs::write(
+            linked.join("other.rs"),
+            "pub fn other() {}\npub fn more() {}\n",
+        )?;
+        let limits = WorkspaceIndexLimits::default();
+        let visibility = SourceVisibility::default();
+        let inclusion = TextFileInclusion::default();
+        let languages = LanguageFileSelections::default();
+        let base = std::sync::Arc::new(rift_index::WorkspaceIndex::build_with_languages(
+            main.path(),
+            limits,
+            &visibility,
+            &inclusion,
+            &languages,
+        )?);
+        let mut preparation =
+            rift_index::WorkspaceIndexPreparation::new(&linked, limits, &inclusion, &languages)?;
+        assert!(preparation.overlay_on(rift_index::WorkspaceBase::new(None, base)));
+        let total = preparation.discover(&visibility, &|| false)?;
+        let index = preparation.advance_to(total, &|| false)?;
+        let policy = rift_index::WorkspaceSourcePolicy::build_with_languages_cancellable(
+            &linked,
+            limits,
+            &visibility,
+            &inclusion,
+            &languages,
+            &|| false,
+        )?;
+        let reads = ReadService::from_prepared_index(
+            index,
+            Some(std::sync::Arc::new(policy)),
+            std::sync::Arc::default(),
+            HistoryConfiguration::default(),
+            DependenciesConfiguration::default(),
+        );
+        Ok((main, parent, linked, reads))
+    }
+
+    #[test]
+    fn a_shared_file_read_in_an_overlay_returns_the_worktrees_bytes() -> TestResult {
+        let (_main, _parent, linked, reads) = overlay_fixture()?;
+        let shared = rift_core::ProjectPath::new("lib.rs")?;
+        assert!(reads.index.base().is_some(), "the service lies over main");
+        assert!(reads.index.takes_from_base(&shared));
+        assert!(
+            !reads
+                .index
+                .takes_from_base(&rift_core::ProjectPath::new("other.rs")?)
+        );
+        let range = rift_protocol::read::TextRange {
+            start: 0,
+            end: TEXT.len() as u64,
+        };
+        let read = reads
+            .publication_sources(&shared, std::iter::once(range.clone()))?
+            .remove(0);
+        let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {
+            return Err("source text".into());
+        };
+        assert_eq!(text, TEXT);
+        assert!(read.syntax.is_some_and(|syntax| !syntax.is_empty()));
+
+        let policy = reads.source_policy().expect("source policy");
+        let (bytes, stat) = policy.source_bytes("lib.rs")?;
+        let identity = rift_core::FileIdentity::Stat(stat);
+        let first = reads
+            .index
+            .shared_source(&shared, &identity, &bytes)
+            .ok_or("the worktree's read proves the shared file")?;
+        let second = reads
+            .index
+            .shared_source(&shared, &identity, &bytes)
+            .ok_or("the worktree's read proves the shared file")?;
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "equal blobs share one allocation through the content cache"
+        );
+        assert!(
+            reads
+                .index
+                .file(&shared)
+                .is_some_and(|file| std::sync::Arc::ptr_eq(file.source_content(), &first)),
+            "no copy of the file is held beside the base's source"
+        );
+        let cache = rift_index::WorkspaceContentCache::default();
+        let root = std::fs::canonicalize(&linked)?;
+        let named = SourceAddress::builder(
+            rift_protocol::identity::SourceNamespace::Local,
+            SourceTarget::Path("lib.rs".into()),
+        )
+        .selector("worktree", root.to_str().ok_or("linked path")?)
+        .build()?;
+        let mut request = ReadSourceParams::bytes(named);
+        request.include.insert(SourceInclude::Syntax);
+        let ReadSourceResult::Read(answer) = reads.read_source(&request, policy, &cache)? else {
+            panic!("source bytes")
+        };
+        let [SourceContent::Text { uri, text, .. }] = answer.contents.as_slice() else {
+            return Err("source text".into());
+        };
+        assert_eq!(text, TEXT);
+        assert!(
+            uri.to_string()
+                .contains(linked.to_str().ok_or("linked path")?),
+            "the answer names the worktree root: {uri}"
+        );
+        assert!(
+            answer.syntax.is_some_and(|syntax| !syntax.is_empty()),
+            "the worktree's own read of the shared file proves its syntax"
+        );
+
+        // The worktree's file moved after the publication read it: the base's text no
+        // longer answers for it.
+        std::fs::write(linked.join("lib.rs"), "pub fn moved() {}\n")?;
+        assert!(
+            reads
+                .publication_sources(&shared, std::iter::once(range))
+                .is_err()
         );
         Ok(())
     }

@@ -5,6 +5,11 @@
 //! complete index the main checkout publishes, its base, and reads, parses, and analyzes
 //! only the files that differ from it. A linked worktree admitted before the main
 //! checkout published derives its whole index, and no worktree is the base of another.
+//!
+//! A linked worktree holds its base as the publication of one moment. When the main
+//! checkout publishes after its `HEAD` moved, each linked worktree that lies over a base
+//! rebases onto that publication, and drops the old base once its own index replaced it.
+//! The main checkout's uncommitted edits publish its own index and rebase no worktree.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::validation::IndexState;
+use crate::validation::{IndexState, IndexValidation};
 
 /// The served checkouts of one repository, each with the index state it publishes.
 ///
@@ -22,10 +27,20 @@ use crate::validation::IndexState;
 pub(crate) struct PeerIndexes {
     /// The checkout asked first, when it serves: the main worktree.
     authority_root: Arc<Path>,
-    published: Arc<Mutex<BTreeMap<PathBuf, Weak<RwLock<IndexState>>>>>,
+    published: Arc<Mutex<BTreeMap<PathBuf, ServedCheckout>>>,
+    /// The commit the main checkout's `HEAD` named when the worktrees last took its
+    /// publication as their base, or when one first did.
+    head: Arc<Mutex<Option<String>>>,
     /// Held by the one preparation that derives its whole index. A checkout admitted
     /// beside it waits here and then takes that index, instead of deriving a second one.
     whole: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// One served checkout: the state it publishes and the validation that observes its tree.
+#[derive(Clone, Debug)]
+struct ServedCheckout {
+    state: Weak<RwLock<IndexState>>,
+    validation: Weak<IndexValidation>,
 }
 
 /// What one checkout's initial preparation starts from.
@@ -43,24 +58,39 @@ impl PeerIndexes {
         Self {
             authority_root: Arc::from(authority_root),
             published: Arc::default(),
+            head: Arc::default(),
             whole: Arc::default(),
         }
     }
 
     /// Records the index state the checkout at `root` publishes.
-    pub(crate) fn serve(&self, root: &Path, published: &Arc<RwLock<IndexState>>) {
+    pub(crate) fn serve(
+        &self,
+        root: &Path,
+        published: &Arc<RwLock<IndexState>>,
+        validation: &Arc<IndexValidation>,
+    ) {
         let mut checkouts = self
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        checkouts.retain(|_, state| state.strong_count() > 0);
-        checkouts.insert(root.to_path_buf(), Arc::downgrade(published));
+        checkouts.retain(|_, served| served.state.strong_count() > 0);
+        checkouts.insert(
+            root.to_path_buf(),
+            ServedCheckout {
+                state: Arc::downgrade(published),
+                validation: Arc::downgrade(validation),
+            },
+        );
     }
 
     /// Worktrees whose complete index this serving process holds now.
     pub(crate) async fn indexed_roots(&self) -> std::collections::BTreeSet<PathBuf> {
         let mut indexed = std::collections::BTreeSet::new();
-        for (root, state) in self.served() {
+        for (root, served) in self.served() {
+            let Some(state) = served.state.upgrade() else {
+                continue;
+            };
             if state.read().await.current.preparation.is_none()
                 && let Ok(root) = tokio::fs::canonicalize(root).await
             {
@@ -101,6 +131,14 @@ impl PeerIndexes {
         if root == &*self.authority_root {
             return None;
         }
+        let base = self.main_base().await?;
+        self.record_head_once().await;
+        Some((base, self.authority_root.to_path_buf()))
+    }
+
+    /// The complete index the main checkout publishes now, pinned at its stored generation,
+    /// when it publishes one that holds every file.
+    async fn main_base(&self) -> Option<rift_index::WorkspaceBase> {
         let state = self.main_checkout()?;
         let current = Arc::clone(&state.read().await.current);
         if current.preparation.is_some() {
@@ -110,22 +148,81 @@ impl PeerIndexes {
         if index.base().is_some() {
             return None;
         }
+        prepare_pinned_reads(&index).await;
         let generation = stored_generation(&index, &current).await;
-        Some((
-            rift_index::WorkspaceBase::new(generation, index),
-            self.authority_root.to_path_buf(),
-        ))
+        Some(rift_index::WorkspaceBase::new(generation, index))
+    }
+
+    /// Records the commit the main checkout's `HEAD` names, unless one is recorded.
+    async fn record_head_once(&self) {
+        if self.recorded_head().is_some() {
+            return;
+        }
+        let head = main_head(&self.authority_root).await;
+        let mut recorded = self.head.lock().unwrap_or_else(PoisonError::into_inner);
+        if recorded.is_none() {
+            *recorded = head;
+        }
+    }
+
+    fn recorded_head(&self) -> Option<String> {
+        self.head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Called after the checkout at `root` published. When it is the main checkout and its
+    /// `HEAD` names another commit than the one the worktrees took a base at, every linked
+    /// worktree that lies over a base takes this publication as its base: it rebases when
+    /// its supervisor runs, and lets go of the base it held.
+    ///
+    /// A publication under the same `HEAD`, such as one that holds the main checkout's
+    /// uncommitted edits, rebases no worktree.
+    pub(crate) async fn main_published(&self, root: &Path) {
+        if root != &*self.authority_root || self.recorded_head().is_none() {
+            return;
+        }
+        let Some(head) = main_head(&self.authority_root).await else {
+            return;
+        };
+        if self.recorded_head().as_deref() == Some(head.as_str()) {
+            return;
+        }
+        let Some(base) = self.main_base().await else {
+            return;
+        };
+        *self.head.lock().unwrap_or_else(PoisonError::into_inner) = Some(head);
+        for (root, served) in self.served() {
+            if root == *self.authority_root {
+                continue;
+            }
+            let Some(validation) = served.validation.upgrade() else {
+                continue;
+            };
+            validation.set_rebase_target(base.clone());
+            if let Err(error) = validation.rebase_if_behind() {
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.build",
+                    root = %root.display(),
+                    error = %error,
+                    "a worktree could not be asked to rebase onto the main checkout"
+                );
+            }
+        }
     }
 
     /// Every served checkout.
-    fn served(&self) -> Vec<(PathBuf, Arc<RwLock<IndexState>>)> {
+    fn served(&self) -> Vec<(PathBuf, ServedCheckout)> {
         let checkouts = self
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         checkouts
             .iter()
-            .filter_map(|(root, state)| Some((root.clone(), state.upgrade()?)))
+            .filter(|(_, served)| served.state.strong_count() > 0)
+            .map(|(root, served)| (root.clone(), served.clone()))
             .collect()
     }
 
@@ -135,8 +232,29 @@ impl PeerIndexes {
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        checkouts.get(&*self.authority_root)?.upgrade()
+        checkouts.get(&*self.authority_root)?.state.upgrade()
     }
+}
+
+/// Builds the reads a base keeps lazily, its declaration inventory, symbol view and
+/// documentation layer, when it is pinned: every worktree laid over it and the main
+/// checkout's own reads share them, so the first worktree no more pays for them than the
+/// fifth does. A publication whose reads are prepared builds nothing.
+async fn prepare_pinned_reads(index: &Arc<rift_index::WorkspaceIndex>) {
+    if index.reads_prepared() {
+        return;
+    }
+    let held = Arc::clone(index);
+    let _ = tokio::task::spawn_blocking(move || {
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.prepare_pinned_reads",
+            {
+                held.prepare_reads();
+            }
+        );
+    })
+    .await;
 }
 
 /// The repository generation the main checkout committed for `index`, the publication its
@@ -184,5 +302,51 @@ async fn stored_generation(
             );
             None
         }
+    }
+}
+
+/// The commit the `HEAD` of the checkout at `root` names, when it names one.
+async fn main_head(root: &Path) -> Option<String> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        rift_history::Repository::open(&root)
+            .ok()?
+            .resolve("HEAD")
+            .ok()
+            .map(|head| head.commit_id())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_pinned_base_has_its_reads_built_once_for_every_worktree() {
+        let directory = tempfile::tempdir().expect("checkout");
+        std::fs::write(directory.path().join("lib.rs"), "pub fn held() {}\n").expect("source");
+        let root = directory.path().to_path_buf();
+        let index = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                rift_index::WorkspaceIndex::build(
+                    &root,
+                    rift_index::WorkspaceIndexLimits::default(),
+                    &rift_core::SourceVisibility::default(),
+                    &rift_core::TextFileInclusion::default(),
+                )
+            })
+            .await
+            .expect("build task")
+            .expect("indexed checkout"),
+        );
+        assert!(!index.reads_prepared(), "a build leaves its reads lazy");
+        prepare_pinned_reads(&index).await;
+        assert!(index.reads_prepared());
+        // A second pin finds them built and builds nothing.
+        prepare_pinned_reads(&index).await;
+        assert!(index.reads_prepared());
     }
 }

@@ -73,6 +73,17 @@ fn project_with_metadata(
     revision: u64,
     previous: Option<&WorkspaceSemantics>,
 ) -> WorkspaceSemantics {
+    project_prepared_by(files, metadata, revision, (previous, None))
+}
+
+/// Builds the project after `previous`, preparing its Rust modules from `prepared`, when
+/// it names a publication, in place of `previous`.
+fn project_prepared_by(
+    files: &[&IndexedFile],
+    metadata: &[PackageSource<'_>],
+    revision: u64,
+    (previous, prepared): (Option<&WorkspaceSemantics>, Option<&WorkspaceSemantics>),
+) -> WorkspaceSemantics {
     let language = Language::from_identity_segment("javascript").expect("JavaScript language");
     let sources = files
         .iter()
@@ -100,7 +111,8 @@ fn project_with_metadata(
         &[],
         ExactPackageLimits::new(16, 32_768),
     )
-    .expect("captured context");
+    .expect("captured context")
+    .with_module_preparation_of(prepared);
     WorkspaceSemantics::prepare_captured_project_facts_after(input, files, revision, previous)
         .expect("captured admission")
         .build(previous.map(WorkspaceSemantics::graph))
@@ -242,6 +254,64 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     ));
     assert_eq!(renamed.graph().records(), cold_renamed.graph().records());
     assert_same_uses(&renamed, &cold_renamed);
+}
+
+#[test]
+fn rust_preparation_comes_from_the_publication_the_input_names() {
+    let fixture_file_key = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::rust_preparation_comes_from_the_publication_the_input_names"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key),
+    ];
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let before = source_file("src/helper.rs", "pub fn ready() {}");
+    let after = source_file("src/helper.rs", "pub fn ready() {}\npub fn added() {}\n");
+    // The earlier build of the changed tree, and the publication it follows, built over
+    // the tree before the change: its namespace is not the changed tree's.
+    let base = project_with_metadata(&[&lib, &before], &metadata, 1, None);
+    let earlier = project_with_metadata(&[&lib, &after], &metadata, 2, Some(&base));
+    assert!(
+        !std::ptr::eq(rust_preparation(&base), rust_preparation(&earlier)),
+        "an added declaration is not a body edit"
+    );
+
+    let reread_lib = source_file_with_key("src/lib.rs", lib.source(), lib.file_key().clone());
+    let reread = source_file_with_key(
+        "src/helper.rs",
+        after.source(),
+        crate::test_capture::static_digest("another identity of the same bytes"),
+    );
+    let files = [&reread_lib, &reread];
+    let alone = project_prepared_by(&files, &metadata, 3, (Some(&base), None));
+    assert!(
+        !alone.rust_module_cache.as_ref().is_some_and(|held| {
+            earlier
+                .rust_module_cache
+                .as_ref()
+                .is_some_and(|earlier| held.shares_preparation(earlier))
+        }),
+        "the base's preparation does not answer for the changed tree"
+    );
+    let named = project_prepared_by(&files, &metadata, 3, (Some(&base), Some(&earlier)));
+    assert!(
+        rust_preparation(&earlier).shares_preparation(rust_preparation(&named)),
+        "the preparation of the earlier build of the same tree is kept"
+    );
+    let cold = project_with_metadata(&files, &metadata, 3, None);
+    assert_eq!(named.graph().records(), cold.graph().records());
+    assert_same_uses(&named, &cold);
 }
 
 #[test]

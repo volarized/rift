@@ -165,18 +165,23 @@ impl WorkspaceIndex {
         &self,
         language: ShippedLanguage,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
-        let graph = self.normalized_graph();
-        let mut rows = Vec::new();
-        for position in 0..graph.record_count() {
-            let Some((_, Some(owner))) = graph.record_state(position) else {
-                continue;
-            };
-            if !ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
-                owner == language || owner.is_ecmascript() && language.is_ecmascript()
-            }) {
-                continue;
+        let mut addresses = BTreeSet::new();
+        let mut layer = Some(self);
+        while let Some(index) = layer {
+            let graph = index.normalized_graph();
+            for position in 0..graph.record_count() {
+                if let Some((_, Some(owner))) = graph.record_state(position)
+                    && ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
+                        owner == language || owner.is_ecmascript() && language.is_ecmascript()
+                    })
+                {
+                    addresses.insert(owner.clone());
+                }
             }
-            let address = owner.clone();
+            layer = index.base().map(|base| base.index().as_ref());
+        }
+        let mut rows = Vec::new();
+        for address in addresses {
             let request = SymbolCandidatesParams {
                 fqdn: address,
                 revision: None,
@@ -186,7 +191,7 @@ impl WorkspaceIndex {
                 max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
                 page: 1,
             };
-            rows.extend(contributions(graph, &request, &[position], &self.files)?.0);
+            rows.extend(self.symbol_candidates(&request)?.contributions().cloned());
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
     }
@@ -264,22 +269,6 @@ pub(crate) fn module_identity(
         SymbolBinding::default(),
         member,
     ))
-}
-
-/// The candidate contributions `request` selects among the records at `positions`, and
-/// whether every record holds at least one contribution with facts.
-///
-/// Binding and source selection precede grouping and assembly, so an unselected
-/// contribution never fails the read.
-fn contributions(
-    graph: &NormalizedGraph,
-    request: &SymbolCandidatesParams,
-    positions: &[usize],
-    files: &LayeredMap<Arc<IndexedFile>>,
-) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
-    let mut groups = Vec::new();
-    let complete = record_groups(graph, request, positions, files, &|_| false, &mut groups)?;
-    Ok((candidate_rows(request, &groups)?, complete))
 }
 
 /// The members of one candidate group in one layer's graph, before its rows are written.

@@ -2,9 +2,10 @@
 //!
 //! The metrics database at `.rift/metrics` holds the server's own log records. Git
 //! worktrees share the index in their common Git directory. An unversioned workspace
-//! keeps its index at `.rift/index`. Each opens on its own.
+//! keeps its index at `.rift/index`.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
@@ -14,6 +15,114 @@ use rift_tracing::{LogReader, LogStore};
 pub(crate) mod owner;
 pub use owner::workspace_state_directory;
 
+/// The index pools shared by the workspaces one repository server serves.
+#[derive(Debug, Default)]
+pub(crate) struct RepositoryDatabases {
+    databases: tokio::sync::Mutex<BTreeMap<PathBuf, RepositoryDatabase>>,
+}
+
+#[derive(Debug)]
+struct RepositoryDatabase {
+    database: Weak<WorkspaceDatabase>,
+    workspaces: BTreeMap<PathBuf, Weak<()>>,
+    elections: BTreeMap<PathBuf, Weak<crate::ElectionGuard>>,
+    closing_owner: Arc<std::sync::Mutex<Option<Arc<crate::ElectionGuard>>>>,
+    closing: bool,
+}
+
+impl RepositoryDatabases {
+    async fn open(
+        &self,
+        root: &Path,
+        path: &Path,
+        election: &Arc<crate::ElectionGuard>,
+    ) -> Result<(Arc<WorkspaceDatabase>, Arc<()>), rift_error::RiftError> {
+        let mut databases = self.databases.lock().await;
+        let user = Arc::new(());
+        if let Some(shared) = databases.get_mut(path)
+            && let Some(database) = shared.database.upgrade()
+        {
+            if !shared.closing {
+                shared
+                    .workspaces
+                    .insert(root.to_path_buf(), Arc::downgrade(&user));
+                shared
+                    .elections
+                    .insert(root.to_path_buf(), Arc::downgrade(election));
+                return Ok((database, user));
+            }
+            // A cancelled last stop may have queued the worker's close already.
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(
+                    configured_pool(root).busy_timeout_ms(),
+                ));
+            database.shutdown(deadline).await?;
+        }
+        // The worker retains the opening election through cancellation. While serving,
+        // the pool holds no one workspace's election; its last close supplies an owner.
+        let closing_owner = Arc::new(std::sync::Mutex::new(Some(Arc::clone(election))));
+        let worker_owner = Arc::clone(&closing_owner);
+        let database = WorkspaceDatabase::open_with_owner(
+            path,
+            DatabaseName::Index,
+            configured_pool(root),
+            Some(worker_owner),
+        )
+        .await?;
+        closing_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        databases.insert(
+            path.to_path_buf(),
+            RepositoryDatabase {
+                database: Arc::downgrade(&database),
+                workspaces: BTreeMap::from([(root.to_path_buf(), Arc::downgrade(&user))]),
+                elections: BTreeMap::from([(root.to_path_buf(), Arc::downgrade(election))]),
+                closing_owner,
+                closing: false,
+            },
+        );
+        Ok((database, user))
+    }
+
+    /// Releases one workspace's pool, closing it when its last workspace stops.
+    pub(crate) async fn release(
+        &self,
+        root: &Path,
+        database: &Arc<WorkspaceDatabase>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), rift_error::RiftError> {
+        let mut databases = self.databases.lock().await;
+        let Some((path, shared)) = databases.iter_mut().find(|(_, shared)| {
+            shared.database.ptr_eq(&Arc::downgrade(database))
+                && shared.workspaces.contains_key(root)
+        }) else {
+            return Ok(());
+        };
+        shared.workspaces.retain(|_, user| user.strong_count() > 0);
+        if shared.workspaces.len() > 1 {
+            shared.workspaces.remove(root);
+            shared.elections.remove(root);
+            return Ok(());
+        }
+        // Keep the entry locked until close completes: a new workspace must open a new
+        // pool, rather than take a clone of the pool that is closing.
+        shared.closing = true;
+        *shared
+            .closing_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            shared.elections.get(root).and_then(Weak::upgrade);
+        database.shutdown(deadline).await?;
+        // The worker has its own owner clone until it exits, including after a deadline.
+        // Leave no additional election owner in the registry.
+        let path = path.clone();
+        databases.remove(&path);
+        Ok(())
+    }
+}
+
 /// One serving process's storage handles for a workspace.
 #[derive(Clone, Debug)]
 pub struct WorkspaceStorage {
@@ -21,6 +130,7 @@ pub struct WorkspaceStorage {
     database: Arc<WorkspaceDatabase>,
     logs: Arc<LogStore>,
     election: Option<Arc<crate::ElectionGuard>>,
+    database_use: Option<Arc<()>>,
 }
 
 impl WorkspaceStorage {
@@ -72,7 +182,7 @@ impl WorkspaceStorage {
     ) -> Result<Self, rift_error::RiftError> {
         guard.validate_workspace_owner(root, owner)?;
         let directory = workspace_state_directory(root, owner)?;
-        Self::open_at(root, directory, Some(guard), owner.clone()).await
+        Self::open_at(root, directory, Some(guard), owner.clone(), None).await
     }
 
     /// Opens workspace storage with an owner held by each database thread until it ends.
@@ -86,6 +196,23 @@ impl WorkspaceStorage {
             state_directory(root).await?,
             election,
             rift_protocol::identity::SymbolNamespace::Local,
+            None,
+        )
+        .await
+    }
+
+    /// Opens workspace metrics and shares the repository's index pool.
+    pub(crate) async fn open_shared(
+        root: &Path,
+        election: Arc<crate::ElectionGuard>,
+        databases: &RepositoryDatabases,
+    ) -> Result<Self, rift_error::RiftError> {
+        Self::open_at(
+            root,
+            state_directory(root).await?,
+            Some(election),
+            rift_protocol::identity::SymbolNamespace::Local,
+            Some(databases),
         )
         .await
     }
@@ -95,6 +222,7 @@ impl WorkspaceStorage {
         directory: std::path::PathBuf,
         election: Option<Arc<crate::ElectionGuard>>,
         owner_identity: rift_protocol::identity::SymbolNamespace,
+        databases: Option<&RepositoryDatabases>,
     ) -> Result<Self, rift_error::RiftError> {
         let owner = election.as_ref().map(|guard| {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
@@ -102,7 +230,24 @@ impl WorkspaceStorage {
         });
         // A failed metrics open answers once its writer released the owner.
         let logs = open_log_store(&directory, owner.clone()).await?;
-        let database = match open_index_database(root, &directory, owner).await {
+        let opened = async {
+            let path = index_database_path(root, &directory).await?;
+            match databases.zip(election.as_ref()) {
+                Some((databases, election)) => databases
+                    .open(root, &path, election)
+                    .await
+                    .map(|(database, user)| (database, Some(user))),
+                None => WorkspaceDatabase::open_with_owner(
+                    &path,
+                    DatabaseName::Index,
+                    configured_pool(root),
+                    owner,
+                )
+                .await
+                .map(|database| (database, None)),
+            }
+        };
+        let (database, database_use) = match opened.await {
             Ok(database) => database,
             Err(error) => {
                 // The metrics writer holds the owner: the refusal answers once it closed,
@@ -127,6 +272,7 @@ impl WorkspaceStorage {
             database,
             logs,
             election,
+            database_use,
         })
     }
 
@@ -166,6 +312,11 @@ impl WorkspaceStorage {
     /// The workspace's index database.
     pub(crate) fn database(&self) -> Arc<WorkspaceDatabase> {
         Arc::clone(&self.database)
+    }
+
+    /// Keeps this workspace registered while its repository index is in use.
+    pub(crate) fn database_use(&self) -> Option<Arc<()>> {
+        self.database_use.clone()
     }
 
     /// The recorded diagnostics store.
@@ -236,12 +387,11 @@ async fn open_log_store(
         .map_err(|error| database_failure(METRICS_DATABASE_FILE_NAME, &path, error))
 }
 
-/// Opens the index database without replacing a failed file.
-async fn open_index_database(
+/// Finds the repository index database and creates its parent directory.
+async fn index_database_path(
     root: &Path,
     state_directory: &Path,
-    owner: Option<Arc<dyn Send + Sync>>,
-) -> Result<Arc<WorkspaceDatabase>, rift_error::RiftError> {
+) -> Result<PathBuf, rift_error::RiftError> {
     let local_path = DatabaseName::Index.path(state_directory);
     let repository_root = root.to_path_buf();
     let database_path = tokio::task::spawn_blocking(move || {
@@ -256,13 +406,7 @@ async fn open_index_database(
             database_failure(DatabaseName::Index.label(), &database_path, error)
         })?;
     }
-    WorkspaceDatabase::open_with_owner(
-        &database_path,
-        DatabaseName::Index,
-        configured_pool(root),
-        owner,
-    )
-    .await
+    Ok(database_path)
 }
 
 #[cfg(test)]
@@ -274,7 +418,64 @@ mod tests {
         INDEX_DATABASE_FILE_NAME, METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY,
     };
 
-    use super::WorkspaceStorage;
+    use super::{RepositoryDatabases, WorkspaceStorage};
+
+    /// Three workspace stores keep one index pool open until the last release, while each
+    /// stopped workspace releases its election and each metrics store closes independently.
+    #[tokio::test]
+    async fn repository_storage_shares_one_pool_until_the_last_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().join("main");
+        std::fs::create_dir(&main)?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add source");
+        let mut roots = vec![std::fs::canonicalize(&main)?];
+        for name in ["agent-a", "codex-1"] {
+            let root = directory.path().join(name);
+            rift_history::fixture::git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    root.to_str().ok_or("temporary path is UTF-8")?,
+                    "HEAD",
+                ],
+            );
+            roots.push(std::fs::canonicalize(root)?);
+        }
+        let databases = RepositoryDatabases::default();
+        let mut stores = Vec::new();
+        for root in &roots {
+            stores.push(
+                WorkspaceStorage::open_shared(root, Arc::new(crate::claim(root)?), &databases)
+                    .await?,
+            );
+        }
+        let database = stores[0].database();
+        let reading = database.readings();
+        for storage in &stores {
+            assert!(Arc::ptr_eq(&reading, &storage.database().readings()));
+        }
+        for (position, (root, storage)) in roots.iter().zip(stores).enumerate() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            databases.release(root, &database, deadline).await?;
+            crate::http::close_logs(Some(&*storage.logs()), deadline).await?;
+            drop(storage);
+            let _lease = crate::claim(root).expect("the stopped workspace releases its election");
+            if position < roots.len() - 1 {
+                database.compact_index(&|_| {}).await?;
+            }
+        }
+        assert!(
+            database.compact_index(&|_| {}).await.is_err(),
+            "the final release closes the shared pool"
+        );
+        Ok(())
+    }
 
     /// A metrics database that cannot open refuses storage with the database, its path,
     /// and the source error; the file stays byte-identical and the election is released

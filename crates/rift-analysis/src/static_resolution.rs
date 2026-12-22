@@ -2623,6 +2623,14 @@ impl<'source> Index<'source> {
         self.resolve_files_using(work, resolution, None);
     }
 
+    /// Files whose rows this publication resolves; all files remain lookup context.
+    fn resolution_files(&self) -> impl Iterator<Item = &File<'source>> {
+        self.files.values().filter(|file| {
+            file.language != Some(ShippedLanguage::Rust)
+                || self.rust_input.resolves_rust(file.document.path)
+        })
+    }
+
     fn resolve_files_using(
         &self,
         work: &mut Work,
@@ -2631,7 +2639,7 @@ impl<'source> Index<'source> {
     ) {
         let files_started = Instant::now();
         let mut evaluation = Duration::ZERO;
-        let files = self.files.values().collect::<Vec<_>>();
+        let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
         let mut rust_qualifiers = Vec::new();
         let mut pending_python = PendingPythonFiles::new();

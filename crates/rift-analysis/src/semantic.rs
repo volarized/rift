@@ -59,6 +59,11 @@ pub struct WorkspaceSemantics {
     /// Static-use rows by the file that states them, made on the first read by file.
     static_use_files:
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>,
+    /// How many static uses this publication retains, counted on the first read.
+    static_use_total: std::sync::OnceLock<usize>,
+    /// How many static uses each file retains, counted on the first read by file.
+    static_use_file_counts:
+        std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, usize>>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
     binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
@@ -394,6 +399,8 @@ impl PreparedSemantics {
             static_occurrence_files: std::sync::OnceLock::new(),
             external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
+            static_use_total: std::sync::OnceLock::new(),
+            static_use_file_counts: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
@@ -944,6 +951,8 @@ impl WorkspaceSemantics {
         self.static_occurrence_files = std::sync::OnceLock::new();
         self.external_occurrence_files = std::sync::OnceLock::new();
         self.static_use_files = std::sync::OnceLock::new();
+        self.static_use_total = std::sync::OnceLock::new();
+        self.static_use_file_counts = std::sync::OnceLock::new();
     }
 
     /// Leaves the static pass to a later publication of the same sources: this one holds
@@ -1056,12 +1065,39 @@ impl WorkspaceSemantics {
 
     /// Limits the rows an overlay read takes from this publication to those of `paths`:
     /// the files the overlay resolved again. Every other file reads from the base.
+    ///
+    /// The publication then holds what that read takes and nothing else: the rows and edges
+    /// of those files, the owners of their rows, and no replay, TypeScript module cache or
+    /// record of the rest of the tree. A later build never reads it as its predecessor. It
+    /// keeps the prepared Rust modules of the whole tree, which a later build of the same
+    /// overlay takes through `ModulePlacementInput::with_module_preparation_of` when every
+    /// input the preparation read is as it was.
     #[must_use]
     pub fn answering(mut self, paths: &std::collections::BTreeSet<rift_core::ProjectPath>) -> Self {
-        self.answered = Some(Arc::new(
-            paths.iter().map(|path| path.as_str().to_owned()).collect(),
-        ));
+        let answered: std::collections::BTreeSet<String> =
+            paths.iter().map(|path| path.as_str().to_owned()).collect();
+        self.graph.retain_edges_only(|edge| {
+            edge.occurrence()
+                .is_some_and(|source| answered.contains(source.unit().key().as_str()))
+        });
+        self.static_resolution.replay = None;
+        self.typescript_module_cache = None;
+        self.captured_sources = captured::AdmittedSources::default();
+        self.modules.retain(|unit, _| {
+            unit.resolver().as_str() != "project" || answered.contains(unit.key().as_str())
+        });
+        self.answered = Some(Arc::new(answered));
         self
+    }
+
+    /// Whether this publication and `other` hold the same prepared Rust modules: a build
+    /// of one tree takes them from an earlier build of it instead of preparing them again.
+    #[must_use]
+    pub fn shares_rust_modules_with(&self, other: &Self) -> bool {
+        match (&self.rust_module_cache, &other.rust_module_cache) {
+            (Some(mine), Some(theirs)) => mine.shares_preparation(theirs),
+            _ => false,
+        }
     }
 
     /// Whether an overlay read takes the rows of `unit` from this publication.
@@ -1265,6 +1301,37 @@ impl WorkspaceSemantics {
         )
     }
 
+    /// How many static uses this publication retains: the length of [`Self::static_uses`],
+    /// counted once and held.
+    pub fn static_use_count(&self) -> usize {
+        *self
+            .static_use_total
+            .get_or_init(|| self.static_uses().count())
+    }
+
+    /// How many static uses the files `within` accepts state, as [`Self::file_static_uses`]
+    /// retains them. Each file's count is made once and held, so every overlay laid over
+    /// this publication reads the counts of the files it answers for and counts none again.
+    pub fn static_use_count_in(&self, within: &dyn Fn(&rift_core::SourceUnitId) -> bool) -> usize {
+        self.static_use_file_counts()
+            .iter()
+            .filter(|(unit, _)| within(unit))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    /// How many static uses each file that states one retains, counted on the first read.
+    fn static_use_file_counts(
+        &self,
+    ) -> &std::collections::BTreeMap<rift_core::SourceUnitId, usize> {
+        self.static_use_file_counts.get_or_init(|| {
+            self.static_use_files()
+                .keys()
+                .map(|unit| (unit.clone(), self.file_static_uses(unit).count()))
+                .collect()
+        })
+    }
+
     /// Keeps each use once: a row a batch repeats, or an earlier batch already stated,
     /// is dropped. Rows arrive with their batch, batches in order.
     fn retained_uses<'a>(
@@ -1414,6 +1481,8 @@ impl WorkspaceSemantics {
             static_occurrence_files: std::sync::OnceLock::new(),
             external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
+            static_use_total: std::sync::OnceLock::new(),
+            static_use_file_counts: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),

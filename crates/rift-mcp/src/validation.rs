@@ -928,6 +928,10 @@ pub(crate) struct IndexValidation {
     watch_failures: SyncMutex<WatchFailures>,
     /// The rate window over the current preparation's live file count.
     pub(crate) preparation_rate: SyncMutex<PreparationSampler>,
+    /// The publication of the main checkout this linked worktree's index is to lie over: the
+    /// newest one the main checkout published for a new `HEAD`. Held until the next one
+    /// replaces it; a capture whose publication lies over another base rebases onto it.
+    rebase_target: SyncMutex<Option<rift_index::WorkspaceBase>>,
 }
 
 /// Owned shutdown handle for the workspace index supervisor.
@@ -1299,6 +1303,7 @@ impl IndexValidation {
                 local_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
                 preparation_rate: SyncMutex::new(PreparationSampler::default()),
+                rebase_target: SyncMutex::new(None),
             }),
             receiver,
         )
@@ -1374,6 +1379,48 @@ impl IndexValidation {
         let result = self.observe_locked(&mut publication, WATCH_ROUTE_WHOLE_WORKSPACE);
         drop(publication);
         result
+    }
+
+    /// Records `base`, the publication the main checkout made for its new `HEAD`, as the one
+    /// this worktree's index is to lie over. Nothing is rebuilt until
+    /// [`Self::rebase_if_behind`] asks: a newer base replaces this one meanwhile, so a burst
+    /// of main publications is one rebase onto the newest.
+    pub(crate) fn set_rebase_target(&self, base: rift_index::WorkspaceBase) {
+        *self
+            .rebase_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(base);
+    }
+
+    /// Observes the whole workspace when the published index of this worktree lies over a
+    /// base other than the recorded target, so the supervisor rebases it; the supervisor
+    /// debounces the observation like any other. Answers the epoch asked, if any.
+    pub(crate) fn rebase_if_behind(&self) -> Result<Option<u64>, RiftError> {
+        let behind = self
+            .current_publication()
+            .as_deref()
+            .is_some_and(|current| {
+                current.preparation.is_none() && self.rebase_target_beside(current).is_some()
+            });
+        if behind {
+            self.observe_whole_workspace().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The base the worktree's index is to lie over, when it lies over another.
+    fn rebase_target_beside(
+        &self,
+        previous: &PublishedWorkspace,
+    ) -> Option<rift_index::WorkspaceBase> {
+        let target = self
+            .rebase_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let held = previous.reads.workspace_index().base()?;
+        (!Arc::ptr_eq(held.index(), target.index())).then_some(target)
     }
 
     /// Records one observation naming exactly the paths whose bytes may have moved.
@@ -3028,7 +3075,18 @@ fn build_workspace_candidate_with_cache(
         "index capture started"
     );
     let configuration = ConfigurationState::accept(root);
-    let change_set = request.change_set(root, &configuration);
+    // A worktree whose index lies over a base the main checkout replaced since rescans over
+    // the new one, whatever else moved.
+    let rebase = request
+        .previous
+        .as_deref()
+        .zip(request.observation.as_ref().and_then(Weak::upgrade))
+        .and_then(|(previous, validation)| validation.rebase_target_beside(previous));
+    let change_set = if rebase.is_some() {
+        ChangeSet::Full
+    } else {
+        request.change_set(root, &configuration)
+    };
     let running = RunningCapture::new(request);
     let cancelled = || request.cancellation.is_cancelled() || running.is_superseded();
     let captured = match &change_set {
@@ -3043,7 +3101,7 @@ fn build_workspace_candidate_with_cache(
                 limits,
                 configuration,
                 request.epoch,
-                sharing,
+                (sharing, rebase.as_ref()),
                 &cancelled,
                 content_cache,
             )
@@ -3146,7 +3204,10 @@ fn whole_workspace_candidate(
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
-    sharing: Option<&PublishedWorkspace>,
+    (sharing, rebase): (
+        Option<&PublishedWorkspace>,
+        Option<&rift_index::WorkspaceBase>,
+    ),
     cancelled: &(dyn Fn() -> bool + Sync),
     content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<PublishedWorkspace, RiftError> {
@@ -3156,6 +3217,7 @@ fn whole_workspace_candidate(
     let languages = configuration.language_file_selections();
     let dependencies_configuration = configuration.dependencies_configuration();
     if let Some(previous) = sharing
+        && rebase.is_none()
         && previous.preparation.is_none()
         && unchanged_whole_workspace(root, previous, &configuration, limits, cancelled)?
     {
@@ -3166,15 +3228,25 @@ fn whole_workspace_candidate(
         &rift_protocol::identity::SymbolNamespace::Local,
         &configuration,
     );
-    let reads = match sharing {
-        Some(previous) => previous.reads.rescanned_cancellable(
+    let rebased = match (sharing, rebase) {
+        (Some(previous), Some(base)) => previous.reads.rebased_cancellable(
+            root,
+            base,
+            (&visibility, &text_inclusion, &languages),
+            cancelled,
+        )?,
+        _ => None,
+    };
+    let reads = match (rebased, sharing) {
+        (Some(reads), _) => reads,
+        (None, Some(previous)) => previous.reads.rescanned_cancellable(
             root,
             &visibility,
             &text_inclusion,
             &languages,
             cancelled,
         )?,
-        None => ReadService::build_awaiting_context(ReadServiceBuild {
+        (None, None) => ReadService::build_awaiting_context(ReadServiceBuild {
             root,
             limits,
             visibility: &visibility,
@@ -5129,6 +5201,10 @@ async fn prepare_initial_workspace_steps(
              files whose bytes were not read"
         );
     }
+    // The main checkout may have moved on while this worktree prepared over its old base.
+    if overlaid {
+        validation.rebase_if_behind()?;
+    }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
         start_dependency_context_read(context, &current);
@@ -6207,6 +6283,7 @@ async fn rebuild_captured(
                 ensure_dependency_context_read(context).await;
                 context.lanes.content_cache().schedule_repository_flush();
                 trace_publication(epoch, trigger);
+                offer_published_base(context).await;
             }
             Ok(outcome)
         }
@@ -6215,6 +6292,7 @@ async fn rebuild_captured(
             let outcome = publish_captured(context, published, unchanged, work, None, turn).await?;
             if outcome == RebuildOutcome::Published {
                 ensure_dependency_context_read(context).await;
+                offer_published_base(context).await;
             }
             Ok(match outcome {
                 RebuildOutcome::Published => RebuildOutcome::Unchanged,
@@ -6223,6 +6301,14 @@ async fn rebuild_captured(
         }
         CapturedRebuild::Superseded => Ok(RebuildOutcome::Superseded),
         CapturedRebuild::Cancelled => Ok(RebuildOutcome::Cancelled),
+    }
+}
+
+/// Tells the linked worktrees of the repository that the main checkout published, when this
+/// is the main checkout: they rebase when its `HEAD` moved.
+async fn offer_published_base(context: &IndexSupervisorContext) {
+    if let Some(peers) = &context.peers {
+        peers.main_published(&context.root).await;
     }
 }
 
@@ -11865,6 +11951,62 @@ pub(crate) mod tests {
         .await
         .map_err(|_| "the current publication stayed pending with its reader released")?;
         Ok(known)
+    }
+
+    /// The build of a checkout whose pages are read ahead of its sources still owns the
+    /// selection it prepared: the complete publication owes no whole capture, and the
+    /// whole-workspace check that follows finds the tree unchanged, so it shares the
+    /// publication and reads the dependency context no second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_workspace_check_after_the_initial_build_reports_the_publication_unchanged()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(root.join("other.rs"), "pub fn lantern() {}\n")?;
+        // A page that sorts after the sources moves ahead of them when pages are read first.
+        fs::write(root.join("z.md"), "# Guide\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = super::workspace_context_reader();
+        let counted = Arc::clone(&reads);
+        context.context_reader = Arc::new(move |root, policy, dependencies, cancelled| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            reader(root, policy, dependencies, cancelled)
+        });
+        let epoch = context.validation.observed_epoch();
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        super::prepare_initial_workspace_from(&context, initial).await?;
+        assert_eq!(
+            context.validation.observed_epoch(),
+            epoch,
+            "the batch owes no whole capture: it still owns the selection it prepared"
+        );
+        let built = known_context_publication(&context).await?;
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+
+        context.validation.observe_whole_workspace()?;
+        let request = context.validation.take_pending();
+        assert_eq!(
+            super::rebuild_workspace(&context, request, super::workspace_capture()).await?,
+            RebuildOutcome::Unchanged
+        );
+        let checked = known_context_publication(&context).await?;
+        assert!(
+            std::ptr::eq(
+                checked.reads.workspace_index(),
+                built.reads.workspace_index()
+            ),
+            "the check shares the index of the build"
+        );
+        assert_eq!(
+            reads.load(Ordering::Acquire),
+            1,
+            "the unchanged tree runs no probe again"
+        );
+        Ok(())
     }
 
     /// A rebuild that started from the pending publication and publishes after the known

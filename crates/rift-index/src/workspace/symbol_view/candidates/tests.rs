@@ -12,6 +12,17 @@ use rift_protocol::{
 use rift_provider::{Normalizer, ProviderPublication, PublicationSet};
 use std::sync::Arc;
 
+fn contributions(
+    graph: &NormalizedGraph,
+    request: &SymbolCandidatesParams,
+    positions: &[usize],
+    files: &LayeredMap<Arc<IndexedFile>>,
+) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+    let mut groups = Vec::new();
+    let complete = record_groups(graph, request, positions, files, &|_| false, &mut groups)?;
+    Ok((candidate_rows(request, &groups)?, complete))
+}
+
 fn graph(rows: Vec<Contribution>) -> NormalizedGraph {
     let publication = ProviderPublication::new(
         ProviderId::new("candidate.tests").expect("provider"),

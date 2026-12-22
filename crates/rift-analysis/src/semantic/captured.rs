@@ -442,6 +442,33 @@ impl WorkspaceSemantics {
         ))
     }
 
+    /// Prepares the module namespaces of one captured workspace, from the Rust preparation
+    /// the input names, or else `previous` holds, and the TypeScript one `previous` holds.
+    fn prepared_namespaces(
+        input: &ModulePlacementInput<'_>,
+        selected: &[SelectedFile<'_>],
+        documents: &[&IndexedFile],
+        previous: Option<&Self>,
+    ) -> CapturedModules {
+        rift_tracing::traced!(component = "analysis", operation = "analysis.namespace", {
+            prepare_captured_context(
+                input,
+                selected,
+                documents,
+                input
+                    .module_preparation()
+                    .or(previous)
+                    .and_then(|prior| prior.rust_module_cache.as_ref()),
+                previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
+                &|file| {
+                    previous?
+                        .captured_sources
+                        .document_anchors(input.namespace(), file)
+                },
+            )
+        })
+    }
+
     /// Admits current project declarations using unchanged syntax and placement from a
     /// previous captured workspace when available.
     ///
@@ -461,20 +488,7 @@ impl WorkspaceSemantics {
             prepared: mut namespace,
             rust: rust_module_cache,
             typescript: typescript_module_cache,
-        } = rift_tracing::traced!(component = "analysis", operation = "analysis.namespace", {
-            prepare_captured_context(
-                &input,
-                &selected,
-                documents,
-                previous.and_then(|prior| prior.rust_module_cache.as_ref()),
-                previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
-                &|file| {
-                    previous?
-                        .captured_sources
-                        .document_anchors(input.namespace(), file)
-                },
-            )
-        });
+        } = Self::prepared_namespaces(&input, &selected, documents, previous);
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));

@@ -485,6 +485,7 @@ async fn write_publication(
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
     let fill_policy = derivation.clone();
+    let syntax_policy = derivation.clone();
     let seed_files = Arc::clone(files);
     let turn = match admission.as_deref_mut() {
         Some(admission) => Some(admission.admit().await?),
@@ -545,7 +546,7 @@ async fn write_publication(
                 content_cache.flush_repository()?;
                 reads.seed_repository_syntax(
                     &visibility,
-                    commits_max,
+                    (commits_max, &syntax_policy),
                     &content_cache,
                     (&syntax_files, &|| token.is_cancelled()),
                 )

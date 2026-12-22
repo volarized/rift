@@ -123,9 +123,20 @@ workspaces = 16
   no rebuild.
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
-- `workspaces` caps the worktrees one repository's server retains, 1 to 64.
+- `workspaces` caps the worktrees one repository's server retains, 1 to 64, with a default of 16.
   A new workspace is refused once that limit is reached. Concurrent admission waits within
   `worker_queue_timeout` for an available worker.
+
+The server holds main's base index once per repository, and one database pool serves main and
+its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust
+files per worktree in a 1,826-file repository: each additional worktree retained 52 to 56 MB of
+live heap after settling. The first worktree added 254 to 256 MB, including the shared base's
+read structures prepared once at the first worktree sync.
+
+In the latest measured run, each additional worktree synced in 3.8 to 4.5 seconds of server CPU
+time, or 4.4 to 4.8 seconds including the check after sync; the first took 5.1 and 5.4 seconds,
+respectively. These are CPU measurements from one run under machine load, not wall-clock
+deadlines; earlier runs took 4.0 to 9.1 seconds per worktree.
 
 The server of a Git repository accepts its `[server]` table from the main worktree, including
 environment overrides, and serves every worktree under it. A `[server]` table in a linked

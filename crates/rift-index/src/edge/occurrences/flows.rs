@@ -182,7 +182,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             place(&unit, row.target_source);
             rows.entry(unit).or_default().push(Row::Static(row));
         }
-        for edge in index.normalized_graph().edges() {
+        for edge in index.occurrence_edges() {
             if let (Some(occurrence), Some(_)) = (edge.occurrence(), edge.derivation()) {
                 let unit = occurrence.unit().clone();
                 place(&unit, edge.target_source());

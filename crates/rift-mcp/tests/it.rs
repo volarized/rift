@@ -37,3 +37,4 @@ mod python_runtime_environment;
 #[path = "../../rift-lsp/tests/typescript_install.rs"]
 mod typescript_install;
 mod workspace_client;
+mod worktree_overlay;
