@@ -68,7 +68,10 @@ pub(crate) trait Render {
 
 impl Render for rift_protocol::feedback::FeedbackResult {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        out.raw_line(0, "Feedback submitted.")
+        out.raw_line(
+            0,
+            "Thanks a lot! We value the feedback from our users and will review it thoroughly to improve Rift.",
+        )
     }
 }
 
