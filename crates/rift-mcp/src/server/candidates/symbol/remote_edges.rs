@@ -147,6 +147,7 @@ impl SelectedEdges {
             revision: self.revision,
             symbols: self.symbols,
             warnings: Vec::new(),
+            library: Vec::new(),
         };
         if !result.is_valid_for_request(params) {
             return Err(invalid());

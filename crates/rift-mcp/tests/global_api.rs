@@ -189,6 +189,11 @@ pub(crate) struct FixtureOptions {
     pub(crate) edge_ids_max: u64,
     /// The status of the problem the stats endpoint answers.
     pub(crate) capabilities_problem: Option<StatusCode>,
+    /// Whether symbol reads of Rust standard library addresses answer one declaration at the
+    /// asked release, in `core` where the address names `std`.
+    pub(crate) rust_standard_library: bool,
+    /// The status of the problem the symbol endpoint answers to a Rust standard library read.
+    pub(crate) standard_library_problem: Option<StatusCode>,
 }
 
 impl Default for FixtureOptions {
@@ -207,6 +212,8 @@ impl Default for FixtureOptions {
             edges: EdgeFixture::Unavailable,
             edge_ids_max: 16,
             capabilities_problem: None,
+            rust_standard_library: false,
+            standard_library_problem: None,
         }
     }
 }
@@ -440,6 +447,9 @@ async fn global_handler(
     }
     if path.ends_with("/symbols") {
         state.hold_read().await;
+        if options.rust_standard_library {
+            return standard_library_response(&state, &body);
+        }
         if options.refused_symbol.is_some_and(|named| {
             let id = named_address(named);
             requested_ids(&body["fqdn"]).as_slice() == [id]
@@ -453,6 +463,13 @@ async fn global_handler(
         return sources_response(&state, options.symbol, &body);
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+fn standard_library_response(state: &FixtureState, body: &Value) -> Response {
+    state.options.standard_library_problem.map_or_else(
+        || state.response(rust_standard_symbols(body)),
+        problem_response,
+    )
 }
 
 fn json_response(value: &Value) -> Response {
@@ -714,6 +731,36 @@ fn named_address(named: &NamedPosition) -> Value {
         rift_protocol::identity::SymbolAddress::parse(&named_identity(named))
             .expect("fixture identity")
     )
+}
+
+/// One function declaration in `core` for each requested `std` address, at the asked release.
+fn rust_standard_symbols(body: &Value) -> Value {
+    let symbols = requested_ids(&body["fqdn"])
+        .into_iter()
+        .map(|asked| {
+            let defined = asked
+                .as_str()
+                .map(|address| address.replacen("/rust/std/", "/rust/core/", 1));
+            json!({
+                "fqdn": asked,
+                "candidates": [{
+                    "symbol": {"fqdn": defined, "name": "read_to_string", "kind": "function"},
+                    "binding": {"ordinal": "0"},
+                    "sources": [{
+                        "uri": "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#100-200",
+                        "language": "rust",
+                        "origin": {
+                            "location": "stdlib",
+                            "runtime": {"runtime": "rust", "version": "1.98.1"},
+                            "source_kind": "authored"
+                        },
+                    }],
+                }],
+                "pagination": {"page": 1, "pages": 1, "max_results": body["max_results"], "total": 1},
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"revision": body["revision"], "symbols": symbols})
 }
 
 fn symbols_response(

@@ -553,7 +553,7 @@ mod tests {
                 name: "beacon".to_owned(),
             },
             SymbolNamespace::Runtime {
-                runtime: "rustc".to_owned(),
+                runtime: "rust".to_owned(),
             },
         ];
         let mut addresses = Vec::new();

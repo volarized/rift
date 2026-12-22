@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use rift_protocol::identity::SourceTarget;
-use rift_protocol::mcp_edges::{EdgeItem, EdgePage, SymbolEdges};
+use rift_protocol::mcp_edges::{EdgeItem, EdgePage, EdgeWarning, SymbolEdges};
 use rift_protocol::mcp_symbol::SymbolEntry;
 use rift_protocol::read::EdgeProvider;
 
@@ -98,7 +98,7 @@ fn edge_rows(
             vec![
                 Some(edge.kind.clone()),
                 Some(edge.symbol.to_string()),
-                place(edge.path.as_deref(), edge.line),
+                place_in(edge.path.as_deref(), edge.line, edge.release.as_deref()),
             ]
         })
         .collect::<Vec<_>>();
@@ -210,7 +210,7 @@ pub(super) fn edges(
             vec![
                 Some(edge.kind.clone()),
                 Some(edge.symbol.to_string()),
-                place(edge.path.as_deref(), edge.line),
+                place_in(edge.path.as_deref(), edge.line, edge.release.as_deref()),
                 Some(written_at(edge)),
                 providers,
             ]
@@ -251,6 +251,47 @@ pub(super) fn place(path: Option<&str>, line: Option<u64>) -> Option<String> {
         (Some(path), None) => Some(path.to_owned()),
         _ => None,
     }
+}
+
+/// `path:line in release`, or `path:line` for a place in the project; none without a path.
+fn place_in(path: Option<&str>, line: Option<u64>, release: Option<&str>) -> Option<String> {
+    let place = place(path, line)?;
+    Some(match release {
+        Some(release) => format!("{place} in {release}"),
+        None => place,
+    })
+}
+
+/// Writes the `warnings:` block of an `edges` answer: one line for each code, naming how many
+/// standard library targets have no source and why. Nothing when the answer has no warning.
+pub(super) fn edge_warnings(
+    out: &mut crate::output::text::TextWriter,
+    warnings: &[EdgeWarning],
+) -> Result<(), TextError> {
+    if warnings.is_empty() {
+        return Ok(());
+    }
+    out.raw_line(0, "warnings:")?;
+    for warning in warnings {
+        let targets = warning.targets();
+        let subject = if targets == 1 {
+            "1 standard library target has no source".to_owned()
+        } else {
+            format!("{targets} standard library targets have no source")
+        };
+        let reason = match warning.failure_class() {
+            None => "set [global] enabled = true".to_owned(),
+            Some(class) => format!(
+                "the global index request failed: {}",
+                serde_json::to_value(class)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            ),
+        };
+        indented(out, 1, &format!("{}: {subject}; {reason}", warning.code()))?;
+    }
+    Ok(())
 }
 
 /// `at path:line` for each place the relation is written, and the source it reaches when the

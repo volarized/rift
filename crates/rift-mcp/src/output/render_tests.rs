@@ -878,24 +878,24 @@ fn the_origin_is_written_only_when_it_is_not_the_project_default() {
             location: Some(SourceLocationKind::Stdlib),
             package: None,
             runtime: Some(rift_protocol::read::RuntimeIdentity {
-                runtime: "rustc".to_owned(),
+                runtime: "rust".to_owned(),
                 version: "1.98.1".to_owned(),
             }),
             source_kind: SourceKind::Authored,
         }),
-        "stdlib pkg:stdlib/rustc@1.98.1"
+        "stdlib pkg:stdlib/rust@1.98.1"
     );
     assert_eq!(
         facts(SymbolOrigin {
             location: Some(SourceLocationKind::Stdlib),
             package: None,
             runtime: Some(rift_protocol::read::RuntimeIdentity {
-                runtime: "rustc".to_owned(),
+                runtime: "rust".to_owned(),
                 version: "1.98".to_owned(),
             }),
             source_kind: SourceKind::Authored,
         }),
-        "stdlib rustc@1.98",
+        "stdlib rust@1.98",
         "a version no release revision spells keeps its plain form"
     );
 }
@@ -3286,10 +3286,74 @@ fn config_edges() -> rift_protocol::mcp_edges::EdgesToolResult {
     .expect("the edges mock")
 }
 
+/// The mock with the global index on: three outgoing rows name a file and the release of the
+/// standard library.
+fn config_edges_with_the_global_index() -> rift_protocol::mcp_edges::EdgesToolResult {
+    let mut answer = config_edges();
+    let placed = [
+        ("std/fs#read_to_string", "std/src/fs.rs", 382),
+        ("core/result#Result", "core/src/result.rs", 557),
+        ("std/path#Path", "std/src/path.rs", 2356),
+    ];
+    for item in &mut answer.symbols[0]
+        .edges
+        .outgoing
+        .as_mut()
+        .expect("outgoing edges")
+        .items
+    {
+        let name = item.symbol.as_str().replace("rift://symbol/rust/", "");
+        if let Some((_, path, line)) = placed.iter().find(|(symbol, _, _)| *symbol == name) {
+            item.path = Some((*path).to_owned());
+            item.line = Some(*line);
+            item.release = Some("stdlib/rust@1.98.1".to_owned());
+            item.at[0].derivation = rift_protocol::read::EdgeDerivation::Resolution;
+        }
+    }
+    answer
+}
+
 #[test]
-fn edges_text_of_the_mock() {
+fn edges_text_of_the_mock_with_the_global_index() {
     golden(
-        &config_edges(),
+        &config_edges_with_the_global_index(),
+        &[
+            "rift://symbol/rust/example_project/config#load_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "edges:",
+            "  in 2/2:",
+            "    calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17                             | at src/config.rs:18",
+            "    contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1                                 | at src/config.rs:11",
+            "  out 6/6:",
+            "    calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21                             | at src/config.rs:13",
+            "    calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1      | at src/config.rs:12",
+            "    has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6                              | at src/config.rs:11",
+            "    has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2                               | at src/config.rs:11",
+            "    has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1 | at src/config.rs:11",
+            "    has_type | rift://symbol/rust/std/path#Path                              | std/src/path.rs:2356 in stdlib/rust@1.98.1   | at src/config.rs:11",
+        ],
+    );
+}
+
+#[test]
+fn the_release_of_a_row_is_in_the_structured_answer() {
+    let structured =
+        serde_json::to_value(config_edges_with_the_global_index()).expect("answer serializes");
+    let row = &structured["symbols"][0]["edges"]["out"]["items"][1];
+    assert_eq!(row["path"], "std/src/fs.rs");
+    assert_eq!(row["line"], 382);
+    assert_eq!(row["release"], "stdlib/rust@1.98.1");
+    assert!(structured.get("warnings").is_none());
+}
+
+#[test]
+fn edges_text_of_the_mock_with_the_global_index_off() {
+    let mut answer = config_edges();
+    answer.warnings =
+        vec![rift_protocol::mcp_edges::EdgeWarning::GlobalAccessDisabled { targets: 3 }];
+    golden(
+        &answer,
         &[
             "rift://symbol/rust/example_project/config#load_config",
             "context: worktree=. (main worktree)",
@@ -3305,7 +3369,27 @@ fn edges_text_of_the_mock() {
             "    has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2   | at src/config.rs:11",
             "    has_type | rift://symbol/rust/core/result#Result                         |                  | at src/config.rs:11",
             "    has_type | rift://symbol/rust/std/path#Path                              |                  | at src/config.rs:11",
+            "warnings:",
+            "  global_access_disabled: 3 standard library targets have no source; set [global] enabled = true",
         ],
+    );
+}
+
+#[test]
+fn a_failed_request_names_its_class_and_a_single_target_is_singular() {
+    use rift_protocol::mcp_edges::EdgeWarning;
+    use rift_protocol::read::GlobalFailureClass;
+    let mut answer = config_edges();
+    answer.warnings = vec![EdgeWarning::GlobalApiUnavailable {
+        targets: 1,
+        failure_class: GlobalFailureClass::Timeout,
+    }];
+    let text = rendered(&answer);
+    assert!(
+        text.ends_with(
+            "warnings:\n  global_api_unavailable: 1 standard library target has no source; the global index request failed: timeout\n"
+        ),
+        "{text}"
     );
 }
 
