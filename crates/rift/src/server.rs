@@ -352,6 +352,9 @@ pub(super) enum ServerOutcome {
         port: u16,
         pid: u32,
         version: String,
+        /// The worktrees of the served repository; absent outside Git.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktrees: Option<WorktreeStatus>,
     },
     /// Lock state exists but names no live server; the next starter
     /// replaces it. Carries why the probe found it stale.
@@ -361,6 +364,79 @@ pub(super) enum ServerOutcome {
         stopped: Box<ServerOutcome>,
         started: Box<ServerOutcome>,
     },
+}
+
+/// How many worktrees a server holds against its limit, and how far their indexes are.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct WorktreeStatus {
+    /// Worktrees the server holds: indexed, indexing or queued.
+    held: u64,
+    /// The most worktrees the server holds (`server.workspaces`).
+    limit: u64,
+    /// Worktrees of the repository.
+    total: u64,
+    /// Worktrees whose index is built.
+    indexed: u64,
+    /// Worktrees whose build runs, with the share done.
+    indexing: Vec<IndexingWorktree>,
+}
+
+/// A worktree whose build runs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct IndexingWorktree {
+    /// The worktree name, `.` for the main worktree.
+    name: String,
+    /// Share of the build that is done, from 0 to 100.
+    percent: u8,
+}
+
+impl WorktreeStatus {
+    /// Reads the stored worktree states of the repository at `root`; `None` outside Git or
+    /// when they cannot be read.
+    fn read(root: &Path, limit: u64) -> Option<Self> {
+        let entries = rift_mcp::index_management::worktree_states(root).ok()?;
+        Some(Self::from_entries(&entries, limit)).filter(|status| status.total > 0)
+    }
+
+    fn from_entries(entries: &[rift_mcp::index_management::WorktreeEntry], limit: u64) -> Self {
+        use rift_mcp::index_management::WorktreeState;
+        let count = |keep: &dyn Fn(&WorktreeState) -> bool| {
+            u64::try_from(entries.iter().filter(|entry| keep(&entry.state)).count())
+                .unwrap_or(u64::MAX)
+        };
+        Self {
+            held: count(&|state| !matches!(state, WorktreeState::NotIndexed)),
+            limit,
+            total: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+            indexed: count(&|state| matches!(state, WorktreeState::Indexed { .. })),
+            indexing: entries
+                .iter()
+                .filter_map(|entry| match entry.state {
+                    WorktreeState::Indexing { percent } => Some(IndexingWorktree {
+                        name: entry.name.clone().unwrap_or_else(|| ".".to_owned()),
+                        percent,
+                    }),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// `Worktrees: 3 held of 16, 2/3 indexed, indexing codex-1 40%`.
+    fn line(&self) -> StatusLine {
+        let mut text = format!(
+            "Worktrees: {} held of {}, {}/{} indexed",
+            self.held, self.limit, self.indexed, self.total
+        );
+        for worktree in &self.indexing {
+            text.push_str(", indexing ");
+            text.push_str(&worktree.name);
+            text.push(' ');
+            text.push_str(&worktree.percent.to_string());
+            text.push('%');
+        }
+        StatusLine::bare().plain(text)
+    }
 }
 
 /// The line that says no server runs in the workspace folder named `folder`.
@@ -438,16 +514,25 @@ impl Report for ServerOutcome {
                     .text("."),
             ],
             Self::NothingToStop { folder } => vec![not_running_line(folder)],
-            Self::Serving { port, pid, version } => vec![
-                StatusLine::new(Glyph::Ok)
-                    .text("rift server listening on ")
-                    .value(address(*port))
-                    .text(" (pid ")
-                    .value(pid.to_string())
-                    .text(", ")
-                    .value(format!("v{version}"))
-                    .text(")"),
-            ],
+            Self::Serving {
+                port,
+                pid,
+                version,
+                worktrees,
+            } => {
+                let mut lines = vec![
+                    StatusLine::new(Glyph::Ok)
+                        .text("rift server listening on ")
+                        .value(address(*port))
+                        .text(" (pid ")
+                        .value(pid.to_string())
+                        .text(", ")
+                        .value(format!("v{version}"))
+                        .text(")"),
+                ];
+                lines.extend(worktrees.as_ref().map(WorktreeStatus::line));
+                lines
+            }
             Self::Stale { reason } => vec![
                 StatusLine::new(Glyph::Clean)
                     .text("found a stale ")
@@ -568,6 +653,7 @@ fn status(root: &Path) -> ServerOutcome {
             port: lock.port,
             pid: lock.pid,
             version: lock.identity.version,
+            worktrees: WorktreeStatus::read(root, lock.server.workspaces),
         },
         ServerPresence::Starting => ServerOutcome::Starting {
             pid: rift_mcp::election_record(&rift_mcp::repository::serving_state_directory(root))
@@ -2749,6 +2835,7 @@ mod tests {
                 port: 1,
                 pid: 2,
                 version: "0.0.109".to_owned(),
+                worktrees: None,
             },
             ServerOutcome::Stale {
                 reason: super::StaleCause::ElectionUnheld,
@@ -2769,6 +2856,7 @@ mod tests {
                 port: 41_873,
                 pid: 51_234,
                 version: "0.0.109".to_owned(),
+                worktrees: None,
             }
             .json(),
             serde_json::json!({
@@ -2815,6 +2903,7 @@ mod tests {
             port: 41_873,
             pid: 51_234,
             version: "0.0.109".to_owned(),
+            worktrees: None,
         }
         .lines(terminal)[0]
             .render(terminal);
@@ -2900,6 +2989,7 @@ mod tests {
                 port: 12_345,
                 pid: 42,
                 version: "0.0.11".to_owned(),
+                worktrees: None,
             }),
             "✅ rift server listening on 127.0.0.1:12345 (pid 42, v0.0.11)"
         );
@@ -2958,6 +3048,7 @@ mod tests {
                 port,
                 pid: 4_242,
                 version: "0.0.11".to_owned(),
+                worktrees: None,
             }
         );
         Ok(())
