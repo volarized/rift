@@ -766,7 +766,7 @@
       "arguments": {
         "query": "SELECT ?unit ?start ?end {\n  ?symbol a :Symbol; :name \"load_config\"; :usages ?usage .\n  ?usage :range [ :unit ?unit; :start ?start; :end ?end ] .\n}\nORDER BY ?unit ?start"
       },
-      "text": "row 1 | page 1/1\ncontext: worktree=. (main worktree)\n\n| ?unit                                                                           | ?start | ?end |\n| ------------------------------------------------------------------------------- | ------ | ---- |\n| <rift://source?namespace=local&project=local&worktree=local&path=src/config.rs> | 478    | 513  |\n",
+      "text": "row 1 | page 1/1\ncontext: worktree=. (main worktree)\n\n| ?unit                                              | ?start | ?end |\n| -------------------------------------------------- | ------ | ---- |\n| <rift://source?namespace=local&path=src/config.rs> | 478    | 513  |\n",
       "json": {
         "context": {
           "value": "worktree=.",
@@ -795,7 +795,7 @@
               },
               "unit": {
                 "type": "iri",
-                "value": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs"
+                "value": "rift://source?namespace=local&path=src/config.rs"
               }
             }
           ]
@@ -1135,7 +1135,7 @@
       "arguments": {
         "symbol": "rift://symbol/rust/example_project/config#load_config"
       },
-      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 :\n    doc: Loads the workspace configuration from `rift.toml`.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n    preview:\n      pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n          let text = std::fs::read_to_string(path)?;\n          parse_config(path, &text)\n      }\n",
+      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&path=src/config.rs#218-361 :\n    doc: Loads the workspace configuration from `rift.toml`.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n    preview:\n      pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n          let text = std::fs::read_to_string(path)?;\n          parse_config(path, &text)\n      }\n",
       "json": {
         "context": {
           "value": "worktree=.",
@@ -1149,7 +1149,7 @@
             "name": "load_config",
             "sources": [
               {
-                "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+                "source": "rift://source?namespace=local&path=src/config.rs#218-361",
                 "path": "src/config.rs",
                 "line": 11,
                 "kind": "function",
@@ -1251,7 +1251,7 @@
                     "line": 17,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#478-513",
+                        "source": "rift://source?namespace=local&path=src/config.rs#478-513",
                         "line": 18,
                         "derivation": "resolution"
                       }
@@ -1267,7 +1267,7 @@
                     "line": 1,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#225-236",
+                        "source": "rift://source?namespace=local&path=src/config.rs#225-236",
                         "line": 11,
                         "derivation": "syntax"
                       }
@@ -1288,7 +1288,7 @@
                     "line": 21,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#334-359",
+                        "source": "rift://source?namespace=local&path=src/config.rs#334-359",
                         "line": 13,
                         "derivation": "resolution"
                       }
@@ -1305,7 +1305,7 @@
                     "release": "stdlib/rust@1.98.1",
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#298-327",
+                        "source": "rift://source?namespace=local&path=src/config.rs#298-327",
                         "line": 12,
                         "derivation": "resolution"
                       }
@@ -1322,7 +1322,7 @@
                     "release": "stdlib/rust@1.98.1",
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#253-259",
+                        "source": "rift://source?namespace=local&path=src/config.rs#253-259",
                         "line": 11,
                         "derivation": "resolution"
                       }
@@ -1338,7 +1338,7 @@
                     "line": 6,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#260-266",
+                        "source": "rift://source?namespace=local&path=src/config.rs#260-266",
                         "line": 11,
                         "derivation": "resolution"
                       }
@@ -1354,7 +1354,7 @@
                     "line": 2,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#268-279",
+                        "source": "rift://source?namespace=local&path=src/config.rs#268-279",
                         "line": 11,
                         "derivation": "resolution"
                       }
@@ -1371,7 +1371,7 @@
                     "release": "stdlib/rust@1.98.1",
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#244-248",
+                        "source": "rift://source?namespace=local&path=src/config.rs#244-248",
                         "line": 11,
                         "derivation": "resolution"
                       }
@@ -1397,7 +1397,7 @@
           "edges"
         ]
       },
-      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 :\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n",
+      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&path=src/config.rs#218-361 :\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n",
       "json": {
         "context": {
           "value": "worktree=.",
@@ -1411,7 +1411,7 @@
             "name": "load_config",
             "sources": [
               {
-                "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+                "source": "rift://source?namespace=local&path=src/config.rs#218-361",
                 "path": "src/config.rs",
                 "line": 11,
                 "kind": "function",
@@ -1542,13 +1542,13 @@
     },
     "source-bytes": {
       "arguments": {
-        "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361"
+        "uri": "rift://source?namespace=local&path=src/config.rs#218-361"
       },
       "text": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}",
       "json": {
         "contents": [
           {
-            "uri": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361",
+            "uri": "rift://source?namespace=local&path=src/config.rs#218-361",
             "mimeType": "text/plain",
             "text": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}"
           }
@@ -1954,7 +1954,7 @@
                     "line": 17,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#478-513",
+                        "source": "rift://source?namespace=local&path=src/config.rs#478-513",
                         "line": 18,
                         "derivation": "resolution"
                       }
@@ -1970,7 +1970,7 @@
                     "line": 1,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#225-236",
+                        "source": "rift://source?namespace=local&path=src/config.rs#225-236",
                         "line": 11,
                         "derivation": "syntax"
                       }
@@ -1991,7 +1991,7 @@
                     "line": 21,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#334-359",
+                        "source": "rift://source?namespace=local&path=src/config.rs#334-359",
                         "line": 13,
                         "derivation": "resolution"
                       }
@@ -2005,7 +2005,7 @@
                     "symbol": "rift://symbol/rust/std/fs#read_to_string",
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#298-327",
+                        "source": "rift://source?namespace=local&path=src/config.rs#298-327",
                         "line": 12,
                         "derivation": "syntax"
                       }
@@ -2021,7 +2021,7 @@
                     "line": 6,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#260-266",
+                        "source": "rift://source?namespace=local&path=src/config.rs#260-266",
                         "line": 11,
                         "derivation": "resolution"
                       }
@@ -2037,7 +2037,7 @@
                     "line": 2,
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#268-279",
+                        "source": "rift://source?namespace=local&path=src/config.rs#268-279",
                         "line": 11,
                         "derivation": "resolution"
                       }
@@ -2051,7 +2051,7 @@
                     "symbol": "rift://symbol/rust/core/result#Result",
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#253-259",
+                        "source": "rift://source?namespace=local&path=src/config.rs#253-259",
                         "line": 11,
                         "derivation": "syntax"
                       }
@@ -2065,7 +2065,7 @@
                     "symbol": "rift://symbol/rust/std/path#Path",
                     "at": [
                       {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#244-248",
+                        "source": "rift://source?namespace=local&path=src/config.rs#244-248",
                         "line": 11,
                         "derivation": "syntax"
                       }
@@ -2252,7 +2252,7 @@
       "arguments": {
         "symbol": "rift://symbol/rust/docs_example#data_dir"
       },
-      "text": "rift://symbol/rust/docs_example#data_dir\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"/var/lib/demo\" }\n  rift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"C:/ProgramData/demo\" }\n",
+      "text": "rift://symbol/rust/docs_example#data_dir\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&path=lib.rs#33-86 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"/var/lib/demo\" }\n  rift://source?namespace=local&path=lib.rs#104-163 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"C:/ProgramData/demo\" }\n",
       "json": {
         "context": {
           "value": "worktree=.",
@@ -2264,7 +2264,7 @@
             "name": "data_dir",
             "sources": [
               {
-                "source": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86",
+                "source": "rift://source?namespace=local&path=lib.rs#33-86",
                 "path": "lib.rs",
                 "line": 4,
                 "kind": "function",
@@ -2283,7 +2283,7 @@
                 "lines": 1
               },
               {
-                "source": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163",
+                "source": "rift://source?namespace=local&path=lib.rs#104-163",
                 "path": "lib.rs",
                 "line": 7,
                 "kind": "function",
@@ -2315,7 +2315,7 @@
         "page": 1,
         "max_results": 1
       },
-      "text": "rift://symbol/rust/docs_example#data_dir\ncontext: worktree=. (main worktree)\n\nsources (1/2):\n  rift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"/var/lib/demo\" }\n",
+      "text": "rift://symbol/rust/docs_example#data_dir\ncontext: worktree=. (main worktree)\n\nsources (1/2):\n  rift://source?namespace=local&path=lib.rs#33-86 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"/var/lib/demo\" }\n",
       "json": {
         "context": {
           "value": "worktree=.",
@@ -2327,7 +2327,7 @@
             "name": "data_dir",
             "sources": [
               {
-                "source": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#33-86",
+                "source": "rift://source?namespace=local&path=lib.rs#33-86",
                 "path": "lib.rs",
                 "line": 4,
                 "kind": "function",
@@ -2359,7 +2359,7 @@
         "page": 2,
         "max_results": 1
       },
-      "text": "rift://symbol/rust/docs_example#data_dir\ncontext: worktree=. (main worktree)\n\nsources (2/2):\n  rift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"C:/ProgramData/demo\" }\n",
+      "text": "rift://symbol/rust/docs_example#data_dir\ncontext: worktree=. (main worktree)\n\nsources (2/2):\n  rift://source?namespace=local&path=lib.rs#104-163 :\n    edges:\n    preview:\n      pub fn data_dir() -> &'static str { \"C:/ProgramData/demo\" }\n",
       "json": {
         "context": {
           "value": "worktree=.",
@@ -2371,7 +2371,7 @@
             "name": "data_dir",
             "sources": [
               {
-                "source": "rift://source?namespace=local&project=local&worktree=local&path=lib.rs#104-163",
+                "source": "rift://source?namespace=local&path=lib.rs#104-163",
                 "path": "lib.rs",
                 "line": 7,
                 "kind": "function",

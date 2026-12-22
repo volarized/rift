@@ -227,7 +227,7 @@ impl AddressWorktrees {
     /// already names it or reads no live file of this repository. An address with no worktree
     /// or `local` reads the served worktree unless a commit selects it, which every worktree
     /// shares; a folder names the worktree that holds it.
-    pub(crate) fn named(
+    fn worktree_named(
         &self,
         address: &rift_protocol::identity::SourceAddress,
     ) -> Option<rift_protocol::identity::SourceAddress> {
@@ -249,51 +249,82 @@ impl AddressWorktrees {
         };
         address.with_selector("worktree", worktree.as_str()).ok()
     }
+}
 
-    /// Writes every typed address of a live file in `structured`, the structured content of
-    /// an answer, with its worktree named, and says whether any changed. A typed address is a
-    /// string value that is one whole address. Documentation, signatures, the source text of
-    /// a search hit, the spelling of a type and every RDF term of a query row but an IRI hold
-    /// authored bytes and keep them.
-    pub(crate) fn name_typed(&self, structured: &mut serde_json::Value) -> bool {
-        /// Fields that hold authored bytes: an address inside them is content.
-        const AUTHORED_FIELDS: [&str; 2] = ["documentation", "signatures"];
-        /// The `type` of each RDF term whose `value` is not an address: a literal's lexical
-        /// form and a blank node's label.
-        const AUTHORED_TERMS: [&str; 3] = ["literal", "language_literal", "blank_node"];
-
-        match structured {
-            serde_json::Value::String(text)
-                if text.starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX) =>
-            {
-                let named = rift_protocol::identity::SourceAddress::parse(text)
-                    .ok()
-                    .and_then(|address| self.named(&address));
-                named.is_some_and(|named| {
-                    named.as_str().clone_into(text);
-                    true
-                })
-            }
-            serde_json::Value::Array(values) => values
-                .iter_mut()
-                .fold(false, |changed, value| self.name_typed(value) | changed),
-            serde_json::Value::Object(fields) => {
-                let term = fields.get("type").and_then(serde_json::Value::as_str);
-                let authored_term = term.is_some_and(|term| AUTHORED_TERMS.contains(&term));
-                // `source` is source text beside the `hit` of a search hit and the spelling
-                // of a type beside its `language`; elsewhere it is a typed address.
-                let authored_source = fields.contains_key("hit") || fields.contains_key("language");
-                fields.iter_mut().fold(false, |changed, (key, value)| {
-                    // A query row names its terms by variable, whatever the variable is.
-                    let term = value.get("type").and_then(serde_json::Value::as_str) == Some("iri");
-                    let authored = (authored_term && key == "value")
-                        || (authored_source && key == "source")
-                        || (AUTHORED_FIELDS.contains(&key.as_str()) && !term);
-                    (!authored && self.name_typed(value)) | changed
-                })
-            }
-            _ => false,
+/// The spelling an answer gives a typed address of a live file of the served project: the
+/// project is left out unless it is another registered one, and the worktree is left out
+/// unless the repository has several checkouts, where it names the worktree that reads the
+/// file. `None` when the address already has that spelling or is not a live file of the
+/// served project. Input accepts this form and the explicit `project=local&worktree=local`.
+fn answer_address(
+    worktrees: Option<&AddressWorktrees>,
+    address: &rift_protocol::identity::SourceAddress,
+) -> Option<rift_protocol::identity::SourceAddress> {
+    use rift_protocol::identity::SourceNamespace;
+    if address.namespace() != SourceNamespace::Local
+        || address
+            .selector("project")
+            .is_some_and(|project| project != "local")
+    {
+        return None;
+    }
+    let mut spelled = worktrees
+        .and_then(|worktrees| worktrees.worktree_named(address))
+        .unwrap_or_else(|| address.clone());
+    for key in ["project", "worktree"] {
+        if spelled.selector(key) == Some("local") {
+            spelled = spelled.without_selector(key).ok()?;
         }
+    }
+    (spelled != *address).then_some(spelled)
+}
+
+/// Writes every typed address of a live file in `structured`, the structured content of
+/// an answer, in the one spelling answers use (see [`answer_address`]), and says whether
+/// any changed. A typed address is a string value that is one whole address. Documentation, signatures, the source text of
+/// a search hit, the spelling of a type and every RDF term of a query row but an IRI hold
+/// authored bytes and keep them.
+pub(crate) fn name_typed(
+    worktrees: Option<&AddressWorktrees>,
+    structured: &mut serde_json::Value,
+) -> bool {
+    /// Fields that hold authored bytes: an address inside them is content.
+    const AUTHORED_FIELDS: [&str; 2] = ["documentation", "signatures"];
+    /// The `type` of each RDF term whose `value` is not an address: a literal's lexical
+    /// form and a blank node's label.
+    const AUTHORED_TERMS: [&str; 3] = ["literal", "language_literal", "blank_node"];
+
+    match structured {
+        serde_json::Value::String(text)
+            if text.starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX) =>
+        {
+            let named = rift_protocol::identity::SourceAddress::parse(text)
+                .ok()
+                .and_then(|address| answer_address(worktrees, &address));
+            named.is_some_and(|named| {
+                named.as_str().clone_into(text);
+                true
+            })
+        }
+        serde_json::Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+            name_typed(worktrees, value) | changed
+        }),
+        serde_json::Value::Object(fields) => {
+            let term = fields.get("type").and_then(serde_json::Value::as_str);
+            let authored_term = term.is_some_and(|term| AUTHORED_TERMS.contains(&term));
+            // `source` is source text beside the `hit` of a search hit and the spelling
+            // of a type beside its `language`; elsewhere it is a typed address.
+            let authored_source = fields.contains_key("hit") || fields.contains_key("language");
+            fields.iter_mut().fold(false, |changed, (key, value)| {
+                // A query row names its terms by variable, whatever the variable is.
+                let term = value.get("type").and_then(serde_json::Value::as_str) == Some("iri");
+                let authored = (authored_term && key == "value")
+                    || (authored_source && key == "source")
+                    || (AUTHORED_FIELDS.contains(&key.as_str()) && !term);
+                (!authored && name_typed(worktrees, value)) | changed
+            })
+        }
+        _ => false,
     }
 }
 

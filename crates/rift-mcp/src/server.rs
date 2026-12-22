@@ -7433,8 +7433,8 @@ done
                 end: "pub fn beacon() {}".len() as u64
             })
         );
-        assert_eq!(source_uri.selector("project"), Some("local"));
-        assert_eq!(source_uri.selector("worktree"), Some("local"));
+        assert_eq!(source_uri.selector("project"), None);
+        assert_eq!(source_uri.selector("worktree"), None);
         assert!(structured.get("view").is_none());
 
         Ok(source_uri)

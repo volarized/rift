@@ -90,7 +90,7 @@ async def check_embedded_references(client: Client, root: Path) -> None:
         ranges
         == [
             (
-                "rift://source?namespace=local&project=local&worktree=local&path=service.py",
+                "rift://source?namespace=local&path=service.py",
                 call,
                 call + len(b"serve"),
             )

@@ -383,7 +383,7 @@ async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_contribu
         );
         assert_eq!(
             query::iri(row, "unit")?,
-            "rift://source?namespace=local&project=local&worktree=local&path=graph.py"
+            "rift://source?namespace=local&path=graph.py"
         );
         assert_eq!(
             query::literal(row, "contribution")?.parse::<usize>()?,
@@ -500,7 +500,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
         assert_eq!(query::literal(row, "source")?, source);
         assert_eq!(
             query::iri(row, "unit")?,
-            "rift://source?namespace=local&project=local&worktree=local&path=graph.py"
+            "rift://source?namespace=local&path=graph.py"
         );
     }
     let limited = statement(&client, format!("{} LIMIT 1", select(""))).await?;

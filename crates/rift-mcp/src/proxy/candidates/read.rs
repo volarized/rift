@@ -556,13 +556,17 @@ fn dispatch_local_source(
         return Ok(source.clone());
     }
     let mut uri = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
-    for key in ["worktree", "submodule", "revision", "cached"] {
+    for key in ["submodule", "revision", "cached"] {
         if let Some(value) = source.selector(key) {
-            // The resource router already accepted this connection's root.
-            uri = uri.selector(key, if key == "worktree" { "local" } else { value });
+            uri = uri.selector(key, value);
         }
     }
-    uri = uri.selector("project", "local");
+    // The resource router already accepted this connection's root. The explicit form is
+    // what [`select_served`] writes for every address of an answer, which output spells
+    // short, so the requested and the answered address compare equal.
+    uri = uri
+        .selector("worktree", "local")
+        .selector("project", "local");
     if let Some(range) = source.range() {
         uri = uri.range(range.clone());
     }
@@ -570,32 +574,39 @@ fn dispatch_local_source(
 }
 
 /// The answer `value` holds as the dispatched request selects it: every address of a live
-/// file that names `served`, the worktree the answering connection serves, selects it with
-/// `local`, which is what the dispatched source writes. An address that names another
+/// file that names `served`, the worktree the answering connection serves, or names no
+/// worktree or project, as an answer writes it, selects them with `local`, which is what the
+/// dispatched source writes. An address that names another
 /// worktree keeps it, so the answer of another checkout is not the one requested.
 fn selected_answer<A: serde::de::DeserializeOwned>(
     mut value: serde_json::Value,
     served: Option<&Worktree>,
 ) -> Result<A, RiftError> {
-    if let Some(served) = served {
-        select_served(&mut value, served);
-    }
+    select_served(&mut value, served);
     serde_json::from_value(value)
         .map_err(|source| errors::mcp::forward_failed().source(source).error())
 }
 
-fn select_served(value: &mut serde_json::Value, served: &Worktree) {
+fn select_served(value: &mut serde_json::Value, served: Option<&Worktree>) {
     use rift_protocol::identity::{SOURCE_ADDRESS_PREFIX, SourceAddress, SourceNamespace};
     match value {
         serde_json::Value::String(text) if text.starts_with(SOURCE_ADDRESS_PREFIX) => {
             let selected = SourceAddress::parse(text).ok().and_then(|address| {
+                let served_here = address.selector("worktree").is_none_or(|worktree| {
+                    worktree == "local" || served.is_some_and(|served| worktree == served.as_str())
+                });
                 (address.namespace() == SourceNamespace::Local
                     && address
                         .selector("project")
                         .is_none_or(|project| project == "local")
-                    && address.selector("worktree") == Some(served.as_str()))
-                .then(|| address.with_selector("worktree", "local").ok())
-                .flatten()
+                    && served_here)
+                    .then(|| {
+                        address
+                            .with_selector("project", "local")
+                            .and_then(|address| address.with_selector("worktree", "local"))
+                            .ok()
+                    })
+                    .flatten()
             });
             if let Some(selected) = selected {
                 selected.as_str().clone_into(text);

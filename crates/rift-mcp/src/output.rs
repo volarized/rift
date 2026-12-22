@@ -60,12 +60,8 @@ impl<T: Render + Serialize> Json<T> {
         let structured = serde_json::to_value(&self.0)?;
         let mut named = structured.clone();
         let renamed = ADDRESS_WORKTREES
-            .try_with(|worktrees| {
-                worktrees
-                    .as_ref()
-                    .is_some_and(|worktrees| worktrees.name_typed(&mut named))
-            })
-            .unwrap_or(false);
+            .try_with(|worktrees| crate::context::name_typed(worktrees.as_ref(), &mut named))
+            .unwrap_or_else(|_| crate::context::name_typed(None, &mut named));
         if renamed && let Some(answer) = self.0.reread(&named) {
             return Ok((answer?, named));
         }

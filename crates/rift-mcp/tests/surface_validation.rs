@@ -1861,8 +1861,8 @@ async fn assert_symbol_source(
     let uri = rift_protocol::identity::SourceAddress::parse(
         source["source"].as_str().ok_or("source address")?,
     )?;
-    assert_eq!(uri.selector("project"), Some("local"));
-    assert_eq!(uri.selector("worktree"), Some("local"));
+    assert_eq!(uri.selector("project"), None);
+    assert_eq!(uri.selector("worktree"), None);
     let resource = client
         .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
         .await?;

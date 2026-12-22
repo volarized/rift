@@ -1125,6 +1125,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_source_shows_its_edges_in_the_order_of_the_edges_tool() -> TestResult {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for index in (0..7).rev() {
+            writeln!(body, "export function callee{index}() {{}}").expect("write");
+        }
+        body.push_str("export function hub() {\n");
+        for index in 0..7 {
+            writeln!(body, "  callee{index}();").expect("write");
+        }
+        body.push_str("}\n");
+        let (_directory, server) = edge_server(&body).await?;
+        let result = symbols_of(&server, "hub").await?;
+        let shown = result
+            .symbols
+            .first()
+            .and_then(|entry| entry.sources.first())
+            .and_then(|source| source.edges.as_ref())
+            .ok_or("edges of the source")?
+            .outgoing
+            .items
+            .iter()
+            .map(|edge| edge.symbol.clone())
+            .collect::<Vec<_>>();
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+            "direction": "out",
+            "max_results": 5,
+        }))?;
+        let request = params.request(None)?;
+        let answer = server.edges_answer(request, &params).await?;
+        let listed = answer
+            .symbols
+            .first()
+            .and_then(|entry| entry.edges.outgoing.as_ref())
+            .ok_or("outgoing edges")?
+            .items
+            .iter()
+            .map(|edge| edge.symbol.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(shown.len(), 5, "{shown:?}");
+        assert_eq!(shown, listed);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_edge_stands_under_the_source_it_leaves_or_reaches() -> TestResult {
         let body = "export function helper() {}\nexport function other() {}\nexport type Label = { text: string };\nexport const Label = (text: string) => { helper(); return { text }; };\nexport function user() { return Label('a'); }\n";
         let (_directory, server) = edge_server(body).await?;
