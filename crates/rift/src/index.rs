@@ -843,7 +843,7 @@ fn worktree_header(
             .iter()
             .find(|entry| entry.root == target.root)
             .map_or("?", worktree_name);
-        return format!("Indexing worktree {name}{place}");
+        return format!("Indexing worktree {}{place}", rift_core::visible(name));
     }
     let count = u64::try_from(building.len()).unwrap_or(u64::MAX);
     format!(
@@ -909,7 +909,7 @@ fn print_leavers(output: &Output, repository: &SyncedRepository, built: &Path) {
             output,
             &StatusLine::new(Glyph::Eject)
                 .text("Worktree ")
-                .value(worktree_name(&left).to_owned())
+                .value(rift_core::visible(worktree_name(&left)).into_owned())
                 .text(format!(
                     " leaves the index: the oldest of the {}, last active {}",
                     repository.limit,
@@ -994,7 +994,7 @@ async fn sync_listed_worktrees(
             .cloned();
         let name = entry.as_ref().map_or_else(
             || target.root.display().to_string(),
-            |entry| worktree_name(entry).to_owned(),
+            |entry| rift_core::visible(worktree_name(entry)).into_owned(),
         );
         if *skipped {
             progress_line(
@@ -1273,12 +1273,17 @@ impl WorktreeSyncReport {
                 .command("rift server restart")
                 .plain(" when it suits you."),
             text(""),
-            text("  Or index a specific worktree by running (the oldest indexed worktree leaves the index):"),
-            text(""),
-            StatusLine::bare()
-                .plain("    ")
-                .command(format!("rift index sync --worktree {next}")),
         ]);
+        match rift_core::index_sync_command(next) {
+            Some(command) => lines.extend([
+                text("  Or index a specific worktree by running (the oldest indexed worktree leaves the index):"),
+                text(""),
+                StatusLine::bare().plain("    ").command(command),
+            ]),
+            None => lines.push(text(
+                "  Or read a specific worktree directly to index it (the oldest indexed worktree leaves the index).",
+            )),
+        }
         lines
     }
 }
@@ -1355,7 +1360,10 @@ fn unknown_worktree(
         return error;
     }
     let context = |entry: &index_management::WorktreeEntry| {
-        format!("worktree={}", entry.name.as_deref().unwrap_or("."))
+        format!(
+            "worktree={}",
+            rift_core::visible(entry.name.as_deref().unwrap_or("."))
+        )
     };
     let widest = |text: &dyn Fn(&index_management::WorktreeEntry) -> usize| {
         states.iter().map(text).max().unwrap_or(0)
@@ -1369,7 +1377,7 @@ fn unknown_worktree(
                 "  {:<contexts$} | {:<folders$} | {}",
                 context(entry),
                 entry.root.display(),
-                entry.branch.as_deref().unwrap_or("detached"),
+                rift_core::visible(entry.branch.as_deref().unwrap_or("detached")),
             )
         })
         .collect::<Vec<_>>()

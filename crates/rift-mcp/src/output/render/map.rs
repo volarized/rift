@@ -1,7 +1,7 @@
 //! Text of the workspace orientation snapshot.
 
 use percent_encoding::percent_decode_str;
-use rift_core::is_command_word;
+use rift_core::index_sync_command;
 use rift_protocol::dependencies::PackageAvailability;
 use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeState, WorkspaceMap};
 use rift_protocol::read::PathPattern;
@@ -164,13 +164,6 @@ fn worktree_name(context: &str) -> String {
     percent_decode_str(encoded).decode_utf8_lossy().into_owned()
 }
 
-/// The `rift index sync` command line that indexes the worktree called `name`, or `None`
-/// when the name is not a plain command word. The `--worktree=` form keeps a name that
-/// starts with `-` from reading as an option.
-fn index_sync_command(name: &str) -> Option<String> {
-    is_command_word(name).then(|| format!("rift index sync --worktree={name}"))
-}
-
 /// The note under the worktree rows that names the rows marked `*`.
 fn worktree_note(
     out: &mut TextWriter,
@@ -270,8 +263,9 @@ fn package_line(package: &MapPackage) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{index_sync_command, worktree_name, worktree_note};
+    use super::{worktree_name, worktree_note};
     use crate::output::text::TextWriter;
+    use rift_core::index_sync_command;
 
     #[test]
     fn a_hostile_name_prints_no_command() {
