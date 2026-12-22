@@ -32,7 +32,10 @@ impl RiftMcp {
         }
         for entry in &mut result.symbols {
             for source in &mut entry.sources {
-                if source.source.namespace() != SourceNamespace::Local {
+                if !matches!(
+                    source.source.namespace(),
+                    SourceNamespace::Local | SourceNamespace::Stdlib
+                ) {
                     continue;
                 }
                 if let Ok(edges) = self
@@ -62,6 +65,7 @@ impl RiftMcp {
         let mut incoming = BTreeMap::new();
         let mut outgoing = BTreeMap::new();
         let mut cursor: Option<String> = None;
+        let library = source.namespace() == SourceNamespace::Stdlib;
         for _ in 0..EDGE_PAGES_MAX {
             let edges: EdgesRequest = serde_json::from_value(serde_json::json!({
                 "fqdn": symbol,
@@ -78,7 +82,13 @@ impl RiftMcp {
                         .error(),
                 )
             })?;
-            let Json(EdgesResult { symbols, .. }) = Box::pin(self.read_edges(edges)).await?;
+            let read = Box::pin(self.read_edges(edges)).await;
+            let Json(EdgesResult { symbols, .. }) = match read {
+                Ok(read) => read,
+                // The uses of the project stay when the global index gives no edges.
+                Err(_) if library => break,
+                Err(error) => return Err(error),
+            };
             for read in symbols {
                 for candidate in read.candidates {
                     for edge in candidate.edges {
@@ -103,9 +113,16 @@ impl RiftMcp {
                 break;
             }
         }
+        if library {
+            for used in self.project_uses(symbol, source).await? {
+                incoming
+                    .entry((used.kind.as_ref().to_owned(), used.from))
+                    .or_insert(None);
+            }
+        }
         Ok(SourceEdges {
-            incoming: self.edge_group(request, source, incoming).await,
-            outgoing: self.edge_group(request, source, outgoing).await,
+            incoming: self.edge_group(request, source, incoming, library).await,
+            outgoing: self.edge_group(request, source, outgoing, library).await,
         })
     }
 
@@ -114,6 +131,7 @@ impl RiftMcp {
         request: &SymbolsRequest,
         near: &SourceAddress,
         edges: BTreeMap<(String, SymbolAddress), Option<SourceAddress>>,
+        library: bool,
     ) -> EdgeGroup {
         let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
         let mut items = Vec::new();
@@ -122,10 +140,17 @@ impl RiftMcp {
                 self.release_places(&BTreeSet::from([target.clone()]))
                     .remove(&target)
             });
-            let (path, line, release) = if let Some(held) = held {
+            let (path, line, release) = if let Some(held) = held.filter(|_| !library) {
                 (Some(held.path), held.line, Some(held.release))
             } else {
-                let (path, line) = self.place_symbol(request, near, &symbol).await;
+                let (mut path, mut line) = self.place_symbol(request, near, &symbol).await;
+                if library && path.is_none() {
+                    // A neighbor of a library source is placed in the release of that source.
+                    (path, line) = self
+                        .library_place(near, &symbol)
+                        .await
+                        .map_or((None, None), |(path, line)| (Some(path), line));
+                }
                 (path, line, None)
             };
             items.push(SourceEdge {

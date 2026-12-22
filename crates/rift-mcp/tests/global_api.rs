@@ -145,6 +145,9 @@ pub(crate) enum EdgeFixture {
     Unavailable,
     /// The API answers outgoing edges of a symbol.
     Outgoing,
+    /// The API answers the edges of the Rust standard library function `read_to_string` in
+    /// both directions, with the neighbors it holds declarations for.
+    Library,
 }
 
 /// An answer the fixture holds before it sends it, and for how long.
@@ -407,10 +410,11 @@ async fn global_handler(
     }
     if path.ends_with("/edges") {
         state.hold_read().await;
-        if options.edges == EdgeFixture::Outgoing {
-            return state.response(symbol_edges(&body));
-        }
-        return problem_response(StatusCode::NOT_FOUND);
+        return match options.edges {
+            EdgeFixture::Outgoing => state.response(symbol_edges(&body)),
+            EdgeFixture::Library => state.response(library_edges(&body)),
+            EdgeFixture::Unavailable => problem_response(StatusCode::NOT_FOUND),
+        };
     }
     if path.ends_with("/flows")
         && let Some(reason) = options.flows_unavailable
@@ -512,7 +516,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         "sources",
     ]
     .into_iter()
-    .chain((options.edges == EdgeFixture::Outgoing).then_some("edges"))
+    .chain((options.edges != EdgeFixture::Unavailable).then_some("edges"))
     .chain(options.flows_unavailable.is_some().then_some("flows"))
     .filter(|feature| !withheld.contains(feature))
     .collect();
@@ -549,14 +553,29 @@ fn capabilities(options: &FixtureOptions) -> Value {
     if !documented && let Some(fields) = advertised.as_object_mut() {
         fields.remove("documentation_revision");
     }
-    if options.edges == EdgeFixture::Outgoing {
-        advertised["edge_features"] = json!([{
-            "direction": "out", "kinds": ["contains"],
-            "bounds": {
-                "max_ids": options.edge_ids_max, "max_kinds": 16, "max_edges": 100,
-                "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
-            }
-        }]);
+    let directions: &[&str] = match options.edges {
+        EdgeFixture::Unavailable => &[],
+        EdgeFixture::Outgoing => &["out"],
+        EdgeFixture::Library => &["in", "out"],
+    };
+    if !directions.is_empty() {
+        let kinds = if options.edges == EdgeFixture::Library {
+            json!(["contains", "calls", "has_type"])
+        } else {
+            json!(["contains"])
+        };
+        advertised["edge_features"] = json!(
+            directions
+                .iter()
+                .map(|direction| json!({
+                    "direction": direction, "kinds": kinds,
+                    "bounds": {
+                        "max_ids": options.edge_ids_max, "max_kinds": 16, "max_edges": 100,
+                        "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
+                    }
+                }))
+                .collect::<Vec<_>>()
+        );
     }
     advertised
 }
@@ -571,6 +590,94 @@ fn requested_ids(selection: &Value) -> Vec<Value> {
 
 /// One group per requested subject, each with one `contains` edge to `helper_beacon` that
 /// occurs in the subject's collected declaration.
+/// The place of each standard library declaration the fixture holds: its file and the line
+/// where it begins.
+const LIBRARY_PLACES: [(&str, &str, u64); 4] = [
+    ("rift://symbol/rust/core/fs", "core/src/lib.rs", 628),
+    (
+        "rift://symbol/rust/core/fs#read_to_string",
+        "core/src/fs.rs",
+        382,
+    ),
+    (
+        "rift://symbol/rust/core/fs#read_to_string/inner",
+        "core/src/fs.rs",
+        383,
+    ),
+    (
+        "rift://symbol/rust/core/path#Path",
+        "core/src/path.rs",
+        2356,
+    ),
+];
+
+/// The hand-written declaration of `read_to_string` and its inner function, as the global
+/// index holds the bytes of the release.
+const LIBRARY_PREVIEW: &str = "pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n    fn inner(path: &Path) -> io::Result<String> {\n        let mut file = File::open(path)?;";
+
+/// The documentation of `read_to_string` in the release.
+const LIBRARY_DOCUMENTATION: &str = "Reads the entire contents of a file into a string.";
+
+fn library_source(path: &str) -> String {
+    format!("rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path={path}#100-200")
+}
+
+/// The edges of `read_to_string` in the standard library: the module that contains it, and
+/// the function it contains and calls and the type it names.
+fn library_edges(request: &Value) -> Value {
+    let function = "rift://symbol/rust/core/fs#read_to_string";
+    let directions = request["direction"]
+        .as_str()
+        .map_or_else(|| vec!["in", "out"], |direction| vec![direction]);
+    let symbols = requested_ids(&request["fqdn"])
+        .into_iter()
+        .map(|asked| {
+            let at = library_source("core/src/fs.rs");
+            let edge = |from: &str, from_symbol: Option<&str>, to: &str, kind: &str| {
+                let mut edge = json!({
+                    "from": from, "to": to, "kind": kind, "kinds": [kind],
+                    "entries": [{"range": {"start": 10, "end": 20}, "line": 383, "derivation": "resolution"}],
+                });
+                if let Some(owner) = from_symbol {
+                    edge["from_symbol"] = json!(owner);
+                }
+                edge
+            };
+            let mut edges = Vec::new();
+            if directions.contains(&"in") {
+                edges.push(edge(
+                    &library_source("core/src/lib.rs"),
+                    Some("rift://symbol/rust/core/fs"),
+                    function,
+                    "contains",
+                ));
+            }
+            if directions.contains(&"out") {
+                for (to, kind) in [
+                    (
+                        "rift://symbol/rust/core/fs#read_to_string/inner",
+                        "contains",
+                    ),
+                    ("rift://symbol/rust/core/fs#read_to_string/inner", "calls"),
+                    ("rift://symbol/rust/core/path#Path", "has_type"),
+                ] {
+                    edges.push(edge(&at, None, to, kind));
+                }
+            }
+            let candidates = if asked == json!(function) {
+                vec![json!({"sources": [at], "edges": edges})]
+            } else {
+                Vec::new()
+            };
+            let pagination =
+                rift_protocol::read::Pagination::new(1, 10_000, candidates.len() as u64);
+            json!({"fqdn": asked, "candidates": candidates, "pagination": pagination})
+        })
+        .collect::<Vec<_>>();
+    json!({"revision": request["revision"], "symbols": symbols,
+        "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1"})
+}
+
 fn symbol_edges(request: &Value) -> Value {
     let target = "rift://symbol/rust/demo#helper_beacon";
     let symbols=requested_ids(&request["fqdn"]).into_iter().map(|seed| {
@@ -735,25 +842,42 @@ fn named_address(named: &NamedPosition) -> Value {
 
 /// One function declaration in `core` for each requested `std` address, at the asked release.
 fn rust_standard_symbols(body: &Value) -> Value {
+    let documented = body["include"]
+        .as_array()
+        .is_some_and(|include| include.contains(&json!("documentation")));
+    let documentation = if documented {
+        json!([{"format": "markdown", "text": LIBRARY_DOCUMENTATION}])
+    } else {
+        json!([])
+    };
     let symbols = requested_ids(&body["fqdn"])
         .into_iter()
         .map(|asked| {
             let defined = asked
                 .as_str()
                 .map(|address| address.replacen("/rust/std/", "/rust/core/", 1));
+            let place = LIBRARY_PLACES
+                .iter()
+                .find(|(address, _, _)| defined.as_deref() == Some(*address));
+            let path = place.map_or("core/src/fs.rs", |(_, path, _)| path);
             json!({
                 "fqdn": asked,
                 "candidates": [{
                     "symbol": {"fqdn": defined, "name": "read_to_string", "kind": "function"},
                     "binding": {"ordinal": "0"},
                     "sources": [{
-                        "uri": "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#100-200",
+                        "uri": library_source(path),
+                        "line": place.map(|(_, _, line)| line),
                         "language": "rust",
                         "origin": {
                             "location": "stdlib",
                             "runtime": {"runtime": "rust", "version": "1.98.1"},
                             "source_kind": "authored"
                         },
+                        "visibility": "pub",
+                        "documentation": documentation,
+                        "preview": LIBRARY_PREVIEW,
+                        "lines": 3,
                     }],
                 }],
                 "pagination": {"page": 1, "pages": 1, "max_results": body["max_results"], "total": 1},

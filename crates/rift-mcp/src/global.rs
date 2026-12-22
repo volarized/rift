@@ -251,6 +251,7 @@ impl GlobalState {
         if !configuration.enabled {
             return unanswered(RouteState::Disabled);
         }
+        let callees = served_callees(callees, &configuration.registries);
         if !callees.iter().any(|callee| callee_origin(callee).is_some()) {
             return unanswered(RouteState::Available);
         }
@@ -258,44 +259,7 @@ impl GlobalState {
             Ok(client) => client,
             Err(error) => return unanswered(failure_state(&error)),
         };
-        let selection = importer_context(context);
-        let mut selection = match selection {
-            Ok(selection) => selection,
-            Err(error) => return unanswered(failure_state(&error)),
-        };
-        for callee in callees {
-            match callee.package() {
-                CalleePackage::Installed(package) => {
-                    let Ok(registry) = Registry::parse(&package.registry) else {
-                        return unanswered(RouteState::Unavailable {
-                            kind: FailureKind::Response,
-                            class: GlobalFailureClass::InvalidResponse,
-                        });
-                    };
-                    let package = rift_cloud_client::PackageSelection {
-                        manager: package.manager.clone(),
-                        registry,
-                        name: package.name.clone(),
-                        version: Some(package.version.clone()),
-                    };
-                    if !selection.packages.contains(&package) {
-                        selection.packages.push(package);
-                    }
-                }
-                CalleePackage::Runtime(runtime) => {
-                    let version = runtime.version.clone();
-                    let runtime = rift_cloud_client::RuntimeSelection {
-                        runtime: runtime.runtime.clone(),
-                        version: Some(version),
-                    };
-                    if !selection.runtimes.contains(&runtime) {
-                        selection.runtimes.push(runtime);
-                    }
-                }
-                CalleePackage::StandardLibrary(_) => {}
-            }
-        }
-        match client.with_read_context(selection) {
+        match served_callee_client(&client, context, &configuration.registries, &callees) {
             Ok(client) => {
                 if let Err(error) = client.capabilities().await {
                     return unanswered(failure_state(&error));
@@ -362,7 +326,7 @@ impl GlobalState {
                 },
             );
         }
-        let selection = match importer_context(&read.context) {
+        let selection = match importer_context(&read.context, &configuration.registries) {
             Ok(selection) => selection,
             Err(error) => return unanswered(&read.context, failure_state(&error)),
         };
@@ -445,13 +409,15 @@ impl GlobalState {
 /// kept.
 pub(crate) async fn callee_declarations(
     client: &GlobalClient,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
     callees: &[PackageCallee],
 ) -> Result<CalleeDeclarations, RiftError> {
     use rift_protocol::source_read::DeclarationPositionResult;
+    let callees = served_callees(callees, registries);
     let mut named = HashMap::new();
     let mut verified = HashMap::new();
     let mut publication = rift_protocol::context::PublicationAgreement::default();
-    for request in declaration_requests(callees) {
+    for request in declaration_requests(&callees) {
         let answer = client.find_declarations_with_evidence(&request).await?;
         publication
             .observe(&answer.evidence)
@@ -495,10 +461,10 @@ pub(crate) async fn callee_declarations(
             ) else {
                 continue;
             };
-            if !runtime_callee_selected(callees, &selected, &target)
+            if !runtime_callee_selected(&callees, &selected, &target)
                 || !captured_callee_source(
                     client,
-                    callees,
+                    &callees,
                     &selected,
                     &target_source,
                     &mut verified,
@@ -1626,8 +1592,204 @@ fn failure_class_label(class: GlobalFailureClass) -> &'static str {
     }
 }
 
-pub(crate) fn importer_context(
+/// `slot` reading as the importer of `context`, naming only packages of the registries the
+/// global index serves, so no request names a package of a private registry. Every global
+/// read client is built here.
+///
+/// # Errors
+///
+/// Returns [`RiftError`] where `context` names an invalid registry or the client refuses the
+/// selection.
+pub(crate) fn served_client(
+    slot: &rift_cloud_client::GlobalClient,
     context: &DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<rift_cloud_client::GlobalClient, RiftError> {
+    served_callee_client(slot, context, registries, &[])
+}
+
+/// A read target the global index does not serve: a package of a registry other than the one
+/// the configuration names for its manager, or of a manager that names none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UnservedTarget;
+
+/// Admits `owner` read at `registry` for a global request. A package is allowed only when its
+/// registry is known and equals the one the configuration names for its manager; a runtime
+/// is always allowed, and an owner that is not a package or runtime never reaches the global
+/// index. Every remote read calls this before it builds a request.
+///
+/// # Errors
+///
+/// Returns [`UnservedTarget`] for a package of an unserved registry.
+pub(crate) fn served_target<R>(
+    owner: &rift_protocol::identity::SymbolNamespace<R>,
+    registry: Option<&Registry>,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<(), UnservedTarget> {
+    match owner {
+        rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
+            match (registry, registries.for_manager(manager)) {
+                (Some(asked), Some(served)) if asked == &served => Ok(()),
+                _ => Err(UnservedTarget),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks every context entry of the package `owner`: it must be canonical and recorded at the
+/// registry the configuration names for its manager. With an explicit registry, the entries of
+/// other registries are set aside. Returns whether an entry was checked.
+///
+/// # Errors
+///
+/// Returns [`UnservedTarget`] for an entry that is not canonical, has no valid registry or
+/// sits at an unserved registry.
+pub(crate) fn served_entries(
+    context: &DependencyContext,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
+    explicit: Option<&Registry>,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<bool, UnservedTarget> {
+    let rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } = owner else {
+        return Ok(false);
+    };
+    let configured = registries.for_manager(manager);
+    let mut recorded = false;
+    for entry in context
+        .entries()
+        .iter()
+        .filter(|entry| &entry.manager == manager && &entry.name == name)
+    {
+        let origin = entry
+            .registry
+            .as_deref()
+            .and_then(|value| Registry::parse(value).ok());
+        if origin.is_some() && explicit.is_some() && origin.as_ref() != explicit {
+            continue;
+        }
+        recorded = true;
+        let served = origin.is_some() && origin == configured;
+        let canonical =
+            entry.availability == rift_protocol::dependencies::PackageAvailability::Canonical;
+        if !served || !canonical {
+            return Err(UnservedTarget);
+        }
+    }
+    Ok(recorded)
+}
+
+/// Admits `owner` as a read target the way [`served_target`] does, resolving the registry the
+/// request leaves open. The dependency context decides first: every entry of the owner must be
+/// canonical and recorded at the configured registry (an explicit registry sets aside the
+/// entries of other registries), and the release selection must succeed. The configured
+/// registry stands in only when the context has no entry at all for the owner.
+///
+/// # Errors
+///
+/// Returns [`UnservedTarget`] for a package of an unserved registry, an entry that is not
+/// canonical or has no registry, and a selection the context refuses.
+pub(crate) fn served_release(
+    context: &DependencyContext,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
+    explicit: Option<&Registry>,
+    revision: Option<&rift_protocol::revision::Revision>,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<(), UnservedTarget> {
+    let rift_protocol::identity::SymbolNamespace::Package { manager, .. } = owner else {
+        return Ok(());
+    };
+    let configured = registries.for_manager(manager);
+    let recorded = served_entries(context, owner, explicit, registries)?;
+    let selected = context
+        .select_release_origin(owner, explicit, revision)
+        .map_err(|_| UnservedTarget)?;
+    let registry = match selected {
+        Some((_, Some(origin))) => Some(origin),
+        _ if recorded => configured.clone(),
+        _ => explicit.cloned().or(configured),
+    };
+    served_target(owner, registry.as_ref(), registries)
+}
+
+/// Whether the global index may be asked about `callee`: an installed package is served
+/// only from the registry the configuration names for its manager.
+fn callee_served(
+    callee: &PackageCallee,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> bool {
+    match callee.package() {
+        CalleePackage::Installed(package) => Registry::parse(&package.registry)
+            .is_ok_and(|registry| registries.for_manager(&package.manager) == Some(registry)),
+        CalleePackage::Runtime(_) | CalleePackage::StandardLibrary(_) => true,
+    }
+}
+
+/// The callees the global index may be asked about.
+fn served_callees(
+    callees: &[PackageCallee],
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Vec<PackageCallee> {
+    callees
+        .iter()
+        .filter(|callee| callee_served(callee, registries))
+        .cloned()
+        .collect()
+}
+
+/// `slot` reading the importer owners of `context` and the installed owners of `callees`
+/// that `registries` serve; the one constructor of a global read client.
+///
+/// # Errors
+///
+/// Returns [`RiftError`] where a registry is invalid or the client refuses the selection.
+pub(crate) fn served_callee_client(
+    slot: &rift_cloud_client::GlobalClient,
+    context: &DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+    callees: &[PackageCallee],
+) -> Result<rift_cloud_client::GlobalClient, RiftError> {
+    let mut selection = importer_context(context, registries)?;
+    for callee in callees
+        .iter()
+        .filter(|callee| callee_served(callee, registries))
+    {
+        match callee.package() {
+            CalleePackage::Installed(package) => {
+                let registry = Registry::parse(&package.registry).map_err(|_| {
+                    errors::server::read_invalid()
+                        .field("context")
+                        .violation("invalid importer owner or version")
+                        .error()
+                })?;
+                let package = rift_cloud_client::PackageSelection {
+                    manager: package.manager.clone(),
+                    registry,
+                    name: package.name.clone(),
+                    version: Some(package.version.clone()),
+                };
+                if !selection.packages.contains(&package) {
+                    selection.packages.push(package);
+                }
+            }
+            CalleePackage::Runtime(runtime) => {
+                let runtime = rift_cloud_client::RuntimeSelection {
+                    runtime: runtime.runtime.clone(),
+                    version: Some(runtime.version.clone()),
+                };
+                if !selection.runtimes.contains(&runtime) {
+                    selection.runtimes.push(runtime);
+                }
+            }
+            CalleePackage::StandardLibrary(_) => {}
+        }
+    }
+    slot.clone().with_read_context(selection)
+}
+
+fn importer_context(
+    context: &DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
 ) -> Result<rift_cloud_client::ReadContext, RiftError> {
     let mut selected = rift_cloud_client::ReadContext::default();
     let invalid = || {
@@ -1647,9 +1809,13 @@ pub(crate) fn importer_context(
                 version,
             });
         } else if let Some(registry) = &entry.registry {
+            let registry = Registry::parse(registry).map_err(|_| invalid())?;
+            if registries.for_manager(&entry.manager).as_ref() != Some(&registry) {
+                continue;
+            }
             selected.packages.push(rift_cloud_client::PackageSelection {
                 manager: entry.manager.clone(),
-                registry: Registry::parse(registry).map_err(|_| invalid())?,
+                registry,
                 name: entry.name.clone(),
                 version,
             });
@@ -2230,7 +2396,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_packages_keep_registry_owners() {
+    fn a_package_of_an_unserved_registry_is_not_selected() {
         let configured: Vec<_> = ["crates.io", "registry.example/releases"]
             .into_iter()
             .map(|registry| rift_protocol::dependencies::ConfiguredPackage {
@@ -2248,13 +2414,17 @@ mod tests {
             &mut NothingInputs,
             &configured,
         );
-        let selected = super::importer_context(&context).expect("importer context");
+        let selected = super::importer_context(
+            &context,
+            &rift_protocol::configuration::RegistryConfiguration::default(),
+        )
+        .expect("importer context");
         let owners: Vec<_> = selected
             .packages
             .iter()
             .map(|package| package.registry.as_str())
             .collect();
-        assert_eq!(owners, ["crates.io", "registry.example/releases"]);
+        assert_eq!(owners, ["crates.io"]);
     }
 
     /// A context with nothing to resolve sends nothing: the route answers the service as
@@ -2488,7 +2658,11 @@ mod tests {
         );
         context.add_standard_libraries(answer);
 
-        let request = super::importer_context(&context).expect("importer context");
+        let request = super::importer_context(
+            &context,
+            &rift_protocol::configuration::RegistryConfiguration::default(),
+        )
+        .expect("importer context");
 
         let sent: Vec<(String, String, Option<String>)> = request
             .packages

@@ -38,9 +38,9 @@ pub use history_fill::{
 };
 pub use read::{
     CandidateEdgeProjection, CapturedEdge, CapturedEdges, DependencyContextState,
-    InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService, ReadServiceBuild,
-    RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page, accepted_limit,
-    accepted_max_results, page_candidate_edges,
+    InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ProjectUse, ReadService,
+    ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page,
+    accepted_limit, accepted_max_results, page_candidate_edges,
 };
 
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};

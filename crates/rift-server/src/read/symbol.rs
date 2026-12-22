@@ -24,6 +24,15 @@ pub enum SymbolPresence {
     Unavailable(SymbolUnavailableReason),
 }
 
+/// One use in the served project of a symbol outside it.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ProjectUse {
+    /// The kind of the edge.
+    pub kind: rift_protocol::read::EdgeKind,
+    /// The project symbol that holds the use.
+    pub from: SymbolAddress,
+}
+
 impl ReadService {
     /// The local source context of the tree this service serves: the workspace's own
     /// project and worktree, with the submodule and index selectors of the state it serves,
@@ -344,6 +353,37 @@ impl ReadService {
             }
             Ok(records)
         }))
+    }
+
+    /// The uses in the served project of `targets`, the addresses of one symbol outside it (the
+    /// address a use asked for and the address that defines it): each use names the kind of
+    /// the edge and the project symbol that holds it, once per pair, in address order.
+    ///
+    /// # Errors
+    /// Returns the context failure, or the read failure of unavailable candidate metadata.
+    pub fn project_uses_of(&self, targets: &[SymbolAddress]) -> Result<Vec<ProjectUse>, RiftError> {
+        let records = self.occurrence_records()?.map_err(|reason| {
+            reason.read_error(
+                "symbols",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                    "the uses of the served project",
+                    "symbol",
+                ),
+            )
+        })?;
+        let uses = records
+            .iter()
+            .filter(|record| targets.contains(&record.target.symbol))
+            .filter_map(|record| {
+                let from = record.owner.as_ref()?.symbol.clone();
+                Some(record.kinds.iter().map(move |kind| ProjectUse {
+                    kind: *kind,
+                    from: from.clone(),
+                }))
+            })
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok(uses.into_iter().collect())
     }
 
     /// Reads the occurrence records of language engine and server `claims`, one list per

@@ -2138,7 +2138,7 @@ impl RiftMcp {
             match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
                 Ok((request, context)) => {
                     let selected = request.clone();
-                    match Box::pin(self.read_symbols(request)).await {
+                    match Box::pin(self.read_symbols_with_libraries(request)).await {
                         Ok(Json(mut answer)) => {
                             answer.context = Some(context);
                             let mut result =
@@ -2884,7 +2884,11 @@ impl RiftMcp {
             references.drop_package_callees();
             return route.service_warnings();
         };
-        let asked = callee_declarations(&client, references.package_callees());
+        let asked = callee_declarations(
+            &client,
+            &configuration.registries,
+            references.package_callees(),
+        );
         match tokio::time::timeout_at(deadline.at(), Box::pin(asked)).await {
             Ok(Ok(named)) => references.name_package_callees(|callee| named.declaration(callee)),
             Ok(Err(error)) => {

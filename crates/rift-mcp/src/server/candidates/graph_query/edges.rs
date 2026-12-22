@@ -1277,18 +1277,17 @@ impl<'request> AdjacencyWalk<'request> {
     async fn ensure_remote(&mut self) -> Result<(), RiftError> {
         if self.remote.is_none() {
             let reads = &self.resolved.published.reads;
-            let mut domain = exact_domain(reads.dependency_context())?;
+            let mut domain =
+                exact_domain(reads.dependency_context(), &self.configuration.registries)?;
             if domain.packages.is_empty() && domain.runtimes.is_empty() {
                 return Err(coverage_failure());
             }
-            let client = self
-                .server
-                .global
-                .client(&self.configuration)
-                .await?
-                .with_read_context(crate::global::importer_context(
-                    self.resolved.published.reads.dependency_context(),
-                )?)?;
+            let slot = self.server.global.client(&self.configuration).await?;
+            let client = crate::global::served_client(
+                &slot,
+                self.resolved.published.reads.dependency_context(),
+                &self.configuration.registries,
+            )?;
             let capabilities = client.capabilities().await?;
             self.acquired.revisions = std::mem::take(&mut domain.revisions);
             self.remote = Some(RemoteSelection {
@@ -1528,9 +1527,16 @@ struct ExactDomain {
     complete: bool,
 }
 
-fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDomain, RiftError> {
+/// The exact releases of `context` the global index can answer about. A package of a registry
+/// the configuration does not serve is incomplete and has no usable revision, so no request
+/// names it.
+fn exact_domain(
+    context: &rift_dependency::DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<ExactDomain, RiftError> {
     let mut entries = BTreeMap::<SymbolAddressNamespace, Option<PackageIdentity>>::new();
     let mut complete = !context.is_degraded();
+    let mut unserved = BTreeSet::<SymbolAddressNamespace>::new();
     for entry in context.entries() {
         if entry.availability != rift_protocol::dependencies::PackageAvailability::Canonical {
             complete = false;
@@ -1559,6 +1565,20 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
                 complete = false;
                 continue;
             };
+            let served = Registry::parse(registry)
+                .is_ok_and(|registry| registries.for_manager(&entry.manager) == Some(registry));
+            if !served {
+                complete = false;
+                unserved.insert(
+                    SymbolNamespace::Package {
+                        manager: entry.manager.clone(),
+                        registry: (),
+                        name: entry.name.clone(),
+                    }
+                    .address_namespace(),
+                );
+                continue;
+            }
             let package = PackageIdentity {
                 manager: entry.manager.clone(),
                 registry: registry.clone(),
@@ -1570,6 +1590,10 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
         entries.entry(owner.address_namespace()).or_insert(package);
     }
     let mut domain = ExactDomain::default();
+    for address in unserved {
+        entries.remove(&address);
+        domain.revisions.insert(address, None);
+    }
     for (address, package) in entries {
         let Some(revision) = context.select_release(&address, None).ok().flatten() else {
             complete = false;
@@ -1671,8 +1695,11 @@ mod domain_tests {
         let symbol = SymbolAddress::parse("rift://symbol/typescript/@scope/parser/sub#default")
             .expect("canonical package symbol");
         let workspace = DependencyContext::default();
-        let unique = exact_domain(&workspace.with_requested(std::slice::from_ref(&public), 2))
-            .expect("exact package domain");
+        let unique = exact_domain(
+            &workspace.with_requested(std::slice::from_ref(&public), 2),
+            &rift_protocol::configuration::RegistryConfiguration::default(),
+        )
+        .expect("exact package domain");
         assert!(unique.complete);
         let owner = rift_protocol::identity::SymbolNamespace::Package {
             manager: "npm".to_owned(),
@@ -1693,8 +1720,11 @@ mod domain_tests {
             "pkg:npm/@scope/parser@1.0.0"
         );
 
-        let ambiguous = exact_domain(&workspace.with_requested(&[public, other], 2))
-            .expect("ambiguous package domain");
+        let ambiguous = exact_domain(
+            &workspace.with_requested(&[public, other], 2),
+            &rift_protocol::configuration::RegistryConfiguration::default(),
+        )
+        .expect("ambiguous package domain");
         assert!(!ambiguous.complete);
         assert!(ambiguous.packages.is_empty());
         let acquired = AcquiredAdjacency {
