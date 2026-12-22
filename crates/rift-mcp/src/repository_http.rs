@@ -3485,8 +3485,11 @@ mod tests {
         stop_server(server).await
     }
 
-    /// `initialize` for a new worktree answers in under a second while another worktree's
-    /// background build is held.
+    /// `initialize` for a new worktree answers while another worktree's background build is
+    /// held, and the held build collects nothing until the test releases it. The order is
+    /// the proof: the answer arrives inside a bounded deadline before the hold is dropped.
+    /// The time of the answer includes the new worktree's watcher setup, so it is logged,
+    /// not asserted.
     #[tokio::test]
     async fn initialize_during_build() -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
@@ -3518,11 +3521,25 @@ mod tests {
         .await??;
         let answered = started.elapsed();
         service.cancel().await?;
-        drop(held);
-        assert!(
-            answered < Duration::from_secs(1),
-            "initialize answered in {answered:?} while another worktree was held"
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the linked worktree stays retained")?;
+        assert_eq!(
+            cell.get()
+                .ok_or("the linked worktree is built")?
+                .server
+                .published_index()
+                .await
+                .file_count(),
+            0,
+            "initialize answered while the held build was still paused"
         );
+        drop(held);
+        rift_tracing::info!(?answered, "initialize answered during the held build");
         stop_server(server).await
     }
 

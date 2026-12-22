@@ -27,7 +27,8 @@ type Client = RunningService<RoleClient, ()>;
 /// The default `[server] workspaces`.
 const LIMIT: usize = 16;
 
-/// Failure bound on one wait; never a way to order two events.
+/// Failure bound on one step of a wait (no progress for this long); never a way to order two
+/// events.
 const WAIT_MAX: Duration = Duration::from_secs(40);
 
 /// Linked worktrees at the start: with the main worktree, nineteen.
@@ -110,18 +111,27 @@ async fn held(client: &Client) -> TestResult<BTreeSet<String>> {
 }
 
 /// Waits until the map holds exactly `expected` (the main worktree is `example-project`).
+///
+/// The bound is per step, not for the whole set: each change of the held set (one more
+/// worktree indexed, one released) restarts the stall window, so the wait ends when the
+/// background builds stop making progress, never at a fixed time over all of them.
 async fn await_held(client: &Client, expected: &BTreeSet<String>) -> TestResult {
-    let deadline = tokio::time::Instant::now() + WAIT_MAX;
+    let mut last = held(client).await?;
+    let mut deadline = tokio::time::Instant::now() + WAIT_MAX;
     loop {
-        let now = held(client).await?;
-        if now == *expected {
+        if last == *expected {
             return Ok(());
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "held worktrees {now:?}, expected {expected:?}"
+            "held worktrees {last:?} made no progress, expected {expected:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = held(client).await?;
+        if now != last {
+            deadline = tokio::time::Instant::now() + WAIT_MAX;
+            last = now;
+        }
     }
 }
 
