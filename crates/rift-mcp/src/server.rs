@@ -8795,10 +8795,10 @@ done
         )
         .await
         .map_err(|_| "assembly waited for the watcher")??;
+        let server = assembled.supervised().await;
         tokio::time::timeout(UNWAITED_READ_MAX, started_signal)
             .await
             .map_err(|_| "the watcher never started")??;
-        let server = assembled.supervised().await;
         server.lexical_committed().await?;
 
         fs::write(
@@ -10470,17 +10470,23 @@ done
         let (server, double) = server_over_gated_store(root, "").await?;
         let stale = current_publication(&server).await;
         double.release_one();
-        fs::write(
-            root.join("lib.rs"),
-            "pub fn beacon() {}\npub fn lantern() {}\n",
-        )?;
+        // The watcher starts after the initial build, and only a read sees an edit before
+        // it runs, so the edit repeats until the watcher reports one.
+        let edit = |attempt: usize| {
+            fs::write(
+                root.join("lib.rs"),
+                format!("pub fn beacon() {{}}\npub fn lantern_{attempt}() {{}}\n"),
+            )
+        };
+        edit(0)?;
         let mut newer = current_publication(&server).await;
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+        for attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
             if newer.reads.tree_revision() != stale.reads.tree_revision()
                 && newer.preparation.is_none()
             {
                 break;
             }
+            edit(attempt + 1)?;
             tokio::time::sleep(SEARCH_TIER_POLL).await;
             newer = current_publication(&server).await;
         }
@@ -10525,12 +10531,21 @@ done
                 .sources
                 .len() as u64
         };
-        fs::write(root.join("README.md"), "# Example\n\nCalls `beacon`.\n")?;
+        // The watcher starts after the initial build, and only a read sees an edit before
+        // it runs, so the edit repeats until the watcher reports one.
+        let edit = |attempt: usize| {
+            fs::write(
+                root.join("README.md"),
+                format!("# Example\n\nCalls `beacon`.\n\nEdit {attempt}.\n"),
+            )
+        };
+        edit(0)?;
         let mut newer = current_publication(&server).await;
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+        for attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
             if pages_of(&newer) != pages_of(&stale) && newer.preparation.is_none() {
                 break;
             }
+            edit(attempt + 1)?;
             tokio::time::sleep(SEARCH_TIER_POLL).await;
             newer = current_publication(&server).await;
         }

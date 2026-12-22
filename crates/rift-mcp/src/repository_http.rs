@@ -3367,6 +3367,55 @@ mod tests {
         Ok(())
     }
 
+    /// `initialize` on a new worktree answers within a second while its native watcher
+    /// start is held, the first read runs while the start still waits, and an edit made
+    /// after the start reached the hold reaches the next read before the start is released.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn initialize_on_a_new_worktree_does_not_wait_for_the_watcher()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const INITIALIZE_MAX: Duration = Duration::from_secs(1);
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let held = crate::validation::watcher_hold::hold(&linked);
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&linked.to_string_lossy())?,
+        );
+        let service = tokio::time::timeout(
+            INITIALIZE_MAX,
+            ().serve(StreamableHttpClientTransport::from_config(config)),
+        )
+        .await
+        .map_err(|_| "initialize waited for the watcher")??;
+        service.cancel().await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !held.reached() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the watcher start never reached the hold".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(
+            linked.join("lib.rs"),
+            "pub fn cedar() {}\npub fn latecomer() {}\n",
+        )?;
+        let _ = repository_symbol(&server, &linked, "latecomer").await?;
+        assert!(held.reached(), "the edit was read while the start was held");
+        drop(held);
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// How long a read waits for the index before it refuses: the configured `[server]
     /// readiness_timeout` of the fixture.
     fn readiness(main: &Path) -> Duration {
@@ -4478,9 +4527,14 @@ mod tests {
 
         // A source edit makes the other workspace's supervisor rebuild under its own
         // `index.build` span, whose close record names the workspace only through the span.
-        std::fs::write(other_root.join("routed.rs"), "pub fn routed() {}\n")?;
+        // The watcher starts after the initial build, and only a read sees an edit before
+        // it runs, so the edit repeats until the watcher reports one.
         let built_deadline = tokio::time::Instant::now() + STEP_MAX;
-        loop {
+        for edit in 0_u32.. {
+            std::fs::write(
+                other_root.join("routed.rs"),
+                format!("pub fn routed_{edit}() {{}}\n"),
+            )?;
             let records = stored_records(&other.logs)?;
             if records.iter().any(is_supervised_build) {
                 break;
