@@ -647,6 +647,11 @@ package reads:
 stdlib = false
 ```
 
+With `[global]` enabled, `edges` rows and `flows` that end in the standard library name its file
+and release, such as `std/src/fs.rs:382 in stdlib/rust@1.98.1`. A Rust project pins the release with
+an exact channel in `rust-toolchain.toml`: `channel = "1.98.1"` names a release, and `1.98` names none. With `[global]` off the rows keep their address and name no source,
+and `edges` warns with `global_access_disabled`.
+
 A library stays in the context while any language the workspace uses that names it keeps the key
 on. A repository holding `.ts` and `.js` files therefore still names `stdlib/node` when only
 `[languages.typescript]` sets `stdlib = false`, because `javascript` names it too.

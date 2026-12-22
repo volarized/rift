@@ -15,6 +15,8 @@
 
 #[path = "python_runtime.rs"]
 pub(crate) mod python_runtime;
+#[path = "rust_runtime.rs"]
+pub(crate) mod rust_runtime;
 
 use std::{sync::Arc, time::Duration};
 
@@ -163,6 +165,10 @@ pub(crate) enum Hold {
 
 /// How the fixture answers, beyond the collection it holds.
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each switch selects one independent answer of the fixture"
+)]
 pub(crate) struct FixtureOptions {
     /// Whether reads answer from the empty collection.
     pub(crate) empty: bool,
@@ -200,6 +206,9 @@ pub(crate) struct FixtureOptions {
     pub(crate) standard_declaration_line: Option<u64>,
     /// The status of the problem the symbol endpoint answers to a Rust standard library read.
     pub(crate) standard_library_problem: Option<StatusCode>,
+    /// Whether the symbols, edges and sources endpoints answer the `std` and `core` addresses
+    /// of the Rust standard library slice that rust-src computes, at their rust-src lines.
+    pub(crate) computed_standard_library: bool,
 }
 
 impl Default for FixtureOptions {
@@ -221,6 +230,7 @@ impl Default for FixtureOptions {
             rust_standard_library: false,
             standard_declaration_line: None,
             standard_library_problem: None,
+            computed_standard_library: false,
         }
     }
 }
@@ -230,6 +240,7 @@ struct FixtureState {
     options: FixtureOptions,
     requests: Arc<Mutex<Vec<ObservedRequest>>>,
     view: Value,
+    slice: Option<&'static rust_runtime::Slice>,
 }
 
 impl FixtureState {
@@ -329,6 +340,9 @@ impl GlobalFixture {
             options,
             requests: Arc::new(Mutex::new(Vec::new())),
             view,
+            slice: options
+                .computed_standard_library
+                .then(rust_runtime::computed),
         };
         let app = Router::new()
             .fallback(global_handler)
@@ -408,6 +422,10 @@ async fn global_handler(
         }
         return json_response(&json!({"namespaces": [], "capabilities": capabilities(&options)}));
     }
+    if let Some(answer) = computed_answer(&state, &path, &body) {
+        state.hold_read().await;
+        return state.response(answer);
+    }
     if path.ends_with("/sources") && body.get("positions").is_some() {
         state.hold_declarations().await;
         return state.response(declarations(&body));
@@ -423,15 +441,7 @@ async fn global_handler(
     if path.ends_with("/flows")
         && let Some(reason) = options.flows_unavailable
     {
-        let request = serde_json::from_value(body).expect("flow request");
-        let revision = rift_protocol::revision::Revision::parse("pkg:cargo/demo@1.0.0")
-            .expect("fixture release");
-        return state.response(
-            serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
-                &request, revision, reason,
-            ))
-            .expect("flow failure"),
-        );
+        return flows_unavailable_response(&state, &body, reason);
     }
     if path.ends_with("/search") && body.get("pattern").is_some() {
         return pattern_page(&body).map_or_else(
@@ -471,6 +481,43 @@ async fn global_handler(
         return sources_response(&state, options.symbol, &body);
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// The typed failure the flows endpoint answers for `body`.
+fn flows_unavailable_response(
+    state: &FixtureState,
+    body: &Value,
+    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+) -> Response {
+    let request = serde_json::from_value(body.clone()).expect("flow request");
+    let revision =
+        rift_protocol::revision::Revision::parse("pkg:cargo/demo@1.0.0").expect("fixture release");
+    state.response(
+        serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
+            &request, revision, reason,
+        ))
+        .expect("flow failure"),
+    )
+}
+
+/// The answer the computed standard library slice gives to `body` at `path`, when the request
+/// names the slice's addresses or files.
+fn computed_answer(state: &FixtureState, path: &str, body: &Value) -> Option<Value> {
+    let slice = state.slice?;
+    let names_slice = || {
+        requested_ids(&body["fqdn"])
+            .iter()
+            .all(rust_runtime::Slice::names)
+    };
+    if path.ends_with("/sources") {
+        slice.sources_answer(body)
+    } else if path.ends_with("/edges") && names_slice() {
+        Some(slice.edges_answer(body))
+    } else if path.ends_with("/symbols") && names_slice() {
+        Some(slice.symbols_answer(body))
+    } else {
+        None
+    }
 }
 
 fn standard_library_response(state: &FixtureState, body: &Value) -> Response {
@@ -525,7 +572,10 @@ fn capabilities(options: &FixtureOptions) -> Value {
         "sources",
     ]
     .into_iter()
-    .chain((options.edges != EdgeFixture::Unavailable).then_some("edges"))
+    .chain(
+        (options.edges != EdgeFixture::Unavailable || options.computed_standard_library)
+            .then_some("edges"),
+    )
     .chain(options.flows_unavailable.is_some().then_some("flows"))
     .filter(|feature| !withheld.contains(feature))
     .collect();
@@ -563,12 +613,15 @@ fn capabilities(options: &FixtureOptions) -> Value {
         fields.remove("documentation_revision");
     }
     let directions: &[&str] = match options.edges {
+        EdgeFixture::Unavailable if options.computed_standard_library => &["in", "out"],
         EdgeFixture::Unavailable => &[],
         EdgeFixture::Outgoing => &["out"],
         EdgeFixture::Library => &["in", "out"],
     };
     if !directions.is_empty() {
-        let kinds = if options.edges == EdgeFixture::Library {
+        let kinds = if options.computed_standard_library {
+            json!(["contains", "calls", "has_type", "references"])
+        } else if options.edges == EdgeFixture::Library {
             json!(["contains", "calls", "has_type"])
         } else {
             json!(["contains"])
