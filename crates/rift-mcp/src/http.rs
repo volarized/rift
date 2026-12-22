@@ -1184,6 +1184,7 @@ pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerSt
             idle: available,
         },
         memory_bytes: reading("process.memory.usage", &[]),
+        held_workspaces: None,
     }
 }
 
@@ -2523,6 +2524,7 @@ mod tests {
                 idle: u64::MAX,
             },
             memory_bytes: Some(u64::MAX),
+            held_workspaces: Some(u64::MAX),
         };
         let mut bytes = serde_json::to_vec(&status).expect("status");
         assert!(bytes.len() < super::STATUS_RESPONSE_BYTES_MAX);

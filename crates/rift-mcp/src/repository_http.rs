@@ -495,6 +495,7 @@ impl RepositoryWorkspaceRegistry {
     /// process retains it. A status request admits no workspace.
     async fn status(&self, root: Option<PathBuf>, idle: &IdleTracker) -> Response {
         let mut status = crate::http::server_status(idle);
+        status.held_workspaces = u64::try_from(self.workspaces.lock().await.len()).ok();
         if let Some(root) = root {
             let cell = self.workspaces.lock().await.get(&root).cloned();
             if let Some(workspace) = cell.as_deref().and_then(OnceCell::get) {
@@ -4081,6 +4082,15 @@ mod tests {
         assert!(
             started.elapsed() >= registry.idle_timeout,
             "the release waits out the idle timeout"
+        );
+        let held = retained_workspaces(&registry).await.0.len();
+        let reported = crate::request_status(&recorded_lock(&server), &main)
+            .await
+            .ok_or("the server answers its status")?;
+        assert_eq!(
+            reported.held_workspaces,
+            u64::try_from(held).ok(),
+            "the status counts the slots the registry holds, not the released worktree"
         );
         assert!(
             stored_rows(&stored)? >= rows_before,
