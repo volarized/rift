@@ -375,6 +375,22 @@ impl StandardTargets {
         record
     }
 
+    /// Where the accepted declaration that defines `symbol` is, when one was accepted.
+    pub(in crate::server::candidates) fn place_of(
+        &self,
+        symbol: &SymbolAddress,
+    ) -> Option<ReleasePlace> {
+        let target = self.accepted.values().find(|target| &target.id == symbol)?;
+        let rift_protocol::identity::SourceTarget::Path(path) = target.source.target() else {
+            return None;
+        };
+        Some(ReleasePlace {
+            path: path.clone(),
+            line: target.line,
+            release: target.revision.release_name()?,
+        })
+    }
+
     fn accepted(&self, record: &StoredOccurrence) -> Option<&StandardTarget> {
         if !is_name_only(record) {
             return None;
@@ -729,14 +745,57 @@ impl RiftMcp {
         let Ok((records, owners)) = found else {
             return StandardTargets::default();
         };
+        self.standard_targets_of_uses(resolved, &records, &owners, deadline)
+            .await
+    }
+
+    /// The standard library and package targets the global index names for the name-only
+    /// uses a flows read walks.
+    pub(in crate::server::candidates) async fn standard_targets_of_flows(
+        &self,
+        resolved: &ResolvedWorkspace,
+        params: &rift_protocol::mcp_flows::FlowsToolParams,
+        claims: &rift_index::ProviderClaims,
+        deadline: tokio::time::Instant,
+    ) -> StandardTargets {
+        let reads = Arc::clone(&resolved.published.reads);
+        let (params, claims) = (params.clone(), claims.clone());
+        let found = self
+            .lanes
+            .read
+            .run("flow name-only uses", move || {
+                let uses = reads.flow_uses(&params, &claims).map_err(|reason| {
+                    reason.read_error(
+                        "flows",
+                        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
+                            "flow name-only uses",
+                        ),
+                    )
+                })?;
+                Ok((uses, reads.external_target_owners()))
+            })
+            .await;
+        let Ok((records, owners)) = found else {
+            return StandardTargets::default();
+        };
+        self.standard_targets_of_uses(resolved, &records, &owners, deadline)
+            .await
+    }
+
+    async fn standard_targets_of_uses(
+        &self,
+        resolved: &ResolvedWorkspace,
+        records: &[StoredOccurrence],
+        owners: &TargetOwners,
+        deadline: tokio::time::Instant,
+    ) -> StandardTargets {
         if !resolved
             .published
             .configuration
             .global_configuration()
             .enabled
         {
-            let targets =
-                u64::try_from(library_targets(&records, &owners).len()).unwrap_or(u64::MAX);
+            let targets = u64::try_from(library_targets(records, owners).len()).unwrap_or(u64::MAX);
             return StandardTargets {
                 library: library_warning(crate::global::RouteState::Disabled, targets)
                     .into_iter()
@@ -746,7 +805,7 @@ impl RiftMcp {
         }
         let mut publication = rift_protocol::context::PublicationAgreement::Unread;
         let mut named = self
-            .name_standard_targets(resolved, &records, &owners, &mut publication, deadline)
+            .name_standard_targets(resolved, records, owners, &mut publication, deadline)
             .await;
         if let Some(state) = named.failure {
             let context = resolved.published.reads.dependency_context();
@@ -755,10 +814,10 @@ impl RiftMcp {
                 .configuration
                 .global_configuration()
                 .registries;
-            let unnamed = name_only_groups(&records, &owners, context, registries)
+            let unnamed = name_only_groups(records, owners, context, registries)
                 .into_values()
                 .flatten()
-                .filter(|address| is_library(&owners, address))
+                .filter(|address| is_library(owners, address))
                 .filter(|address| !named.accepted.keys().any(|(asked, _)| asked == address))
                 .collect::<BTreeSet<_>>();
             let targets = u64::try_from(unnamed.len()).unwrap_or(u64::MAX);

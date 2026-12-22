@@ -313,6 +313,28 @@ impl RiftMcp {
         .await
     }
 
+    /// The engine claims and accepted outside targets a flows read walks.
+    async fn flow_evidence(
+        &self,
+        resolved: &crate::server::ResolvedWorkspace,
+        params: &FlowsToolParams,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<(ProviderClaims, StandardTargets), super::ToolFailure> {
+        let claims = self
+            .flow_provider_claims(resolved, params, deadline.at())
+            .await
+            .map_err(read_failure)?;
+        let standard = self
+            .standard_targets_of_flows(
+                resolved,
+                params,
+                &claims,
+                deadline.graph_walk_end(resolved.capture_elapsed),
+            )
+            .await;
+        Ok((claims, standard))
+    }
+
     /// Reads paths between selected endpoints from local claims or their selected global owner.
     pub(in crate::server) async fn read_flows(
         &self,
@@ -389,9 +411,7 @@ impl RiftMcp {
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
                 return self
-                    .read_at(git, move |reads| {
-                        flow_read(reads, &params, &ProviderClaims::default())
-                    })
+                    .read_at(git, move |reads| flow_read_of_files(reads, &params))
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -403,12 +423,11 @@ impl RiftMcp {
                 )
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
-            let claims = self
-                .flow_provider_claims(&resolved, &params, deadline.at())
-                .await
-                .map_err(read_failure)?;
-            self.current_tree_read(&resolved, move |reads| flow_read(reads, &params, &claims))
-                .await
+            let (claims, standard) = self.flow_evidence(&resolved, &params, deadline).await?;
+            self.current_tree_read(&resolved, move |reads| {
+                flow_read(reads, &params, &claims, &standard)
+            })
+            .await
         }))
         .await
     }
@@ -658,10 +677,24 @@ fn edge_read(
     })
 }
 
+/// Flows over the published claims alone, with no engine claims and no outside targets.
+fn flow_read_of_files(
+    reads: &rift_server::ReadService,
+    params: &FlowsToolParams,
+) -> Result<FlowsToolResult, RiftError> {
+    flow_read(
+        reads,
+        params,
+        &ProviderClaims::default(),
+        &StandardTargets::default(),
+    )
+}
+
 fn flow_read(
     reads: &rift_server::ReadService,
     params: &FlowsToolParams,
     claims: &ProviderClaims,
+    standard: &StandardTargets,
 ) -> Result<FlowsToolResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let mut request = params.clone();
@@ -676,9 +709,30 @@ fn flow_read(
             }
         }
     }
-    let mut answer = reads.flows_in_context(&request, &context, claims)?;
+    let mut answer = reads.flows_in_context(&request, &context, claims, |record| {
+        standard.apply_owned(record)
+    })?;
     answer.echo(params);
+    place_outside_hops(&mut answer, standard);
     finish_flow(answer)
+}
+
+/// Gives each step that stands on an accepted declaration outside the project its file, line
+/// and release.
+fn place_outside_hops(answer: &mut FlowsToolResult, standard: &StandardTargets) {
+    let FlowsToolResult::Flows { flows, .. } = answer else {
+        return;
+    };
+    for step in flows.iter_mut().flat_map(|flow| flow.steps.iter_mut()) {
+        if step.path.is_some() {
+            continue;
+        }
+        if let Some(place) = standard.place_of(&step.symbol) {
+            step.path = Some(rift_protocol::read::ProjectPath(place.path));
+            step.line = place.line;
+            step.release = Some(place.release);
+        }
+    }
 }
 
 fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
@@ -848,6 +902,7 @@ mod tests {
             &resolved.published.reads,
             &params,
             &ProviderClaims::default(),
+            &StandardTargets::default(),
         )
         .expect_err("source belongs to another revision");
         assert_eq!(error.slug(), errors::server::read_selection::SLUG);
