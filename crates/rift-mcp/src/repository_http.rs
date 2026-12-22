@@ -4318,6 +4318,48 @@ mod tests {
         Ok((main, linked))
     }
 
+    /// Holds each of `held` as a worktree with a read in progress, which never leaves for
+    /// another, and reads each of `overflow` meanwhile: every such read is refused.
+    async fn refuse_overflow_while_reading(
+        server: &HttpServer,
+        registry: &super::RepositoryWorkspaceRegistry,
+        held: &[std::path::PathBuf],
+        overflow: &[std::path::PathBuf],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut cells = Vec::new();
+        for root in held {
+            cells.push(
+                registry
+                    .workspaces
+                    .lock()
+                    .await
+                    .get(root)
+                    .cloned()
+                    .ok_or("every held worktree is served")?,
+            );
+        }
+        let mut reading = Vec::new();
+        for cell in &cells {
+            let workspace = cell.get().ok_or("every held worktree is built")?;
+            reading.push(workspace.activity.begin());
+        }
+        let refused = futures_util::future::join_all(
+            overflow
+                .iter()
+                .map(|root| repository_symbol(server, root, "amber")),
+        )
+        .await;
+        for (root, found) in overflow.iter().zip(&refused) {
+            assert!(
+                found.is_err(),
+                "{} is refused: every held worktree has a read in progress",
+                root.display()
+            );
+        }
+        drop(reading);
+        Ok(())
+    }
+
     /// A linked worktree whose index builds in the background, found within thirty seconds.
     async fn building_linked_worktree(
         registry: &super::RepositoryWorkspaceRegistry,
@@ -4395,10 +4437,11 @@ mod tests {
     }
 
     /// Nineteen worktrees of one repository, main and eighteen linked ones, served under the
-    /// default limit of sixteen held workspaces. Reads of every linked worktree start at
-    /// once; fifteen are admitted beside main and the rest are refused. A worktree is
-    /// observed building in the background, and a read of it and a read of main each answer
-    /// within `[server] readiness_timeout`. Every held linked worktree then lays its index
+    /// default limit of sixteen held workspaces. Reads of fifteen linked worktrees start at
+    /// once and are admitted beside main; a worktree with a read in progress never leaves,
+    /// so while the fifteen are held as reading, the reads of the other three are refused.
+    /// A worktree is observed building in the background, and a read of it and a read of
+    /// main each answer within `[server] readiness_timeout`. Every held linked worktree then lays its index
     /// over main's one base generation, the held workspaces share one index pool, and the
     /// held worktrees own together no more than twice what main owns.
     #[tokio::test]
@@ -4441,6 +4484,7 @@ mod tests {
         let starts = futures_util::future::join_all(
             linked
                 .iter()
+                .take(HELD_LINKED)
                 .enumerate()
                 .map(|(number, root)| timed(root.clone(), format!("worktree{number}"))),
         );
@@ -4470,8 +4514,12 @@ mod tests {
         }
         let held = starts
             .iter()
-            .filter(|(_, _, found)| found.is_ok())
-            .map(|(root, elapsed, _)| {
+            .map(|(root, elapsed, found)| {
+                assert!(
+                    found.is_ok(),
+                    "{} is admitted beside main: {found:?}",
+                    root.display()
+                );
                 assert!(
                     *elapsed < readiness,
                     "{} answered in {elapsed:?}, readiness_timeout is {readiness:?}",
@@ -4481,6 +4529,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(held.len(), HELD_LINKED, "fifteen linked worktrees are held");
+        refuse_overflow_while_reading(&server, registry, &held, &linked[HELD_LINKED..]).await?;
         assert_eq!(
             registry.workspaces.lock().await.len(),
             HELD_LINKED + 1,
