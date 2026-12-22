@@ -170,21 +170,33 @@ impl RiftMcp {
             }
             let mut ordered = PlacedFirst::default();
             for batch in kind.chunks(SYMBOL_FQDNS_MAX) {
+                // The cap and the deadline decide before any lookup, the place cache included.
+                let room = EDGES_EXAMINED_MAX.saturating_sub(examined);
+                let allowed = if deadline.is_spent() {
+                    0
+                } else {
+                    room.min(batch.len())
+                };
+                let reached: BTreeSet<_> = batch[..allowed]
+                    .iter()
+                    .filter_map(|(_, target)| target.clone())
+                    .filter(|_| !library)
+                    .collect();
+                let cached = self.release_places(&reached);
                 let mut held = Vec::with_capacity(batch.len());
                 let mut asked = Vec::<SymbolAddress>::new();
-                for ((_, symbol), reached) in batch {
-                    let place = reached.as_ref().filter(|_| !library).and_then(|target| {
-                        self.release_places(&BTreeSet::from([target.clone()]))
-                            .remove(target)
-                    });
-                    let may_look = !deadline.is_spent()
-                        && examined.saturating_add(asked.len()) < EDGES_EXAMINED_MAX;
+                for (index, ((_, symbol), target)) in batch.iter().enumerate() {
+                    let may_look = index < allowed;
+                    let place = target
+                        .as_ref()
+                        .filter(|_| may_look && !library)
+                        .and_then(|target| cached.get(target).cloned());
                     if place.is_none() && may_look && !asked.contains(symbol) {
                         asked.push(symbol.clone());
                     }
                     held.push((place, may_look));
                 }
-                examined = examined.saturating_add(asked.len());
+                examined = examined.saturating_add(allowed);
                 let located = if asked.is_empty() {
                     BTreeMap::new()
                 } else {

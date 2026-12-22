@@ -1122,6 +1122,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spent_deadline_looks_up_no_place_of_reached_sources() -> TestResult {
+        let (_directory, server) = edge_server("export function hub() {}\n").await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+        }))?;
+        let request = params.request(None)?;
+        let near: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(json!("rift://source?namespace=local&path=index.ts"))?;
+        let reached: rift_protocol::identity::SourceAddress = serde_json::from_value(json!(
+            "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=builtins.pyi"
+        ))?;
+        let mut edges = std::collections::BTreeMap::new();
+        for index in 0..20 {
+            let symbol: rift_protocol::identity::SymbolAddress = serde_json::from_value(json!(
+                format!("rift://symbol/typescript/absent#missing{index:04}")
+            ))?;
+            edges.insert(("calls".to_owned(), symbol), Some(reached.clone()));
+        }
+        // The budget the symbol read spent is the one the edges share.
+        let spent = crate::server::RequestDeadline::starting(std::time::Duration::ZERO);
+        let (group, examined) = crate::server::LIST_DEADLINE
+            .scope(spent, async {
+                let deadline = server.request_deadline().await;
+                server
+                    .edge_group(&request, &near, edges, false, deadline)
+                    .await
+            })
+            .await;
+        assert_eq!(examined, 0);
+        assert_eq!(group.total, 20);
+        assert_eq!(group.items.len(), 5);
+        assert!(group.items.iter().all(|item| item.path.is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_source_shows_5_edges_per_direction_with_their_totals() -> TestResult {
         use std::fmt::Write as _;
         let mut body = String::new();

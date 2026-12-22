@@ -2134,10 +2134,13 @@ impl RiftMcp {
             Ok(_) => self.call_context(params.context.as_ref()).await,
             Err(error) => Err(error),
         };
-        let result =
-            match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => {
-                    let selected = request.clone();
+        let result = match resolved
+            .and_then(|(commit, context)| Ok((params.request(commit)?, context)))
+        {
+            Ok((request, context)) => {
+                let selected = request.clone();
+                // The symbol read and the placing of its edges share one readiness budget.
+                self.under_one_deadline(Box::pin(async {
                     match Box::pin(self.read_symbols_with_libraries(request)).await {
                         Ok(Json(mut answer)) => {
                             answer.context = Some(context);
@@ -2155,9 +2158,11 @@ impl RiftMcp {
                             &context,
                         )),
                     }
-                }
-                Err(error) => Err(candidates::read_failure(error)),
-            };
+                }))
+                .await
+            }
+            Err(error) => Err(candidates::read_failure(error)),
+        };
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
