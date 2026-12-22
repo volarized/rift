@@ -35,6 +35,31 @@ format that uses fewer tokens.
 Rift builds a baseline index and a map to prepare the workspace for the agent. Run the `/rift`
 skill to check the current workspace configuration and apply any relevant updates the map recommends.
 
+## Context [#context]
+
+When a repository has several worktrees, every code read names its worktree in `context`.
+Use `worktree=.` for the main worktree, a Git worktree name such as `worktree=agent-a`, or an
+absolute folder path inside the checkout. Rift selects the deepest worktree containing that path.
+
+Each answer repeats the context it read. Copy that value for later calls, and check its folder
+against the agent's working directory. A missing context returns `invalid_request` with the
+available worktree names, folders and branches.
+
+Context is a string of `key=value` pairs joined by `&`:
+
+| Key | Selects | Example |
+| --- | --- | --- |
+| `worktree` | A checkout's live files | `worktree=agent-a` |
+| `revision` | A Git commit, tag or branch | `worktree=agent-a&revision=HEAD~1` |
+| `staged` | The Git index | `worktree=.&staged=true` |
+| `package` | A dependency release by Package URL | `package=pkg:cargo/serde@1.0.228` |
+| `project` | A project registered in `rift.toml` | `project=docs-site` |
+| `profile` | A profile of the selected project | `project=docs-site&profile=docs` |
+
+With one checkout, an omitted context reads its live files. Each call selects its own context;
+see [Agents in worktrees](/docs/agentic-usage#agents-in-worktrees) for client helpers.
+The [`change`](#tool-change) tool takes a context on each side as `from` and `to`.
+
 ## Typical workflow [#agent-workflow-caption]
 
 <AgentWorkflow />
@@ -64,7 +89,7 @@ A name is a fact rather than a ranking request:
 <ReadExample name="symbol-name" />
 
 A symbol address identifies a declaration by language, module and members.
-Pass the address returned by search in the `fqdn` field of `symbols`. A syntax element relates to
+Pass the address returned by search in the `symbol` field of `symbols`. A syntax element relates to
 its symbol through `:of` and can carry a `:range` and `:source`.
 
 ### Full-text search [#search-fulltext]
@@ -146,7 +171,7 @@ and call steps. Project the edge or call step identity in `SELECT` to return tha
 
 <ReadExample name="edge-provider-set" />
 
-Explicit SPARQL bindings and filters on `:provider` keep their selected producer facts.
+Explicit SPARQL values and filters on `:provider` keep their selected producer facts.
 
 A query can check for edges from static analysis with `:provider`:
 
@@ -189,8 +214,8 @@ SELECT ?caller ?target ?unit ?start ?end {
 selected package or runtime release when the query's facts contain distinct releases for the
 target namespace. An RDF 1.2 reifier links to its triple term through `rdf:reifies`.
 
-Property paths express fixed depth, alternatives, and closure. SPARQL owns path and
-binding semantics. A fixed two-step path can reach a symbol also reachable in one step.
+Property paths express fixed depth, alternatives, and closure. SPARQL defines path evaluation and
+variable values. A fixed two-step path can reach a symbol also reachable in one step.
 Use `DISTINCT` when the question needs distinct endpoints.
 
 ### Language-engine references [#search-engine-references]
@@ -225,21 +250,21 @@ author, timestamp, revision, and ordered paths. SPARQL chooses which fields to p
 
 <ReadExample name="commits" />
 
-### Paging and retained results
+### Paging
 
 `page` starts at 1 and defaults to 1. `max_results` defaults to 10. The response carries
 `pagination: { page, pages, max_results, total }`. A page past the last returns an empty list.
-Send the returned `revision` with later pages. SPARQL `LIMIT` and `OFFSET` bound the result
-set before paging. `ASK` returns a boolean without pagination.
+Keep the same context on later pages. Live files can change between pages, so an entry can
+repeat or be missed. SPARQL `LIMIT` and `OFFSET` bound the result set before paging.
+`ASK` returns a boolean without pagination.
 
 <McpTool name="search" />
 
 ## Symbols [#tool-symbols]
 
-Pass a public symbol address to `symbols`. `fqdn` takes one address or a list of addresses.
-The answer holds one entry per address, in request order. Each entry contains independent
-candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
-independent declarations remain separate.
+Pass a public symbol address in `symbol`, or a list of up to 100 addresses. The answer holds
+one entry per address, in request order, with the sources that declare it. Overloads and merged
+declarations appear as separate sources under the same symbol.
 
 Markdown headings and the keys of JSON, YAML, and TOML files are symbols too. Their address
 names the file and the heading or key, as `rift://symbol/markdown/README.md#Example%20project`
@@ -247,15 +272,15 @@ in the [first search example](#tool-search) shows.
 
 <ReadExample name="local-symbol" />
 
-Use `include` with any of `documentation`, `edges` and `preview` to choose the parts shown for each source. Each source keeps
-its language, dialect and origin. Fileless sources retain metadata even when source bytes
-are unavailable. Without `include`, the response shows all three.
+Each source includes documentation, up to 5 edges per direction with totals, and a preview of
+its first 100 lines. Pass `include` with any of `documentation`, `edges` and `preview` to choose
+those parts; an empty list returns source addresses and declaration metadata alone.
+Omitting `include` selects all parts.
 
 <ReadExample name="local-symbol-selection" />
 
-A candidate's `binding` contains its complete resolver facts. Pass that binding and a `source`
-address together to select their intersection. Selection occurs before grouping, bounds and
-paging.
+Pass a returned source address as `source` to read only that declaration. Use
+[`sources`](#tool-sources) for its code and [`edges`](#tool-edges) to page through its edges.
 
 A symbol address stays the same across projects and profiles. The `project` key of the
 `context` string names a project registered in the `[projects]` table of `rift.toml`, and
@@ -276,16 +301,10 @@ same files. A project that `rift.toml` does not register is refused, and the err
 the registered projects. The `change` tool compares two states of one project: `from` and
 `to` name the same project, and a side you leave out reads the live files of that project.
 
-A list shares one `context` and revision selection. Use separate requests to read addresses
-in different projects.
+A list shares one `context`. Use separate requests to read addresses in different projects.
 
-Use `resources/read` for source bytes and [`edges`](#tool-edges) for edges. The local `symbols`
-result contains candidates and sources.
-
-`max_results` bounds candidates. `page` selects a page after source and full binding selection.
-Readable output labels these pages `sources 1/2:` and `sources 2/2:` and lists each
-candidate's sources. Several independent candidates can share one address, such as the
-`cfg(unix)` and `cfg(windows)` sources of `data_dir`:
+`page` and `max_results` select the sources under each symbol. Several declarations can share
+one address, such as the `cfg(unix)` and `cfg(windows)` sources of `data_dir`:
 
 <span id="symbols-scope" />
 
@@ -295,12 +314,9 @@ candidate's sources. Several independent candidates can share one address, such 
 
 <ReadExample name="multi-declaration-next" />
 
-A completed selection with no candidates proves absence and answers an empty list. When the
-server cannot prove absence and finds no candidate, the entry is unavailable with
-`no_results_found`; candidates that are found always answer. An unavailable entry carries the
-requested `fqdn` and a typed `reason`, such as `no_results_found` or a refused selection.
-A conflicting source and binding cannot establish absence.
-The result's `revision` names the publication shared by candidates and proven absence.
+An address that does not exist returns an empty `sources` list and the closest served symbol
+addresses. If Rift does not read the standard library that owns the address, the answer names
+that library and its version so the agent can select a package context.
 
 <ReadExample name="missing-symbol" />
 
@@ -316,6 +332,25 @@ source, its documentation, a preview and the incoming edge from the project:
 
 <McpTool name="symbols" />
 
+## Sources [#tool-sources]
+
+`sources` reads code at a source address returned by another tool. Pass one address or a list
+of up to 100 in `source`, with the same `context` as the earlier read. An address can select a
+whole file or a zero-based byte range. `page` and `max_results` select lines within each source.
+
+For example, this reads the current `src/config.rs` in `agent-a`:
+
+```json
+{
+  "source": "rift://source?namespace=local&worktree=agent-a&path=src/config.rs",
+  "context": "worktree=agent-a"
+}
+```
+
+The answer gives each source's path, first and last line, text, page and page count.
+
+<McpTool name="sources" />
+
 ## Source resources [#resource-source]
 
 `resources/read` reads the bytes selected by a source address. The address names the file state
@@ -325,31 +360,20 @@ as base64 `blob`. Unavailable bytes produce a resource error.
 <ReadExample name="source-bytes" />
 
 Use `search` to query syntax metadata for a symbol. `:SyntaxElement` records the grammar kind,
-byte range and exact source text. `symbols` reads the symbol's candidates and requested metadata.
+byte range and exact source text. `symbols` reads the symbol's sources and requested metadata.
 
 <ReadExample name="source-syntax" />
 
 ## Edges [#tool-edges]
 
-`edges` reads the edges of each candidate of a symbol address. It accepts the `symbols` selectors:
-`fqdn`, `context`, `revision`, `source`, `binding`, `page`, and `max_results`. Rift selects candidates and
-sources first, then reads their edges.
+`edges` reads every edge of a symbol, including calls, uses and structural relations.
+Pass an address or list in `symbol`, and use `source` to select one declaration.
+`page` and `max_results` select edges in each direction; `direction` set to `in` or `out`
+reads only that direction.
 
-`max_results` also bounds edge entries on that candidate page; claims at one physical occurrence
-stay together, even when they exceed the limit. When the answer carries `next_cursor`, repeat the
-selection, direction and `max_results` with that value as `edge_cursor`. Continue each symbol
-separately until `next_cursor` is omitted, then advance the candidate `page`.
-
-An edge points from a source contribution to a symbol. Rift groups occurrences by owning
-contribution, target candidate, provider, and exact `kind`, for every kind a provider establishes:
-calls, imports, reads, writes, references, structural relations and the rest. Each entry is one
-physical occurrence with its byte `range`, `derivation`, and any established `target_source`. Two
-calls at different ranges stay two entries. A use at module scope belongs to its module.
-
-`direction` set to `in` or `out` reads one direction. Omitted, it reads both. On incoming edges,
-`from_symbol` names the caller. `include: {"providers": true}` lists the providers of each edge.
-
-A selection Rift cannot establish answers `outcome: unavailable` with a typed `reason`.
+Each edge names its exact `kind`, the symbol at its other end, and the place where the use
+occurs. Two calls at different ranges stay separate. `include: ["providers"]` adds the tools
+that found each edge.
 
 <ReadExample name="local-edges" />
 
@@ -368,13 +392,12 @@ Use [`search`](#tool-search) for walks over several edges.
 
 ## Flows [#tool-flows]
 
-`flows` reads the flows from `from` to `to`: the paths of edges that lead from one to the other,
-shortest first, each listing its steps in order. An endpoint is a public symbol address, a source
-address, or an object with `fqdn` and the `source` and `binding` selectors of
-[`symbols`](#tool-symbols). A source address selects the contribution at that range, or the
-callable scope inside a contribution, such as one closure. `max_results` bounds the flows
-returned on one page, from 1 to 32. Continue with `next_cursor` as `cursor`, keeping
-the same endpoints and `revision`. Path enumeration stops at the page end. This request reads the flow from `load_default_config` through
+`flows` reads the paths of edges from `from` to `to`, shortest first. Each endpoint is a
+symbol address or a source address. A source address selects the declaration at that range,
+or a callable scope inside it, such as a closure.
+
+`page` and `max_results` select whole flows, with at most 32 per page. Keep the same endpoints
+and context on later pages. This request reads the flow from `load_default_config` through
 `load_config` to `parse_config`:
 
 <ReadExample name="flows" />
@@ -394,17 +417,16 @@ The text shows a context line below each flow title.
 For a declaration in the project, a step gives its `path` relative to `context.worktree`
 and a one-based `line`, shown as `path:line` in text. Each step after the first names the
 exact `kind` of the edge that reaches it.
-A step names its `source` when its address has several contributions or the walk entered
-a callable scope, and its `binding` when several candidates share the address.
+A step names its `source` when its address has several declarations or the walk entered
+a callable scope.
 
 A call through a parameter, a closure, or a generator continues only into the target its
 analysis established. A closure or generator body runs only through the call or resume that
 enters it.
 
-When providers disagree on a target, or one symbol address has several targets, that branch
-stops. A branch also ends at the project boundary. Selectors that disagree answer `unavailable`
-with `selection`. An endpoint or walk that finds nothing answers `unavailable` with
-`no_results_found`.
+When analysis establishes several possible call targets, that branch stops. A walk that finds
+no path returns an empty flow list. Standard library targets continue through the global index
+when it holds the selected release.
 
 When a no-flow answer includes `several_targets`, each entry names the calling `symbol` and
 the number of `calls` with several possible targets. The text says, for example,
@@ -414,7 +436,7 @@ the number of `calls` with several possible targets. The text says, for example,
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer
 `:max_results` from 1 to 32, whose default is 5, and a one-based `:page`, whose default is 1.
 All matched seeds and connected claims remain available. Pages list whole flows in descending
-score and then candidate order; advancing `:page` continues that ordering. An outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
+score and then source order; advancing `:page` continues that ordering. An outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
 steps, each with a zero-based `:index` and a `:value` naming the symbol. The destination step of a
 call can carry several `:evidence` occurrences, each with a `:range` for the call site.
 
@@ -423,8 +445,9 @@ call can carry several `:evidence` occurrences, each with a `:range` for the cal
 ## Change [#tool-change]
 
 `change` lists the symbols that differ between two states of the repository, as `git diff`
-compares two commits. `from` and `to` each select a state with the selectors of a source
-address, such as `revision`. An omitted state reads the current files.
+compares two commits. `from` and `to` each take a [context string](#context), such as
+`worktree=agent-a&revision=HEAD`. With one checkout, an omitted side reads its live files.
+With several checkouts, name the worktree on each side.
 
 This request compares the `baseline` branch with `HEAD`, where the documentation of
 `load_config` changed:
@@ -458,15 +481,15 @@ While the server builds its first index, a read waits for it for up to
 is still being built when that time ends, the read fails with the indexing progress, and the
 agent can send the same request again later.
 
-`search` also reaches collected package and runtime facts. `symbols` selects candidates through
-their public address, `context`, source and binding. Edits to project source update the local index.
+`search` also reaches collected package and runtime facts. `symbols` selects declarations through
+their public address, `context` and optional `source`. Edits to project source update the local index.
 See [Index](/docs/developer/architecture#index) for local updates.
 
 ## Reading results [#reads]
 
 `search` projects the variables named in `SELECT`, returns a boolean for `ASK`, or returns
 RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
-reads select candidates with the same pair at the reported revision.
+reads select sources with the same pair at the selected context.
 
 A query answers from the facts the selected analyses established. A read that finds no answer
 reports `no_results_found`.
@@ -477,15 +500,13 @@ results and output schemas. The map then carries both compact text and JSON.
 <Accordions>
 <Accordion title="Earlier revisions" id="revision-reads">
 
-Successful `symbols` reads name the revision they were read at, such as
-`<origin>.<serial>` for the working tree the index serves. The agent can read older
-project code by adding `revision` to the `context` of either tool. For example, this reads the function from
-`main` without changing the working tree:
+The agent reads committed project code by adding `revision` to `context`. For example, this
+reads the function from `main` in the main worktree without changing its files:
 
 ```json
 {
   "symbol": "rift://symbol/rust/example_project/config#load_config",
-  "context": "revision=main"
+  "context": "worktree=.&revision=main"
 }
 ```
 
@@ -494,15 +515,19 @@ The server resolves `main` to its commit, and the answer reports that commit, su
 same point. Git's `~` ancestry suffix works too, so `revision=HEAD~1` reads the commit
 below `HEAD`. Revision reads use committed source and require a Git repository.
 
-A tree revision pins a read to the working tree an earlier answer reported. Once the project
-changes and the index serves another tree, the server refuses that read with
-`resource_not_found` instead of answering from the newer tree.
+Use a commit ID to keep later reads at the same committed source. A context that names only
+a worktree follows its live files as they change.
 
 </Accordion>
 <Accordion title="Errors" id="errors">
 
-Text starts with a short error heading and explains the failure. If the index is still being
-built, the message reports how far indexing has come.
+Text starts with a short error heading and explains the failure. `invalid_request` asks for a
+corrected argument, including a worktree when required. `resource_not_found` names a source or
+revision Rift cannot read.
+
+If `temporarily_unavailable` reports indexing in progress, wait before retrying the read.
+For other failures, follow the reason in the message and check `rift server logs`.
+A missing symbol returns an empty source list with nearby addresses.
 
 The [error registry](/docs/developer/errors) describes how failures travel and lists registered
 errors.
@@ -517,7 +542,10 @@ errors.
 Send `resources/read` with `rift://map` to see project directories, documentation paths,
 and dependencies at the indexed revision. Languages with indexed files or symbols appear by name
 with their counts and settings. The sorted `unused, but can be configured:` list names the rest.
-Open JSON for their effective settings.
+Open JSON for their effective settings. The map also lists worktrees with their folders,
+branches, context values and indexing states. Copy the context for the checkout the agent works in.
+Resources have no context argument; source resources read the main worktree unless their
+address selects another one.
 
 <WorkspaceMapExample />
 

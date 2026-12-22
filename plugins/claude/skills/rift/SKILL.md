@@ -1,21 +1,31 @@
 ---
 name: rift
-description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol FQDNs, and inspect contributions."
+description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol addresses, and inspect contributions."
 ---
 
 # Rift
 
-Rift indexes this workspace's source and serves it over MCP: structured search, exact symbol reads, and syntax inspection.
+Rift indexes this workspace's source and serves it over MCP: structured search, symbol outlines, source code, and syntax inspection.
 
 Rift writes no source: apply a change with your own edit tools.
 
-Read `rift://map` first for the selected workspace's layout, served languages, and language server recommendations. When preparing that workspace, run the relevant `rift config set` commands listed in the map from that workspace's root. Ask the user before running an install step the map lists. Read its map again after a configuration update.
+Read `rift://map` first for the selected workspace's layout, served languages, and language server recommendations. When preparing that workspace, run the relevant `rift config set` commands listed in the map from that workspace's root.
+
+Ask the user before running an install step the map lists. Read its map again after a configuration update.
 
 After creating a named profile, reconnect MCP to use its `local:name` scope. Profiles are defined in the root `rift.toml`. The owner `local@name` selects a project registered under `[projects]`, and `local@name:profile` selects a profile defined in that project's own `rift.toml`.
 
 ## Name the worktree
 
-When the repository has more than one checkout, every call that reads code passes `context`, starting with `worktree=` and the worktree name or the folder you work in, for example `worktree=agent-a`. A call without it is refused, and the refusal lists the worktrees. Each answer repeats the context it read.
+When the repository has more than one checkout, every call that reads code passes `context`. Use `worktree=.` for the main worktree, `worktree=agent-a` for a linked one, or `worktree=/work/example-project` for an absolute folder inside a checkout. Rift selects the deepest worktree containing that folder.
+
+Each answer repeats the context it read; copy that value for later calls and check it against your working directory.
+
+With one checkout, an omitted context reads its live files. With several, a call without context is refused and lists the worktree names, folders and branches. Client helpers can fill a missing value: Codex supplies its working folder, and `rift configure mcp --agent claude` installs a hook for Claude Code in linked worktrees.
+
+An explicit context wins. The plugin alone installs no hook.
+
+Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, `worktree=.&staged=true` reads the Git index, and `package=pkg:cargo/serde@1.0.228` selects a package release. `project=docs-site&profile=docs` selects a registered project's profile. `change` takes a context on each side as `from` and `to`.
 
 ## Which tool
 
@@ -23,34 +33,38 @@ When the repository has more than one checkout, every call that reads code passe
 | --- | --- |
 | The target is unknown. | `search` |
 | Every match of a regex in the project's text is needed. | `search` (with `:pattern` in `SERVICE :search`) |
-| The exact symbol FQDN is known. | `symbols` |
-| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`) |
-| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`, naming the hit's release as `revision`) |
-| The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `fqdn`; each edge names its direction, `in` or `out`) |
-| The source and syntax structure of a symbol's declarations are needed. | `symbols`, `search` (read declarations with `symbols`; query `:SyntaxElement` with `search`; read source addresses with `resources/read`) |
+| The exact symbol address is known. | `symbols` |
+| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol address with `symbols`) |
+| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol address with `symbols`, selecting the hit's release with `package` in `context`) |
+| The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `symbol`; each edge names its direction, `in` or `out`) |
+| The source and syntax structure of a symbol's declarations are needed. | `symbols`, `sources`, `search` (read outlines with `symbols`, code at returned source addresses with `sources`, and `:SyntaxElement` with `search`) |
 | The call path between two known symbols, step by step, is needed. | `flows` (with `from` and `to`) |
 | The declarations that reference a symbol, its impact (what changes when it does), or whether one symbol reaches another is needed. | `search` (with SPARQL property paths) |
-| The declarations two revisions, or a revision and the working tree, hold differently are needed. | `search` (with `:change` in `SERVICE :search`) |
+| The declarations two revisions, or a revision and the working tree, hold differently are needed. | `change` (with `from` and `to` context strings) |
 | The commit that made a change, found by its message, is needed. | `search` (with `:target "commit"` in `SERVICE :search`) |
 
 ## Search queries
 
-`search` takes required `query` text and optional `language`, default `sparql`. Replace `<symbol-fqdn>` with a symbol FQDN returned by Rift.
+`search` takes required SPARQL `query` text. Replace `<symbol-address>` with a symbol address returned by Rift.
 
 - Name: `SELECT ?s {?s a :Symbol; :name "load_config"}`
-- Usages: `SELECT ?u {<symbol-fqdn> :usages ?u}`
-- Locations: `SELECT * {<symbol-fqdn> :usages/:range [:unit ?u; :start ?s; :end ?e]}`
-- Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-fqdn>}`
-- Third-level callees: `SELECT ?s {<symbol-fqdn> :calls/:calls/:calls ?s}`
+- Usages: `SELECT ?u {<symbol-address> :usages ?u}`
+- Locations: `SELECT * {<symbol-address> :usages/:range [:unit ?u; :start ?s; :end ?e]}`
+- Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-address>}`
+- Third-level callees: `SELECT ?s {<symbol-address> :calls/:calls/:calls ?s}`
 - Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {?flow :query "load_config"; :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`
 - Regex: `SELECT ?p {SERVICE :search {?h :pattern "TODO|FIXME"; :target "file"; :path ?p}}`
-- Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`
+- Count: `SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}`
 
-Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and contributions with the selected `revision`. Missing required facts return a typed unavailable outcome.
+Pass `page` and `max_results` to read another page with the same `context`. Live files can change between pages, so an entry can repeat or be missed. Use `revision` inside `context` for committed source.
+
+`symbols` shows documentation, up to 5 edges per direction and the first 100 lines of each source by default. Use `sources` for code and `edges` for all edges.
 
 ## When a call refuses
 
-Read `rift server logs` when a refusal alone does not say why; it carries the workspace's own recorded diagnostics.
+For `invalid_request`, correct the argument the message names. A missing worktree context lists the available checkouts; choose the folder holding your working directory. If `temporarily_unavailable` reports indexing in progress, wait before retrying.
+
+A missing symbol returns an empty source list with nearby addresses. Read `rift server logs` when the message needs the workspace's recorded diagnostics.
 
 See [references/tools.md](references/tools.md) for every served tool's parameters.
 

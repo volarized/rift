@@ -4,7 +4,15 @@ Generated from the served tool surface.
 
 ## Name the worktree
 
-When the repository has more than one checkout, every call that reads code passes `context`, starting with `worktree=` and the worktree name or the folder you work in, for example `worktree=agent-a`. A call without it is refused, and the refusal lists the worktrees. Each answer repeats the context it read.
+When the repository has more than one checkout, every call that reads code passes `context`. Use `worktree=.` for the main worktree, `worktree=agent-a` for a linked one, or `worktree=/work/example-project` for an absolute folder inside a checkout. Rift selects the deepest worktree containing that folder.
+
+Each answer repeats the context it read; copy that value for later calls and check it against your working directory.
+
+With one checkout, an omitted context reads its live files. With several, a call without context is refused and lists the worktree names, folders and branches. Client helpers can fill a missing value: Codex supplies its working folder, and `rift configure mcp --agent claude` installs a hook for Claude Code in linked worktrees.
+
+An explicit context wins. The plugin alone installs no hook.
+
+Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, `worktree=.&staged=true` reads the Git index, and `package=pkg:cargo/serde@1.0.228` selects a package release. `project=docs-site&profile=docs` selects a registered project's profile. `change` takes a context on each side as `from` and `to`.
 
 ## change
 
