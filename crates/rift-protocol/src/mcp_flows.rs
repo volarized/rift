@@ -217,6 +217,10 @@ pub struct CandidateFlowStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64))]
     pub line: Option<u64>,
+    /// Name of the package or runtime release that holds the declaration, when it is outside
+    /// the project, as in `stdlib/rust@1.98.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 /// A symbol whose calls have several possible targets, so the walk does not follow them.

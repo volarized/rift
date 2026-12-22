@@ -1126,3 +1126,89 @@ async fn a_served_runtime_source_and_a_private_symbol_reach_no_global_request() 
     task.await?;
     Ok(())
 }
+
+/// The structured answer of one `flows` read from `load` to `to`.
+async fn load_flows(client: &Client, to: &str) -> TestResult<Value> {
+    load_flows_page(client, to, 1).await
+}
+
+/// One page of the `flows` read from `load` to `to`, one flow per page.
+async fn load_flows_page(client: &Client, to: &str, page: u32) -> TestResult<Value> {
+    let request = json!({
+        "from": "rift://symbol/rust/fixture#load",
+        "to": to,
+        "page": page,
+        "max_results": 1
+    });
+    workspace_client::call_retrying_acceptance(
+        client,
+        workspace_client::tool_request("flows", &request),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn flows_take_an_accepted_standard_library_target_as_the_last_hop() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let answer = load_flows(&client, CORE_READ).await?;
+    let flows = answer["flows"]
+        .as_array()
+        .ok_or_else(|| format!("flows: {answer}"))?;
+    assert_eq!(flows.len(), 1, "{answer}");
+    let steps = flows[0]["steps"]
+        .as_array()
+        .ok_or_else(|| format!("steps: {answer}"))?;
+    let symbols = steps
+        .iter()
+        .map(|step| step["symbol"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        symbols,
+        [Some("rift://symbol/rust/fixture#load"), Some(CORE_READ)],
+        "{answer}"
+    );
+    assert_eq!(steps[1]["kind"], "calls", "{answer}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_past_the_last_flow_into_the_standard_library_is_empty() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let answer = load_flows_page(&client, CORE_READ, 2).await?;
+    assert_eq!(answer["flows"], json!([]), "{answer}");
+    assert_eq!(answer["page"], 2, "{answer}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_the_global_index_off_flows_find_no_flow_into_the_standard_library() -> TestResult {
+    let workspace =
+        served_workspace(&TASK_FILES, Some("[global]\nenabled = false\n".to_owned())).await?;
+    captured_seed(&workspace.1, "load", "src/lib.rs").await?;
+    let (_directory, client, task) = workspace;
+    let request = json!({"from": "rift://symbol/rust/fixture#load", "to": STD_READ});
+    let outcome = client
+        .call_tool(workspace_client::tool_request("flows", &request))
+        .await;
+    assert!(
+        outcome.map_or(true, |result| result.is_error == Some(true)),
+        "no flow is found"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

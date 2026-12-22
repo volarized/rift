@@ -860,3 +860,113 @@ async fn ranked_flow_pages_continue_over_the_full_candidate_set() -> TestResult 
     task.await?;
     Ok(())
 }
+
+/// The docs project: `load_default_config` calls `load_config`, which reads a file with the
+/// standard library.
+const DOCS_FILES: [(&str, &str); 6] = [
+    (
+        "Cargo.toml",
+        include_str!("fixtures/docs-example/Cargo.toml"),
+    ),
+    (
+        "rust-toolchain.toml",
+        include_str!("fixtures/docs-example/rust-toolchain.toml"),
+    ),
+    (
+        "src/config.rs",
+        include_str!("fixtures/docs-example/src/config.rs"),
+    ),
+    (
+        "src/error.rs",
+        include_str!("fixtures/docs-example/src/error.rs"),
+    ),
+    (
+        "src/lib.rs",
+        include_str!("fixtures/docs-example/src/lib.rs"),
+    ),
+    (
+        "src/main.rs",
+        include_str!("fixtures/docs-example/src/main.rs"),
+    ),
+];
+
+const DOCS_CONFIG: &str = "src/config.rs";
+const DOCS_FROM: &str = "rift://symbol/rust/example_project/config#load_default_config";
+const DOCS_THROUGH: &str = "rift://symbol/rust/example_project/config#load_config";
+const DOCS_TO: &str = "rift://symbol/rust/std/fs#read_to_string";
+
+/// Whether the `flows` call from `load_default_config` to the standard library function failed,
+/// and the text of its answer.
+async fn docs_flows_text(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) -> TestResult<(bool, String)> {
+    let request = serde_json::json!({"from": DOCS_FROM, "to": DOCS_TO});
+    let result = client
+        .call_tool(workspace_client::tool_request("flows", &request))
+        .await?;
+    let text = result
+        .content
+        .iter()
+        .find_map(|content| content.as_text().map(|text| text.text.clone()))
+        .ok_or("the flows answer has no text")?;
+    Ok((result.is_error == Some(true), text))
+}
+
+#[tokio::test]
+async fn a_flow_into_the_standard_library_ends_at_its_file_line_and_release() -> TestResult {
+    let fixture = crate::global_api::GlobalFixture::start_with(crate::global_api::FixtureOptions {
+        rust_standard_library: true,
+        standard_declaration_line: Some(382),
+        ..crate::global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\n\
+         endpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"60s\"\n\
+         connect_timeout = \"5s\"\n",
+        fixture.endpoint
+    );
+    let (_directory, client, task) = served_workspace(&DOCS_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load_default_config", DOCS_CONFIG).await?;
+    let request = serde_json::json!({"from": DOCS_FROM, "to": DOCS_TO});
+    workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("flows", &request),
+    )
+    .await?;
+    let (failed, text) = docs_flows_text(&client).await?;
+    assert!(!failed, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "flow 1 (2 hops):\ncontext: worktree=. (main worktree)\n\n\
+             {DOCS_FROM} | src/config.rs:17\n\
+             \u{21b3} calls | {DOCS_THROUGH} | src/config.rs:11\n\
+             \u{21b3} calls | {DOCS_TO} | std/src/fs.rs:382 in stdlib/rust@1.98.1\n"
+        )
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_the_global_index_off_the_standard_library_target_is_unknown_and_no_flow_is_listed()
+-> TestResult {
+    let (_directory, client, task) =
+        served_workspace(&DOCS_FILES, Some("[global]\nenabled = false\n".to_owned())).await?;
+    captured_seed(&client, "load_default_config", DOCS_CONFIG).await?;
+    let (failed, text) = docs_flows_text(&client).await?;
+    assert!(failed, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "error - resource not found\nno result exists during flows: {DOCS_TO} does not exist. \
+             Closest:\\n  rift://symbol/rust/example_project#print_root\\n  {DOCS_THROUGH}; \
+             use one of the closest names, or search for a symbol or source\n"
+        )
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

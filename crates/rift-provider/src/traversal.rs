@@ -143,6 +143,9 @@ pub struct FlowEnd {
     pub candidates: BTreeSet<OccurrenceCandidate>,
     /// Exact contribution or callable scope the end selects.
     pub source: Option<SourceAddress>,
+    /// Addresses outside the project the end selects. A visit accepted there carries the
+    /// release it was accepted at.
+    pub external: BTreeSet<SymbolAddress>,
 }
 
 impl FlowEnd {
@@ -154,7 +157,8 @@ impl FlowEnd {
             visit.scope.as_ref() == Some(source)
                 || (visit.scope.is_none() && visit.source.as_ref() == Some(source))
         });
-        candidate && source
+        let external = visit.revision.is_some() && self.external.contains(&visit.symbol);
+        (candidate && source) || external
     }
 }
 
@@ -275,6 +279,10 @@ impl Reach {
         filter: &FlowFilter,
     ) -> Result<(), SymbolUnavailableReason> {
         let visit = self.nodes[index].visit.clone();
+        if visit.revision.is_some() && filter.direction == TraversalDirection::Out {
+            // A target accepted outside the project is the last hop: the walk does not enter it.
+            return Ok(());
+        }
         let claims = evidence.claims(&visit, filter.direction)?;
         self.covered &= claims.complete;
         let hops = match filter.direction {

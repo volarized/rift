@@ -195,6 +195,9 @@ pub(crate) struct FixtureOptions {
     /// Whether symbol reads of Rust standard library addresses answer one declaration at the
     /// asked release, in `core` where the address names `std`.
     pub(crate) rust_standard_library: bool,
+    /// The line of the declaration a standard library read answers, in the `std` file the
+    /// address names instead of `core`; without it the answer has no line, in `core`.
+    pub(crate) standard_declaration_line: Option<u64>,
     /// The status of the problem the symbol endpoint answers to a Rust standard library read.
     pub(crate) standard_library_problem: Option<StatusCode>,
 }
@@ -216,6 +219,7 @@ impl Default for FixtureOptions {
             edge_ids_max: 16,
             capabilities_problem: None,
             rust_standard_library: false,
+            standard_declaration_line: None,
             standard_library_problem: None,
         }
     }
@@ -471,7 +475,12 @@ async fn global_handler(
 
 fn standard_library_response(state: &FixtureState, body: &Value) -> Response {
     state.options.standard_library_problem.map_or_else(
-        || state.response(rust_standard_symbols(body)),
+        || {
+            state.response(rust_standard_symbols(
+                body,
+                state.options.standard_declaration_line,
+            ))
+        },
         problem_response,
     )
 }
@@ -840,8 +849,9 @@ fn named_address(named: &NamedPosition) -> Value {
     )
 }
 
-/// One function declaration in `core` for each requested `std` address, at the asked release.
-fn rust_standard_symbols(body: &Value) -> Value {
+/// One function declaration in `core` for each requested `std` address, at the asked release;
+/// with a `line`, the declaration is instead in the `std` file the address names, at that line.
+fn rust_standard_symbols(body: &Value, line: Option<u64>) -> Value {
     let documented = body["include"]
         .as_array()
         .is_some_and(|include| include.contains(&json!("documentation")));
@@ -853,13 +863,20 @@ fn rust_standard_symbols(body: &Value) -> Value {
     let symbols = requested_ids(&body["fqdn"])
         .into_iter()
         .map(|asked| {
-            let defined = asked
-                .as_str()
-                .map(|address| address.replacen("/rust/std/", "/rust/core/", 1));
+            let defined = asked.as_str().map(|address| match line {
+                Some(_) => address.to_owned(),
+                None => address.replacen("/rust/std/", "/rust/core/", 1),
+            });
             let place = LIBRARY_PLACES
                 .iter()
                 .find(|(address, _, _)| defined.as_deref() == Some(*address));
-            let path = place.map_or("core/src/fs.rs", |(_, path, _)| path);
+            let (path, place_line) = match line {
+                Some(line) => ("std/src/fs.rs", Some(line)),
+                None => (
+                    place.map_or("core/src/fs.rs", |(_, path, _)| path),
+                    place.map(|(_, _, line)| *line),
+                ),
+            };
             json!({
                 "fqdn": asked,
                 "candidates": [{
@@ -867,7 +884,7 @@ fn rust_standard_symbols(body: &Value) -> Value {
                     "binding": {"ordinal": "0"},
                     "sources": [{
                         "uri": library_source(path),
-                        "line": place.map(|(_, _, line)| line),
+                        "line": place_line,
                         "language": "rust",
                         "origin": {
                             "location": "stdlib",

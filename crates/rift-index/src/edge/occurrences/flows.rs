@@ -135,7 +135,12 @@ pub struct OccurrenceFlowEvidence<'index> {
     claimed: BTreeMap<(String, SourceUnitId), Vec<Use>>,
     languages: BTreeMap<String, LanguageMembers>,
     units: BTreeMap<(String, SourceUnitId), UnitClaims>,
+    /// Names the accepted target of a record that the project knows by name only.
+    retarget: Option<Retarget<'index>>,
 }
+
+/// Rewrites one record as it enters the claims of a walk.
+type Retarget<'a> = Box<dyn Fn(StoredOccurrence) -> StoredOccurrence + 'a>;
 
 impl<'index> OccurrenceFlowEvidence<'index> {
     /// Groups the captured occurrences of `index` by unit for one walk in `context`.
@@ -196,7 +201,19 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             claimed: BTreeMap::new(),
             languages: BTreeMap::new(),
             units: BTreeMap::new(),
+            retarget: None,
         })
+    }
+
+    /// Passes every record through `retarget` as it enters the claims of a unit. Call it before
+    /// the walk reads claims.
+    #[must_use]
+    pub fn with_retarget(
+        mut self,
+        retarget: impl Fn(StoredOccurrence) -> StoredOccurrence + 'index,
+    ) -> Self {
+        self.retarget = Some(Box::new(retarget));
+        self
     }
 
     /// Adds the language engine and server `claims` read for this walk to the claims of the
@@ -294,9 +311,11 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             if found.targets.is_empty() {
                 claims.gaps.extend(&found.owners);
             }
-            claims
-                .records
-                .extend(members.records(found, self.provider_revision));
+            let records = members.records(found, self.provider_revision);
+            claims.records.extend(match &self.retarget {
+                Some(retarget) => records.into_iter().map(retarget).collect(),
+                None => records,
+            });
         }
         self.units.insert(key, claims);
         Ok(())

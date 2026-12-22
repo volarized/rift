@@ -57,7 +57,12 @@ fn flow_context_revision_failure_names_the_context_source() -> TestResult {
         "to": "rift://symbol/javascript/beacon#open"
     }))?;
     let error = service
-        .flows_in_context(&params, &context, &rift_index::ProviderClaims::default())
+        .flows_in_context(
+            &params,
+            &context,
+            &rift_index::ProviderClaims::default(),
+            |record| record,
+        )
         .expect_err("context belongs to another revision");
     assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
     let message = error.to_string();
@@ -2126,6 +2131,7 @@ fn walk_between(
             .map(|visit| visit.candidate)
             .collect(),
         source: None,
+        external: std::collections::BTreeSet::new(),
     };
     let limits = FlowWalkLimits {
         flows_max: 4,
@@ -2267,7 +2273,7 @@ fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
         several_targets,
         warnings,
         ..
-    } = service.flows_in_context(&request, &context, &claims)?
+    } = service.flows_in_context(&request, &context, &claims, |record| record)?
     else {
         return Err("a flow to an unreached symbol".into());
     };
