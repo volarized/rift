@@ -29,7 +29,7 @@ use remote::RemotePage;
 mod claims;
 mod flows;
 mod inventory;
-mod targets;
+pub(in crate::server::candidates) mod targets;
 pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
@@ -51,6 +51,7 @@ pub(super) struct AcquiredAdjacency {
     records: Vec<(StoredOccurrence, SymbolRelation)>,
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
     named_package_symbols: BTreeMap<SymbolAddress, (Symbol, RevisionIri)>,
+    standard_targets: targets::StandardTargets,
     installed: BTreeMap<SymbolAddress, Arc<InstalledTarget>>,
     installed_witnesses: Vec<Arc<InstalledTarget>>,
     revisions: RemoteRevisions,
@@ -63,6 +64,14 @@ pub(super) struct AcquiredAdjacency {
 }
 
 impl AcquiredAdjacency {
+    /// Says so when the read deadline left standard library rows without a source.
+    pub(super) fn warn_of_standard_deadline(&mut self) {
+        if let Some(warning) = self.standard_targets.warning() {
+            self.warnings.push(warning);
+            self.partial = true;
+        }
+    }
+
     fn admit_inventory(&mut self, read: &InventoryRead) -> Result<(), RiftError> {
         self.admit_package_details(read)?;
         self.partial |= read.partial;
@@ -141,6 +150,7 @@ impl AcquiredAdjacency {
             if std::time::Instant::now() >= deadline.at().into_std() {
                 return Err(super::deadline_failure(deadline.budget()));
             }
+            let record = self.standard_targets.apply(&record);
             if required.edges.metadata {
                 dataset.insert_occurrence_row(&record)?;
             }
@@ -326,12 +336,13 @@ impl AcquiredAdjacency {
                 dataset.insert_edge(&edge.clone().into())?;
             }
             for (record, _) in &self.records {
-                dataset.insert_occurrence_row(record)?;
+                dataset.insert_occurrence_row(&self.standard_targets.apply(record))?;
             }
         }
         if edges.relations {
             for (record, relation) in &self.records {
-                dataset.insert_occurrence(record, *relation, edges.reification)?;
+                let record = self.standard_targets.apply(record);
+                dataset.insert_occurrence(&record, *relation, edges.reification)?;
             }
             for edge in &self.edge_facts {
                 for &kind in &edge.kinds {
@@ -725,6 +736,16 @@ impl RiftMcp {
             walk.acquired.partial = true;
         }
         walk.verify_installed().await?;
+        walk.acquired.standard_targets = self
+            .name_standard_targets(
+                resolved,
+                walk.acquired.records.iter().map(|(record, _)| record),
+                &resolved.published.reads.external_target_owners(),
+                &mut walk.acquired.publication,
+                walk.deadline.graph_walk_end(resolved.capture_elapsed),
+            )
+            .await;
+        walk.acquired.warn_of_standard_deadline();
         Ok(Ok(walk.acquired))
     }
 }

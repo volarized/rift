@@ -18,7 +18,7 @@ use rift_search::sparql::{
 use super::{RiftMcp, read_failure};
 use crate::output::{Json, QueryDisplay, QueryOutput, ToolFailure};
 
-mod edges;
+pub(in crate::server::candidates) mod edges;
 mod exact;
 mod installed;
 #[cfg(test)]

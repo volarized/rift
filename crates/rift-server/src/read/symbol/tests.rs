@@ -1139,6 +1139,60 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
     Ok(())
 }
 
+/// A retargeted record is the one the edges read groups and serves.
+#[test]
+fn edges_serve_the_retargeted_records() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::{SourceAddress, SymbolAddress},
+        mcp_edges::EdgesInclude,
+        read::TraversalDirection,
+        symbol_read::SymbolCandidatesParams,
+    };
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function caller() { first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#caller"
+    }))?;
+    let first = SymbolAddress::parse("rift://symbol/typescript/index#first")?;
+    let defined = SymbolAddress::parse("rift://symbol/typescript/index#defined")?;
+    let answer = service.symbol_edges_retargeted(
+        &request,
+        &[TraversalDirection::Out],
+        EdgesInclude::default(),
+        None,
+        &context,
+        &rift_index::ProviderClaims::default(),
+        |mut record| {
+            if record.target.candidate.owner == first {
+                record.target.candidate.owner = defined.clone();
+                record.target.symbol = defined.clone();
+            }
+            record
+        },
+    )?;
+    let calls = answer
+        .candidates
+        .iter()
+        .flat_map(|candidate| &candidate.edges)
+        .filter(|edge| edge.kind.0 == "calls")
+        .map(|edge| edge.to.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [defined]);
+    Ok(())
+}
+
 /// One call without a resolved target leaves the edges of its language answered: the read
 /// returns the edges it has, and the gap is one warning line in the log.
 #[test]

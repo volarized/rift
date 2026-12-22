@@ -59,8 +59,8 @@ impl RiftMcp {
         symbol: &SymbolAddress,
         source: &SourceAddress,
     ) -> Result<SourceEdges, super::super::ToolFailure> {
-        let mut incoming = BTreeSet::new();
-        let mut outgoing = BTreeSet::new();
+        let mut incoming = BTreeMap::new();
+        let mut outgoing = BTreeMap::new();
         let mut cursor: Option<String> = None;
         for _ in 0..EDGE_PAGES_MAX {
             let edges: EdgesRequest = serde_json::from_value(serde_json::json!({
@@ -82,10 +82,19 @@ impl RiftMcp {
             for read in symbols {
                 for candidate in read.candidates {
                     for edge in candidate.edges {
-                        match edge.from_symbol {
-                            Some(from) => incoming.insert((edge.kind.0, from)),
-                            None => outgoing.insert((edge.kind.0, edge.to)),
-                        };
+                        if let Some(from) = edge.from_symbol {
+                            incoming.entry((edge.kind.0, from)).or_insert(None);
+                        } else {
+                            let reached = edge
+                                .entries
+                                .iter()
+                                .filter_map(|entry| entry.target_source.clone())
+                                .find(|target| target.namespace() != SourceNamespace::Local);
+                            let held = outgoing.entry((edge.kind.0, edge.to)).or_insert(None);
+                            if held.is_none() {
+                                *held = reached;
+                            }
+                        }
                     }
                 }
                 cursor = read.next_cursor;
@@ -104,17 +113,27 @@ impl RiftMcp {
         &self,
         request: &SymbolsRequest,
         near: &SourceAddress,
-        edges: BTreeSet<(String, SymbolAddress)>,
+        edges: BTreeMap<(String, SymbolAddress), Option<SourceAddress>>,
     ) -> EdgeGroup {
         let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
         let mut items = Vec::new();
-        for (kind, symbol) in edges.into_iter().take(EDGES_PER_DIRECTION) {
-            let (path, line) = self.place_symbol(request, near, &symbol).await;
+        for ((kind, symbol), reached) in edges.into_iter().take(EDGES_PER_DIRECTION) {
+            let held = reached.and_then(|target| {
+                self.release_places(&BTreeSet::from([target.clone()]))
+                    .remove(&target)
+            });
+            let (path, line, release) = if let Some(held) = held {
+                (Some(held.path), held.line, Some(held.release))
+            } else {
+                let (path, line) = self.place_symbol(request, near, &symbol).await;
+                (path, line, None)
+            };
             items.push(SourceEdge {
                 kind,
                 symbol,
                 path,
                 line,
+                release,
             });
         }
         EdgeGroup { total, items }

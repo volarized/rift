@@ -203,9 +203,16 @@ ORDER BY ?message ?revision"#,
 
 fn carries_warnings(value: &Value) -> bool {
     match value {
-        Value::Object(fields) => {
-            fields.contains_key("warnings") || fields.values().any(carries_warnings)
-        }
+        Value::Object(fields) => fields.iter().any(|(name, field)| {
+            // The `edges` answer serves the warnings of standard library targets; each counts
+            // them.
+            let served = field.as_array().is_some_and(|warnings| {
+                warnings
+                    .iter()
+                    .all(|warning| warning.get("targets").is_some())
+            });
+            (name == "warnings" && !served) || carries_warnings(field)
+        }),
         Value::Array(items) => items.iter().any(carries_warnings),
         _ => false,
     }

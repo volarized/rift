@@ -182,6 +182,21 @@ impl OccurrencePublication {
         })
     }
 
+    /// Passes every original record through `retarget`, admitting the results.
+    ///
+    /// # Errors
+    /// Refuses a record whose evidence or candidate is invalid after the change.
+    pub fn map_records(
+        mut self,
+        retarget: impl FnMut(StoredOccurrence) -> StoredOccurrence,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        self.records = self.records.into_iter().map(retarget).collect();
+        for row in &self.records {
+            validate(row)?;
+        }
+        Ok(self)
+    }
+
     /// Original claims, without address projection or span deduplication.
     #[must_use]
     pub fn records(&self) -> &[StoredOccurrence] {

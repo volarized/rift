@@ -1,5 +1,6 @@
 //! Global package routing for current-tree reads.
 
+pub(crate) mod answers;
 pub(crate) mod candidates;
 
 use std::borrow::Cow;
@@ -40,6 +41,8 @@ pub(crate) struct GlobalState {
     telemetry: rift_cloud_client::telemetry::Policy,
     client: Mutex<Option<ClientSlot>>,
     observation: Arc<StdMutex<Option<ServiceState>>>,
+    /// Name-only targets the index answered, kept for the server's life.
+    standard: StdMutex<answers::StandardAnswers>,
 }
 
 impl Default for GlobalState {
@@ -48,6 +51,7 @@ impl Default for GlobalState {
             telemetry: rift_cloud_client::telemetry::Policy::of_process(std::path::Path::new(".")),
             client: Mutex::default(),
             observation: Arc::default(),
+            standard: StdMutex::default(),
         }
     }
 }
@@ -61,6 +65,8 @@ impl fmt::Debug for GlobalState {
 }
 
 struct ClientSlot {
+    /// Counts the clients this server built; a replaced client has a greater number.
+    generation: u64,
     config: Config,
     credential: Option<OsString>,
     client: GlobalClient,
@@ -200,6 +206,24 @@ impl GlobalState {
         );
         route.record_observation();
         route
+    }
+
+    /// Records the state of the global index that a request met; one line is logged when
+    /// it differs from the state the last request met.
+    pub(crate) fn observe(&self, state: RouteState) {
+        observe_state(&self.observation, state);
+    }
+
+    /// Runs `f` on the accepted standard library answers of this server.
+    pub(crate) fn with_standard_answers<R>(
+        &self,
+        f: impl FnOnce(&mut answers::StandardAnswers) -> R,
+    ) -> R {
+        let mut held = match self.standard.lock() {
+            Ok(held) => held,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut held)
     }
 
     /// Routes exact callee source owners through the configured global client.
@@ -373,6 +397,16 @@ impl GlobalState {
         &self,
         configuration: &GlobalConfiguration,
     ) -> Result<GlobalClient, RiftError> {
+        self.client_generation(configuration)
+            .await
+            .map(|(client, _)| client)
+    }
+
+    /// The client with the generation that tags the answers asked through it.
+    pub(crate) async fn client_generation(
+        &self,
+        configuration: &GlobalConfiguration,
+    ) -> Result<(GlobalClient, u64), RiftError> {
         let mut config = Config::try_from(configuration)?;
         config.telemetry = self.telemetry.clone();
         let credential = std::env::var_os(&config.token_env);
@@ -381,15 +415,19 @@ impl GlobalState {
             && slot.config == config
             && slot.credential == credential
         {
-            return Ok(slot.client.clone());
+            return Ok((slot.client.clone(), slot.generation));
         }
         let client = GlobalClient::new(config.clone())?;
+        let generation = held.as_ref().map_or(1, |slot| slot.generation + 1);
+        // Answers of the replaced endpoint or credential are not the new index's answers.
+        self.with_standard_answers(|answers| answers.begin(generation));
         *held = Some(ClientSlot {
+            generation,
             config,
             credential,
             client: client.clone(),
         });
-        Ok(client)
+        Ok((client, generation))
     }
 }
 
@@ -1504,22 +1542,26 @@ impl GlobalRoute {
     }
 
     fn record_observation(&self) {
-        let service_state = self.state.service_state();
-        let transitioned = {
-            let mut observed = match self.observation.lock() {
-                Ok(observed) => observed,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if *observed == Some(service_state) {
-                false
-            } else {
-                *observed = Some(service_state);
-                true
-            }
+        observe_state(&self.observation, self.state);
+    }
+}
+
+fn observe_state(observation: &StdMutex<Option<ServiceState>>, state: RouteState) {
+    let service_state = state.service_state();
+    let transitioned = {
+        let mut observed = match observation.lock() {
+            Ok(observed) => observed,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        if transitioned {
-            log_service_transition(self.state);
+        if *observed == Some(service_state) {
+            false
+        } else {
+            *observed = Some(service_state);
+            true
         }
+    };
+    if transitioned {
+        log_service_transition(state);
     }
 }
 
@@ -1639,7 +1681,7 @@ fn client_field<'a>(error: &'a RiftError, key: &str) -> Option<&'a str> {
     })
 }
 
-fn failure_state(error: &RiftError) -> RouteState {
+pub(crate) fn failure_state(error: &RiftError) -> RouteState {
     let (kind, class) = match error.slug().as_str() {
         "rift.client.configuration_invalid" => match client_field(error, "field") {
             Some("enabled") => return RouteState::Disabled,
@@ -2229,6 +2271,57 @@ mod tests {
         assert!(route.client.is_none());
         assert!(route.remote_packages.is_empty());
         assert!(route.warnings().is_empty());
+    }
+
+    /// Answers of one endpoint are not served once the client slot holds another.
+    #[tokio::test]
+    async fn an_endpoint_change_forgets_the_standard_library_answers_of_the_old_endpoint() {
+        let state = super::GlobalState::default();
+        let configuration = |endpoint: &str| rift_protocol::configuration::GlobalConfiguration {
+            endpoint: endpoint.to_owned(),
+            ..rift_protocol::configuration::GlobalConfiguration::default()
+        };
+        let key = (
+            super::SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")
+                .expect("address"),
+            rift_protocol::revision::Revision::parse("pkg:stdlib/rust@1.98.1").expect("release"),
+            None,
+        );
+        let now = tokio::time::Instant::now();
+        let (_, first) = state
+            .client_generation(&configuration("https://one.example.test/rift/rest"))
+            .await
+            .expect("client");
+        let ttl = std::time::Duration::from_secs(60);
+        state.with_standard_answers(|answers| answers.miss(first, key.clone(), now, ttl));
+        let (_, same) = state
+            .client_generation(&configuration("https://one.example.test/rift/rest"))
+            .await
+            .expect("same client");
+        assert_eq!(same, first);
+        assert_eq!(
+            state.with_standard_answers(|answers| answers.known(first, &key, now)),
+            super::answers::Known::Missing
+        );
+        let (_, second) = state
+            .client_generation(&configuration("https://two.example.test/rift/rest"))
+            .await
+            .expect("replaced client");
+        assert_ne!(second, first);
+        assert_eq!(
+            state.with_standard_answers(|answers| answers.known(second, &key, now)),
+            super::answers::Known::Unknown
+        );
+        // A response of the old endpoint that completes after the replacement is dropped.
+        state.with_standard_answers(|answers| answers.miss(first, key.clone(), now, ttl));
+        assert_eq!(
+            state.with_standard_answers(|answers| answers.known(second, &key, now)),
+            super::answers::Known::Unknown
+        );
+        assert_eq!(
+            state.with_standard_answers(|answers| answers.known(first, &key, now)),
+            super::answers::Known::Unknown
+        );
     }
 
     /// A configuration the client refuses leaves the route unanswered: no client, and the

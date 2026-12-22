@@ -132,6 +132,11 @@ pub struct SourceEdge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64))]
     pub line: Option<u64>,
+    /// The package or runtime release that holds the other symbol, such as
+    /// `stdlib/rust@1.98.1`. Absent for a symbol of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub release: Option<String>,
 }
 
 impl SymbolsResult {

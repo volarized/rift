@@ -146,7 +146,7 @@ impl StandardLibrary {
     #[must_use]
     pub const fn runtime(self) -> &'static str {
         match self {
-            Self::Rust => "rustc",
+            Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node => "node",
             Self::Python => "cpython",
             Self::Java => "java",
@@ -154,7 +154,7 @@ impl StandardLibrary {
         }
     }
 
-    /// Recognizes the runtime owner of an exact published release, such as `rustc`.
+    /// Recognizes the runtime owner of an exact published release, such as `rust`.
     #[must_use]
     pub fn from_runtime(runtime: &str) -> Option<Self> {
         [
@@ -183,15 +183,9 @@ impl StandardLibrary {
     }
 
     /// The runtime symbol identities name as this library's owner.
-    ///
-    /// A symbol identity carries no version, so the Rust library is owned by `rust` there,
-    /// while its release revisions name the `rustc` that ships it.
     #[must_use]
     pub const fn symbol_runtime(self) -> &'static str {
-        match self {
-            Self::Rust => ShippedLanguage::Rust.name(),
-            Self::Node | Self::Python | Self::Java | Self::Kotlin => self.runtime(),
-        }
+        self.runtime()
     }
 
     /// The defining namespace of this library's symbols, such as `stdlib/rust`.
@@ -1079,7 +1073,7 @@ mod tests {
     #[test]
     fn symbol_namespaces_are_one_table_beside_release_runtimes() {
         for (library, release, owner, language) in [
-            (StandardLibrary::Rust, "rustc", "rust", "rust"),
+            (StandardLibrary::Rust, "rust", "rust", "rust"),
             (StandardLibrary::Node, "node", "node", "javascript"),
             (StandardLibrary::Python, "cpython", "cpython", "python"),
         ] {
@@ -1094,8 +1088,6 @@ mod tests {
                 }
             );
         }
-        assert_eq!(StandardLibrary::from_runtime("rust"), None);
-        assert_eq!(StandardLibrary::from_symbol_runtime("rustc"), None);
     }
 
     fn exact(version: &str) -> Pin {
@@ -1505,7 +1497,7 @@ mod tests {
             [InstallFolder {
                 origin: rift_protocol::read::SourceLocation::Stdlib {
                     runtime: Some(rift_protocol::read::RuntimeIdentity {
-                        runtime: "rustc".to_owned(),
+                        runtime: "rust".to_owned(),
                         version: "1.98.1".to_owned(),
                     })
                 },
@@ -1564,13 +1556,42 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             )
     }
 
+    #[test]
+    fn test_rust_release_and_source_use_rust_runtime() {
+        let mut inputs = rust_probed(RecordedInspector::default());
+        let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+        let rift_protocol::read::SourceLocation::Stdlib {
+            runtime: Some(runtime),
+        } = &answer.install_folders[0].origin
+        else {
+            panic!("Rust standard library runtime");
+        };
+        let release = runtime.release().expect("Rust release");
+        assert_eq!(release.to_string(), "pkg:stdlib/rust@1.98.1");
+        let owner = runtime.namespace().expect("Rust runtime namespace");
+        assert_eq!(owner, StandardLibrary::Rust.symbol_namespace());
+        assert_eq!(
+            rift_protocol::identity::SourceAddress::released_file(&owner, "std/src/fs.rs")
+                .expect("Rust source address")
+                .to_string(),
+            "rift://source?namespace=stdlib&runtime=rust&path=std/src/fs.rs"
+        );
+        let mut context = crate::DependencyContext::default();
+        context.add_standard_libraries(answer);
+        assert_eq!(
+            context
+                .select_release(&owner.address_namespace(), None)
+                .expect("Rust release selection"),
+            Some(release)
+        );
+    }
+
     fn folder(manager: &str, name: &str, version: &str, path: &str) -> InstallFolder {
         InstallFolder {
             origin: if manager == "stdlib" {
                 rift_protocol::read::SourceLocation::Stdlib {
                     runtime: Some(rift_protocol::read::RuntimeIdentity {
                         runtime: match name {
-                            "rust" => "rustc",
                             "python" => "cpython",
                             other => other,
                         }

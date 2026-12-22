@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolAddress;
+use rift_protocol::identity::{SourceAddress, SourceNamespace, SymbolAddress};
 use rift_protocol::mcp_edges::{
-    EdgeAt, EdgeDirections, EdgeItem, EdgePage, EdgesParams, EdgesRequest, EdgesToolResult,
-    SymbolEdges, SymbolEdgesResult,
+    EdgeAt, EdgeDirections, EdgeItem, EdgePage, EdgeWarning, EdgesParams, EdgesRequest,
+    EdgesToolResult, SymbolEdges, SymbolEdgesResult,
 };
 use rift_protocol::read::TraversalDirection;
 use rift_protocol::symbol_read::{
@@ -17,6 +17,7 @@ use rift_protocol::symbol_read::{
 use super::super::RiftMcp;
 use super::edges_of_source::PlacedSource;
 use crate::output::Json;
+use crate::server::candidates::graph_query::edges::targets::ReleasePlace;
 
 /// The most continuation pages of edge entries one request reads, over all its symbols and
 /// directions.
@@ -57,6 +58,16 @@ fn within(deadline: crate::server::RequestDeadline) -> Result<(), super::super::
 /// One edge as it groups: its kind, the symbol at the other end, the source of that symbol
 /// the edge reaches.
 type EdgeKey = (String, String, Option<String>);
+
+/// Adds `found` to `held`: a warning of a condition `held` already names keeps the larger
+/// count of targets.
+fn merge_library(held: &mut Vec<EdgeWarning>, found: Vec<EdgeWarning>) {
+    for warning in found {
+        if !held.iter_mut().any(|known| known.merge(&warning)) {
+            held.push(warning);
+        }
+    }
+}
 
 /// The edges of one requested symbol, one group for each direction.
 #[derive(Default)]
@@ -130,6 +141,7 @@ impl RiftMcp {
         let deadline = self.request_deadline().await;
         let mut budget = PageBudget::per_request();
         let mut warnings = Vec::new();
+        let mut library = Vec::<EdgeWarning>::new();
         let names = request.fqdn.as_slice();
         let mut groups = names.iter().map(|_| Groups::default()).collect::<Vec<_>>();
         // Each direction reads on its own, so an edge that is both incoming and outgoing,
@@ -145,6 +157,7 @@ impl RiftMcp {
             first.edge_cursor = None;
             let Json(mut answer) = Box::pin(self.read_edges(first)).await?;
             warnings.append(&mut answer.warnings);
+            merge_library(&mut library, answer.library);
             for ((symbol, read), group) in names.iter().zip(answer.symbols).zip(&mut groups) {
                 if read.pagination.total == 0 {
                     group.closest = Some(read.closest.clone());
@@ -167,6 +180,7 @@ impl RiftMcp {
                     more.edge_cursor = Some(next);
                     let Json(mut answer) = Box::pin(self.read_edges(more)).await?;
                     warnings.append(&mut answer.warnings);
+                    merge_library(&mut library, answer.library);
                     for read in answer.symbols {
                         cursor = collect(read, direction, group.of(direction));
                     }
@@ -205,8 +219,27 @@ impl RiftMcp {
         Ok(EdgesToolResult {
             context: None,
             symbols,
-            warnings,
+            warnings: library,
+            logged: warnings,
         })
+    }
+
+    /// The places in a package or runtime release of the declarations that `edges` reach.
+    fn standard_places_of(
+        &self,
+        request: &EdgesRequest,
+        edges: &BTreeMap<EdgeKey, EdgeItem>,
+    ) -> BTreeMap<SourceAddress, ReleasePlace> {
+        if !request.context.is_local() {
+            return BTreeMap::new();
+        }
+        let reached = edges
+            .values()
+            .filter_map(|item| item.target.as_ref())
+            .filter(|target| target.namespace() != SourceNamespace::Local)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.release_places(&reached)
     }
 
     /// The page `params` names of the edges of one direction, each with the place of the
@@ -223,6 +256,7 @@ impl RiftMcp {
         deadline: crate::server::RequestDeadline,
     ) -> Result<(EdgePage, u64), super::super::ToolFailure> {
         let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
+        let standard = self.standard_places_of(request, &edges);
         let per_page = params.max_results.max(1);
         let skip = params.page.saturating_sub(1).saturating_mul(per_page);
         let mut left_to_skip = usize::try_from(skip).unwrap_or(usize::MAX);
@@ -252,6 +286,7 @@ impl RiftMcp {
                 left_to_skip = 0;
                 continue;
             }
+            place_in_release(&mut kind, &standard);
             kind.sort_by(|left, right| left.symbol.cmp(&right.symbol));
             let wanted = left_to_skip.saturating_add(left_to_take);
             let mut placed = Vec::new();
@@ -270,7 +305,9 @@ impl RiftMcp {
                 }
                 for item in batch {
                     let mut item = item.clone();
-                    if let Some(sources) = located.get(&item.symbol) {
+                    if item.path.is_none()
+                        && let Some(sources) = located.get(&item.symbol)
+                    {
                         place(&mut item, sources);
                     }
                     if item.path.is_some() {
@@ -306,6 +343,20 @@ impl RiftMcp {
     }
 }
 
+/// Gives each of `items` that reaches a declaration of a package or runtime release the file,
+/// line and release `standard` holds for it.
+fn place_in_release(items: &mut [EdgeItem], standard: &BTreeMap<SourceAddress, ReleasePlace>) {
+    for item in items {
+        let found = item.target.as_ref().and_then(|target| standard.get(target));
+        if let Some(found) = found {
+            item.path = Some(found.path.clone());
+            item.line = found.line;
+            item.release = Some(found.release.clone());
+            item.target = None;
+        }
+    }
+}
+
 /// The entries a page of `per_page` still takes after `taken`.
 fn per_page_left(per_page: u64, taken: usize) -> usize {
     usize::try_from(per_page)
@@ -320,7 +371,10 @@ fn unlocated(
 ) -> Vec<SymbolAddress> {
     let mut missing = Vec::<SymbolAddress>::new();
     for item in batch {
-        if !located.contains_key(&item.symbol) && !missing.contains(&item.symbol) {
+        if item.path.is_none()
+            && !located.contains_key(&item.symbol)
+            && !missing.contains(&item.symbol)
+        {
             missing.push(item.symbol.clone());
         }
     }
@@ -373,6 +427,7 @@ fn collect(
                     symbol: other.clone(),
                     path: None,
                     line: None,
+                    release: None,
                     target,
                     at: Vec::new(),
                     providers: BTreeSet::new(),
@@ -660,6 +715,7 @@ mod tests {
                     ))?,
                     path: None,
                     line: None,
+                    release: None,
                     target: None,
                     at: Vec::new(),
                     providers: BTreeSet::new(),

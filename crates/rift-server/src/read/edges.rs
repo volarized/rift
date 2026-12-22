@@ -107,6 +107,33 @@ impl ReadService {
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
+        self.symbol_edges_retargeted(
+            request,
+            directions,
+            include,
+            edge_cursor,
+            context,
+            claims,
+            |record| record,
+        )
+    }
+
+    /// Reads edges like [`Self::symbol_edges_in_context`], with every original record passed
+    /// through `retarget` before candidate selection, grouping and paging.
+    ///
+    /// # Errors
+    /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn symbol_edges_retargeted(
+        &self,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        include: EdgesInclude,
+        edge_cursor: Option<&str>,
+        context: &LocalContext,
+        claims: &rift_index::ProviderClaims,
+        retarget: impl FnMut(StoredOccurrence) -> StoredOccurrence,
+    ) -> Result<SymbolEdgesResult, RiftError> {
         let unavailable = |reason: SymbolUnavailableReason| {
             Err(reason.read_error(
                 "edges",
@@ -116,6 +143,7 @@ impl ReadService {
         let publication = match self
             .index
             .occurrence_publication(context, request, directions, claims)
+            .and_then(|publication| publication.map_records(retarget))
         {
             Ok(publication) => publication,
             Err(reason) => return unavailable(reason),
@@ -206,6 +234,50 @@ impl ReadService {
 }
 
 impl ReadService {
+    /// The original records of the edge publication that `request` selects from, before any
+    /// candidate selection.
+    ///
+    /// # Errors
+    /// Returns the context failure; unavailable candidate metadata remains a typed outcome.
+    pub fn edge_publication_records(
+        &self,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        context: &LocalContext,
+        claims: &rift_index::ProviderClaims,
+    ) -> Result<Result<Vec<StoredOccurrence>, SymbolUnavailableReason>, RiftError> {
+        Ok(self
+            .index
+            .occurrence_publication(context, request, directions, claims)
+            .map(|publication| publication.records().to_vec()))
+    }
+
+    /// The owner outside the project of each target address that analysis named by syntax:
+    /// a runtime or a package.
+    #[must_use]
+    pub fn external_target_owners(
+        &self,
+    ) -> BTreeMap<
+        rift_protocol::identity::SymbolAddress,
+        rift_protocol::identity::SymbolAddressNamespace,
+    > {
+        self.index
+            .static_uses()
+            .filter_map(|row| {
+                let owner = row.target_owner?;
+                let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
+                    return None;
+                };
+                matches!(
+                    owner,
+                    rift_protocol::identity::SymbolNamespace::Runtime { .. }
+                        | rift_protocol::identity::SymbolNamespace::Package { .. }
+                )
+                .then(|| (target, owner.address_namespace()))
+            })
+            .collect()
+    }
+
     /// Sets the line of each occurrence, read from the served file that holds it: the line of
     /// its byte range, or of the start of its owner when it has none. An occurrence whose
     /// file the index does not hold keeps no line.

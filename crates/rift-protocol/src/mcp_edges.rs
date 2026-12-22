@@ -21,7 +21,9 @@ use crate::symbol_read::{
 };
 use rift_error::RiftError;
 
-pub use answer::{EdgeAt, EdgeDirections, EdgeItem, EdgePage, EdgesToolResult, SymbolEdges};
+pub use answer::{
+    EdgeAt, EdgeDirections, EdgeItem, EdgePage, EdgeWarning, EdgesToolResult, SymbolEdges,
+};
 
 /// Optional projections of an edge read. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -431,6 +433,9 @@ pub struct EdgesResult {
     /// Read conditions recorded in the server log.
     #[serde(skip)]
     pub warnings: Vec<ReadWarning>,
+    /// What kept standard library targets without a source; the `edges` tool serves it.
+    #[serde(skip)]
+    pub library: Vec<EdgeWarning>,
 }
 
 impl EdgesResult {

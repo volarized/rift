@@ -3,6 +3,7 @@ mod edges_of_source;
 mod remote_edges;
 
 use super::RiftMcp;
+use super::graph_query::edges::targets::StandardTargets;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
@@ -206,14 +207,24 @@ impl RiftMcp {
             if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 return self
                     .read_in_source_state(selection, move |reads| {
-                        edge_read(reads, &params, &rift_index::ProviderClaims::default())
+                        edge_read(
+                            reads,
+                            &params,
+                            &rift_index::ProviderClaims::default(),
+                            &StandardTargets::default(),
+                        )
                     })
                     .await;
             }
             if git.is_some() && !remote {
                 return self
                     .read_at(git, move |reads| {
-                        edge_read(reads, &params, &rift_index::ProviderClaims::default())
+                        edge_read(
+                            reads,
+                            &params,
+                            &rift_index::ProviderClaims::default(),
+                            &StandardTargets::default(),
+                        )
                     })
                     .await;
             }
@@ -240,8 +251,18 @@ impl RiftMcp {
                 .provider_claims(&resolved, &requests, &params.directions(), deadline.at())
                 .await
                 .map_err(read_failure)?;
-            self.current_tree_read(&resolved, move |reads| edge_read(reads, &params, &claims))
-                .await
+            let standard = self
+                .standard_targets_of_edges(
+                    &resolved,
+                    &params,
+                    &claims,
+                    deadline.graph_walk_end(resolved.capture_elapsed),
+                )
+                .await;
+            self.current_tree_read(&resolved, move |reads| {
+                edge_read(reads, &params, &claims, &standard)
+            })
+            .await
         }))
         .await
     }
@@ -563,6 +584,7 @@ fn edge_read(
     reads: &rift_server::ReadService,
     params: &EdgesRequest,
     claims: &rift_index::ProviderClaims,
+    standard: &StandardTargets,
 ) -> Result<EdgesResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let directions = params.directions();
@@ -571,13 +593,14 @@ fn edge_read(
         let request = params.candidate(fqdn);
         let answer = match select_source(reads, &served, params.revision.as_ref(), request.clone())?
         {
-            Ok(request) => reads.symbol_edges_in_context(
+            Ok(request) => reads.symbol_edges_retargeted(
                 &request,
                 &directions,
                 params.include.unwrap_or_default(),
                 params.edge_cursor.as_deref(),
                 &context,
                 claims,
+                |record| standard.apply_owned(record),
             )?,
             Err(reason) => {
                 return Err(reason.read_error("edges", &SymbolReadErrorContext::symbol(&request)));
@@ -589,7 +612,8 @@ fn edge_read(
         context: None,
         revision: served,
         symbols,
-        warnings: Vec::new(),
+        warnings: standard.warning().into_iter().collect(),
+        library: standard.library_warnings(),
     })
 }
 
