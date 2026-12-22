@@ -3214,6 +3214,10 @@ mod tests {
         };
 
         assert!(
+            linked_index.base().is_some(),
+            "the linked worktree's index is an overlay of the main worktree's"
+        );
+        assert!(
             linked_index.symbols("amber")?.is_empty(),
             "the linked worktree answers for its own tree"
         );
@@ -3254,6 +3258,194 @@ mod tests {
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
         assert_linked_read_only_the_changed_file(&server, &main, &linked).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The symbols a search answers on the worktree at `root`, `input`
+    /// naming the retrieval input: `query` for ranked text, `pattern` for a regex;
+    async fn searched_sources(
+        server: &HttpServer,
+        root: &Path,
+        (input, text): (&str, &str),
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&std::fs::canonicalize(root)?.to_string_lossy())?,
+        );
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let statement = format!(
+            "SELECT ?name {{ SERVICE :search {{ ?hit :{input} '{text}'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
+        );
+        let response = service
+            .call_tool(
+                CallToolRequestParams::new("search").with_arguments(
+                    serde_json::json!({"query": statement})
+                        .as_object()
+                        .cloned()
+                        .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        if response.is_error == Some(true) {
+            return Err(format!("search refused: {:?}", response.content).into());
+        }
+        let mut sources = response
+            .structured_content
+            .as_ref()
+            .and_then(|content| content["answer"]["bindings"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["name"]["value"].as_str())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        sources.sort();
+        sources.dedup();
+        Ok(sources)
+    }
+
+    /// Whether a search of `text` on the worktree at `root` answers the declaration `text`
+    /// names.
+    async fn searched_declaration(
+        server: &HttpServer,
+        root: &Path,
+        (input, text): (&str, &str),
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let sources = searched_sources(server, root, (input, text)).await?;
+        Ok(sources.iter().any(|name| name == text))
+    }
+
+    /// A search of a linked worktree's overlay finds a pattern that only its changed file
+    /// holds, and finds none from a file the worktree deleted; the main worktree answers
+    /// the other way round. Ranked text and regex search both read the stored rows of the
+    /// worktree over the main worktree's.
+    #[tokio::test]
+    async fn a_worktree_searches_its_changed_and_deleted_files_over_the_main_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        std::fs::remove_file(linked.join("wide.rs"))?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let linked_index = {
+            let cell = server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("repository server must retain its workspace registry")?
+                .workspaces
+                .lock()
+                .await
+                .get(&linked)
+                .cloned()
+                .ok_or("the linked worktree is served")?;
+            cell.get()
+                .ok_or("the linked worktree is built")?
+                .server
+                .published_index()
+                .await
+        };
+        assert!(
+            linked_index.base().is_some(),
+            "the linked worktree is an overlay"
+        );
+
+        for input in ["query", "pattern"] {
+            // The stored rows of the worktree land after its index is published.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while !searched_declaration(&server, &linked, (input, "cedar")).await? {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("{input}: the changed file was never found").into());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(
+                !searched_declaration(&server, &main, (input, "cedar")).await?,
+                "{input}: a pattern of the worktree's changed file is not found in main"
+            );
+            assert!(
+                searched_declaration(&server, &main, (input, "wide")).await?,
+                "{input}: main finds the file the worktree deleted"
+            );
+            assert!(
+                !searched_declaration(&server, &linked, (input, "wide")).await?,
+                "{input}: a pattern of a file the worktree deleted is not found there"
+            );
+        }
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A linked worktree admitted before the main worktree derives its whole index, and the
+    /// main worktree still builds whole: no worktree is the base of another. A second
+    /// linked worktree then lays its index over the main worktree's.
+    #[tokio::test]
+    async fn a_worktree_admitted_before_the_main_one_leaves_main_whole()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let second = linked_parent.path().join("second");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                second.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let second = std::fs::canonicalize(second)?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &second, "amber").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let mut indexes = Vec::new();
+        for root in [&main, &linked, &second] {
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(root)
+                .cloned()
+                .ok_or("every worktree is served")?;
+            let workspace = cell.get().ok_or("every worktree is built")?;
+            indexes.push(workspace.server.published_index().await);
+        }
+        let [main_index, linked_index, second_index] = indexes.as_slice() else {
+            return Err("three indexes".into());
+        };
+
+        assert!(
+            main_index.base().is_none(),
+            "the main worktree builds whole"
+        );
+        assert!(
+            linked_index.base().is_none(),
+            "the worktree admitted first had no main index to lay over"
+        );
+        let base = second_index
+            .base()
+            .ok_or("the second linked worktree is an overlay")?;
+        assert_eq!(
+            base.index().tree_revision(),
+            main_index.tree_revision(),
+            "its base is the main worktree's index, not the first linked worktree's"
+        );
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;

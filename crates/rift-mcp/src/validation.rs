@@ -4879,11 +4879,11 @@ pub(crate) async fn discover_initial_workspace(
     // A checkout already published is taken before anything is read, so the pages read
     // ahead of the sources come from it too. One still preparing is waited for later,
     // after this checkout published its names.
-    let published_peer = match &context.peers {
+    let published_base = match &context.peers {
         Some(peers) => peers.published_beside(&context.root).await,
         None => None,
     };
-    let seeded_root = context.root.clone();
+    let overlay_root = context.root.clone();
     let (preparation, source_policy, total, discovered_paths, empty_index) = context
         .lanes
         .collection
@@ -4902,8 +4902,8 @@ pub(crate) async fn discover_initial_workspace(
                     &cancelled,
                 )?;
                 let mut preparation = preparation;
-                if let Some((peer, peer_root)) = published_peer {
-                    offer_peer(&mut preparation, &seeded_root, peer, &peer_root);
+                if let Some((base, base_root)) = published_base {
+                    offer_base(&mut preparation, &overlay_root, base, &base_root);
                 }
                 let total = preparation.discover(&visibility, &cancelled)?;
                 let discovered_paths = preparation.discovered_paths()?;
@@ -5079,8 +5079,8 @@ async fn prepare_initial_workspace_steps(
     let build = context.collection_build();
     // Held until this preparation ends: while it derives its whole index, the other
     // checkouts of the repository wait for that index instead of deriving their own.
-    let (_whole, seeded) = match &context.peers {
-        Some(_) if initial.preparation.is_seeded() => (None, true),
+    let (_whole, overlaid) = match &context.peers {
+        Some(_) if initial.preparation.is_overlay() => (None, true),
         Some(peers) => {
             let Some(seed) = peers.seed_for(&context.root, &cancellation).await else {
                 return Ok(());
@@ -5119,13 +5119,13 @@ async fn prepare_initial_workspace_steps(
         );
     }
     drop(build);
-    if seeded {
+    if overlaid {
         rift_tracing::info!(
             component = "index",
             operation = "index.build",
             total,
-            taken = initial.preparation.files_taken_from_peer(),
-            "index prepared beside another checkout of the repository; taken counts the \
+            taken = initial.preparation.files_taken_from_base(),
+            "index prepared over another checkout of the repository; taken counts the \
              files whose bytes were not read"
         );
     }
@@ -5140,8 +5140,8 @@ async fn prepare_initial_workspace_steps(
 }
 
 /// Gives `seed` to the initial preparation and answers the guard of a whole derivation,
-/// for its holder to keep, and whether the preparation accepted a peer to read and derive
-/// beside.
+/// for its holder to keep, and whether the preparation accepted a base to lay its index
+/// over.
 fn seed_initial_preparation(
     context: &IndexSupervisorContext,
     initial: &mut InitialWorkspacePreparation,
@@ -5149,32 +5149,32 @@ fn seed_initial_preparation(
 ) -> (Option<tokio::sync::OwnedMutexGuard<()>>, bool) {
     match seed {
         crate::peers::PeerSeed::Whole(whole) => (Some(whole), false),
-        crate::peers::PeerSeed::Peer(peer, peer_root) => (
+        crate::peers::PeerSeed::Base(base, base_root) => (
             None,
-            offer_peer(&mut initial.preparation, &context.root, peer, &peer_root),
+            offer_base(&mut initial.preparation, &context.root, base, &base_root),
         ),
     }
 }
 
-/// Offers `peer`, the complete index of the checkout at `peer_root`, to the preparation
+/// Offers `base`, the complete index of the checkout at `base_root`, to the preparation
 /// of the checkout at `root`, and answers whether the preparation accepted it.
-fn offer_peer(
+fn offer_base(
     preparation: &mut rift_index::WorkspaceIndexPreparation,
     root: &Path,
-    peer: Arc<rift_index::WorkspaceIndex>,
-    peer_root: &Path,
+    base: rift_index::WorkspaceBase,
+    base_root: &Path,
 ) -> bool {
-    let seeded = preparation.seed_from_peer(peer);
+    let overlaid = preparation.overlay_on(base);
     rift_tracing::info!(
         component = "index",
         operation = "index.build",
         root = %root.display(),
         workspace = %root.display(),
-        peer = %peer_root.display(),
-        seeded,
+        base = %base_root.display(),
+        overlaid,
         "index preparation offered the index of another checkout of the repository"
     );
-    seeded
+    overlaid
 }
 
 async fn prepare_initial_workspace_batch(

@@ -1,5 +1,6 @@
+use super::overlay::Ascending;
 use super::{
-    Arc, BTreeMap, DocumentationCollection, DocumentationContentIdentity,
+    Arc, BTreeMap, BTreeSet, DocumentationCollection, DocumentationContentIdentity,
     DocumentationSourceIdentity, IdentifierMatcher, IndexDocument, IndexedFile, Language,
     NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError,
     SymbolAddress, SymbolDeclarations, SymbolMatch, SymbolNamespace, TextSourceFile,
@@ -33,6 +34,17 @@ pub struct WorkspaceSymbolView {
     limits: WorkspaceIndexLimits,
     identity_complete: bool,
     retained_bytes: usize,
+    /// The base's view an overlay reads for every path it does not shadow. The maps and
+    /// documents above then hold the overlay's own files alone.
+    under: Option<ViewUnder>,
+}
+
+/// The base side of an overlay's view: the base's own view, shared and never rebuilt, and
+/// the paths never read from it.
+#[derive(Clone, Debug)]
+struct ViewUnder {
+    base: Arc<WorkspaceSymbolView>,
+    shadowed: Arc<BTreeSet<ProjectPath>>,
 }
 
 impl WorkspaceIndex {
@@ -49,17 +61,26 @@ impl WorkspaceIndex {
     }
 
     fn build_symbol_view(&self) -> Result<WorkspaceSymbolView, RiftError> {
-        let declarations = self
-            .symbol_declarations
-            .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
-            .as_ref()
-            .map_err(Clone::clone)?;
+        let declarations = self.declarations()?;
+        let under = match self.under() {
+            Some((base, shadowed)) => Some(ViewUnder {
+                base: base.index().symbol_view()?,
+                shadowed: Arc::clone(shadowed),
+            }),
+            None => None,
+        };
+        let documents = if under.is_some() {
+            self.index_documents_for(self.files.own().keys().chain(self.text_files.own().keys()))
+        } else {
+            self.index_documents()
+        };
         let mut view = WorkspaceSymbolView {
             root: self.root.clone(),
             owner: self.owner.clone(),
-            files: self.files.clone(),
+            files: self.files.own().clone(),
             frameworks: self
                 .files
+                .own()
                 .keys()
                 .filter_map(|path| {
                     self.frameworks
@@ -67,15 +88,16 @@ impl WorkspaceIndex {
                         .map(|context| (path.clone(), context.clone()))
                 })
                 .collect(),
-            text_files: self.text_files.clone(),
-            notebooks: self.notebooks.clone(),
+            text_files: self.text_files.own().clone(),
+            notebooks: self.notebooks.own().clone(),
             semantics: Arc::clone(&self.semantics),
             declarations: Arc::clone(declarations),
             documentation: Arc::clone(&self.documentation),
-            documents: Arc::from(self.index_documents()),
+            documents: Arc::from(documents),
             limits: self.limits,
             identity_complete: !self.inventory_partial(),
             retained_bytes: 0,
+            under,
         };
         view.retained_bytes = retained_size::measure(&view);
         Ok(view)
@@ -89,11 +111,8 @@ impl SymbolDeclarations {
         offset: usize,
         limit: usize,
     ) -> (impl Iterator<Item = &(ProjectPath, usize)>, usize) {
-        let bindings = self.canonical.get(identity).map_or(&[][..], Vec::as_slice);
-        let total = bindings.len();
-        let start = offset.min(total);
-        let end = start.saturating_add(limit).min(total);
-        let page = bindings[start..end].iter();
+        let total = self.bindings(identity).count();
+        let page = self.bindings(identity).skip(offset).take(limit);
         (page, total)
     }
 }
@@ -108,9 +127,9 @@ impl WorkspaceSymbolView {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         for (path, file) in &sources.text_files {
-            let conflict = self.text_files.get(path).is_some_and(|held| {
+            let conflict = self.held_text(path).is_some_and(|held| {
                 held.file_key() != file.file_key() || held.executable() != file.executable()
-            }) || self.files.get(path).is_some_and(|held| {
+            }) || self.held_file(path).is_some_and(|held| {
                 held.file_key() != file.file_key() || held.executable() != file.executable()
             });
             if conflict {
@@ -119,9 +138,9 @@ impl WorkspaceSymbolView {
         }
         let mut view = self.clone();
         for (path, file) in &sources.text_files {
-            view.text_files
-                .entry(path.clone())
-                .or_insert_with(|| Arc::clone(file));
+            if self.held_text(path).is_none() {
+                view.text_files.insert(path.clone(), Arc::clone(file));
+            }
         }
         view.retained_bytes = retained_size::measure(&view);
         Ok(view)
@@ -147,7 +166,50 @@ impl WorkspaceSymbolView {
 
     /// Iterates captured source files in their original path order.
     pub fn files(&self) -> impl Iterator<Item = &IndexedFile> {
-        self.files.values().map(Arc::as_ref)
+        self.held_files().map(|(_, file)| file.as_ref())
+    }
+
+    /// The source files of both layers in path order: this view's own, and the base's
+    /// unshadowed ones.
+    fn held_files(&self) -> Box<dyn Iterator<Item = (&ProjectPath, &Arc<IndexedFile>)> + '_> {
+        let own = self.files.iter();
+        match &self.under {
+            Some(under) => Box::new(Ascending::new(
+                own,
+                under
+                    .base
+                    .held_files()
+                    .filter(|(path, _)| !under.shadowed.contains(*path)),
+            )),
+            None => Box::new(own),
+        }
+    }
+
+    /// The view that holds `path`: this one for its own files, else the base's unless the
+    /// path is shadowed.
+    fn below(&self, path: &ProjectPath) -> Option<&Self> {
+        let under = self.under.as_ref()?;
+        (!under.shadowed.contains(path)).then_some(under.base.as_ref())
+    }
+
+    fn held_file(&self, path: &ProjectPath) -> Option<&Arc<IndexedFile>> {
+        self.files
+            .get(path)
+            .or_else(|| self.below(path)?.held_file(path))
+    }
+
+    fn held_text(&self, path: &ProjectPath) -> Option<&Arc<TextSourceFile>> {
+        self.text_files
+            .get(path)
+            .or_else(|| self.below(path)?.held_text(path))
+    }
+
+    /// The framework context of one source file, from the layer that holds the file.
+    fn framework(&self, path: &ProjectPath) -> Option<&rift_analysis::ResolvedFramework> {
+        if self.files.contains_key(path) {
+            return self.frameworks.get(path);
+        }
+        self.below(path)?.framework(path)
     }
 
     /// Returns the established identity at one captured declaration position.
@@ -159,7 +221,7 @@ impl WorkspaceSymbolView {
     /// Captured source file, without any filesystem read or path selection.
     #[must_use]
     pub fn file(&self, path: &ProjectPath) -> Option<&IndexedFile> {
-        self.files.get(path).map(Arc::as_ref)
+        self.held_file(path).map(Arc::as_ref)
     }
 
     /// Returns the established object for one captured declaration or item range.
@@ -182,10 +244,9 @@ impl WorkspaceSymbolView {
     /// Returns accepted source bytes from the captured syntax or text catalog.
     #[must_use]
     pub fn source(&self, path: &ProjectPath) -> Option<&str> {
-        self.files
-            .get(path)
+        self.held_file(path)
             .map(|file| file.source())
-            .or_else(|| self.text_files.get(path).map(|file| file.content()))
+            .or_else(|| self.held_text(path).map(|file| file.content()))
     }
 
     /// Parses captured bytes with their admitted language, framework context and bounds, and
@@ -216,7 +277,7 @@ impl WorkspaceSymbolView {
             identity: Some(file.file_key()),
         };
         let mut syntax = super::analyze_source(source, &absolute, provider, self.limits.syntax())?;
-        if let Some(context) = self.frameworks.get(path) {
+        if let Some(context) = self.framework(path) {
             let (interpreted, _, _) = context
                 .apply(source, self.limits.syntax(), syntax)
                 .map_err(|error| {
@@ -236,7 +297,8 @@ impl WorkspaceSymbolView {
         self.semantics.graph()
     }
 
-    /// Ranking documents derived from the captured source and declaration facts.
+    /// Ranking documents derived from the captured source and declaration facts of the
+    /// files this view holds itself; an overlay's view holds none of its base's.
     #[must_use]
     pub fn index_documents(&self) -> &[IndexDocument] {
         &self.documents
@@ -256,12 +318,12 @@ impl WorkspaceSymbolView {
         };
         let path = rift_core::ProjectPath::new(path.0.as_str()).ok()?;
         if identity.cell.is_some() {
-            return crate::documentation::content(&self.notebooks, identity);
+            return match self.notebooks.get(&path) {
+                Some(notebook) => crate::documentation::cell_content(notebook, identity),
+                None => self.below(&path)?.documentation_content(identity),
+            };
         }
-        self.files
-            .get(&path)
-            .map(|file| file.source())
-            .or_else(|| self.text_files.get(&path).map(|file| file.content()))
+        self.source(&path)
     }
 
     /// Resolves an established captured object, including one without source bindings.
@@ -272,16 +334,15 @@ impl WorkspaceSymbolView {
         &self,
         identity: &SymbolAddress,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
-        if self.declarations.objects.get(identity) == Some(&None) {
+        if self.declarations.ambiguous(identity) {
             return errors::server::read_unavailable()
                 .operation("symbols")
                 .detail("independent candidates require source and complete binding selection")
                 .fail();
         }
         self.declarations
-            .assembled
-            .get(identity)
-            .map(|object| object.as_ref().cloned().map_err(Clone::clone))
+            .object(identity)
+            .map(|(_, object)| object.as_ref().cloned().map_err(Clone::clone))
             .transpose()
     }
 
@@ -289,8 +350,7 @@ impl WorkspaceSymbolView {
     #[must_use]
     pub fn established_identity(&self, identity: &SymbolAddress) -> Option<&SymbolAddress> {
         self.declarations
-            .assembled
-            .get_key_value(identity)
+            .object(identity)
             .map(|(identity, _)| identity)
     }
 
@@ -299,15 +359,14 @@ impl WorkspaceSymbolView {
         &self,
     ) -> impl Iterator<Item = (&SymbolAddress, Result<&ReadableSymbol, RiftError>)> {
         self.declarations
-            .assembled
-            .iter()
+            .assembled_objects()
             .map(|(identity, object)| (identity, object.as_ref().map_err(Clone::clone)))
     }
 
     /// Whether the captured object inventory covers all sources selected for indexing.
     #[must_use]
     pub fn objects_complete(&self) -> bool {
-        self.identity_complete && self.declarations.objects.values().all(Option::is_some)
+        self.identity_complete && self.declarations.all_established()
     }
 
     /// Iterates captured objects with a declaration whose canonical identity is unestablished.
@@ -315,18 +374,36 @@ impl WorkspaceSymbolView {
     /// # Errors
     /// Returns the original provider failure when captured facts cannot be assembled.
     pub fn unestablished_objects(&self) -> impl Iterator<Item = Result<ReadableSymbol, RiftError>> {
-        self.declarations
-            .provider
-            .iter()
-            .filter(|(_, bindings)| {
-                bindings
-                    .iter()
-                    .any(|(path, position)| self.declarations.address(path, *position).is_none())
-            })
-            .map(|(provider, _)| {
-                ReadableSymbol::assembled_by(&self.semantics, provider)
-                    .ok_or_else(|| errors::index::workspace_provider().error())
-            })
+        self.unestablished(Vec::new())
+    }
+
+    /// The unestablished objects of this view's own files, then the base's. A declaration
+    /// in a path one of the `hidden` sets names belongs to a layer above and is left out.
+    fn unestablished<'view>(
+        &'view self,
+        hidden: Vec<&'view BTreeSet<ProjectPath>>,
+    ) -> Box<dyn Iterator<Item = Result<ReadableSymbol, RiftError>> + 'view> {
+        let below = self.under.as_ref().map(|under| {
+            let mut hidden = hidden.clone();
+            hidden.push(under.shadowed.as_ref());
+            under.base.unestablished(hidden)
+        });
+        let own =
+            self.declarations
+                .own_provider()
+                .iter()
+                .filter(move |(_, bindings)| {
+                    bindings.iter().any(|(path, position)| {
+                        self.declarations.address(path, *position).is_none()
+                    }) && !bindings
+                        .iter()
+                        .any(|(path, _)| hidden.iter().any(|paths| paths.contains(path)))
+                })
+                .map(|(provider, _)| {
+                    ReadableSymbol::assembled_by(&self.semantics, provider)
+                        .ok_or_else(|| errors::index::workspace_provider().error())
+                });
+        Box::new(own.chain(below.into_iter().flatten()))
     }
 
     /// Whether the captured facts establish exact absence for this language.

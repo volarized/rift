@@ -176,15 +176,16 @@ impl WorkspaceIndex {
     /// The tracker holds allocation identities without taking ownership of the index.
     #[must_use]
     pub fn retained_view_baseline(&self) -> StandardTracker {
-        let (_, tracker) = map(&self.files, StandardTracker::default());
-        let (_, tracker) = map(&self.text_files, tracker);
-        let (_, tracker) = map(&self.framework_sources, tracker);
+        let (_, tracker) = map(&self.files.flattened(), StandardTracker::default());
+        let (_, tracker) = map(&self.text_files.flattened(), tracker);
+        let (_, tracker) = map(&self.framework_sources.flattened(), tracker);
         // A retained symbol view can share raw syntax but does not carry framework warnings.
-        let (_, tracker) =
-            rift_protocol::retained_map_material(&self.raw_syntax, tracker, |file, tracker| {
-                file.syntax.get_heap_size_with_tracker(tracker)
-            });
-        let (_, tracker) = map(&self.notebooks, tracker);
+        let (_, tracker) = rift_protocol::retained_map_material(
+            &self.raw_syntax.flattened(),
+            tracker,
+            |file, tracker| file.syntax.get_heap_size_with_tracker(tracker),
+        );
+        let (_, tracker) = map(&self.notebooks.flattened(), tracker);
         let (_, tracker) = arc(&self.semantics, tracker);
         let (_, mut tracker) = arc(&self.documentation, tracker);
         if let Some(Ok(declarations)) = self.symbol_declarations.get() {

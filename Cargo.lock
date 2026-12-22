@@ -4451,6 +4451,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "serde_json_lenient",
  "tempfile",
  "toasty",
  "toasty-core",

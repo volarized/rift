@@ -25,10 +25,10 @@ def schema_export(*arguments: str) -> CargoCommand:
 
 def generate(check: bool) -> None:
     """Exports docs and writes or checks files shipped with the checkout."""
-    CargoCommand("xtask", "docs").with_timeout(BUILD_SECONDS_MAX).run()
+    # One Cargo build serves the export, its checks, and both captures.
+    docs = CargoCommand("xtask", "docs", *(("--check",) if check else ()))
+    docs.with_timeout(BUILD_SECONDS_MAX).run()
     if check:
-        schema_export("--check", "--plugin").run()
-        schema_export("--check", "--global-contract", "docs").run()
         check_client()
     else:
         schema_export("--plugin").run()

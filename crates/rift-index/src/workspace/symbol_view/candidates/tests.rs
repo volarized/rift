@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::ProjectPath;
 use rift_core::{
     ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId, ProviderRevision,
     ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision, TreeRevision,
@@ -634,7 +635,8 @@ fn complete_catalog(
     request: &SymbolCandidatesParams,
 ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
     let positions = super::CandidateReads::default().positions(graph, &request.fqdn);
-    catalog(graph, request, &positions, true, &BTreeMap::new())
+    let (rows, grouped) = contributions(graph, request, &positions, &LayeredMap::default())?;
+    Ok(rift_provider::SymbolCandidateCatalog::new(rows, grouped))
 }
 
 /// A read of every candidate `address` names.
@@ -645,9 +647,14 @@ fn unselected(address: &SymbolAddress) -> SymbolCandidatesParams {
 /// The candidate contributions a graph-only catalog of `address` holds.
 fn complete_rows(graph: &NormalizedGraph, address: &SymbolAddress) -> Vec<CandidateContribution> {
     let positions = super::CandidateReads::default().positions(graph, address);
-    contributions(graph, &unselected(address), &positions, &BTreeMap::new())
-        .expect("contributions")
-        .0
+    contributions(
+        graph,
+        &unselected(address),
+        &positions,
+        &LayeredMap::default(),
+    )
+    .expect("contributions")
+    .0
 }
 
 /// The candidate contributions `index`'s catalog of `address` holds.

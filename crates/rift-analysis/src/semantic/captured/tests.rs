@@ -1051,6 +1051,49 @@ fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
     assert_eq!(outcome("impl Third {}"), "source");
 }
 
+#[test]
+fn a_body_edit_adding_a_crate_path_reads_its_module_as_a_cold_build() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_adding_a_crate_path_reads_its_module_as_a_cold_build"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let manifests = [PackageSource::new(
+        &manifest_path,
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .with_identity(&fixture_file_key_1)];
+    let lib = source_file("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+    let callee = source_file("src/a.rs", "pub fn callee() -> u8 {\n    1\n}\n");
+    let helper = source_file("src/c.rs", "pub fn helper() -> u8 {\n    7\n}\n");
+    let before = source_file(
+        "src/b.rs",
+        "pub fn caller() -> u8 {\n    crate::a::callee()\n}\n",
+    );
+    let after = source_file(
+        "src/b.rs",
+        "pub fn caller() -> u8 {\n    crate::a::callee() + crate::c::helper()\n}\n",
+    );
+    let first = project_with_metadata(&[&lib, &callee, &before, &helper], &manifests, 1, None);
+    let warm = project_with_metadata(
+        &[&lib, &callee, &after, &helper],
+        &manifests,
+        2,
+        Some(&first),
+    );
+    let cold = project_with_metadata(&[&lib, &callee, &after, &helper], &manifests, 2, None);
+    assert_eq!(
+        warm.static_uses().collect::<Vec<_>>(),
+        cold.static_uses().collect::<Vec<_>>()
+    );
+    assert_eq!(static_outputs(&warm), static_outputs(&cold));
+}
+
 fn static_outputs(view: &WorkspaceSemantics) -> String {
     let resolution = &view.static_resolution;
     format!(
@@ -1671,4 +1714,166 @@ fn shared_syntax_keeps_replay_under_a_new_capture_identity() {
         ))
         .expect("identity")
     );
+}
+
+fn layer_unit(path: &str) -> rift_core::SourceUnitId {
+    rift_core::SourceUnitId::for_project(&ProjectPath::new(path).expect("path")).expect("unit")
+}
+
+/// A base of three files and an overlay that restates `b.mjs` and adds `d.mjs`. `b.mjs`
+/// and `c.mjs` of the base and `b.mjs` of the overlay name a runtime declaration.
+fn layered_projects() -> (WorkspaceSemantics, WorkspaceSemantics) {
+    let local =
+        |name: &str| format!("export function {name}() {{}} export function run() {{ {name}(); }}");
+    let external =
+        "import { readFileSync } from 'node:fs'; export function load() { readFileSync('a'); }";
+    let a = source_file("a.mjs", &local("alpha"));
+    let b = source_file("b.mjs", &format!("{} {external}", local("beta")));
+    let c = source_file("c.mjs", &format!("{} {external}", local("gamma")));
+    let base = static_project(&[&a, &b, &c], 7, None);
+    let changed = source_file("b.mjs", &format!("{} {external}", local("delta")));
+    let added = source_file("d.mjs", &local("epsilon"));
+    let overlay = static_project(&[&changed, &added], 8, None);
+    (base, overlay)
+}
+
+#[test]
+fn layered_usages_read_every_overlay_file_before_the_unshadowed_base_files() {
+    use rift_provider::RowLayer;
+
+    let (base, overlay) = layered_projects();
+    let shadowed = layer_unit("b.mjs");
+    let row =
+        |usage: &crate::StaticUsage<'_>| (usage.binding.unit().clone(), usage.range, usage.role);
+    let of = |view: &WorkspaceSemantics, layer: RowLayer, path: &str| {
+        view.file_static_usages(&layer_unit(path))
+            .map(|usage| (layer, row(&usage)))
+            .collect::<Vec<_>>()
+    };
+    let base_a = of(&base, RowLayer::Base, "a.mjs");
+    let base_b = of(&base, RowLayer::Base, "b.mjs");
+    let base_c = of(&base, RowLayer::Base, "c.mjs");
+    let own_b = of(&overlay, RowLayer::Overlay, "b.mjs");
+    let own_d = of(&overlay, RowLayer::Overlay, "d.mjs");
+    assert!(!base_a.is_empty() && !own_d.is_empty());
+    assert!(base_b.len() > base_a.len(), "b adds external usages");
+    assert!(base_c.len() > base_a.len(), "c adds external usages");
+    assert!(
+        own_b.len() > own_d.len(),
+        "the overlay's b adds external usages"
+    );
+    let every = base.static_occurrence_files().rows() + base.external_occurrence_files().rows();
+    assert!(base_a.len() + base_b.len() + base_c.len() <= every);
+
+    let hidden = |unit: &rift_core::SourceUnitId| *unit == shadowed;
+    let read = overlay
+        .layered_static_usages(&base, &hidden)
+        .map(|(layer, usage)| (layer, row(&usage)))
+        .collect::<Vec<_>>();
+    // The whole ordered answer: overlay files, external rows included, then base files.
+    let expected = [own_b, own_d, base_a.clone(), base_c.clone()].concat();
+    assert_eq!(read, expected);
+    let files = overlay
+        .layered_occurrence_files(&base, &hidden)
+        .map(|(layer, unit)| (layer, unit.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        files,
+        [
+            (RowLayer::Overlay, layer_unit("b.mjs")),
+            (RowLayer::Overlay, layer_unit("d.mjs")),
+            (RowLayer::Base, layer_unit("a.mjs")),
+            (RowLayer::Base, layer_unit("c.mjs")),
+        ]
+    );
+
+    // A deleted file is shadowed with no overlay row: the base still loses only its rows.
+    let empty = static_project(&[], 9, None);
+    let read = empty
+        .layered_static_usages(&base, &hidden)
+        .map(|(layer, usage)| (layer, row(&usage)))
+        .collect::<Vec<_>>();
+    assert_eq!(read, [base_a, base_c].concat());
+}
+
+#[test]
+fn static_uses_by_file_are_the_static_uses_of_the_whole_build() {
+    let (base, _) = layered_projects();
+    let whole = base.static_uses().collect::<Vec<_>>();
+    assert!(whole.iter().any(|used| used.target_owner.is_some()));
+    assert!(whole.iter().any(|used| used.owner.is_some()));
+
+    let mut rows = 0;
+    for path in ["a.mjs", "b.mjs", "c.mjs"] {
+        let unit = layer_unit(path);
+        let stated = base.file_static_uses(&unit).collect::<Vec<_>>();
+        let expected = whole
+            .iter()
+            .filter(|used| *used.source.unit() == unit)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!stated.is_empty());
+        assert_eq!(stated, expected, "{path}");
+        rows += stated.len();
+    }
+    assert_eq!(rows, whole.len());
+    assert_eq!(base.file_static_uses(&layer_unit("d.mjs")).count(), 0);
+}
+
+#[test]
+fn layered_static_uses_keep_complete_base_rows_of_unshadowed_files() {
+    use rift_provider::RowLayer;
+
+    let (base, overlay) = layered_projects();
+    let shadowed = layer_unit("b.mjs");
+    let hidden = |unit: &rift_core::SourceUnitId| *unit == shadowed;
+    let of = |view: &'_ WorkspaceSemantics, layer: RowLayer, path: &str| {
+        let unit = layer_unit(path);
+        view.static_uses()
+            .filter(|used| *used.source.unit() == unit)
+            .map(|used| (layer, format!("{used:?}")))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        of(&overlay, RowLayer::Overlay, "b.mjs"),
+        of(&overlay, RowLayer::Overlay, "d.mjs"),
+        of(&base, RowLayer::Base, "a.mjs"),
+        of(&base, RowLayer::Base, "c.mjs"),
+    ]
+    .concat();
+
+    let read = overlay
+        .layered_static_uses(&base, &hidden)
+        .collect::<Vec<_>>();
+    let stated = read
+        .iter()
+        .map(|(layer, used)| (*layer, format!("{used:?}")))
+        .collect::<Vec<_>>();
+    assert_eq!(stated, expected);
+    // A base row that names a runtime declaration keeps its target and target owner.
+    let external = |layer: RowLayer| {
+        read.iter().any(|(read_layer, used)| {
+            *read_layer == layer
+                && used.target_owner.is_some()
+                && matches!(used.target, rift_provider::NormalizedTarget::Symbol(_))
+        })
+    };
+    assert!(external(RowLayer::Base) && external(RowLayer::Overlay));
+
+    // The same target read by target: both layers answer, the shadowed file's rows left out.
+    let target = read
+        .iter()
+        .find_map(|(_, used)| match (&used.target, used.target_owner) {
+            (rift_provider::NormalizedTarget::Symbol(target), Some(_)) => Some(target.clone()),
+            _ => None,
+        })
+        .expect("external target");
+    let by_target = overlay
+        .layered_static_usage_evidence(&base, &hidden, &target)
+        .map(|(layer, usage)| (layer, usage.binding.unit().clone()))
+        .collect::<Vec<_>>();
+    assert!(by_target.contains(&(RowLayer::Overlay, layer_unit("b.mjs"))));
+    assert!(by_target.contains(&(RowLayer::Base, layer_unit("c.mjs"))));
+    assert!(!by_target.contains(&(RowLayer::Base, layer_unit("b.mjs"))));
+    assert_eq!(base.static_usage_evidence(&target).count(), by_target.len());
 }

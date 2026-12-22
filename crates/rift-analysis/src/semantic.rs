@@ -52,6 +52,13 @@ pub struct WorkspaceSemantics {
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
     /// External occurrences by target, then position.
     external_occurrence_order: Vec<usize>,
+    /// Static occurrences by the file that states them, made on the first read by file.
+    static_occurrence_files: std::sync::OnceLock<rift_provider::FileRuns>,
+    /// External occurrences by the file that states them, made on the first read by file.
+    external_occurrence_files: std::sync::OnceLock<rift_provider::FileRuns>,
+    /// Static-use rows by the file that states them, made on the first read by file.
+    static_use_files:
+        std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
     binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
@@ -59,6 +66,9 @@ pub struct WorkspaceSemantics {
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
     typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
     definitions: Arc<owners::UnitDefinitions>,
+    /// The files whose rows an overlay read takes from this publication; `None` for a
+    /// publication that answers for every file it states.
+    answered: Option<Arc<std::collections::BTreeSet<String>>>,
 }
 
 /// One established usage and the physical declaration its resolver selected.
@@ -99,6 +109,107 @@ pub enum FileModuleUse {
     CommonJsArgumentImport,
     /// A module specifier in an inline TypeScript import type.
     InlineImportModule,
+}
+
+/// One run of consecutive static-use rows that one file states in one resolution batch.
+#[derive(Debug, Clone)]
+struct UseRun {
+    /// The batch of [`StaticResolution::batches`] that holds the rows.
+    batch: usize,
+    /// Whether the positions name external occurrences.
+    external: bool,
+    /// Positions among the static or the external occurrences.
+    rows: std::ops::Range<usize>,
+    /// File module interpretation of the batch.
+    mode: FileModuleUse,
+}
+
+/// Adds one run per stretch of consecutive rows of one file, `start` being the position
+/// of the first row.
+fn file_use_runs<'a>(
+    files: &mut std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>,
+    units: impl Iterator<Item = &'a rift_core::SourceUnitId>,
+    start: usize,
+    run: impl Fn(std::ops::Range<usize>) -> UseRun,
+) {
+    let mut open: Option<(&rift_core::SourceUnitId, usize)> = None;
+    let mut end = start;
+    let mut close = |unit: &rift_core::SourceUnitId, rows| match files.get_mut(unit) {
+        Some(runs) => runs.push(run(rows)),
+        None => {
+            files.insert(unit.clone(), vec![run(rows)]);
+        }
+    };
+    for unit in units {
+        match open {
+            Some((current, _)) if current == unit => {}
+            Some((current, first)) => {
+                close(current, first..end);
+                open = Some((unit, end));
+            }
+            None => open = Some((unit, end)),
+        }
+        end += 1;
+    }
+    if let Some((current, first)) = open {
+        close(current, first..end);
+    }
+}
+
+fn internal_use<'a>(
+    row: &'a crate::static_resolution::StaticOccurrence,
+    file_module: FileModuleUse,
+    resolved_modules: &'a std::collections::BTreeMap<
+        rift_core::SourceUnitId,
+        rift_protocol::identity::SymbolAddress,
+    >,
+) -> StaticUse<'a> {
+    use rift_protocol::read::EdgeDerivation;
+    StaticUse {
+        source: &row.binding,
+        callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
+        kind: row
+            .edge_kind
+            .unwrap_or_else(|| crate::static_resolution::role_kind(row.role)),
+        derivation: if row.edge_kind.is_some() {
+            EdgeDerivation::Syntax
+        } else {
+            EdgeDerivation::Resolution
+        },
+        owner: row.edge_from.as_ref(),
+        owner_module: match row.edge_from {
+            Some(_) => None,
+            None => resolved_modules.get(row.binding.unit()),
+        },
+        target: row.target.clone(),
+        target_owner: None,
+        target_source: row.target_binding.as_ref(),
+        target_revision: None,
+        file_module,
+    }
+}
+
+fn external_use(row: &crate::static_resolution::ExternalOccurrence) -> StaticUse<'_> {
+    use rift_protocol::read::EdgeDerivation;
+    StaticUse {
+        source: &row.binding,
+        callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
+        kind: row
+            .edge_kind
+            .unwrap_or_else(|| crate::static_resolution::role_kind(row.role)),
+        derivation: if row.declared {
+            EdgeDerivation::Resolution
+        } else {
+            EdgeDerivation::Syntax
+        },
+        owner: row.edge_from.as_ref(),
+        owner_module: None,
+        target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
+        target_owner: Some(&row.target_owner),
+        target_source: row.target_binding.as_ref(),
+        target_revision: row.target_revision.as_ref(),
+        file_module: FileModuleUse::None,
+    }
 }
 
 /// Original static use before adjacency projection or span deduplication.
@@ -280,6 +391,9 @@ impl PreparedSemantics {
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Vec::new(),
+            static_occurrence_files: std::sync::OnceLock::new(),
+            external_occurrence_files: std::sync::OnceLock::new(),
+            static_use_files: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
@@ -287,6 +401,7 @@ impl PreparedSemantics {
             rust_module_cache: None,
             typescript_module_cache: None,
             definitions,
+            answered: None,
         };
         semantics.hold_static_resolution(static_resolution, self.previous_usages.as_ref());
         Ok(BuiltSemantics {
@@ -381,6 +496,128 @@ impl WorkspaceSemantics {
             .replay
             .as_ref()?
             .encode_path(path, Some(&self.graph))
+    }
+
+    /// The files an overlay of this publication must resolve again for `changed`: the
+    /// changed, added and deleted files, the files `placed` names because the delta changes
+    /// their module placement, and the files whose recorded static pass read one of them.
+    ///
+    /// A `root` among the changed files, a crate root, a module file or a manifest, is read
+    /// by every file it places, and a pass records the read for each: it names only the
+    /// files that state a use of one of its declarations. The `referring` files name a moved
+    /// module or a dependency, which no pass of this publication read.
+    #[must_use]
+    pub fn invalidated_by(
+        &self,
+        changed: &std::collections::BTreeSet<rift_core::ProjectPath>,
+        roots: &std::collections::BTreeSet<rift_core::ProjectPath>,
+        placed: &std::collections::BTreeSet<rift_core::ProjectPath>,
+        referring: &std::collections::BTreeSet<rift_core::ProjectPath>,
+    ) -> std::collections::BTreeSet<rift_core::ProjectPath> {
+        let mut invalidated = changed.clone();
+        invalidated.extend(placed.iter().cloned());
+        let named = invalidated
+            .iter()
+            .filter(|path| !roots.contains(*path) || placed.contains(*path))
+            .map(rift_core::ProjectPath::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut readers = Vec::new();
+        if let Some(replay) = self.static_resolution.replay.as_deref() {
+            readers.extend(replay.readers_of(&named).cloned());
+        }
+        let rooted = roots
+            .iter()
+            .filter(|path| !placed.contains(*path))
+            .map(rift_core::ProjectPath::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        readers.extend(
+            self.users_of(&rooted)
+                .into_iter()
+                .filter_map(|path| rift_core::ProjectPath::new(path).ok()),
+        );
+        invalidated.extend(readers);
+        invalidated.extend(referring.iter().cloned());
+        invalidated
+    }
+
+    /// The files that state a use whose target this publication declares in one of `paths`.
+    fn users_of(&self, paths: &std::collections::BTreeSet<&str>) -> Vec<String> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        self.static_uses()
+            .filter(|used| {
+                used.target_source.is_some_and(|target| {
+                    target.unit().resolver().as_str() == "project"
+                        && paths.contains(target.unit().key().as_str())
+                })
+            })
+            .map(|used| used.source.unit().key().as_str().to_owned())
+            .collect()
+    }
+
+    /// The files and manifests whose module placement is declared by `path`'s parent: the
+    /// manifest of the package and every source file that declares `path` as a module.
+    pub fn declared_by(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.binding_dependents
+            .iter()
+            .filter(move |(_, declared)| declared.contains(path))
+            .map(|(declaring, _)| declaring.as_str())
+    }
+
+    /// `path` and every module file below it: the files `path` declares, and the files
+    /// those declare in turn.
+    #[must_use]
+    pub fn module_subtree<'a>(&'a self, path: &'a str) -> std::collections::BTreeSet<&'a str> {
+        let mut subtree = std::collections::BTreeSet::from([path]);
+        let mut pending = vec![path];
+        while let Some(declaring) = pending.pop() {
+            for declared in self.binding_dependents(declaring) {
+                if subtree.insert(declared) {
+                    pending.push(declared);
+                }
+            }
+        }
+        subtree
+    }
+
+    /// The files that state a use this publication left without a target: a reference that
+    /// names something not declared yet is the reverse edge of a module or dependency
+    /// that does not exist here.
+    pub fn files_with_unresolved_uses(&self) -> impl Iterator<Item = &str> {
+        self.static_resolution
+            .edge_calls
+            .iter()
+            .filter(|(unit, coverage)| {
+                unit.resolver().as_str() == "project"
+                    && (coverage.unavailable || !coverage.unresolved.is_empty())
+            })
+            .map(|(unit, _)| unit.key().as_str())
+    }
+
+    /// The files with a static use of the external package `name`: its importers. Names
+    /// compare with `-` and `_` alike, as Cargo does, and a name also stands for the
+    /// packages below it (`group` for `group.artifact`).
+    #[must_use]
+    pub fn importers_of(&self, name: &str) -> std::collections::BTreeSet<String> {
+        let normal = |value: &str| value.replace('-', "_");
+        let name = normal(name);
+        self.static_uses()
+            .filter(|used| {
+                matches!(
+                    used.target_owner,
+                    Some(rift_protocol::identity::SymbolNamespace::Package { name: owner, .. })
+                        if {
+                            let owner = normal(owner);
+                            owner == name
+                                || owner
+                                    .strip_prefix(name.as_str())
+                                    .is_some_and(|rest| rest.starts_with(['.', ':', '/']))
+                        }
+                )
+            })
+            .map(|used| used.source.unit().key().as_str().to_owned())
+            .collect()
     }
 
     /// Whether this publication holds a process-local cache for static resolution.
@@ -700,6 +937,13 @@ impl WorkspaceSemantics {
         self.external_occurrence_order
             .sort_unstable_by_key(|&index| (&resolution.external[index].target, index));
         self.static_resolution = resolution;
+        self.forget_occurrence_files();
+    }
+
+    fn forget_occurrence_files(&mut self) {
+        self.static_occurrence_files = std::sync::OnceLock::new();
+        self.external_occurrence_files = std::sync::OnceLock::new();
+        self.static_use_files = std::sync::OnceLock::new();
     }
 
     /// Leaves the static pass to a later publication of the same sources: this one holds
@@ -708,6 +952,7 @@ impl WorkspaceSemantics {
         self.static_resolution = crate::static_resolution::deferred(sources);
         self.static_occurrence_order = Arc::default();
         self.external_occurrence_order = Vec::new();
+        self.forget_occurrence_files();
     }
 
     /// Whether semantic resolution classified a syntactic local as a constant pattern.
@@ -727,105 +972,346 @@ impl WorkspaceSemantics {
             .filter(|row| row.is_usage())
     }
 
+    /// Positions of the static occurrences by the file that states each one. A file's
+    /// primary rows are one run; rows of later passes add runs in pass order.
+    #[must_use]
+    pub fn static_occurrence_files(&self) -> &rift_provider::FileRuns {
+        self.static_occurrence_files.get_or_init(|| {
+            rift_provider::FileRuns::of(
+                self.static_resolution
+                    .occurrences
+                    .iter()
+                    .map(|row| Some(row.binding.unit())),
+            )
+        })
+    }
+
+    /// Positions of the external occurrences by the file that states each one.
+    #[must_use]
+    pub fn external_occurrence_files(&self) -> &rift_provider::FileRuns {
+        self.external_occurrence_files.get_or_init(|| {
+            rift_provider::FileRuns::of(
+                self.static_resolution
+                    .external
+                    .iter()
+                    .map(|row| Some(row.binding.unit())),
+            )
+        })
+    }
+
+    fn usages_at(
+        &self,
+        rows: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = StaticUsage<'_>> + use<'_> {
+        self.static_resolution
+            .occurrences
+            .range(rows)
+            .iter()
+            .filter(|row| row.is_usage())
+            .map(|occurrence| StaticUsage {
+                binding: &occurrence.binding,
+                range: occurrence.callee_range,
+                file_key: occurrence.source_identity.clone(),
+                role: occurrence.role,
+                target_source: occurrence.target_binding.as_ref(),
+                target_revision: None,
+            })
+    }
+
+    fn external_usages_at(
+        &self,
+        rows: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = StaticUsage<'_>> + use<'_> {
+        self.static_resolution.external[rows]
+            .iter()
+            .map(|occurrence| StaticUsage {
+                binding: &occurrence.binding,
+                range: occurrence.callee_range,
+                file_key: occurrence.source_identity.clone(),
+                role: occurrence.role,
+                target_source: occurrence.target_binding.as_ref(),
+                target_revision: occurrence.target_revision.as_ref(),
+            })
+    }
+
+    /// The usages one file states, in resolution order: those with a declaration in the
+    /// workspace, then those naming a package or runtime declaration. Rows are borrowed
+    /// from this publication.
+    pub fn file_static_usages(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = StaticUsage<'_>> + use<'_> {
+        let internal = self
+            .static_occurrence_files()
+            .file(unit)
+            .iter()
+            .flat_map(|rows| self.usages_at(rows.clone()));
+        let external = self
+            .external_occurrence_files()
+            .file(unit)
+            .iter()
+            .flat_map(|rows| self.external_usages_at(rows.clone()));
+        internal.chain(external)
+    }
+
+    /// Limits the rows an overlay read takes from this publication to those of `paths`:
+    /// the files the overlay resolved again. Every other file reads from the base.
+    #[must_use]
+    pub fn answering(mut self, paths: &std::collections::BTreeSet<rift_core::ProjectPath>) -> Self {
+        self.answered = Some(Arc::new(
+            paths.iter().map(|path| path.as_str().to_owned()).collect(),
+        ));
+        self
+    }
+
+    /// Whether an overlay read takes the rows of `unit` from this publication.
+    fn answers(&self, unit: &rift_core::SourceUnitId) -> bool {
+        self.answered.as_ref().is_none_or(|paths| {
+            unit.resolver().as_str() != "project" || paths.contains(unit.key().as_str())
+        })
+    }
+
+    /// Whether this publication states a static or external occurrence in `unit`.
+    #[must_use]
+    pub fn states_occurrences(&self, unit: &rift_core::SourceUnitId) -> bool {
+        self.answers(unit)
+            && (!self.static_occurrence_files().file(unit).is_empty()
+                || !self.external_occurrence_files().file(unit).is_empty())
+    }
+
+    fn occurrence_units(&self) -> std::collections::BTreeSet<&rift_core::SourceUnitId> {
+        self.static_occurrence_files()
+            .files()
+            .chain(self.external_occurrence_files().files())
+            .map(|(unit, _)| unit)
+            .filter(|unit| self.answers(unit))
+            .collect()
+    }
+
+    /// The files whose occurrences an overlay read takes, in read order: every file this
+    /// publication states an occurrence in, in file order, then each base file this
+    /// publication states none in and `hidden` does not name, in file order. `hidden`
+    /// answers for the paths the overlay shadows and the base files its changes
+    /// invalidate.
+    pub fn layered_occurrence_files<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &'a dyn Fn(&rift_core::SourceUnitId) -> bool,
+    ) -> impl Iterator<Item = (rift_provider::RowLayer, &'a rift_core::SourceUnitId)> {
+        use rift_provider::RowLayer;
+        let own = self.occurrence_units();
+        let mut under = base.occurrence_units();
+        under.retain(|unit| !own.contains(unit) && !hidden(unit));
+        let own = own.into_iter().map(|unit| (RowLayer::Overlay, unit));
+        own.chain(under.into_iter().map(|unit| (RowLayer::Base, unit)))
+    }
+
+    /// Usages of this publication read as an overlay over `base`, one file after another
+    /// in the order of [`Self::layered_occurrence_files`]: every overlay file comes before
+    /// the first base file, and each file's rows keep the order of
+    /// [`Self::file_static_usages`]. Base rows are borrowed from `base`.
+    pub fn layered_static_usages<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &'a dyn Fn(&rift_core::SourceUnitId) -> bool,
+    ) -> impl Iterator<Item = (rift_provider::RowLayer, StaticUsage<'a>)> {
+        self.layered_occurrence_files(base, hidden)
+            .flat_map(move |(layer, unit)| {
+                self.layer(base, layer)
+                    .file_static_usages(unit)
+                    .map(move |usage| (layer, usage))
+            })
+    }
+
+    const fn layer<'a>(&'a self, base: &'a Self, layer: rift_provider::RowLayer) -> &'a Self {
+        match layer {
+            rift_provider::RowLayer::Overlay => self,
+            rift_provider::RowLayer::Base => base,
+        }
+    }
+
+    /// Resolved usages of one target read as an overlay over `base`: this publication's,
+    /// then the base's from each file this publication states no occurrence in and
+    /// `hidden` does not name. Each layer answers from its own order by target.
+    pub fn layered_static_usage_evidence<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &'a dyn Fn(&rift_core::SourceUnitId) -> bool,
+        target: &'a rift_protocol::identity::SymbolAddress,
+    ) -> impl Iterator<Item = (rift_provider::RowLayer, StaticUsage<'a>)> {
+        use rift_provider::RowLayer;
+        let own = self
+            .static_usage_evidence(target)
+            .filter(|usage| self.answers(usage.binding.unit()))
+            .map(|usage| (RowLayer::Overlay, usage));
+        let under = base
+            .static_usage_evidence(target)
+            .filter(move |usage| {
+                let unit = usage.binding.unit();
+                !self.states_occurrences(unit) && !hidden(unit)
+            })
+            .map(|usage| (RowLayer::Base, usage));
+        own.chain(under)
+    }
+
+    /// Runs of static-use rows by the file that states them, each file's runs in
+    /// resolution batch order, made on the first read by file.
+    fn static_use_files(
+        &self,
+    ) -> &std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>> {
+        self.static_use_files.get_or_init(|| {
+            let mut files = std::collections::BTreeMap::new();
+            for (batch, rows) in self.static_resolution.batches().into_iter().enumerate() {
+                let run = |external, positions| UseRun {
+                    batch,
+                    external,
+                    rows: positions,
+                    mode: if external {
+                        FileModuleUse::None
+                    } else {
+                        rows.mode
+                    },
+                };
+                file_use_runs(
+                    &mut files,
+                    rows.internal.iter().map(|row| row.binding.unit()),
+                    rows.internal.positions().start,
+                    |rows| run(false, rows),
+                );
+                file_use_runs(
+                    &mut files,
+                    rows.external.iter().map(|row| row.binding.unit()),
+                    rows.external_start,
+                    |rows| run(true, rows),
+                );
+            }
+            files
+        })
+    }
+
+    fn run_uses<'a>(&'a self, run: &'a UseRun) -> impl Iterator<Item = StaticUse<'a>> + use<'a> {
+        let resolved_modules = &self.captured_sources.resolved_modules;
+        let internal = (!run.external).then(|| {
+            self.static_resolution
+                .occurrences
+                .range(run.rows.clone())
+                .iter()
+                .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+                .map(|row| internal_use(row, run.mode, resolved_modules))
+        });
+        let external = run.external.then(|| {
+            self.static_resolution.external[run.rows.clone()]
+                .iter()
+                .map(external_use)
+        });
+        internal
+            .into_iter()
+            .flatten()
+            .chain(external.into_iter().flatten())
+    }
+
+    /// The static uses one file states, as [`Self::static_uses`] retains them: batch
+    /// order, a repeated row kept in its first batch. Rows are borrowed from this
+    /// publication. Every file's uses together are the uses of the whole build.
+    pub fn file_static_uses(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = StaticUse<'_>> + use<'_> {
+        let runs = self
+            .static_use_files()
+            .get(unit)
+            .map_or(&[][..], Vec::as_slice);
+        self.retained_uses(
+            runs.iter()
+                .flat_map(move |run| self.run_uses(run).map(move |row| (run.batch, row))),
+        )
+    }
+
+    /// Static uses of this publication read as an overlay over `base`, one file after
+    /// another in the order of [`Self::layered_occurrence_files`]: every overlay file
+    /// comes before the first base file, and each file's rows are those of
+    /// [`Self::file_static_uses`], complete with target, owner and kind. Base rows are
+    /// borrowed from `base`; [`Self::use_owner`] of a row answers from the row's layer.
+    pub fn layered_static_uses<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &'a dyn Fn(&rift_core::SourceUnitId) -> bool,
+    ) -> impl Iterator<Item = (rift_provider::RowLayer, StaticUse<'a>)> {
+        self.layered_occurrence_files(base, hidden)
+            .flat_map(move |(layer, unit)| {
+                self.layer(base, layer)
+                    .file_static_uses(unit)
+                    .map(move |used| (layer, used))
+            })
+    }
+
     /// Static uses in resolution batch order, with repeated rows retained in their first batch.
     pub fn static_uses(&self) -> impl Iterator<Item = StaticUse<'_>> {
-        use rift_protocol::read::EdgeDerivation;
+        let resolved_modules = &self.captured_sources.resolved_modules;
+        self.retained_uses(
+            self.static_resolution
+                .batches()
+                .into_iter()
+                .enumerate()
+                .flat_map(move |(batch, rows)| {
+                    let internal = rows
+                        .internal
+                        .iter()
+                        .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+                        .map(move |row| internal_use(row, rows.mode, resolved_modules));
+                    let external = rows.external.iter().map(external_use);
+                    internal.chain(external).map(move |row| (batch, row))
+                }),
+        )
+    }
+
+    /// Keeps each use once: a row a batch repeats, or an earlier batch already stated,
+    /// is dropped. Rows arrive with their batch, batches in order.
+    fn retained_uses<'a>(
+        &'a self,
+        rows: impl Iterator<Item = (usize, StaticUse<'a>)> + 'a,
+    ) -> impl Iterator<Item = StaticUse<'a>> + 'a {
         let mut seen = std::collections::BTreeSet::new();
         let mut current = std::collections::BTreeSet::new();
         let mut batch_seen = std::collections::BTreeSet::new();
         let mut position = 0;
-        let resolved_modules = &self.captured_sources.resolved_modules;
-        self.static_resolution
-            .batches()
-            .into_iter()
-            .enumerate()
-            .flat_map(move |(batch, rows)| {
-                let internal = rows
-                    .internal
-                    .iter()
-                    .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
-                    .map(move |row| StaticUse {
-                        source: &row.binding,
-                        callee: (row.role == rift_core::ReferenceRole::Call)
-                            .then_some(row.callee_range),
-                        kind: row
-                            .edge_kind
-                            .unwrap_or_else(|| crate::static_resolution::role_kind(row.role)),
-                        derivation: if row.edge_kind.is_some() {
-                            EdgeDerivation::Syntax
-                        } else {
-                            EdgeDerivation::Resolution
-                        },
-                        owner: row.edge_from.as_ref(),
-                        owner_module: match row.edge_from {
-                            Some(_) => None,
-                            None => resolved_modules.get(row.binding.unit()),
-                        },
-                        target: row.target.clone(),
-                        target_owner: None,
-                        target_source: row.target_binding.as_ref(),
-                        target_revision: None,
-                        file_module: rows.mode,
-                    });
-                let external = rows.external.iter().map(|row| StaticUse {
-                    source: &row.binding,
-                    callee: (row.role == rift_core::ReferenceRole::Call)
-                        .then_some(row.callee_range),
-                    kind: row
-                        .edge_kind
-                        .unwrap_or_else(|| crate::static_resolution::role_kind(row.role)),
-                    derivation: if row.declared {
-                        EdgeDerivation::Resolution
-                    } else {
-                        EdgeDerivation::Syntax
-                    },
-                    owner: row.edge_from.as_ref(),
-                    owner_module: None,
-                    target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
-                    target_owner: Some(&row.target_owner),
-                    target_source: row.target_binding.as_ref(),
-                    target_revision: row.target_revision.as_ref(),
-                    file_module: FileModuleUse::None,
-                });
-                internal.chain(external).map(move |row| (batch, row))
-            })
-            .filter_map(move |(batch, row)| {
-                let target = match &row.target {
-                    rift_provider::NormalizedTarget::Symbol(target) => (Some(target.clone()), None),
-                    rift_provider::NormalizedTarget::Contribution(target) => {
-                        (None, Some(target.clone()))
-                    }
-                };
-                if batch != position {
-                    seen.append(&mut current);
-                    batch_seen.clear();
-                    position = batch;
+        rows.filter_map(move |(batch, row)| {
+            let target = match &row.target {
+                rift_provider::NormalizedTarget::Symbol(target) => (Some(target.clone()), None),
+                rift_provider::NormalizedTarget::Contribution(target) => {
+                    (None, Some(target.clone()))
                 }
-                let owner = self.use_owner(&row);
-                // The target binding tells apart the declarations of one address in each
-                // crate that compiles a shared module, so each crate keeps its occurrence.
-                let evidence = row
-                    .target_source
-                    .map(|source| (source.unit(), source.range().start(), source.range().end()));
-                let key = (
-                    owner,
-                    target,
-                    row.kind,
-                    row.source.unit(),
-                    row.source.range().start(),
-                    row.source.range().end(),
-                    row.target_revision,
-                    evidence,
-                );
-                let equal = (
-                    key.clone(),
-                    row.callee.map(|range| (range.start, range.end)),
-                    row.derivation,
-                );
-                let retain = !seen.contains(&key) && batch_seen.insert(equal);
-                current.insert(key);
-                retain.then_some(row)
-            })
+            };
+            if batch != position {
+                seen.append(&mut current);
+                batch_seen.clear();
+                position = batch;
+            }
+            let owner = self.use_owner(&row);
+            // The target binding tells apart the declarations of one address in each
+            // crate that compiles a shared module, so each crate keeps its occurrence.
+            let evidence = row
+                .target_source
+                .map(|source| (source.unit(), source.range().start(), source.range().end()));
+            let key = (
+                owner,
+                target,
+                row.kind,
+                row.source.unit(),
+                row.source.range().start(),
+                row.source.range().end(),
+                row.target_revision,
+                evidence,
+            );
+            let equal = (
+                key.clone(),
+                row.callee.map(|range| (range.start, range.end)),
+                row.derivation,
+            );
+            let retain = !seen.contains(&key) && batch_seen.insert(equal);
+            current.insert(key);
+            retain.then_some(row)
+        })
     }
 
     /// Resolved occurrences for one canonical target in this captured publication.
@@ -925,6 +1411,9 @@ impl WorkspaceSemantics {
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Vec::new(),
+            static_occurrence_files: std::sync::OnceLock::new(),
+            external_occurrence_files: std::sync::OnceLock::new(),
+            static_use_files: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
@@ -932,6 +1421,7 @@ impl WorkspaceSemantics {
             rust_module_cache: None,
             typescript_module_cache: None,
             definitions,
+            answered: None,
         }
     }
 
@@ -1113,11 +1603,33 @@ impl get_size2::GetSize for WorkspaceSemantics {
             .external_occurrence_order
             .capacity()
             .saturating_mul(std::mem::size_of::<usize>());
+        let files = [
+            &self.static_occurrence_files,
+            &self.external_occurrence_files,
+        ]
+        .into_iter()
+        .filter_map(std::sync::OnceLock::get)
+        .map(rift_provider::FileRuns::retained_bytes)
+        .sum::<usize>();
+        let files = self.static_use_files.get().map_or(files, |runs| {
+            let directory = rift_protocol::btree_material_bytes::<
+                rift_core::SourceUnitId,
+                Vec<UseRun>,
+            >(runs.len());
+            runs.values()
+                .fold(files.saturating_add(directory), |bytes, runs| {
+                    bytes.saturating_add(
+                        runs.capacity()
+                            .saturating_mul(std::mem::size_of::<UseRun>()),
+                    )
+                })
+        });
         (
             bytes
                 .saturating_add(static_resolution)
                 .saturating_add(ordering)
-                .saturating_add(external_ordering),
+                .saturating_add(external_ordering)
+                .saturating_add(files),
             tracker,
         )
     }

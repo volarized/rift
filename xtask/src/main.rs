@@ -5,7 +5,7 @@ mod typescript;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
-const USAGE: &str = "usage: cargo xtask <docs | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | cli-reference <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>... | coverage-merge --output <lcov> <lcov>...>";
+const USAGE: &str = "usage: cargo xtask <docs [--check] | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | cli-reference <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>... | coverage-merge --output <lcov> <lcov>...>";
 
 type TaskResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -25,12 +25,13 @@ fn run(arguments: &[String]) -> TaskResult {
         .parent()
         .ok_or("xtask manifest has no workspace parent")?;
     match arguments {
-        [task] if task == "docs" => {
-            export_schema(root, "--docs")?;
-            export_errors(root, "generate")?;
-            capture_cli_reference(root, "generate", Command::status)?;
-            export_typescript(root)?;
-            capture_docs_examples(root, "generate", Command::status)
+        [task, flags @ ..] if task == "docs" && matches!(flags, [] | [_]) => {
+            let check = match flags {
+                [] => false,
+                [flag] if flag == "--check" => true,
+                _ => return Err(USAGE.into()),
+            };
+            docs(root, check)
         }
         [task] if task == "analyzer-manifest" => export_schema(root, "--analyzer-manifest"),
         [task, mode] if task == "errors" && matches!(mode.as_str(), "generate" | "check") => {
@@ -39,7 +40,7 @@ fn run(arguments: &[String]) -> TaskResult {
         [task, mode]
             if task == "docs-examples" && matches!(mode.as_str(), "generate" | "check") =>
         {
-            capture_docs_examples(root, mode, Command::status)
+            capture(root, mode, &[DOCS_EXAMPLES], Command::status)
         }
         [task, arguments @ ..] if task == "coverage-merge" => {
             println!("{}", coverage::merge_command(arguments)?);
@@ -48,7 +49,7 @@ fn run(arguments: &[String]) -> TaskResult {
         [task, mode]
             if task == "cli-reference" && matches!(mode.as_str(), "generate" | "check") =>
         {
-            capture_cli_reference(root, mode, Command::status)
+            capture(root, mode, &[CLI_REFERENCE], Command::status)
         }
         [task, arguments @ ..] if task == "coverage-compare" => {
             let summary = coverage::Comparison::parse(arguments)?.run()?;
@@ -87,6 +88,111 @@ fn export_schema(root: &Path, target: &str) -> TaskResult {
         return Err(format!("schema export failed: {status}").into());
     }
     Ok(())
+}
+
+/// What the captures build: the CLI and the MCP server with their capture test targets.
+/// Cargo unifies features per invocation and hashes each unit by them, so running the
+/// exporter and each test through their own invocations compiles the workspace once per
+/// invocation. The exporter joins this selection through `cargo build`, whose units are
+/// the ones `cargo test` over the same selection reuses.
+const SELECTION: [&str; 11] = [
+    "--locked",
+    "--profile",
+    "dev",
+    "-p",
+    "rift",
+    "-p",
+    "rift-mcp",
+    "--test",
+    "cli_reference",
+    "--test",
+    "docs_examples",
+];
+
+/// An ignored capture test: the variable that selects its mode, its name and the message
+/// when it fails.
+struct Capture {
+    mode_variable: &'static str,
+    test: &'static str,
+    failure: &'static str,
+}
+
+const CLI_REFERENCE: Capture = Capture {
+    mode_variable: "RIFT_CLI_REFERENCE",
+    test: "capture_cli_reference",
+    failure: "CLI reference capture failed",
+};
+
+const DOCS_EXAMPLES: Capture = Capture {
+    mode_variable: "RIFT_DOCS_EXAMPLES",
+    test: "capture_docs_examples",
+    failure: "docs example capture failed",
+};
+
+/// The only search path of the docs example capture. It holds no language server, so the
+/// map recommendations are the same on every host; a rustup proxy in `~/.cargo/bin` would
+/// count as an installed server.
+const EXAMPLES_PATH: &str = "/usr/bin:/bin";
+
+/// Exports the docs data and runs both captures from one build; with `check`, also checks
+/// the tracked plugin files and the global contract.
+fn docs(root: &Path, check: bool) -> TaskResult {
+    let exporter = build_exporter(root)?;
+    let export = |arguments: &[&str]| -> TaskResult {
+        let status = Command::new(&exporter)
+            .current_dir(root)
+            .args(arguments)
+            .status()?;
+        if !status.success() {
+            return Err(format!("schema export failed: {status}").into());
+        }
+        Ok(())
+    };
+    export(&["--docs", "docs"])?;
+    if check {
+        export(&["--check", "--plugin"])?;
+        export(&["--check", "--global-contract", "docs"])?;
+    }
+    export_errors(root, "generate")?;
+    capture(
+        root,
+        "generate",
+        &[CLI_REFERENCE, DOCS_EXAMPLES],
+        Command::status,
+    )?;
+    export_typescript(root)
+}
+
+/// Builds the exporter and every test target of the selection in one Cargo invocation and
+/// returns the exporter's executable.
+fn build_exporter(root: &Path) -> TaskResult<PathBuf> {
+    let output = cargo(root)
+        .arg("build")
+        .args(SELECTION)
+        .args(["-p", "rift-schema-export", "--bin", "rift-schema-export"])
+        .args(["--message-format", "json-render-diagnostics"])
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("docs build failed: {}", output.status).into());
+    }
+    executable(&String::from_utf8(output.stdout)?, "rift-schema-export")
+        .ok_or_else(|| "Cargo built no rift-schema-export executable".into())
+}
+
+/// The executable of the binary target `name` in Cargo's JSON build messages.
+fn executable(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| {
+            message["target"]["name"] == name
+                && message["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        })
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
 fn export_errors(root: &Path, mode: &str) -> TaskResult {
@@ -162,87 +268,74 @@ fn remove_repository_variables(root: &Path, process: &mut Command) -> TaskResult
     Ok(())
 }
 
-/// Runs the ignored `capture_cli_reference` test, which writes or checks
-/// `docs/public/cli.json` and `docs/public/cli.schema.json`.
-fn capture_cli_reference(
+/// Runs the ignored capture tests `captures`; each writes or checks its ignored files by
+/// `mode`. The docs examples run from their built executable with [`EXAMPLES_PATH`] as
+/// their search path, so no tool of the host changes the answers; the others run in one
+/// `cargo test` over the shared selection.
+fn capture(
     root: &Path,
     mode: &str,
-    capture: impl FnOnce(&mut Command) -> std::io::Result<ExitStatus>,
+    captures: &[Capture],
+    mut run: impl FnMut(&mut Command) -> std::io::Result<ExitStatus>,
 ) -> TaskResult {
-    let mut process = fixture_cargo(root)?;
-    process.env("RIFT_CLI_REFERENCE", mode).args([
-        "test",
-        "--locked",
-        "--profile",
-        "dev",
-        "-p",
-        "rift",
-        "--test",
-        "cli_reference",
-        "--",
-        "--ignored",
-        "--exact",
-        "capture_cli_reference",
-    ]);
-    let status = capture(&mut process)?;
-    if !status.success() {
-        return Err(format!("CLI reference capture failed: {status}").into());
+    let (examples, tests): (Vec<_>, Vec<_>) = captures
+        .iter()
+        .partition(|capture| capture.mode_variable == DOCS_EXAMPLES.mode_variable);
+    if !tests.is_empty() {
+        let mut process = fixture_cargo(root)?;
+        process
+            .arg("test")
+            .args(SELECTION)
+            .args(["--", "--ignored", "--exact"]);
+        for capture in &tests {
+            process.env(capture.mode_variable, mode).arg(capture.test);
+        }
+        let status = run(&mut process)?;
+        if !status.success() {
+            let failures = tests.iter().map(|capture| capture.failure);
+            return Err(format!("{}: {status}", failures.collect::<Vec<_>>().join("; ")).into());
+        }
+    }
+    if !examples.is_empty() {
+        let executable = build_test_executable(root, "docs_examples")?;
+        let mut process = examples_command(root, mode, &executable);
+        remove_repository_variables(root, &mut process)?;
+        finish(&DOCS_EXAMPLES, run(&mut process)?)?;
     }
     Ok(())
 }
 
-/// The only search path of the docs example capture. It holds no language server, so the
-/// map recommendations are the same on every host; a rustup proxy in `~/.cargo/bin` would
-/// count as an installed server.
-const EXAMPLES_PATH: &str = "/usr/bin:/bin";
-
-const DOCS_EXAMPLES_ARGUMENTS: [&str; 8] = [
-    "test",
-    "--locked",
-    "--profile",
-    "dev",
-    "-p",
-    "rift-mcp",
-    "--test",
-    "docs_examples",
-];
-
-/// Builds the docs example test once, then runs the capture from the built executable with
-/// [`EXAMPLES_PATH`] as its search path, so no tool of the host changes the answers.
-fn capture_docs_examples(
-    root: &Path,
-    mode: &str,
-    capture: impl FnOnce(&mut Command) -> std::io::Result<ExitStatus>,
-) -> TaskResult {
+/// Builds the test target `name` of the shared selection, which an earlier build of the
+/// selection already compiled, and returns its executable.
+fn build_test_executable(root: &Path, name: &str) -> TaskResult<PathBuf> {
     let output = cargo(root)
-        .args(DOCS_EXAMPLES_ARGUMENTS)
+        .arg("test")
+        .args(SELECTION)
         .args(["--no-run", "--message-format", "json-render-diagnostics"])
         .stderr(Stdio::inherit())
         .output()?;
     if !output.status.success() {
-        return Err(format!("docs example build failed: {}", output.status).into());
+        return Err(format!("{name} build failed: {}", output.status).into());
     }
-    let executable = test_executable(&String::from_utf8(output.stdout)?, "docs_examples")
-        .ok_or("Cargo built no docs_examples test executable")?;
-    let mut process = examples_command(root, mode, &executable);
-    remove_repository_variables(root, &mut process)?;
-    finish(capture(&mut process)?)
+    test_executable(&String::from_utf8(output.stdout)?, name)
+        .ok_or_else(|| format!("Cargo built no {name} test executable").into())
 }
 
-/// The capture test run from `executable` in the folder of its crate with the pinned path.
+/// The docs example capture test run from `executable` in the folder of its crate with the
+/// pinned path.
 fn examples_command(root: &Path, mode: &str, executable: &Path) -> Command {
     let mut process = Command::new(executable);
     process
         .current_dir(root.join("crates/rift-mcp"))
         .env("PATH", EXAMPLES_PATH)
-        .env("RIFT_DOCS_EXAMPLES", mode)
-        .args(["--ignored", "--exact", "capture_docs_examples"]);
+        .env(DOCS_EXAMPLES.mode_variable, mode)
+        .args(["--ignored", "--exact", DOCS_EXAMPLES.test]);
     process
 }
 
-fn finish(status: ExitStatus) -> TaskResult {
+fn finish(capture: &Capture, status: ExitStatus) -> TaskResult {
     if !status.success() {
-        return Err(format!("docs example capture failed: {status}").into());
+        return Err(format!("{}: {status}", capture.failure).into());
     }
     Ok(())
 }
@@ -274,14 +367,38 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::{
-        USAGE, capture_cli_reference, examples_command, export_errors, finish, run, test_executable,
+        CLI_REFERENCE, DOCS_EXAMPLES, SELECTION, USAGE, capture, examples_command, executable,
+        export_errors, finish, run, test_executable,
     };
+
+    fn expected_arguments(test: &str) -> Vec<&str> {
+        let mut arguments = vec!["test"];
+        arguments.extend(SELECTION);
+        arguments.extend(["--", "--ignored", "--exact", test]);
+        arguments
+    }
+
+    #[test]
+    fn executable_is_the_named_binary_artifact() {
+        let messages = [
+            r#"{"reason":"compiler-artifact","target":{"name":"rift-schema-export","kind":["test"]},"executable":"/target/test"}"#,
+            r#"{"reason":"build-finished","success":true}"#,
+            "not json",
+            r#"{"reason":"compiler-artifact","target":{"name":"rift-schema-export","kind":["bin"]},"executable":"/target/rift-schema-export"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            executable(&messages, "rift-schema-export"),
+            Some("/target/rift-schema-export".into())
+        );
+        assert_eq!(executable(&messages, "other"), None);
+    }
 
     #[test]
     fn cli_reference_dispatches_both_modes_to_the_capture() {
         let directory = tempfile::tempdir().expect("a workspace");
         for mode in ["generate", "check"] {
-            capture_cli_reference(directory.path(), mode, |process| {
+            capture(directory.path(), mode, &[CLI_REFERENCE], |process| {
                 assert_eq!(process.get_current_dir(), Some(directory.path()));
                 let environment = process.get_envs().collect::<BTreeMap<_, _>>();
                 assert_eq!(
@@ -293,20 +410,7 @@ mod tests {
                 }
                 assert_eq!(
                     process.get_args().collect::<Vec<_>>(),
-                    [
-                        "test",
-                        "--locked",
-                        "--profile",
-                        "dev",
-                        "-p",
-                        "rift",
-                        "--test",
-                        "cli_reference",
-                        "--",
-                        "--ignored",
-                        "--exact",
-                        "capture_cli_reference",
-                    ]
+                    expected_arguments("capture_cli_reference")
                 );
                 Ok(ExitStatus::from_raw(0))
             })
@@ -314,7 +418,7 @@ mod tests {
         }
         let error = run(&["cli-reference".to_owned(), "bad".to_owned()]).expect_err("bad mode");
         assert_eq!(error.to_string(), USAGE);
-        let error = capture_cli_reference(directory.path(), "check", |_| {
+        let error = capture(directory.path(), "check", &[CLI_REFERENCE], |_| {
             Ok(ExitStatus::from_raw(1 << 8))
         })
         .expect_err("nonzero capture exit");
@@ -382,13 +486,26 @@ mod tests {
             let error = run(&[group.to_owned(), "bad".to_owned()]).expect_err("invalid command");
             assert_eq!(error.to_string(), USAGE);
         }
-        let error = finish(ExitStatus::from_raw(1 << 8)).expect_err("nonzero capture exit");
+
+        let root = Path::new(".");
+        let error =
+            finish(&DOCS_EXAMPLES, ExitStatus::from_raw(1 << 8)).expect_err("nonzero capture exit");
         assert!(
             error
                 .to_string()
                 .starts_with("docs example capture failed:")
         );
-        finish(ExitStatus::from_raw(0)).expect("successful capture");
+        finish(&DOCS_EXAMPLES, ExitStatus::from_raw(0)).expect("successful capture");
+        let error = capture(root, "check", &[CLI_REFERENCE], |_| {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .expect_err("capture could not start");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
     }
 
     /// The MCP tool reference shows each tool's example requests and responses and no

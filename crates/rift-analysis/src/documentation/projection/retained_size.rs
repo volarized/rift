@@ -20,6 +20,18 @@ impl GetSize for HeldCollection<'_> {
                     tracker,
                 )
             }
+            Self::Hiding(value, hidden) => {
+                let (bytes, tracker) = value.get_heap_size_with_tracker(tracker);
+                let hidden = hidden
+                    .len()
+                    .saturating_mul(std::mem::size_of::<rift_core::ProjectPath>());
+                (
+                    bytes
+                        .saturating_add(hidden)
+                        .saturating_add(4 * std::mem::size_of::<usize>()),
+                    tracker,
+                )
+            }
             Self::Borrowed(_) => (0, tracker),
         }
     }

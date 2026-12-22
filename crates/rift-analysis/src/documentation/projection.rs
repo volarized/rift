@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use rift_core::ProjectPath;
 use rift_protocol::documentation::{
     DocumentationBlock, DocumentationContentIdentity, DocumentationRecordKey, DocumentationSource,
     DocumentationSourceFormat, DocumentationSourceIdentity,
@@ -33,14 +34,26 @@ pub enum DocumentationProjectionTarget {
 enum HeldCollection<'collection> {
     Shared(Arc<DocumentationCollection>),
     Borrowed(&'collection DocumentationCollection),
+    /// Shared with its owner, read for every source but the hidden project paths.
+    Hiding(Arc<DocumentationCollection>, Arc<BTreeSet<ProjectPath>>),
 }
 
 impl HeldCollection<'_> {
     fn collection(&self) -> &DocumentationCollection {
         match self {
-            Self::Shared(collection) => collection,
+            Self::Shared(collection) | Self::Hiding(collection, _) => collection,
             Self::Borrowed(collection) => collection,
         }
+    }
+
+    /// Whether the layer reads nothing of `source`: a project file the collection's owner
+    /// replaced or removed.
+    fn hides(&self, source: &DocumentationContentIdentity) -> bool {
+        let Self::Hiding(_, hidden) = self else {
+            return false;
+        };
+        matches!(&source.source,
+            DocumentationSourceIdentity::Project { path } if hidden.contains(path.0.as_str()))
     }
 }
 
@@ -97,6 +110,31 @@ impl DocumentationLayer<'static> {
             collections
                 .into_iter()
                 .map(HeldCollection::Shared)
+                .collect(),
+        )
+    }
+}
+
+impl DocumentationLayer<'static> {
+    /// Builds one layer over collections `own` and the collection of the base it lies on.
+    ///
+    /// The layer answers for every block of `own` and for every block of `below` whose
+    /// source is not a project path in `hidden`: the paths `own`'s owner replaced or removed.
+    /// A reader of the layer cannot tell it from one built over the collection a whole build
+    /// of the same tree makes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the conditions [`DocumentationLayer::shared`] refuses.
+    pub fn shared_below(
+        own: impl IntoIterator<Item = Arc<DocumentationCollection>>,
+        below: Arc<DocumentationCollection>,
+        hidden: Arc<BTreeSet<ProjectPath>>,
+    ) -> Result<Self, RiftError> {
+        Self::build(
+            own.into_iter()
+                .map(HeldCollection::Shared)
+                .chain([HeldCollection::Hiding(below, hidden)])
                 .collect(),
         )
     }
@@ -599,6 +637,7 @@ fn layer_sources(
                 .index()
                 .sources
                 .iter()
+                .filter(|source| !held.hides(&source.identity))
                 .map(|source| (source.identity.clone(), position)),
         );
     }
@@ -625,6 +664,7 @@ fn layer_blocks(
         blocks.extend(
             (0_u32..)
                 .zip(&held.collection().index().blocks)
+                .filter(|(_, found)| !held.hides(&found.source))
                 .map(|(block, found)| (found.identity.clone(), BlockAddress { collection, block })),
         );
     }
@@ -661,9 +701,7 @@ fn derive_mappings(
     collections
         .par_iter()
         .enumerate()
-        .map(|(position, held)| {
-            collection_mappings(held.collection(), collection_position(position))
-        })
+        .map(|(position, held)| collection_mappings(held, collection_position(position)))
         .collect()
 }
 
@@ -674,9 +712,7 @@ fn derive_mappings(
     collections
         .iter()
         .enumerate()
-        .map(|(position, held)| {
-            collection_mappings(held.collection(), collection_position(position))
-        })
+        .map(|(position, held)| collection_mappings(held, collection_position(position)))
         .collect()
 }
 
@@ -722,11 +758,15 @@ fn without_repeated_blocks(
 }
 
 fn collection_mappings(
-    collection: &DocumentationCollection,
+    held: &HeldCollection<'_>,
     position: u32,
 ) -> Result<Vec<(DocumentIdentity, Mapping)>, RiftError> {
+    let collection = held.collection();
     let mut additions = Vec::new();
     for (block_position, block) in (0_u32..).zip(&collection.index().blocks) {
+        if held.hides(&block.source) {
+            continue;
+        }
         let address = BlockAddress {
             collection: position,
             block: block_position,

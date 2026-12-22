@@ -601,6 +601,21 @@ impl Entry {
             .append_into(file, &self.targets, resolution, true)
     }
 
+    /// Whether this pass read a path of `paths`: as a file, as the unit a graph
+    /// declaration it read lives in, or as a syntax unit it proved against.
+    fn reads_any(&self, paths: &BTreeSet<&str>) -> bool {
+        let named = |unit: &SourceUnitId| {
+            unit.resolver().as_str() == "project" && paths.contains(unit.key().as_str())
+        };
+        self.files.iter().any(|path| paths.contains(path.as_ref()))
+            || self.targets.iter().any(|read| {
+                read.expected
+                    .as_ref()
+                    .is_some_and(|(_, binding)| named(binding.unit()))
+            })
+            || self.units.iter().any(|claim| named(claim.unit()))
+    }
+
     fn matches(&self, changed: &BTreeSet<&str>, checks: &GraphChecks<'_, '_>) -> bool {
         // A pass that ended early can only be reproduced at the same bound. A complete
         // pass can also be replayed at any bound covering the same charged work.
@@ -1247,9 +1262,11 @@ impl<'index, 'source> Replay<'index, 'source> {
                     macro_imports,
                 });
         }
+        // A pass records the files it reads other than its own, so a body edit that keeps the
+        // file in `rust_matches` still runs the file's own passes again.
         let prior = self
             .previous
-            .filter(|_| self.rust_matches)
+            .filter(|_| self.rust_matches && !self.changed.contains(path.as_str()))
             .and_then(|previous| previous.rust_references.get(&(path.clone(), pass)))
             .filter(|prior| {
                 prior.macro_imports.as_ref() == macro_imports.as_slice()
@@ -1690,6 +1707,23 @@ impl<'index, 'source> Replay<'index, 'source> {
 }
 
 impl StaticReplay {
+    /// The files whose recorded passes read any of `paths`: the primary pass and the
+    /// deferred Rust passes each record the files, the graph declarations and the syntax
+    /// units they read, and a reuse is checked against them before it is taken.
+    pub(crate) fn readers_of<'a>(
+        &'a self,
+        paths: &'a BTreeSet<&str>,
+    ) -> impl Iterator<Item = &'a ProjectPath> + 'a {
+        let primary = self.entries.iter();
+        let deferred = self
+            .rust_references
+            .iter()
+            .map(|((path, _), held)| (path, &held.result));
+        primary
+            .chain(deferred)
+            .filter_map(move |(path, entry)| entry.reads_any(paths).then_some(path))
+    }
+
     /// Whether this publication records the Rust context its late Rust passes read.
     pub(super) fn records_rust(&self) -> bool {
         self.rust.is_some()

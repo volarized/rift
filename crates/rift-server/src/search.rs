@@ -536,10 +536,7 @@ impl ReadService {
             SearchParamsTarget::Documentation | SearchParamsTarget::All
         ) {
             self.index()
-                .documentation()
-                .index()
-                .warnings
-                .iter()
+                .documentation_warnings()
                 .cloned()
                 .map(|warning| ReadWarning::Documentation { warning })
                 .collect()

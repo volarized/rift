@@ -79,22 +79,6 @@ pub(crate) struct AcceptedDeclarations<'source> {
 #[derive(Debug, Default)]
 pub(crate) struct DeclarationFiles(BTreeMap<CoreProjectPath, Arc<FileDeclarations>>);
 
-impl DeclarationFiles {
-    /// How many paths this index and `other` file under the very same declarations.
-    #[cfg(test)]
-    pub(crate) fn shared_with(&self, other: &Self) -> usize {
-        self.0
-            .iter()
-            .filter(|(path, filed)| {
-                other
-                    .0
-                    .get(*path)
-                    .is_some_and(|held| Arc::ptr_eq(held, filed))
-            })
-            .count()
-    }
-}
-
 #[derive(Debug)]
 struct FileDeclarations {
     source: Arc<DocumentationContentIdentity>,
@@ -957,17 +941,12 @@ fn cell_documents_from<'notebooks>(
 }
 
 /// Returns cell text by content owner, without returning parent notebook JSON.
-pub(crate) fn content<'a>(
-    notebooks: &'a NotebookFiles,
+pub(crate) fn cell_content<'a>(
+    notebook: &'a HeldNotebook,
     identity: &DocumentationContentIdentity,
 ) -> Option<&'a str> {
-    let DocumentationSourceIdentity::Project { path } = &identity.source else {
-        return None;
-    };
     let cell_identity = identity.cell.as_ref()?;
-    let path = CoreProjectPath::new(path.0.as_str()).ok()?;
-    notebooks
-        .get(&path)?
+    notebook
         .content()?
         .cells()
         .iter()

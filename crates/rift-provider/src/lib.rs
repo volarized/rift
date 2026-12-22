@@ -29,9 +29,9 @@ pub use composition::{
     PerKeyCache, ProviderComposition, StageDescriptor, StagePath, join_keyed,
 };
 pub use normalization::{
-    AssociationCandidate, AssociationState, NormalizedEdge, NormalizedGraph, NormalizedReference,
-    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitKey, SyntaxUnitReceipt,
-    VerifiedSyntaxUnit,
+    AssociationCandidate, AssociationState, FileRuns, LayeredRun, NormalizedEdge, NormalizedGraph,
+    NormalizedReference, NormalizedSyntaxUnit, NormalizedTarget, Normalizer, RowLayer, Scope,
+    SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit,
 };
 pub use publication::{ProviderPublication, PublicationSet, SourceBindings, SourceBlock};
 
