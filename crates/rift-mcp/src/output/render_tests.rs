@@ -4233,3 +4233,29 @@ fn an_address_of_seventy_thousand_characters_pads_the_other_rows_to_the_clamp_al
     assert_eq!(lines[0].len(), "calls | ".len() + 70_000 + " | p:1".len());
     assert_eq!(lines[1], format!("calls | {:<200} | p:2", "a#b"));
 }
+
+#[test]
+fn sources_text_matches_the_mock() {
+    let answer: rift_protocol::mcp_sources::SourcesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project"},
+        "sources": [
+            {
+                "source": "rift://source?namespace=local&path=src/config.rs#218-361",
+                "path": "src/config.rs", "first_line": 11, "last_line": 14,
+                "text": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}",
+                "page": 1, "pages": 1,
+            },
+            {
+                "source": "rift://source?namespace=local&path=src/lib.rs",
+                "path": "src/lib.rs", "first_line": 1, "last_line": 2,
+                "text": "pub mod config;\npub mod error;",
+                "page": 1, "pages": 1,
+            },
+        ],
+    }))
+    .expect("sources answer");
+    assert_eq!(
+        rendered(&answer),
+        "rift://source?namespace=local&path=src/config.rs#218-361 | lines 11-14 | page 1/1\ncontext: worktree=. (main worktree)\n\npub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}\n\nrift://source?namespace=local&path=src/lib.rs | lines 1-2 | page 1/1\ncontext: worktree=. (main worktree)\n\npub mod config;\npub mod error;\n"
+    );
+}

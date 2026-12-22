@@ -21,6 +21,7 @@ mod search_change;
 mod search_traversal;
 mod skills_extension;
 mod source_exclusion;
+mod sources_tool;
 mod surface_validation;
 #[cfg(not(windows))]
 mod worktree_indexing;

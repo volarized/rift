@@ -21,6 +21,7 @@ impl RiftProxy {
             "symbols" => self.candidate_read::<SymbolsParams>(request).await,
             "edges" => self.candidate_read::<EdgesParams>(request).await,
             "flows" => self.flow_read(request).await,
+            "sources" => self.sources_read(request).await,
             "search" => self.query_forward(request).await.map(Some),
             "change" => self.change_read(request).await,
             _ => Ok(None),
@@ -123,6 +124,142 @@ impl RiftProxy {
         self.backends
             .iter()
             .find_map(|(key, selected)| std::ptr::eq(selected, backend).then_some(key.as_str()))
+    }
+
+    /// The positions of the addresses of `params` that each backend reads, backends in order
+    /// of first use.
+    fn source_groups(
+        &self,
+        request: &CallToolRequestParams,
+        params: &rift_protocol::mcp_sources::SourcesParams,
+        route: &rift_protocol::identity::SymbolNamespace,
+    ) -> Result<Vec<(&Self, Vec<usize>)>, RiftError> {
+        let from_context = super::super::identity::backend_key(route)
+            .map(|key| self.project_backend(request, &key))
+            .transpose()?;
+        let mut groups: Vec<(&Self, Vec<usize>)> = Vec::new();
+        for (position, address) in params.source.as_slice().iter().enumerate() {
+            let backend = match from_context {
+                Some(selected)
+                    if address.namespace() != rift_protocol::identity::SourceNamespace::Local
+                        || super::super::source::source_key(address).is_none() =>
+                {
+                    selected
+                }
+                _ => self.source_selected_backend(request, Some(address))?,
+            };
+            match groups
+                .iter_mut()
+                .find(|(known, _)| std::ptr::eq(*known, backend))
+            {
+                Some((_, positions)) => positions.push(position),
+                None => groups.push((backend, vec![position])),
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Reads each source address from the project its selectors name, or the one the context
+    /// names, with the addresses of one project dispatched to that project's own `local`
+    /// selectors in one call. The answer lists the sources in request order.
+    async fn sources_read(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<Option<Result<CallToolResponse, rmcp::ErrorData>>, RiftError> {
+        use rift_protocol::identity::{SourceAddress, SourceNamespace};
+        use rift_protocol::mcp_sources::{SourceAddresses, SourcesParams, SourcesToolResult};
+
+        let arguments = request.arguments.clone().unwrap_or_default();
+        super::super::encode_bounded(&arguments, CANDIDATE_BYTES_MAX)
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        let Ok(params) = serde_json::from_value::<SourcesParams>(arguments.into()) else {
+            return Ok(Some(self.forward_read(request.clone()).await?));
+        };
+        // A context the backend refuses is answered by the backend's own refusal.
+        let Ok(route) = candidate_route(params.context.as_ref()) else {
+            return Ok(Some(self.forward_read(request.clone()).await?));
+        };
+        let groups = self.source_groups(request, &params, &route)?;
+        let mut entries: Vec<Option<rift_protocol::mcp_sources::SourceLines>> =
+            vec![None; params.source.as_slice().len()];
+        let mut context = None;
+        let mut meta = None;
+        for (backend, positions) in groups {
+            let name = self.backend_key(backend).unwrap_or("local");
+            let requested: Vec<SourceAddress> = positions
+                .iter()
+                .map(|position| params.source.as_slice()[*position].clone())
+                .collect();
+            let mut dispatched = params.clone();
+            dispatched.context = dispatched.context.take().map(ReadContext::without_owner);
+            dispatched.source = SourceAddresses::new(
+                requested
+                    .iter()
+                    .map(|address| dispatch_local_source(address, name))
+                    .collect::<Result<_, _>>()?,
+            )
+            .map_err(|violation| invalid("source", &violation.to_string()))?;
+            let response = backend
+                .forward_read(request_with_arguments(request, &dispatched)?)
+                .await?;
+            let Ok(CallToolResponse::Complete(mut result)) = response else {
+                return Ok(Some(response));
+            };
+            if result.is_error == Some(true) {
+                return Ok(Some(Ok(CallToolResponse::Complete(result))));
+            }
+            super::super::encode_bounded(&result, CANDIDATE_BYTES_MAX)
+                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+            let value = result.structured_content.clone().ok_or_else(|| {
+                invalid(
+                    "structuredContent",
+                    "project response has no structured result",
+                )
+            })?;
+            let answer: SourcesToolResult = serde_json::from_value(value)
+                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+            if answer.sources.len() != requested.len() {
+                return Err(invalid("source", "the project answered other sources"));
+            }
+            let (project, profile) = super::super::identity::backend_context_owner(name);
+            for ((position, address), mut entry) in
+                positions.into_iter().zip(requested).zip(answer.sources)
+            {
+                if entry.source.namespace() != address.namespace()
+                    || entry.source.target() != address.target()
+                    || entry.source.range().is_some() != address.range().is_some()
+                {
+                    return Err(invalid("source", "the project answered another source"));
+                }
+                if entry.source.namespace() == SourceNamespace::Local {
+                    entry.source = restored_source(
+                        &entry.source,
+                        &address,
+                        project.as_deref(),
+                        profile.as_deref(),
+                    )?;
+                }
+                entries[position] = Some(entry);
+            }
+            if context.is_none() {
+                context = answer.context;
+                restore_owner(&mut context, name);
+                meta = result.meta.take();
+            }
+        }
+        let sources = entries
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| invalid("source", "the project answered other sources"))?;
+        let response = crate::output::Json(SourcesToolResult { context, sources })
+            .into_call_tool_result()
+            .map(|mut response| {
+                if let CallToolResponse::Complete(answer) = &mut response {
+                    answer.meta = meta;
+                }
+                response
+            });
+        Ok(Some(bounded_response(response)?))
     }
 
     /// Reads flows in the project selected by their endpoint sources.
@@ -353,6 +490,39 @@ pub(in crate::proxy) fn restore_owner(
             .with_project(project.as_deref())
             .with_profile(profile.as_deref());
     }
+}
+
+/// `answered`, the address a project read, with the project and profile that project is
+/// registered as, and the worktree the request named when it named one.
+fn restored_source(
+    answered: &rift_protocol::identity::SourceAddress,
+    requested: &rift_protocol::identity::SourceAddress,
+    project: Option<&str>,
+    profile: Option<&str>,
+) -> Result<rift_protocol::identity::SourceAddress, RiftError> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace};
+    let mut restored = SourceAddress::builder(SourceNamespace::Local, answered.target().clone());
+    if let Some(project) = project {
+        restored = restored.selector("project", project);
+    }
+    if let Some(profile) = profile {
+        restored = restored.selector("profile", profile);
+    }
+    if let Some(worktree) = requested
+        .selector("worktree")
+        .or_else(|| answered.selector("worktree"))
+    {
+        restored = restored.selector("worktree", worktree);
+    }
+    for key in ["submodule", "revision", "cached"] {
+        if let Some(value) = answered.selector(key) {
+            restored = restored.selector(key, value);
+        }
+    }
+    if let Some(range) = answered.range() {
+        restored = restored.range(range.clone());
+    }
+    restored.build()
 }
 
 fn dispatch_source<P: CandidateRead>(params: &P, backend: &str) -> Result<P, RiftError> {

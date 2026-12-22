@@ -14,6 +14,7 @@ mod layout;
 mod map;
 mod query;
 mod search;
+mod sources;
 mod symbol;
 mod unavailable;
 mod walk;
@@ -219,6 +220,18 @@ impl Render for rift_protocol::mcp_edges::EdgesToolResult {
             symbol::edges(out, symbol, self.context.as_ref())?;
         }
         Ok(())
+    }
+}
+
+impl Render for rift_protocol::mcp_sources::SourcesToolResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
+    /// Writes each source in request order: its address, lines and page, the context line, an
+    /// empty line, then its lines as they are, a blank line between two sources.
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        sources::render(out, self)
     }
 }
 

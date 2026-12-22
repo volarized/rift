@@ -418,6 +418,10 @@ fn edge_read_corpus() -> Vec<(&'static str, Value)> {
             "flows",
             json!({ "from": TRAVERSAL_CALLER, "to": TRAVERSAL_CALLEE }),
         ),
+        (
+            "sources",
+            json!({ "source": "rift://source?namespace=local&path=lib.rs" }),
+        ),
     ]
 }
 
