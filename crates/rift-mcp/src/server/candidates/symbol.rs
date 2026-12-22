@@ -1,5 +1,6 @@
 mod edge_answer;
 mod edges_of_source;
+mod library;
 mod remote_edges;
 
 use super::RiftMcp;
@@ -21,7 +22,25 @@ impl RiftMcp {
     /// Reads selected candidates from one accepted workspace publication or released source.
     pub(in crate::server) async fn read_symbols(
         &self,
+        params: SymbolsRequest,
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
+        self.read_symbols_with(params, false).await
+    }
+
+    /// Reads symbols like [`Self::read_symbols`], and gives an address of the standard library
+    /// that the project only uses the candidate the global index holds. Only the `symbols`
+    /// tool asks; reads that place other symbols never wait on the global index.
+    pub(in crate::server) async fn read_symbols_with_libraries(
+        &self,
+        params: SymbolsRequest,
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
+        self.read_symbols_with(params, true).await
+    }
+
+    async fn read_symbols_with(
+        &self,
         mut params: SymbolsRequest,
+        libraries: bool,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
             .map_err(read_failure)?;
@@ -57,7 +76,8 @@ impl RiftMcp {
                     )
                     .await?;
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
-                self.symbols_in_publication(&resolved, params).await?
+                self.symbols_in_publication(&resolved, params, libraries)
+                    .await?
             };
             Ok(answer)
         }))
@@ -103,6 +123,14 @@ impl RiftMcp {
             &mut revision,
         )
         .map_err(read_failure)?;
+        crate::global::served_release(
+            resolved.published.reads.dependency_context(),
+            owner,
+            registry.as_ref(),
+            revision.as_ref(),
+            &configuration.registries,
+        )
+        .map_err(|_| unserved_target(owner))?;
         params.revision = Some(match revision {
             Some(revision) => revision,
             None => {
@@ -111,7 +139,9 @@ impl RiftMcp {
                 ));
             }
         });
-        let Json(mut answer) = self.symbols_in_publication(&resolved, params).await?;
+        let Json(mut answer) = self
+            .symbols_in_publication(&resolved, params, false)
+            .await?;
         answer.warnings.extend(resolved.context_pending.clone());
         Ok(Json(answer))
     }
@@ -159,6 +189,7 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsRequest,
+        libraries: bool,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let remote = !params.context.is_local()
             || params.source.as_ref().is_some_and(|source| {
@@ -166,23 +197,34 @@ impl RiftMcp {
             });
         if remote {
             let configuration = resolved.published.configuration.global_configuration();
-            let client = self
+            let slot = self
                 .global
                 .client(&configuration)
                 .await
-                .map_err(read_failure)?
-                .with_read_context(
-                    crate::global::importer_context(resolved.published.reads.dependency_context())
-                        .map_err(read_failure)?,
-                )
                 .map_err(read_failure)?;
+            let client = crate::global::served_client(
+                &slot,
+                resolved.published.reads.dependency_context(),
+                &configuration.registries,
+            )
+            .map_err(read_failure)?;
             let deadline = self.request_deadline().await;
             let answer =
                 within_deadline(deadline, "symbols", client.symbols_with_evidence(&params)).await?;
             return Ok(Json(answer.value));
         }
-        self.current_tree_read(resolved, move |reads| candidate_read(reads, &params))
-            .await
+        let mut answer = self
+            .current_tree_read(resolved, {
+                let params = params.clone();
+                move |reads| candidate_read(reads, &params)
+            })
+            .await?;
+        if libraries {
+            let deadline = self.request_deadline().await;
+            self.read_project_libraries(resolved, &params, &mut answer.0, deadline.at())
+                .await;
+        }
+        Ok(answer)
     }
 
     /// Reads the edges of each selected candidate from its accepted publication.
@@ -319,16 +361,16 @@ impl RiftMcp {
                     .configuration
                     .accepted_for_tool(super::wire::ErrorPhase::Read)?;
                 let configuration = resolved.published.configuration.global_configuration();
+                let dependencies = resolved.published.reads.dependency_context();
+                release::served_flow(&params, dependencies, &configuration.registries)?;
                 let client =
                     within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
-                let client = client
-                    .with_read_context(
-                        crate::global::importer_context(
-                            resolved.published.reads.dependency_context(),
-                        )
-                        .map_err(read_failure)?,
-                    )
-                    .map_err(read_failure)?;
+                let client = crate::global::served_client(
+                    &client,
+                    resolved.published.reads.dependency_context(),
+                    &configuration.registries,
+                )
+                .map_err(read_failure)?;
                 let mut answer = within_deadline(deadline, "flows", client.flows(&params)).await?;
                 answer
                     .warnings_mut()
@@ -676,6 +718,24 @@ fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
 }
 
 /// The refusal of a release read that established no release.
+/// The answer for a target the global index does not serve: the one of a library that no
+/// reader holds, with no request made.
+pub(in crate::server::candidates) fn unserved_target(
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
+) -> super::ToolFailure {
+    let release = match owner.namespace_iri() {
+        Ok(release) => release,
+        Err(error) => return read_failure(error),
+    };
+    read_failure(SymbolUnavailableReason::NoResultsFound.read_error(
+        "select release",
+        &SymbolReadErrorContext {
+            release,
+            ..SymbolReadErrorContext::new("release selection")
+        },
+    ))
+}
+
 fn unavailable_release(release: &str) -> super::ToolFailure {
     read_failure(SymbolUnavailableReason::ExactRelease.read_error(
         "select release",
@@ -834,7 +894,7 @@ mod tests {
         assert!(current.published.preparation.is_none());
         let params = request()?;
         let accepted = server
-            .symbols_in_publication(&current, params.clone())
+            .symbols_in_publication(&current, params.clone(), false)
             .await?
             .0;
         let [
@@ -903,7 +963,10 @@ mod tests {
         )?;
         assert_eq!(
             accepted,
-            server.symbols_in_publication(&stale, params).await?.0
+            server
+                .symbols_in_publication(&stale, params, false)
+                .await?
+                .0
         );
         Ok(())
     }

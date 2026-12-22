@@ -4187,6 +4187,42 @@ fn symbols_text_of_a_rust_function_has_doc_edges_and_preview() {
 }
 
 #[test]
+fn symbols_text_of_a_standard_library_function_has_callers_and_inner_function() {
+    let function = "rift://symbol/rust/std/fs#read_to_string";
+    let edge = |kind: &str, symbol: &str, path: &str, line: u64| json!({"kind": kind, "symbol": symbol, "path": path, "line": line});
+    let answer = symbols_wire(&json!([{
+        "symbol": function,
+        "name": "read_to_string",
+        "sources": [{
+            "source": "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496",
+            "path": "std/src/fs.rs", "line": 382, "kind": "function", "visibility": "pub",
+            "documentation": "Reads the entire contents of a file into a string.",
+            "edges": {
+                "in": {"total": 2, "items": [
+                    edge("calls", "rift://symbol/rust/example_project/config#load_config", "src/config.rs", 11),
+                    edge("contains", "rift://symbol/rust/std/fs", "std/src/lib.rs", 628),
+                ]},
+                "out": {"total": 3, "items": [
+                    edge("contains", "rift://symbol/rust/std/fs#read_to_string/inner", "std/src/fs.rs", 383),
+                    edge("calls", "rift://symbol/rust/std/fs#read_to_string/inner", "std/src/fs.rs", 383),
+                    edge("has_type", "rift://symbol/rust/std/path#Path", "std/src/path.rs", 2356),
+                ]},
+            },
+            "preview": "pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n    fn inner(path: &Path) -> io::Result<String> {\n        let mut file = File::open(path)?;",
+            "lines": 3,
+        }],
+        "page": 1, "pages": 1,
+    }]));
+    let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    assert!(!text.contains('\t'), "{text:?}");
+    assert_eq!(
+        text,
+        "rift://symbol/rust/std/fs#read_to_string\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496 :\n    doc: Reads the entire contents of a file into a string.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_config | src/config.rs:11\n        contains | rift://symbol/rust/std/fs                             | std/src/lib.rs:628\n      out 3/3:\n        contains | rift://symbol/rust/std/fs#read_to_string/inner        | std/src/fs.rs:383\n        calls    | rift://symbol/rust/std/fs#read_to_string/inner        | std/src/fs.rs:383\n        has_type | rift://symbol/rust/std/path#Path                      | std/src/path.rs:2356\n    preview:\n      pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n          fn inner(path: &Path) -> io::Result<String> {\n              let mut file = File::open(path)?;\n"
+    );
+}
+
+#[test]
 fn symbols_text_of_a_typescript_label_lists_three_sources() {
     let contains = |path: &str| {
         json!({"in": {"total": 1, "items": [{"kind": "contains",
