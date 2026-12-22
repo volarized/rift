@@ -37,7 +37,7 @@ use crate::repository::{
     ConfigurationHold, RepositoryServing, discover_common_directory, held_configuration,
 };
 use crate::server::EngineHold;
-use crate::storage::WorkspaceStorage;
+use crate::storage::{RepositoryDatabases, WorkspaceStorage};
 use crate::validation::IndexSupervisor;
 use crate::validation::{ConfigurationFingerprint, ConfigurationState, configuration_fingerprint};
 
@@ -176,6 +176,7 @@ async fn serve_repository(
         build_gate: AsyncMutex::new(()),
         release_gate: AsyncMutex::new(()),
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
+        databases: Arc::default(),
         stopped_readings: std::sync::Mutex::default(),
         restart: ServerRestart::default(),
     });
@@ -279,6 +280,8 @@ struct RepositoryWorkspace {
     supervisor: IndexSupervisor,
     engines: Arc<EngineHold>,
     database: Arc<rift_index::WorkspaceDatabase>,
+    /// Registration retained through a cancelled or completed workspace build.
+    _database_use: Option<Arc<()>>,
     logs: Arc<rift_tracing::LogStore>,
     /// The consumer writing the records that name this workspace into `logs`, when the
     /// process runs a routing log drain.
@@ -321,6 +324,7 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     workspaces: AsyncMutex<
         std::collections::BTreeMap<std::path::PathBuf, Arc<OnceCell<RepositoryWorkspace>>>,
     >,
+    databases: Arc<RepositoryDatabases>,
     /// The database readings of the workspaces the process's stop closed.
     stopped_readings: std::sync::Mutex<StoppedReadings>,
     /// Set when the process stops to restart on a change of the main worktree's `rift.toml`.
@@ -856,8 +860,13 @@ impl RepositoryWorkspaceRegistry {
             cause = "oldest",
             "workspace shutdown started"
         );
-        if let Err(error) =
-            stop_repository_workspace(workspace, started + WORKSPACE_STOP_BOUND).await
+        if let Err(error) = stop_repository_workspace(
+            &self.databases,
+            root,
+            workspace,
+            started + WORKSPACE_STOP_BOUND,
+        )
+        .await
         {
             rift_tracing::warn!(
                 component = "mcp",
@@ -941,11 +950,12 @@ impl RepositoryWorkspaceRegistry {
             .map_err(|_| Self::stopping())?
             .map_err(|_| WORKSPACE_HELD)?;
         let lease = Arc::new(lease);
-        let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease)))
+        let storage = WorkspaceStorage::open_shared(&root, Arc::clone(&lease), &self.databases)
             .await
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
         drop(gate);
         let database = storage.database();
+        let database_use = storage.database_use();
         let logs = storage.logs();
         // A stop wins over a build in progress: the build ends at once and its storage
         // closes inside the workspace stop bound.
@@ -969,7 +979,7 @@ impl RepositoryWorkspaceRegistry {
                     (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"),
                 ),
             };
-            close_refused_storage(&database, &logs, deadline).await;
+            close_refused_storage(&self.databases, &root, &database, &logs, deadline).await;
             return Err(refusal);
         };
         self.warn_ignored_server_selection(&root, &server).await;
@@ -1001,6 +1011,7 @@ impl RepositoryWorkspaceRegistry {
             supervisor,
             engines,
             database,
+            _database_use: database_use,
             logs,
             log_consumer: AsyncMutex::new(log_consumer),
             stop: service_stop,
@@ -1066,16 +1077,19 @@ impl RepositoryWorkspaceRegistry {
             if cell.get().is_none() {
                 continue;
             }
-            let root = root.display().to_string();
-            let workspace = root.clone();
+            let databases = Arc::clone(&self.databases);
+            let workspace = root.display().to_string();
+            let root_label = workspace.clone();
             let stop = rift_tracing::traced!(
                 component = "mcp",
                 operation = "server.stop",
-                root = root,
+                root = root_label,
                 workspace = workspace,
                 async move {
                     let outcome = match cell.get() {
-                        Some(workspace) => stop_repository_workspace(workspace, deadline).await,
+                        Some(workspace) => {
+                            stop_repository_workspace(&databases, &root, workspace, deadline).await
+                        }
                         None => Ok(()),
                     };
                     drop(tokio::task::spawn_blocking(move || drop(cell)));
@@ -1384,7 +1398,9 @@ impl RepositoryWorkspaceRegistry {
                 cause,
                 "workspace shutdown started"
             );
-            if let Err(error) = stop_repository_workspace(workspace, deadline).await {
+            if let Err(error) =
+                stop_repository_workspace(&self.databases, &root, workspace, deadline).await
+            {
                 rift_tracing::warn!(
                     component = "mcp",
                     %error,
@@ -1420,7 +1436,7 @@ async fn removed_roots(roots: Vec<PathBuf>) -> std::collections::BTreeSet<PathBu
 /// `deadline`.
 ///
 /// The steps keep the order of a workspace server's stop. The engines, the supervisor,
-/// then the index database stops by [`WORKSPACE_LOG_FLUSH_RESERVE`] and
+/// then the last workspace closes the index pool by [`WORKSPACE_LOG_FLUSH_RESERVE`] and
 /// [`WORKSPACE_DATABASE_STOP_RESERVE`] before `deadline`; the index closes after the
 /// supervisor, since the supervisor writes it. The log consumer's final flush follows, by
 /// [`WORKSPACE_DATABASE_STOP_RESERVE`] before `deadline`, writing the records of those
@@ -1428,13 +1444,15 @@ async fn removed_roots(roots: Vec<PathBuf>) -> std::collections::BTreeSet<PathBu
 /// each costs its connection's close; an index worker held past its own bound leaves the
 /// flush and the metrics close their reserves.
 async fn stop_repository_workspace(
+    databases: &RepositoryDatabases,
+    root: &Path,
     workspace: &RepositoryWorkspace,
     deadline: Instant,
 ) -> Result<(), RiftError> {
     workspace.stop.cancel();
     let flush_deadline = reserved_before(deadline, WORKSPACE_DATABASE_STOP_RESERVE);
     let indexing_deadline = reserved_before(flush_deadline, WORKSPACE_LOG_FLUSH_RESERVE);
-    let indexing = stop_workspace_indexing(workspace, indexing_deadline).await;
+    let indexing = stop_workspace_indexing(databases, root, workspace, indexing_deadline).await;
     let log_consumer = workspace.log_consumer.lock().await.take();
     if let Some(consumer) = log_consumer {
         consumer.stop(flush_deadline).await;
@@ -1447,15 +1465,17 @@ async fn stop_repository_workspace(
     outcome
 }
 
-/// Closes the index and metrics databases of a workspace refused before it served, by
+/// Releases the index pool and closes the metrics database of a refused workspace, by
 /// `deadline`. A close that fails or outlasts `deadline` is recorded; the workers then keep
 /// the store lease until they end.
 async fn close_refused_storage(
-    database: &rift_index::WorkspaceDatabase,
+    databases: &RepositoryDatabases,
+    root: &Path,
+    database: &Arc<rift_index::WorkspaceDatabase>,
     logs: &rift_tracing::LogStore,
     deadline: Instant,
 ) {
-    if let Err(error) = database.shutdown(deadline).await {
+    if let Err(error) = databases.release(root, database, deadline).await {
         rift_tracing::warn!(
             component = "mcp",
             %error,
@@ -1477,13 +1497,15 @@ fn reserved_before(deadline: Instant, reserve: Duration) -> Instant {
     deadline.checked_sub(reserve).unwrap_or(deadline)
 }
 
-/// Stops one workspace's engines and index supervisor, then closes its index database,
+/// Stops one workspace's engines and index supervisor, then releases its index pool,
 /// by `deadline`.
 ///
 /// The supervisor's cancellation is requested before any engine is asked to leave, so an
 /// index build in progress ends at once instead of running while the language servers
 /// shut down.
 async fn stop_workspace_indexing(
+    databases: &RepositoryDatabases,
+    root: &Path,
     workspace: &RepositoryWorkspace,
     deadline: Instant,
 ) -> Result<(), RiftError> {
@@ -1497,7 +1519,7 @@ async fn stop_workspace_indexing(
             .source(error)
             .error()
     });
-    let index = workspace.database.shutdown(deadline).await;
+    let index = databases.release(root, &workspace.database, deadline).await;
     let database = index.map_err(|error| {
         errors::mcp::http_serve_failed()
             .operation("SQLite worker shutdown")
@@ -2723,15 +2745,16 @@ mod tests {
         Ok(())
     }
 
-    /// Three worktrees are synced at once while a linked one's build keeps the collection
-    /// lane: the main worktree and the other linked one answer queued, the one asked last first, no request is refused,
-    /// and all three end done, the held one first.
+    /// Three worktrees are synced at once while the main worktree's build, which takes
+    /// several turns, keeps the collection lane: the two linked worktrees, which build as
+    /// overlays of it, answer queued, the one asked last first, no request is refused, and
+    /// all three end done, the held one first.
     #[tokio::test]
     async fn syncs_over_the_build_limit_queue() -> Result<(), Box<dyn std::error::Error>> {
         use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
 
         let _log = diagnostic_log()?;
-        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let (_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let second_parent = tempfile::tempdir()?;
         let second = add_linked_worktree(&main, second_parent.path())?;
         let third_parent = tempfile::tempdir()?;
@@ -2743,13 +2766,13 @@ mod tests {
             max_revisions: Some(1),
         };
 
-        let held = crate::collection_gate::test_hold::hold_after_first_turn(&linked);
-        let first = crate::request_index_sync(&lock, &linked, request())
+        let held = crate::collection_gate::test_hold::hold_after_first_turn(&main);
+        let first = crate::request_index_sync(&lock, &main, request())
             .await
             .map_err(|failure| failure.to_string())?;
         // The first build keeps the lane once its first turn is over and its next waits.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while !crate::collection_gate::test_hold::blocked(&linked) {
+        while !crate::collection_gate::test_hold::blocked(&main) {
             if tokio::time::Instant::now() >= deadline {
                 return Err("the held sync must take the lane and wait for its next turn".into());
             }
@@ -2758,7 +2781,7 @@ mod tests {
         // Each queued sync stays held until its turn, so each end is observed alone.
         let second_held = crate::collection_gate::test_hold::hold(&second);
         let third_held = crate::collection_gate::test_hold::hold(&third);
-        let mut line = vec![(&linked, first)];
+        let mut line = vec![(&main, first)];
         // Asked worktrees go newest first: both answer place 1, and the one asked last
         // runs before the one asked earlier (rank in `CollectionGate::place`).
         let second_status = crate::request_index_sync(&lock, &second, request())
@@ -3186,6 +3209,46 @@ mod tests {
         Ok((directory, linked_parent, main, linked))
     }
 
+    /// As [`main_and_edited_linked_worktree`], over a tree large enough that a few changed
+    /// files stay an overlay of the main worktree's index.
+    fn main_and_edited_linked_worktree_of_many_files() -> Result<
+        (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(main.join("wide.rs"), "pub fn wide() {}\n")?;
+        let mut files = vec![
+            "Cargo.toml".to_owned(),
+            "lib.rs".to_owned(),
+            "wide.rs".to_owned(),
+        ];
+        files.push("rift.toml".to_owned());
+        for number in 0..24 {
+            let name = format!("extra{number}.rs");
+            std::fs::write(main.join(&name), format!("pub fn extra{number}() {{}}\n"))?;
+            files.push(name);
+        }
+        let files = files.iter().map(String::as_str).collect::<Vec<_>>();
+        settle(&main, &files)?;
+        rift_history::fixture::commit_all(&main, "add the shared files");
+        let linked_parent = tempfile::tempdir()?;
+        let linked = add_linked_worktree(&main, linked_parent.path())?;
+        settle(&linked, &files)?;
+        rift_history::fixture::git(&linked, &["update-index", "--refresh"]);
+        std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
+        Ok((directory, linked_parent, main, linked))
+    }
+
     /// The linked worktree read and parsed `lib.rs` alone: every other file is the one the
     /// main worktree holds, and the index is what a cold build of the linked tree holds.
     async fn assert_linked_read_only_the_changed_file(
@@ -3264,6 +3327,105 @@ mod tests {
         Ok(())
     }
 
+    /// The published index of the served worktree at `root`.
+    async fn served_index(
+        server: &HttpServer,
+        root: &Path,
+    ) -> Result<Arc<rift_index::WorkspaceIndex>, Box<dyn std::error::Error>> {
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(root)
+            .cloned()
+            .ok_or("the worktree is served")?;
+        let workspace = cell.get().ok_or("the worktree is built")?;
+        Ok(workspace.server.published_index().await)
+    }
+
+    /// When the main worktree commits, a linked worktree that lies over its index rebases
+    /// onto the new publication: it answers for the commit it holds, takes the files the
+    /// commit changed from the new base, and the base it held is freed.
+    #[tokio::test]
+    async fn a_worktree_rebases_onto_main_when_main_commits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) =
+            main_and_edited_linked_worktree_of_many_files()?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let (old_base, old_revision) = {
+            let linked_index = served_index(&server, &linked).await?;
+            let base = linked_index
+                .base()
+                .ok_or("the linked worktree lies over the main worktree's index")?;
+            (Arc::downgrade(base.index()), base.index().tree_revision())
+        };
+
+        // Main uncommitted edit: its own index publishes and no worktree rebases.
+        std::fs::write(main.join("wide.rs"), "pub fn maple() {}\n")?;
+        std::fs::write(main.join("fresh.rs"), "pub fn fresh() {}\n")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while served_index(&server, &main)
+            .await?
+            .symbols("maple")?
+            .is_empty()
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the main worktree did not publish its edit".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            old_base.upgrade().is_some(),
+            "an uncommitted edit of main rebases no worktree"
+        );
+
+        // Main commits; the linked worktree checks the changed file out of that commit.
+        rift_history::fixture::commit_all(&main, "main moves");
+        let commit = rift_history::Repository::open(&main)?
+            .resolve("HEAD")?
+            .commit_id();
+        rift_history::fixture::git(&linked, &["checkout", &commit, "--", "wide.rs"]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let linked_index = served_index(&server, &linked).await?;
+            let rebased = linked_index
+                .base()
+                .is_some_and(|base| base.index().tree_revision() != old_revision);
+            if rebased && old_base.upgrade().is_none() && !linked_index.symbols("maple")?.is_empty()
+            {
+                assert!(
+                    linked_index.symbols("fresh")?.is_empty(),
+                    "the linked worktree holds no file main added"
+                );
+                assert!(
+                    !linked_index.symbols("cedar")?.is_empty(),
+                    "the linked worktree keeps its own edit"
+                );
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "the linked worktree did not rebase: base={:?} base_alive={}",
+                    linked_index.base().map(|base| base.index().tree_revision()),
+                    old_base.upgrade().is_some()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// The symbols a search answers on the worktree at `root`, `input`
     /// naming the retrieval input: `query` for ranked text, `pattern` for a regex;
     async fn searched_sources(
@@ -3284,10 +3446,11 @@ mod tests {
         let statement = format!(
             "SELECT ?name {{ SERVICE :search {{ ?hit :{input} '{text}'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
         );
+        let context = worktree_context(root)?;
         let response = service
             .call_tool(
                 CallToolRequestParams::new("search").with_arguments(
-                    serde_json::json!({"query": statement})
+                    serde_json::json!({"query": statement, "context": context})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,
@@ -4094,6 +4257,350 @@ mod tests {
         Ok(held)
     }
 
+    /// A committed main worktree of settled files under the default workspace limit, and
+    /// `count` linked worktrees of it that each change `lib.rs` alone.
+    fn main_and_many_linked_worktrees(
+        main_parent: &Path,
+        linked_parent: &Path,
+        count: usize,
+    ) -> Result<(std::path::PathBuf, Vec<std::path::PathBuf>), Box<dyn std::error::Error>> {
+        const EXTRA: usize = 24;
+        let padding = format!("// {}\n", "padding ".repeat(24));
+        let main = std::fs::canonicalize(main_parent)?;
+        crate::server::hermetic_workspace(&main, "")?;
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            main.join("lib.rs"),
+            format!("pub fn amber() {{}}\n{padding}"),
+        )?;
+        let mut files = vec![
+            "Cargo.toml".to_owned(),
+            "lib.rs".to_owned(),
+            "rift.toml".to_owned(),
+        ];
+        for number in 0..EXTRA {
+            let name = format!("extra{number}.rs");
+            std::fs::write(
+                main.join(&name),
+                format!("pub fn extra{number}() {{}}\n{padding}"),
+            )?;
+            files.push(name);
+        }
+        let files = files.iter().map(String::as_str).collect::<Vec<_>>();
+        rift_history::fixture::init(&main);
+        settle(&main, &files)?;
+        rift_history::fixture::commit_all(&main, "add the shared files");
+        let mut linked = Vec::new();
+        for number in 0..count {
+            let root = linked_parent.join(format!("worktree{number}"));
+            rift_history::fixture::git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    root.to_str().ok_or("temporary path is UTF-8")?,
+                    "HEAD",
+                ],
+            );
+            settle(&root, &files)?;
+            rift_history::fixture::git(&root, &["update-index", "--refresh"]);
+            std::fs::write(
+                root.join("lib.rs"),
+                format!("pub fn worktree{number}() {{}}\n{padding}"),
+            )?;
+            linked.push(std::fs::canonicalize(root)?);
+        }
+        Ok((main, linked))
+    }
+
+    /// A linked worktree whose index builds in the background, found within thirty seconds.
+    async fn building_linked_worktree(
+        registry: &super::RepositoryWorkspaceRegistry,
+        main: &Path,
+    ) -> Result<std::path::PathBuf, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let cells = registry
+                .workspaces
+                .lock()
+                .await
+                .iter()
+                .map(|(root, cell)| (root.clone(), Arc::clone(cell)))
+                .collect::<Vec<_>>();
+            for (root, cell) in cells {
+                if root != main
+                    && let Some(workspace) = cell.get()
+                    && workspace.server.preparation_runs().await
+                {
+                    return Ok(root);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("no linked worktree was observed building".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Every held linked worktree lays its index over main's one base generation, the held
+    /// workspaces share one index pool, and the held worktrees own together no more than
+    /// twice what main owns.
+    async fn assert_held_worktrees_share_main_base(
+        registry: &super::RepositoryWorkspaceRegistry,
+        main: &Path,
+        held: &[std::path::PathBuf],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut pools = std::collections::BTreeSet::new();
+        let mut indexes = Vec::new();
+        for root in std::iter::once(main).chain(held.iter().map(std::path::PathBuf::as_path)) {
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(root)
+                .cloned()
+                .ok_or("every held worktree is served")?;
+            let workspace = cell.get().ok_or("every held worktree is built")?;
+            pools.insert(Arc::as_ptr(&workspace.database.readings()));
+            indexes.push(workspace.server.published_index().await);
+        }
+        assert_eq!(pools.len(), 1, "every held worktree reports one index pool");
+        let (main_index, overlays) = indexes.split_first().ok_or("main is held")?;
+        assert!(main_index.base().is_none(), "main builds whole");
+        let mut owned = 0;
+        let mut generations = std::collections::BTreeSet::new();
+        for (number, index) in overlays.iter().enumerate() {
+            let base = index
+                .base()
+                .ok_or_else(|| format!("held worktree {number} is an overlay"))?;
+            assert!(
+                Arc::ptr_eq(base.index(), main_index),
+                "held worktree {number} lays over main's index"
+            );
+            generations.insert(base.generation());
+            owned += index.owned_bytes();
+        }
+        assert_eq!(generations.len(), 1, "one base generation: {generations:?}");
+        assert!(
+            owned <= 2 * main_index.owned_bytes(),
+            "fifteen worktrees own {owned} bytes, main owns {}",
+            main_index.owned_bytes()
+        );
+        Ok(())
+    }
+
+    /// Nineteen worktrees of one repository, main and eighteen linked ones, served under the
+    /// default limit of sixteen held workspaces. Reads of every linked worktree start at
+    /// once; fifteen are admitted beside main and the rest are refused. A worktree is
+    /// observed building in the background, and a read of it and a read of main each answer
+    /// within `[server] readiness_timeout`. Every held linked worktree then lays its index
+    /// over main's one base generation, the held workspaces share one index pool, and the
+    /// held worktrees own together no more than twice what main owns.
+    #[tokio::test]
+    async fn nineteen_worktrees_share_one_base() -> Result<(), Box<dyn std::error::Error>> {
+        const HELD_LINKED: usize = 15;
+        const LINKED: usize = 18;
+        let directory = tempfile::tempdir()?;
+        let parent = tempfile::tempdir()?;
+        let (main, linked) =
+            main_and_many_linked_worktrees(directory.path(), parent.path(), LINKED)?;
+        let server = repository_server(&main).await?;
+        assert_eq!(
+            server.server_configuration().workspaces,
+            rift_protocol::configuration::SERVER_WORKSPACES_DEFAULT,
+            "the default limit is in force"
+        );
+        let readiness = Duration::from_millis(
+            server
+                .server_configuration()
+                .readiness_timeout
+                .milliseconds(),
+        );
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let timed = |root: std::path::PathBuf, name: String| {
+            let server = &server;
+            async move {
+                let started = tokio::time::Instant::now();
+                let found = repository_symbol(server, &root, &name).await;
+                (
+                    root,
+                    started.elapsed(),
+                    found.map(|_| ()).map_err(|error| error.to_string()),
+                )
+            }
+        };
+        let starts = futures_util::future::join_all(
+            linked
+                .iter()
+                .enumerate()
+                .map(|(number, root)| timed(root.clone(), format!("worktree{number}"))),
+        );
+        // A worktree whose index builds in the background, found while the starts run.
+        let during_builds = async {
+            let building = building_linked_worktree(registry, &main).await?;
+            let number = linked
+                .iter()
+                .position(|root| *root == building)
+                .ok_or("the building worktree is a linked one")?;
+            let reads = Box::pin(futures_util::future::join(
+                timed(building, format!("worktree{number}")),
+                timed(main.clone(), "amber".to_owned()),
+            ))
+            .await;
+            Ok::<_, String>(reads)
+        };
+        let (starts, during_builds) = tokio::join!(starts, during_builds);
+        let (building_read, main_read) = during_builds?;
+        for (root, elapsed, found) in [building_read, main_read] {
+            found.map_err(|error| format!("{}: {error}", root.display()))?;
+            assert!(
+                elapsed < readiness,
+                "{} answered in {elapsed:?} during the builds, readiness_timeout is {readiness:?}",
+                root.display()
+            );
+        }
+        let held = starts
+            .iter()
+            .filter(|(_, _, found)| found.is_ok())
+            .map(|(root, elapsed, _)| {
+                assert!(
+                    *elapsed < readiness,
+                    "{} answered in {elapsed:?}, readiness_timeout is {readiness:?}",
+                    root.display()
+                );
+                root.clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), HELD_LINKED, "fifteen linked worktrees are held");
+        assert_eq!(
+            registry.workspaces.lock().await.len(),
+            HELD_LINKED + 1,
+            "main and fifteen linked worktrees are held: sixteen workspaces"
+        );
+        assert_held_worktrees_share_main_base(registry, &main, &held).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Reads take their own slots (D22): with every build slot of the shared executor held,
+    /// as when background indexing occupies them, a read of main and a read of an indexed
+    /// linked worktree each answer within `[server] readiness_timeout`.
+    #[tokio::test]
+    async fn reads_answer_while_every_build_slot_is_held() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let readiness = Duration::from_millis(
+            server
+                .server_configuration()
+                .readiness_timeout
+                .milliseconds(),
+        );
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let slots = u32::try_from(server.server_configuration().num_workers)?;
+        let builds = registry
+            .lanes
+            .collection
+            .operations
+            .acquire_many(slots)
+            .await?;
+        for (root, name) in [(&main, "amber"), (&linked, "cedar")] {
+            let started = tokio::time::Instant::now();
+            let _ = repository_symbol(&server, root, name).await?;
+            assert!(
+                started.elapsed() < readiness,
+                "{} answered in {:?} with every build slot held",
+                root.display(),
+                started.elapsed()
+            );
+        }
+        drop(builds);
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Main and two linked worktrees share one pool reading. Stopping main releases its
+    /// election while both linked worktrees keep using the pool; the last stop closes it.
+    #[tokio::test]
+    async fn main_and_two_worktrees_share_one_pool_until_the_last_workspace_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let second_parent = tempfile::tempdir()?;
+        let second = add_linked_worktree(&main, second_parent.path())?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let _ = repository_symbol(&server, &second, "amber").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("the repository registry is retained")?;
+        let mut cells = Vec::new();
+        for root in [&main, &linked, &second] {
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(root)
+                .cloned()
+                .ok_or("the workspace is served")?;
+            cells.push(cell);
+        }
+        let mut pools = std::collections::BTreeSet::new();
+        let mut metrics = std::collections::BTreeSet::new();
+        for cell in &cells {
+            let workspace = cell.get().ok_or("the workspace is built")?;
+            pools.insert(Arc::as_ptr(&workspace.database.readings()));
+            metrics.insert(Arc::as_ptr(&workspace.logs.readings()));
+        }
+        assert_eq!(pools.len(), 1, "three workspaces report one index pool");
+        assert_eq!(metrics.len(), 3, "each workspace keeps its metrics store");
+        let database = Arc::clone(&cells[0].get().ok_or("main is built")?.database);
+
+        for (position, root) in [&main, &linked, &second].into_iter().enumerate() {
+            registry.workspaces.lock().await.remove(root);
+            let workspace = cells[position].get().ok_or("the workspace is built")?;
+            super::stop_repository_workspace(
+                &registry.databases,
+                root,
+                workspace,
+                tokio::time::Instant::now() + STEP_MAX,
+            )
+            .await?;
+            let _lease = crate::claim(root).expect("the stopped workspace releases its election");
+            if position < 2 {
+                drop(database.hold_connection().await?);
+                let _ = repository_symbol(&server, &second, "amber").await?;
+            }
+        }
+        assert!(
+            database.compact_index(&|_| {}).await.is_err(),
+            "the last workspace closes the shared pool"
+        );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(STEP_MAX).await;
+        stopped?;
+        Ok(())
+    }
+
     /// A worktree whose folder is removed stops being served on the next release pass,
     /// active or not, and the process keeps serving the main worktree.
     ///
@@ -4394,6 +4901,7 @@ mod tests {
             build_gate: tokio::sync::Mutex::new(()),
             release_gate: tokio::sync::Mutex::new(()),
             workspaces: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            databases: Arc::default(),
             stopped_readings: std::sync::Mutex::default(),
             restart: super::ServerRestart::default(),
         })

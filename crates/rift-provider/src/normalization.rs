@@ -569,6 +569,23 @@ impl NormalizedGraph {
         &self.edges
     }
 
+    /// Keeps the edges `keep` accepts and drops every record, reference and candidate: a
+    /// reader of the edges of a few files holds none of the rest of the tree.
+    pub fn retain_edges_only(&mut self, keep: impl Fn(&NormalizedEdge) -> bool) {
+        self.edges.retain(|edge| keep(edge));
+        self.edges.shrink_to_fit();
+        self.records = Records::dense(Vec::new());
+        self.records_by_contribution = BTreeMap::new();
+        self.ordinals = None;
+        self.carried_membership = None;
+        self.candidates = Vec::new();
+        self.references = Vec::new();
+        self.reference_files = OnceLock::new();
+        self.edge_files = OnceLock::new();
+        self.candidate_files = OnceLock::new();
+        self.record_files = OnceLock::new();
+    }
+
     /// Positions in [`Self::references`] by the file that states each reference.
     #[must_use]
     pub fn reference_files(&self) -> &FileRuns {

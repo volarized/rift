@@ -1845,7 +1845,7 @@ impl RiftMcp {
             &lexical,
         );
         if let Some(peers) = options.peers.clone() {
-            peers.serve(&root, &published);
+            peers.serve(&root, &published, &validation);
             context.peers = Some(peers);
         }
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
@@ -3697,7 +3697,7 @@ impl RiftMcp {
     /// Whether the publication is a preparation still under way. A failed preparation, a
     /// failed watcher, or a stopped supervisor is no preparation under way: the
     /// reconciliation reports it.
-    async fn preparation_runs(&self) -> bool {
+    pub(crate) async fn preparation_runs(&self) -> bool {
         use std::sync::atomic::Ordering;
 
         let (current, failure) = read_published(&self.published).await.snapshot();
