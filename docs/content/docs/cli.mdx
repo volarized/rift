@@ -49,6 +49,23 @@ root.
 
 <CliCommand path="index sync" />
 
+`--worktree <WORKTREE>` selects a Git worktree name, `.` for the main worktree, or a folder
+inside a worktree. Repeat the option to sync several worktrees:
+
+```sh
+rift index sync --worktree agent-a --worktree codex-1
+```
+
+`--worktrees` syncs the newest worktrees up to `server.workspaces` in `rift.toml`.
+`--project <NAME>` selects a registered project; with `--projects`, `--worktrees` syncs the
+newest worktrees of every project:
+
+```sh
+rift index sync --worktrees
+rift index sync --project web --worktree codex-1
+rift index sync --projects --worktrees
+```
+
 ### rift index prune
 
 <CliCommand path="index prune" />
@@ -59,34 +76,17 @@ root.
 
 ### rift index info
 
-`rift index info` lists the current project, then each project and profile it serves as a
-child row named by its registration name, as in `|- docs`. Each row shows its index size, symbol
-and edge counts, and current indexing state. In a Git repository, the index size includes the
-shared repository index, which every worktree of that repository reads.
-
-With `--projects`, it lists every project folder the current project serves, with their worktrees,
-and adds the totals and the shared repository index. There, each row shows the size without the
-shared repository index, and the totals include every listed path and each shared index once.
-
-In text output, each parent row includes its own index and all descendants. A symbol or edge
-total is unknown if any member of that subtree has an unknown value for that column; the table
-shows unknown values as an em dash. Table sizes use decimal units rounded to one decimal.
-A shared repository index that a project and its profiles read counts once in their total.
-JSON keeps each path's own `bytes`, `symbols`, and `edges` and adds `total_bytes`, `total_symbols`,
-and `total_edges` for its subtree. Unknown JSON counts are `null`.
-While a sync runs, table and JSON counts use the live counts collected so far.
-
-The command reads the status of each row's running server once, all rows at the same time. While a
-server indexes, the row shows the phase, its file progress, the server's recent rate, and the time
-left at that rate, as in `preparing 512/2,944 files, 38 files/s, ~1m 04s`; before discovery
-finishes it shows the count so far, as in `discovering 1,204 files`. Once a batch of files is read
-and the server assembles it into the index, the row reads `assembling` with the batch's file count
-and no time left. While a server indexes, the symbol and edge columns show the counts it has
-collected so far, read at the moment of the call: symbols grow with each parsed batch, and edges
-come with each assembled batch. A count reads `unknown` until something was counted. A row with no
-running server reads `indexing` only while a `rift index sync` process holds its index.
-
 <CliCommand path="index info" />
+
+`rift index info` shows the current project, its profiles, its worktree count, and each project
+inside it as one row. `--worktrees` lists the current project's worktrees; `--projects` opens
+the projects inside it with their own profiles and worktrees:
+
+```sh
+rift index info
+rift index info --worktrees
+rift index info --projects
+```
 
 ## rift server
 

@@ -234,6 +234,111 @@ fn repository_with_worktrees() -> Result<
     Ok((directory, main, worktrees))
 }
 
+/// One repository reports the same indexed worktree count through the CLI and MCP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn info_map_and_server_status_agree_on_worktree_counts() -> TestResult {
+    use crate::workspace_client::{await_worktree_ready, resource_json, resource_text};
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rmcp::ServiceExt as _;
+    use rmcp::model::ReadResourceRequestParams;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    std::fs::write(
+        main.join("rift.toml"),
+        format!(
+            "{}[server]\nport = {port}\nworkspaces = 2\n",
+            crate::hermetic_search::HERMETIC_TABLES
+        ),
+    )?;
+    crate::global_api::configure_empty(&main)?;
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+    let shutdown = CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!(
+        "http://127.0.0.1:{}/api/mcp",
+        server.port(),
+    ));
+    let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+    await_worktree_ready(&client, "worktree=.").await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let map = loop {
+        let answer = client
+            .read_resource(ReadResourceRequestParams::new("rift://map"))
+            .await?;
+        let map = resource_json(&answer, "rift://map")?;
+        let rows = map["worktrees"].as_array().ok_or("map worktrees")?;
+        let indexed = rows
+            .iter()
+            .filter(|row| row["state"]["state"] == "indexed")
+            .count();
+        if indexed == 2
+            && rows.iter().all(|row| {
+                matches!(
+                    row["state"]["state"].as_str(),
+                    Some("indexed" | "not_indexed")
+                )
+            })
+        {
+            assert_eq!(rows.len(), 4, "{map}");
+            let text = resource_text(&answer, "rift://map")?;
+            assert!(
+                text.contains("worktrees (2/4 indexed, the 2 newest)"),
+                "{text}"
+            );
+            break map;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{map}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let rows = map["worktrees"].as_array().ok_or("map worktrees")?;
+    let indexed = rows
+        .iter()
+        .filter(|row| row["state"]["state"] == "indexed")
+        .count();
+    let info = json(&rift(
+        &main,
+        home.path(),
+        &["index", "info", "--worktrees", "--json"],
+    )?)?;
+    let status = json(&rift(&main, home.path(), &["server", "status", "--json"])?)?;
+    for counts in [&info["projects"][0]["worktrees"], &status["worktrees"]] {
+        assert_eq!(counts["indexed"], indexed, "{counts}");
+        assert_eq!(counts["total"], rows.len(), "{counts}");
+    }
+    assert_eq!(status["worktrees"]["limit"], 2, "{status}");
+    let info_text = rift(&main, home.path(), &["index", "info", "--worktrees"])?;
+    assert!(info_text.status.success(), "{info_text:?}");
+    let info_text = String::from_utf8(info_text.stdout)?;
+    assert!(info_text.contains("worktrees: 2/4 indexed"), "{info_text}");
+    let status_text = rift(&main, home.path(), &["server", "status"])?;
+    assert!(status_text.status.success(), "{status_text:?}");
+    let status_text = String::from_utf8(status_text.stdout)?;
+    assert!(status_text.contains("2/4 indexed"), "{status_text}");
+
+    client.cancel().await?;
+    shutdown.cancel();
+    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+    stopped?;
+    drop(guard);
+    Ok(())
+}
+
 /// A sync handed to a repository server that builds another worktree waits in its queue:
 /// the CLI in the third worktree prints the queued line with its place, then the result,
 /// and never refuses the sync.
