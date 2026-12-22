@@ -85,6 +85,19 @@ Parameters:
 - `page` - Page of the answer.
 - `max_results` - Entries per page.
 
+## sources
+
+Reads the code at a source address: a whole file or a byte range of it.
+
+Pass one address or a list of up to 100. The answers of the other tools contain these addresses.
+
+Parameters:
+
+- `context` - What to read, as `key=value` pairs joined by `&`.
+- `source` (required) - One source address, or a list of up to 100.
+- `page` - Page of each source.
+- `max_results` - Lines per page.
+
 ## symbols
 
 Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used).

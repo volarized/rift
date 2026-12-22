@@ -593,6 +593,22 @@ impl RiftMcp {
         ),
         RiftError,
     > {
+        let (commit, answer, _) = self.call_context_worktree(context).await?;
+        Ok((commit, answer))
+    }
+
+    /// [`Self::call_context`], with the folder of the worktree the context selects.
+    pub(in crate::server) async fn call_context_worktree(
+        &self,
+        context: Option<&rift_protocol::context::ReadContext>,
+    ) -> Result<
+        (
+            Option<rift_protocol::revision::Revision>,
+            rift_protocol::context::AnswerContext,
+            std::path::PathBuf,
+        ),
+        RiftError,
+    > {
         let root = self.root.clone();
         let context = context.cloned().unwrap_or_default();
         let resolved =
@@ -612,7 +628,11 @@ impl RiftMcp {
                 None
             }
         };
-        Ok((commit, resolved.answer()))
+        Ok((
+            commit,
+            resolved.answer(),
+            resolved.worktree().root().to_path_buf(),
+        ))
     }
 }
 

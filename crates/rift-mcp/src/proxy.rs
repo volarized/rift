@@ -4842,6 +4842,93 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn sources_read_each_address_from_the_project_its_selectors_name() -> TestResult {
+        use rmcp::ServiceExt as _;
+        let primary = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(primary.path(), "")?;
+        std::fs::write(primary.path().join("main.ts"), "export const root = 1;\n")?;
+        let root_server = crate::server::RiftMcp::build_settled(
+            primary.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let registered = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(registered.path(), "")?;
+        std::fs::write(
+            registered.path().join("index.ts"),
+            "export function known() { return 1; }\nexport const two = 2;\n",
+        )?;
+        let project_server = crate::server::RiftMcp::build_settled(
+            registered.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let proxy = named_proxy(primary.path(), registered.path())?;
+        let (root_half, root_client) = tokio::io::duplex(64 * 1024);
+        let (root_serving, root_running) = tokio::join!(
+            Box::pin(root_server.serve(root_half)),
+            Box::pin(().serve(root_client))
+        );
+        let root_serving = root_serving?;
+        proxy.upstream.lock().await.connected = Some(Upstream {
+            running: root_running?,
+            generation: 0,
+        });
+        let (project_half, project_client) = tokio::io::duplex(64 * 1024);
+        let (project_serving, project_running) = tokio::join!(
+            Box::pin(project_server.serve(project_half)),
+            Box::pin(().serve(project_client))
+        );
+        let project_serving = project_serving?;
+        proxy
+            .backends
+            .get("sample")
+            .ok_or("registered backend")?
+            .upstream
+            .lock()
+            .await
+            .connected = Some(Upstream {
+            running: project_running?,
+            generation: 0,
+        });
+        let request =
+            CallToolRequestParams::new("sources").with_arguments(serde_json::from_value(json!({
+                "source": [
+                    "rift://source?namespace=local&path=main.ts",
+                    "rift://source?namespace=local&project=sample&path=index.ts#0-37",
+                    "rift://source?namespace=local&project=sample&worktree=local&path=index.ts",
+                ]
+            }))?);
+        let CallToolResponse::Complete(answer) =
+            proxy.routed_read(&request).await?.ok_or("routed read")??
+        else {
+            return Err("complete sources answer".into());
+        };
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        let value = answer.structured_content.ok_or("structured sources")?;
+        let sources = value["sources"].as_array().ok_or("sources")?;
+        assert_eq!(sources.len(), 3, "{value}");
+        assert_eq!(sources[0]["text"], "export const root = 1;");
+        assert_eq!(
+            sources[0]["source"],
+            "rift://source?namespace=local&path=main.ts"
+        );
+        assert_eq!(sources[1]["text"], "export function known() { return 1; }");
+        assert_eq!(
+            sources[1]["source"],
+            "rift://source?namespace=local&project=sample&path=index.ts#0-37"
+        );
+        assert_eq!(sources[2]["last_line"], 2);
+        assert_eq!(
+            sources[2]["source"],
+            "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+        );
+        root_serving.cancel().await?;
+        project_serving.cancel().await?;
+        Ok(())
+    }
+
     async fn assert_registered_symbol_roots(
         proxy: &RiftProxy,
         registered: &std::path::Path,

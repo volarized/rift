@@ -31,6 +31,7 @@ pub mod map;
 pub mod mcp_edges;
 pub mod mcp_flows;
 mod mcp_projection;
+pub mod mcp_sources;
 pub mod mcp_symbol;
 pub mod message;
 pub mod occurrence;

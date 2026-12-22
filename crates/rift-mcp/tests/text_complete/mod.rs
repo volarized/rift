@@ -62,6 +62,7 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         EDGES_TOOL => edges_text_states(text, structured),
         FLOWS_TOOL => flows_text_states(text, structured),
         "change" => change_text_states(text, structured),
+        "sources" => sources_text_states(text, structured),
         other => Err(format!("no text check for the tool `{other}`")),
     };
     verdict.map_err(|failure| format!("{failure}\n--- text ---\n{text}"))
@@ -91,6 +92,41 @@ fn element_context(
         return Err(format!(
             "missing `{context}` and an empty line under `{element}`"
         ));
+    }
+    Ok(())
+}
+
+/// Checks a `sources` answer: each source opens with its address, its lines and its page, then
+/// the context line, an empty line and the text of the page.
+fn sources_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let sources = structured["sources"].as_array().ok_or("$.sources")?;
+    let context = context_line(structured)?;
+    let mut lines = text.lines();
+    for (index, source) in sources.iter().enumerate() {
+        if index > 0 && lines.next() != Some("") {
+            return Err("an empty line must separate two sources".to_owned());
+        }
+        let title = format!(
+            "{} | lines {}-{} | page {}/{}",
+            source["source"].as_str().ok_or("$.sources[].source")?,
+            source["first_line"],
+            source["last_line"],
+            source["page"],
+            source["pages"],
+        );
+        if lines.next() != Some(title.as_str()) {
+            return Err(format!("missing the title `{title}`"));
+        }
+        element_context(&mut lines, context.as_deref(), &title)?;
+        for expected in source["text"]
+            .as_str()
+            .ok_or("$.sources[].text")?
+            .split('\n')
+        {
+            if lines.next() != Some(expected) {
+                return Err(format!("missing the line `{expected}` of `{title}`"));
+            }
+        }
     }
     Ok(())
 }

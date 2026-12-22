@@ -163,8 +163,10 @@ async fn serves_tools_and_stops_on_external_cancel() -> TestResult {
         .iter()
         .map(|tool| tool.name.as_ref())
         .collect();
-    assert_eq!(names.len(), 6, "the surface contains exactly six tools");
-    for expected in ["change", "edges", "feedback", "flows", "search", "symbols"] {
+    assert_eq!(names.len(), 7, "the surface contains exactly seven tools");
+    for expected in [
+        "change", "edges", "feedback", "flows", "search", "sources", "symbols",
+    ] {
         assert!(
             names.contains(&expected),
             "{expected} missing from {names:?}"
@@ -623,7 +625,9 @@ async fn http_tools_list_preserves_object_output_unions() -> TestResult {
     names.sort();
     assert_eq!(
         names,
-        ["change", "edges", "feedback", "flows", "search", "symbols"]
+        [
+            "change", "edges", "feedback", "flows", "search", "sources", "symbols"
+        ]
     );
     for tool in &listing.tools {
         let output = tool
