@@ -18,7 +18,10 @@ The site is then available at <http://localhost:3000/rift/>.
 exports the served schemas, error registry, and CLI help from Rust. It captures the example
 project, resource reads, and tool responses from a local Rift MCP server. Run
 `cargo xtask docs-examples generate` to refresh only the example captures, or
-`cargo xtask docs-examples check` to compare them with a fresh capture.
+`cargo xtask docs-examples check` to compare them with a fresh capture. The recorded answers,
+`src/components/workspace-examples.generated.json`, are tracked in Git. The capture runs with
+`PATH=/usr/bin:/bin`, so no language server of the host changes them, and a Linux and a macOS
+capture are the same bytes. `just generate-check` fails when a fresh capture differs.
 
 Run `bun run build:static` once those files are available to reuse the generated artifacts.
 

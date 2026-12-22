@@ -4643,6 +4643,7 @@ dependencies = [
  "ruff_notebook",
  "ruff_text_size",
  "rusqlite",
+ "same-file",
  "schemars 1.2.3",
  "semver",
  "serde",

@@ -48,8 +48,9 @@ pub(crate) fn installed_command(
 }
 
 /// Installed server eligible for a recommendation. A pinned Cargo toolchain must
-/// answer its sysroot and contain rust-analyzer. The shared dependency runner bounds
-/// the single probe, honors static resolution, and starts no language server.
+/// answer its sysroot and contain rust-analyzer; a rustup proxy must have the component.
+/// The shared dependency runner bounds the single probe, honors static resolution,
+/// and starts no language server.
 pub(crate) fn recommended_command(
     manager: LspPackageManager,
     root: &Path,
@@ -57,13 +58,26 @@ pub(crate) fn recommended_command(
     dependencies: &DependenciesConfiguration,
 ) -> Option<CommandInput> {
     let command = installed_command(manager, root, search)?;
-    if manager == LspPackageManager::Cargo && command.program() == "rustup" {
+    if manager == LspPackageManager::Cargo
+        && (command.program() == "rustup" || rust_analyzer_is_rustup_proxy(root, search))
+    {
         let mut inputs = crate::dependency::FilesystemInputs::new(
             crate::dependency::ResolutionPolicy::from(dependencies),
-        );
+        )
+        .with_search_path(search);
         installed_cargo_server(&command, root, &mut inputs)?;
     }
     Some(command)
+}
+
+fn rust_analyzer_is_rustup_proxy(root: &Path, search: Option<&OsStr>) -> bool {
+    let Ok(analyzer) = which::which_in("rust-analyzer", search, root) else {
+        return false;
+    };
+    let Ok(rustup) = which::which_in("rustup", search, root) else {
+        return false;
+    };
+    same_file::is_same_file(analyzer, rustup).unwrap_or(false)
 }
 
 fn installed_cargo_server(
@@ -71,23 +85,35 @@ fn installed_cargo_server(
     root: &Path,
     inputs: &mut dyn ContextInputs,
 ) -> Option<()> {
-    let channel = command.arguments().get(1)?;
-    let probe = ToolchainCommand {
-        program: "rustup",
-        arguments: vec![
+    let pinned = command.program() == "rustup";
+    let arguments = if pinned {
+        vec![
             "run".to_owned(),
-            channel.clone(),
+            command.arguments().get(1)?.clone(),
             "rustc".to_owned(),
             "--print".to_owned(),
             "sysroot".to_owned(),
-        ],
+        ]
+    } else {
+        vec!["which".to_owned(), "rust-analyzer".to_owned()]
+    };
+    let probe = ToolchainCommand {
+        program: "rustup",
+        arguments,
         working_directory: root.to_path_buf(),
         environment: vec![("RUSTUP_AUTO_INSTALL", "0"), ("MISE_AUTO_INSTALL", "0")],
-        environment_removed: vec!["RUSTUP_TOOLCHAIN"],
+        environment_removed: if pinned {
+            vec!["RUSTUP_TOOLCHAIN"]
+        } else {
+            Vec::new()
+        },
     };
     let output = inputs.run(&probe).ok()?;
     if !output.succeeded() {
         return None;
+    }
+    if !pinned {
+        return Some(());
     }
     let sysroot = output.stdout.lines().next()?;
     let executable = Path::new(sysroot).join("bin").join(if cfg!(windows) {

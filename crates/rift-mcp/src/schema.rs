@@ -597,7 +597,16 @@ mod tests {
             while let Some(syntax_element) = pending.pop() {
                 match syntax_element {
                     serde_json::Value::Object(object) => {
-                        assert!(!object.contains_key("warnings"), "{syntax_element}");
+                        // The `edges` answer serves the standard library targets without a source.
+                        let served = object.get("warnings").is_some_and(|warnings| {
+                            warnings["items"]["$ref"]
+                                .as_str()
+                                .is_some_and(|name| name.ends_with("/EdgeWarning"))
+                        });
+                        assert!(
+                            served || !object.contains_key("warnings"),
+                            "{syntax_element}"
+                        );
                         pending.extend(object.values());
                     }
                     serde_json::Value::Array(items) => pending.extend(items),

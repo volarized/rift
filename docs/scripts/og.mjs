@@ -6,15 +6,16 @@
  *   node scripts/og.mjs out.png   # -> arbitrary path
  *
  * The card is laid out in HTML and photographed by a headless Chrome, because
- * the two things that make it look like the site - Geist Mono and Inter, and a
+ * the two things that make it look like the site - Geist Mono and Geist, and a
  * hairline mesh that has to survive downsampling - are a browser's job. It is
  * shot at 2x and reduced to 1280x640 by sharp, so the strings stay crisp.
  *
- * Needs a Chrome/Chromium on the machine (set CHROME to override the search)
- * and network, to pull the two webfonts from Google Fonts and inline them.
+ * Needs a Chrome/Chromium on the machine (set CHROME to override the search).
+ * The fonts come from the Fontsource packages in node_modules.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,39 +119,21 @@ function mark({ stitches = STITCHES, strokeWidth = 0.25, stringOpacity = 0.62 } 
   );
 }
 
-/** Pretending to be a browser, or Google Fonts serves TTF instead of woff2. */
-const UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const require = createRequire(import.meta.url);
 
 /**
- * The latin cut of one Google font, inlined as a data: URI - the card has to
- * render from a file:// URL with no network fetches of its own.
+ * The latin cut of one Fontsource variable font, inlined as a data: URI - the
+ * card has to render from a file:// URL with no network fetches of its own.
+ * The face spans the whole weight axis; the card's rules pick the weight.
  */
-async function webfont(family, weight) {
-  const url =
-    `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family)}` +
-    `:wght@${weight}&display=block`;
-
-  const response = await fetch(url, { headers: { "user-agent": UA } });
-  if (!response.ok) throw new Error(`${family} ${weight}: CSS ${response.status}`);
-  const css = await response.text();
-
-  // Every subset arrives as its own @font-face, labelled by a comment; the
-  // card is latin-only, so take that one and leave the other dozen behind.
-  const blocks = [...css.matchAll(/\/\*\s*([\w-]+)\s*\*\/\s*@font-face\s*\{([^}]*)\}/g)];
-  const latin = blocks.find(([, subset]) => subset === "latin");
-  if (!latin) throw new Error(`${family} ${weight}: no latin subset in ${url}`);
-
-  const src = latin[2].match(/url\((https:[^)]+\.woff2)\)/);
-  if (!src) throw new Error(`${family} ${weight}: no woff2 in the latin subset`);
-
-  const font = await fetch(src[1], { headers: { "user-agent": UA } });
-  if (!font.ok) throw new Error(`${family} ${weight}: font ${font.status}`);
-  const base64 = Buffer.from(await font.arrayBuffer()).toString("base64");
+function webfont(family, slug) {
+  const file = require.resolve(
+    `@fontsource-variable/${slug}/files/${slug}-latin-wght-normal.woff2`,
+  );
+  const base64 = readFileSync(file).toString("base64");
 
   return (
-    `@font-face{font-family:"${family}";font-style:normal;font-weight:${weight};` +
+    `@font-face{font-family:"${family}";font-style:normal;font-weight:100 900;` +
     `src:url(data:font/woff2;base64,${base64}) format("woff2")}`
   );
 }
@@ -184,7 +167,7 @@ function card(fonts) {
 
   p {
     margin-top: 46px;
-    font: 300 27px/1.5 "Inter", sans-serif;
+    font: 300 27px/1.5 "Geist", sans-serif;
     letter-spacing: -0.005em;
     opacity: 0.58;
   }
@@ -203,7 +186,7 @@ const work = mkdtempSync(resolve(tmpdir(), "rift-og-"));
 const html = resolve(work, "card.html");
 const shot = resolve(work, "card.png");
 
-writeFileSync(html, card(await Promise.all([webfont("Geist Mono", 400), webfont("Inter", 300)])));
+writeFileSync(html, card([webfont("Geist Mono", "geist-mono"), webfont("Geist", "geist")]));
 
 const chrome = findChrome();
 const render = spawnSync(

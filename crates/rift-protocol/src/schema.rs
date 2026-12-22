@@ -631,21 +631,40 @@ pub fn strip_optional_null_arms(schema: &mut Map<String, Value>) {
     }
 }
 
-/// Removes response diagnostics and their unused definitions from MCP result schemas.
+/// Whether `warnings` is the served list of the `edges` answer, which names the standard
+/// library targets that have no source. It is part of the answer, not an operator diagnostic.
+fn is_served_edge_warnings(property: &Value) -> bool {
+    property
+        .pointer("/items/$ref")
+        .and_then(Value::as_str)
+        .is_some_and(|reference| reference.ends_with("/EdgeWarning"))
+}
+
+/// Removes response diagnostics and their unused definitions from MCP result schemas. The
+/// served `warnings` of the `edges` answer stay.
 pub fn strip_response_warnings(schema: &mut Map<String, Value>) {
     let mut pending = vec![&mut *schema];
     while let Some(syntax_element) = pending.pop() {
         if let Some(properties) = syntax_element
             .get_mut(keyword::PROPERTIES)
             .and_then(Value::as_object_mut)
+            && !properties
+                .get("warnings")
+                .is_some_and(is_served_edge_warnings)
         {
             properties.remove("warnings");
         }
+        let served = syntax_element
+            .get(keyword::PROPERTIES)
+            .and_then(|properties| properties.get("warnings"))
+            .is_some();
         if let Some(required) = syntax_element
             .get_mut(keyword::REQUIRED)
             .and_then(Value::as_array_mut)
         {
-            required.retain(|name| name.as_str() != Some("warnings"));
+            if !served {
+                required.retain(|name| name.as_str() != Some("warnings"));
+            }
             if required.is_empty() {
                 syntax_element.remove(keyword::REQUIRED);
             }

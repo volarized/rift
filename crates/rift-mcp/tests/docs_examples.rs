@@ -6,14 +6,17 @@ mod hermetic_search;
 #[allow(dead_code)]
 mod workspace_client;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use global_api::{FixtureOptions, GlobalFixture, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
-use rift_protocol::identity::SymbolAddress;
+use rift_protocol::error::ErrorCode;
+use rift_protocol::identity::{SourceAddress, SymbolAddress};
 use rift_protocol::revision::Revision;
 use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use workspace_client::{
     TestResult, captured_seed, query_after_population, resource_json, resource_text,
@@ -353,12 +356,57 @@ fn check_binary_call_example(example: &Value) -> TestResult {
     Ok(())
 }
 
-/// Captures model-visible responses without client metadata or the process-local view.
+/// The answer an example declares in the test.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Expect {
+    #[default]
+    Answer,
+    Empty,
+    Error(ErrorCode),
+}
+
+struct Example {
+    name: &'static str,
+    tool: &'static str,
+    arguments: Value,
+    expect: Expect,
+}
+
+impl Example {
+    fn new(name: &'static str, tool: &'static str, arguments: Value) -> Self {
+        Self {
+            name,
+            tool,
+            arguments,
+            expect: Expect::Answer,
+        }
+    }
+
+    fn symbols(name: &'static str, arguments: Value) -> Self {
+        Self::new(name, "symbols", arguments)
+    }
+
+    fn expect(mut self, expect: Expect) -> Self {
+        self.expect = expect;
+        self
+    }
+
+    async fn capture(
+        self,
+        client: &RunningService<RoleClient, ()>,
+    ) -> TestResult<(&'static str, Value)> {
+        let mut answer = capture_tool(client, self.tool, self.arguments).await?;
+        answer["_expect"] = serde_json::to_value(self.expect)?;
+        Ok((self.name, answer))
+    }
+}
+
+/// Captures the text and structured answer. Check before removing client metadata.
 async fn capture_tool(
     client: &RunningService<RoleClient, ()>,
     tool: &'static str,
     arguments: Value,
-    expected_error: bool,
 ) -> TestResult<Value> {
     let response = client.call_tool(tool_request(tool, &arguments)).await?;
     let text = response
@@ -368,11 +416,11 @@ async fn capture_tool(
         .ok_or("tool response is missing its compact text")?
         .text
         .as_str();
-    assert_eq!(
-        response.is_error.unwrap_or(false),
-        expected_error,
-        "{tool} {arguments}: {text}"
-    );
+    let error = if response.is_error == Some(true) {
+        Some(workspace_client::tool_failure(&response)?.code)
+    } else {
+        None
+    };
     let mut answer = match &response.structured_content {
         Some(answer) => answer.clone(),
         None => serde_json::to_value(&response)?,
@@ -382,26 +430,516 @@ async fn capture_tool(
         fields.remove("_meta");
         fields.remove("view");
     }
-    if tool == "symbols" {
-        assert!(answer.get("outcome").is_none(), "{answer}");
-        if !expected_error {
-            assert_eq!(
-                answer["symbols"].as_array().map(Vec::len),
-                Some(1),
-                "one requested id answers one entry: {answer}"
+    Ok(
+        json!({ "tool": tool, "arguments": arguments, "text": text, "json": answer, "_error": error }),
+    )
+}
+
+struct ExampleSchemas {
+    tools: BTreeMap<String, (jsonschema::Validator, jsonschema::Validator)>,
+}
+
+impl ExampleSchemas {
+    fn published() -> TestResult<Self> {
+        let mut tools = BTreeMap::new();
+        for tool in rift_mcp::schema::tool_listing() {
+            let input = Value::Object(tool.input_schema.as_ref().clone());
+            let output = Value::Object(
+                tool.output_schema
+                    .as_ref()
+                    .ok_or_else(|| format!("tool {} has no output schema", tool.name))?
+                    .as_ref()
+                    .clone(),
+            );
+            tools.insert(
+                tool.name.to_string(),
+                (
+                    jsonschema::validator_for(&input)?,
+                    jsonschema::validator_for(&output)?,
+                ),
             );
         }
+        Ok(Self { tools })
     }
-    Ok(json!({ "tool": tool, "arguments": arguments, "text": text, "json": answer }))
+
+    fn check(&self, example: &Value, expect: Expect, error: Option<ErrorCode>) -> Vec<String> {
+        let mut failures = Vec::new();
+        if let Expect::Error(code) = expect
+            && !caller_error(code)
+        {
+            failures.push(format!(
+                "invalid expected error\n\t{} cannot be declared as an expected error.",
+                error_name(code)
+            ));
+        }
+        match (expect, error) {
+            (Expect::Error(wanted), Some(actual)) if wanted == actual => {}
+            (Expect::Error(wanted), actual) => failures.push(error_failure(example, Some(wanted), actual)),
+            (_, Some(actual)) => failures.push(error_failure(example, None, Some(actual))),
+            (Expect::Answer, None) if !has_answer(&example["json"]) => failures.push(
+                "empty answer\n\texpected: at least one row, source, edge, flow or byte. Declare Expect::Empty for an empty answer.".to_owned()),
+            _ => {}
+        }
+        if let Some(tool) = example["tool"].as_str() {
+            if let Some((input, output)) = self.tools.get(tool) {
+                // An invalid_request example may deliberately violate the input schema.
+                if expect != Expect::Error(ErrorCode::InvalidRequest) {
+                    schema_failures(input, &example["arguments"], "input", &mut failures);
+                }
+                // Tool errors have text content and no structured answer schema.
+                if error.is_none() {
+                    schema_failures(output, &example["json"], "output", &mut failures);
+                }
+            } else {
+                failures.push(format!("tool has no published schema: {tool}"));
+            }
+        }
+        failures.extend(check_answer_content(example));
+        failures
+    }
+}
+
+fn caller_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::InvalidRequest | ErrorCode::ResourceNotFound | ErrorCode::LimitExceeded
+    )
+}
+
+fn error_name(code: ErrorCode) -> String {
+    serde_json::to_value(code)
+        .expect("serialize error code")
+        .as_str()
+        .expect("error code string")
+        .to_owned()
+}
+
+fn error_failure(
+    example: &Value,
+    expected: Option<ErrorCode>,
+    actual: Option<ErrorCode>,
+) -> String {
+    let answer = match actual {
+        Some(code) => format!(
+            "{} - {}",
+            error_name(code),
+            example["text"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        None => example["text"].as_str().unwrap_or_default().to_owned(),
+    };
+    let expected = expected.map_or_else(|| "an answer".to_owned(), error_name);
+    let reason = if actual.is_none() {
+        "expected error"
+    } else {
+        "unexpected error"
+    };
+    let mut failure = format!(
+        "{reason}\n\trequest:  {}\n\tanswer:   {answer}\n\texpected: {expected}\n\tFix the tool or the request.",
+        example["arguments"]
+    );
+    if let Some(code) = actual.filter(|code| !caller_error(*code)) {
+        failure.push(' ');
+        failure.push_str(&error_name(code));
+        failure.push_str(" cannot be declared as an expected error.");
+    }
+    failure
+}
+
+fn schema_failures(
+    validator: &jsonschema::Validator,
+    instance: &Value,
+    plane: &str,
+    failures: &mut Vec<String>,
+) {
+    for error in validator.iter_errors(instance) {
+        failures.push(format!(
+            "{plane} schema mismatch\n\t{}: {error}",
+            error.instance_path()
+        ));
+    }
+}
+
+/// Count result entries, never a symbol wrapper or a closest match.
+fn has_answer(answer: &Value) -> bool {
+    let nonempty = |value: &Value| value.as_array().is_some_and(|items| !items.is_empty());
+    nonempty(&answer["answer"]["bindings"])
+        || nonempty(&answer["answer"]["triples"])
+        || answer["answer"]["value"].is_boolean()
+        || nonempty(&answer["flows"])
+        || nonempty(&answer["changes"])
+        || answer["symbols"].as_array().is_some_and(|symbols| {
+            symbols.iter().any(|symbol| {
+                nonempty(&symbol["sources"])
+                    || nonempty(&symbol["edges"]["in"]["items"])
+                    || nonempty(&symbol["edges"]["out"]["items"])
+            })
+        })
+        || answer["contents"].as_array().is_some_and(|contents| {
+            contents.iter().any(|content| {
+                content["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+                    || content["blob"]
+                        .as_str()
+                        .is_some_and(|blob| !blob.is_empty())
+            })
+        })
+        || nonempty(&answer["worktrees"])
+}
+
+fn check_examples(capture: &mut Value) -> TestResult {
+    let schemas = ExampleSchemas::published()?;
+    let used = used_examples(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content"))?;
+    let mut failures = Vec::new();
+    let mut total = 0;
+    let mut check = |name: &str, example: &mut Value| -> TestResult {
+        total += 1;
+        let fields = example.as_object_mut().ok_or("docs example object")?;
+        let expect = fields
+            .remove("_expect")
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let error = fields
+            .remove("_error")
+            .map(serde_json::from_value::<Option<ErrorCode>>)
+            .transpose()?
+            .flatten();
+        let address_failures = fields.remove("_address_failures").unwrap_or(json!([]));
+        let mut issues = schemas.check(example, expect, error);
+        issues.extend(serde_json::from_value::<Vec<String>>(address_failures)?);
+        if !used.contains(name) {
+            issues.push("example is not used by a page".to_owned());
+        }
+        if !issues.is_empty() {
+            failures.push(format!(
+                "docs example {name} failed: {}",
+                issues.join("\n\t")
+            ));
+        }
+        Ok(())
+    };
+    check("map", &mut capture["map"])?;
+    for (name, example) in capture["queries"]
+        .as_object_mut()
+        .ok_or("docs example queries")?
+    {
+        check(name, example)?;
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}\n\n{} of {total} examples failed. Run `just generate` to repeat this check.",
+        failures.join("\n\n"),
+        failures.len()
+    )
+    .into())
+}
+
+/// Checks both answer forms, including nested flow steps and map entries.
+fn check_answer_content(example: &Value) -> Vec<String> {
+    fn visit(value: &Value, failures: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    check_text(key, failures);
+                    if key == "symbol" && value.as_str().is_some_and(|text| text.starts_with("_:"))
+                    {
+                        failures.insert("symbol has no address".to_owned());
+                    }
+                    visit(value, failures);
+                }
+                // Search projection uses a symbol suffix for an addressless hit and an
+                // address prefix for a registry-qualified hit. Neither prints an address.
+                if fields.get("type").and_then(Value::as_str) == Some("blank_node")
+                    && fields
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|label| {
+                            label.ends_with("_6_73796d626f6c_")
+                                || label.split('_').nth(1).is_some_and(|part| {
+                                    part.starts_with("726966743a2f2f73796d626f6c2f")
+                                })
+                        })
+                {
+                    failures.insert("symbol has no address".to_owned());
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|value| visit(value, failures)),
+            Value::String(text) => check_text(text, failures),
+            _ => {}
+        }
+    }
+    fn check_text(text: &str, failures: &mut BTreeSet<String>) {
+        for word in text.split(|character: char| !character.is_ascii_alphabetic()) {
+            if matches!(word, "unresolved" | "unavailable") {
+                failures.insert(format!("answer contains {word}"));
+            }
+        }
+        if text.contains(">=0") {
+            failures.insert("answer contains >=0".to_owned());
+        }
+    }
+    let mut failures = BTreeSet::new();
+    visit(&example["json"], &mut failures);
+    visit(&example["text"], &mut failures);
+    // Text labels are shortened, so inspect their column as well as the full JSON key.
+    let mut symbol_columns = Vec::new();
+    for line in example["text"].as_str().unwrap_or_default().lines() {
+        let cells: Vec<_> = line.split('|').map(str::trim).collect();
+        if cells.iter().any(|cell| cell.starts_with('?')) {
+            symbol_columns = cells
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cell)| {
+                    matches!(*cell, "?symbol" | "?caller" | "?callee" | "?from" | "?to")
+                        .then_some(index)
+                })
+                .collect();
+        } else if symbol_columns
+            .iter()
+            .any(|&index| cells.get(index).is_some_and(|cell| cell.starts_with("_:")))
+        {
+            failures.insert("symbol has no address".to_owned());
+        }
+    }
+    failures.into_iter().collect()
+}
+
+fn page_examples(page: &str) -> BTreeSet<String> {
+    let mut body = String::new();
+    let mut fence = None;
+    for line in page.lines() {
+        let line = line.trim_start();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = &line[..3];
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+        } else if fence.is_none() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    for (open, close) in [("{/*", "*/}"), ("<!--", "-->")] {
+        while let Some(start) = body.find(open) {
+            let end = body[start..]
+                .find(close)
+                .map_or(body.len(), |end| start + end + close.len());
+            body.replace_range(start..end, "");
+        }
+    }
+    let mut used = BTreeSet::new();
+    for tag in body
+        .split('<')
+        .skip(1)
+        .filter_map(|tail| tail.split_once('>').map(|(tag, _)| tag))
+    {
+        if tag.strip_prefix("WorkspaceMapExample").is_some_and(|tail| {
+            tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with('/')
+        }) {
+            used.insert("map".to_owned());
+        }
+        if let Some(tail) = tag
+            .strip_prefix("ReadExample")
+            .filter(|tail| tail.starts_with(char::is_whitespace))
+            && let Some((_, name)) = tail.split_once("name")
+            && let Some(name) = name.trim_start().strip_prefix('=')
+        {
+            let name = name.trim_start();
+            if let Some(quote @ ('"' | '\'')) = name.chars().next()
+                && let Some((name, _)) = name[1..].split_once(quote)
+            {
+                used.insert(name.to_owned());
+            }
+        }
+    }
+    used
+}
+
+fn used_examples(directory: &Path) -> TestResult<BTreeSet<String>> {
+    let mut used = BTreeSet::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            used.extend(used_examples(&path)?);
+        } else if matches!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("mdx" | "md")
+        ) {
+            used.extend(page_examples(&fs::read_to_string(path)?));
+        }
+    }
+    Ok(used)
+}
+
+fn answer_addresses(example: &Value) -> BTreeSet<String> {
+    fn collect(value: &Value, addresses: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => fields.values().for_each(|value| collect(value, addresses)),
+            Value::Array(values) => values.iter().for_each(|value| collect(value, addresses)),
+            Value::String(text) => {
+                for (offset, _) in text.match_indices("rift://") {
+                    let address = text[offset..]
+                        .split(|character: char| {
+                            character.is_whitespace()
+                                || matches!(character, '<' | '>' | '"' | '`' | '|')
+                        })
+                        .next()
+                        .unwrap_or_default();
+                    if address.starts_with("rift://symbol/")
+                        || address.starts_with("rift://source?")
+                    {
+                        addresses.insert(address.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A declared refusal carries schema examples in its error text. Those describe
+    // valid requests; address checks apply to the results of accepted requests.
+    if let Ok(Expect::Error(expected)) = serde_json::from_value(example["_expect"].clone())
+        && serde_json::from_value::<Option<ErrorCode>>(example["_error"].clone()).ok()
+            == Some(Some(expected))
+    {
+        return BTreeSet::new();
+    }
+    let mut addresses = BTreeSet::new();
+    collect(&example["text"], &mut addresses);
+    collect(&example["json"], &mut addresses);
+    // An explicitly empty symbols example illustrates a missing address. Its closest
+    // matches, and every other address in that answer, still have to resolve.
+    if example["_expect"] == json!("empty")
+        && let Some(symbols) = example["json"]["symbols"].as_array()
+    {
+        for symbol in symbols {
+            if symbol["sources"].as_array().is_some_and(Vec::is_empty)
+                && let Some(address) = symbol["symbol"].as_str()
+            {
+                addresses.remove(address);
+            }
+        }
+    }
+    addresses
+}
+
+fn symbol_address_failure(address: &str, answer: &Value, text: &str) -> Option<String> {
+    let entry = answer["symbols"]
+        .as_array()
+        .and_then(|symbols| symbols.iter().find(|entry| entry["symbol"] == address));
+    if entry.is_some_and(|entry| {
+        entry["sources"].as_array().is_some_and(|sources| {
+            sources.iter().any(|source| {
+                source["source"]
+                    .as_str()
+                    .is_some_and(|source| SourceAddress::parse(source).is_ok())
+            })
+        })
+    }) {
+        return None;
+    }
+    if let Some(entry) = entry
+        && let Ok(library) = serde_json::from_value::<rift_protocol::symbol_read::SymbolLibrary>(
+            entry["library"].clone(),
+        )
+        && !library.name.is_empty()
+        && library
+            .version
+            .as_ref()
+            .is_some_and(|version| !version.is_empty() && version != ">=0")
+        && text
+            .lines()
+            .any(|line| line == format!("{address} belongs to the standard library, {library}."))
+        && text.contains(
+            "Rift does not read that library here, so it cannot check whether the symbol exists.",
+        )
+    {
+        return None;
+    }
+    Some(format!(
+        "address does not resolve\n\t{address}: no source, and no dependency is named with its version"
+    ))
+}
+
+async fn check_addresses(
+    client: &RunningService<RoleClient, ()>,
+    example: &mut Value,
+    package_contexts: &[Value],
+) -> TestResult {
+    let mut failures = Vec::new();
+    for address in answer_addresses(example) {
+        if address.starts_with("rift://symbol/") {
+            // An all-scope search can return both project and package addresses.
+            // Read the project's context first, then the releases selected by the search.
+            let contexts = std::iter::once(example["arguments"].get("context"))
+                .chain(package_contexts.iter().map(Some));
+            let mut failure = None;
+            for context in contexts {
+                let mut arguments = json!({"symbol": address});
+                if let Some(context) = context {
+                    arguments["context"] = context.clone();
+                }
+                let response = client
+                    .call_tool(tool_request("symbols", &arguments))
+                    .await?;
+                let text = response
+                    .content
+                    .first()
+                    .and_then(rmcp::model::ContentBlock::as_text)
+                    .map_or("", |content| content.text.as_str());
+                let answer = response.structured_content.as_ref().unwrap_or(&Value::Null);
+                failure = symbol_address_failure(&address, answer, text);
+                if failure.is_none() {
+                    break;
+                }
+            }
+            if let Some(failure) = failure {
+                failures.push(failure);
+            }
+        } else {
+            match client
+                .read_resource(ReadResourceRequestParams::new(address.clone()))
+                .await
+            {
+                Ok(response)
+                    if response.contents.iter().any(|content| match content {
+                        rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                            !text.is_empty()
+                        }
+                        rmcp::model::ResourceContents::BlobResourceContents { blob, .. } => {
+                            !blob.is_empty()
+                        }
+                        _ => false,
+                    }) => {}
+                response => failures.push(format!(
+                    "address does not resolve\n\t{address}: {response:?}"
+                )),
+            }
+        }
+    }
+    example["_address_failures"] = json!(failures);
+    Ok(())
 }
 
 async fn capture_query(
     client: &RunningService<RoleClient, ()>,
     arguments: Value,
 ) -> TestResult<Value> {
-    query_after_population(client, &serde_json::from_value(arguments.clone())?).await?;
-    let example = capture_tool(client, "search", arguments, false).await?;
-    assert!(example["json"].get("answer").is_some(), "{example}");
+    // Capture the final refusal too when population cannot settle.
+    let _ = query_after_population(client, &serde_json::from_value(arguments.clone())?).await;
+    let example = capture_tool(client, "search", arguments).await?;
     Ok(example)
 }
 
@@ -431,11 +969,11 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
          [languages.rust]\nstdlib = false\n\n[source]\nexclude = [\"rift.toml\"]\n",
         global.endpoint
     );
-    let (directory, client, server) = served_workspace(
+    let (_directory, client, server) = served_workspace(
         &[
             (
                 "Cargo.toml",
-                "[package]\nname = 'docs-example'\nversion = '0.1.0'\n[lib]\npath = 'lib.rs'\n",
+                "[package]\nname = 'docs-example'\nversion = '0.1.0'\n[lib]\npath = 'lib.rs'\n[dependencies]\ndemo = '1.0.0'\n",
             ),
             (
                 "lib.rs",
@@ -447,36 +985,22 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         Some(configuration),
     )
     .await?;
-    let collected = workspace_client::symbol_request(&global_api::collected_identity(
-        SymbolFixture::Valid,
-        "beacon",
-    ))?;
-    let collected = collected["symbol"]
-        .as_str()
-        .ok_or("collected symbol address")?;
     let local = captured_seed(&client, "beacon", "lib.rs").await?;
+    let (manager, package, version) = global_api::COLLECTED;
+    let package_contexts = [json!(format!("package=pkg:{manager}/{package}@{version}"))];
     for &(name, query) in PACKAGE_QUERIES {
-        let example = capture_query(&client, json!({ "query": query })).await?;
-        let rows = workspace_client::query::rows(&example["json"])?;
-        assert!(
-            rows.iter().any(|row| {
-                workspace_client::query::iri(row, "id").ok() == Some(collected)
-                    && workspace_client::query::literal(row, "registry").ok() == Some("crates.io")
-            }),
-            "{name} must return the collected package symbol: {example}"
-        );
-        if name == "pinned-package" {
-            assert!(
-                rows.iter()
-                    .any(|row| workspace_client::query::iri(row, "id").ok()
-                        == Some(local.as_str())),
-                "the all-scope example must include the local symbol: {example}"
-            );
-        }
+        let mut example = capture_query(&client, json!({ "query": query })).await?;
+        check_addresses(&client, &mut example, &package_contexts).await?;
         examples.insert(name.to_owned(), example);
     }
-    capture_missing_examples(&client, &local, directory.path(), examples).await?;
+    capture_missing_examples(&client, &local, examples).await?;
     capture_paged_examples(&client, examples).await?;
+    for example in examples
+        .values_mut()
+        .filter(|example| example.get("_address_failures").is_none())
+    {
+        check_addresses(&client, example, &[]).await?;
+    }
     client.cancel().await?;
     server.await?;
     Ok(())
@@ -489,42 +1013,19 @@ async fn capture_paged_examples(
     let id = captured_seed(client, "data_dir", "lib.rs").await?;
     let request = symbol_request(&id)?;
     let address = request["symbol"].as_str().ok_or("public symbol address")?;
-    let all = capture_tool(client, "symbols", request.clone(), false).await?;
-    assert_eq!(
-        all["json"]["symbols"][0]["sources"]
-            .as_array()
-            .map(Vec::len),
-        Some(2),
-        "{all}"
-    );
+    let all = capture_tool(client, "symbols", request.clone()).await?;
     let first = capture_tool(
         client,
         "symbols",
         json!({"symbol": address, "page": 1, "max_results": 1}),
-        false,
     )
     .await?;
     let next = capture_tool(
         client,
         "symbols",
         json!({"symbol": address, "page": 2, "max_results": 1}),
-        false,
     )
     .await?;
-    assert_eq!(next["json"]["symbols"][0]["page"], 2, "{next}");
-    let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
-    assert_eq!(lines.next(), Some(address), "{next}");
-    assert_eq!(
-        lines.next(),
-        Some("context: worktree=. (main worktree)"),
-        "{next}"
-    );
-    assert_eq!(lines.next(), Some(""), "{next}");
-    assert_eq!(
-        lines.next().map(str::trim),
-        Some("sources (2/2):"),
-        "{next}"
-    );
     for (name, example) in [
         ("multi-declaration-full", all),
         ("multi-declaration-first", first),
@@ -538,7 +1039,6 @@ async fn capture_paged_examples(
 async fn capture_missing_examples(
     client: &RunningService<RoleClient, ()>,
     anchor: &str,
-    workspace: &Path,
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
     let identity = SymbolAddress::parse(anchor)?;
@@ -546,32 +1046,11 @@ async fn capture_missing_examples(
         .with_path(&identity.path().with_declarations(vec!["beacn".to_owned()]))?
         .as_str()
         .to_owned();
-    let missing = capture_tool(client, "symbols", symbol_request(&missing_id)?, false).await?;
-    assert_eq!(
-        missing["json"]["symbols"][0]["sources"],
-        json!([]),
-        "{missing}"
-    );
-    assert!(
-        missing["json"]["symbols"][0]["closest"].is_array(),
-        "{missing}"
-    );
+    let (_, missing) = Example::symbols("missing-symbol", symbol_request(&missing_id)?)
+        .expect(Expect::Empty)
+        .capture(client)
+        .await?;
     examples.insert("missing-symbol".to_owned(), missing);
-    let mut unavailable = capture_tool(
-        client,
-        "symbols",
-        json!({"symbol": symbol_request(anchor)?["symbol"], "context": "revision=main"}),
-        true,
-    )
-    .await?;
-    // The registered failure includes the canonical workspace path in its message.
-    let workspace = fs::canonicalize(workspace)?;
-    let workspace = workspace.to_string_lossy();
-    let text = unavailable["text"].as_str().ok_or("unavailable text")?;
-    assert!(text.contains(workspace.as_ref()), "{unavailable}");
-    unavailable["text"] = json!(text.replace(workspace.as_ref(), "example-project"));
-    unavailable["json"]["content"][0]["text"] = unavailable["text"].clone();
-    examples.insert("revision-unavailable".to_owned(), unavailable);
     Ok(())
 }
 
@@ -585,7 +1064,6 @@ async fn capture_local_search_examples(
             capture_query(client, json!({ "query": query })).await?,
         );
     }
-    check_search_examples(queries)?;
     let providers = capture_query(
         client,
         json!({
@@ -594,18 +1072,6 @@ async fn capture_local_search_examples(
         }),
     )
     .await?;
-    assert!(
-        workspace_client::query::rows(&providers["json"])?
-            .iter()
-            .any(|row| row["edge"]["providers"] == json!(["static"])),
-        "{providers}"
-    );
-    assert!(
-        providers["text"]
-            .as_str()
-            .is_some_and(|text| text.lines().skip(4).any(|row| row.starts_with("| _:"))),
-        "{providers}"
-    );
     queries.insert("edge-provider-set".to_owned(), providers);
     Ok(())
 }
@@ -615,36 +1081,30 @@ async fn capture_local_symbol_examples(
     queries: &mut Map<String, Value>,
 ) -> TestResult<()> {
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
-    for (name, tool, arguments, expected_error) in [
-        ("local-symbol", "symbols", symbol_request(&symbol)?, false),
-        ("local-edges", "edges", local_edges_request(&symbol)?, false),
-        (
+    for example in [
+        Example::symbols("local-symbol", symbol_request(&symbol)?),
+        Example::new("local-edges", "edges", local_edges_request(&symbol)?),
+        Example::symbols(
             "local-symbol-selection",
-            "symbols",
             json!({"symbol": symbol_request(&symbol)?["symbol"], "include": ["edges"]}),
-            false,
         ),
-        (
-            "malformed-symbol",
-            "symbols",
-            json!({"symbol": "load_config"}),
-            true,
-        ),
-        (
+        Example::symbols("malformed-symbol", json!({"symbol": "load_config"}))
+            .expect(Expect::Error(ErrorCode::InvalidRequest)),
+        Example::new(
             "change",
             "change",
             json!({"from": "revision=baseline", "to": "revision=HEAD"}),
-            false,
         ),
     ] {
-        let example = capture_tool(client, tool, arguments, expected_error).await?;
+        let (name, example) = example.capture(client).await?;
         queries.insert(name.to_owned(), example);
     }
     let local = &queries["local-symbol"]["json"]["symbols"][0];
-    let uri = local["sources"][0]["source"]
-        .as_str()
-        .ok_or("candidate source URI")?
-        .to_owned();
+    let Some(uri) = local["sources"][0]["source"].as_str().map(str::to_owned) else {
+        let map = capture_resource(client, MAP_URI).await?;
+        check_examples(&mut json!({"map": map, "queries": queries}))?;
+        return Err("source URI".into());
+    };
     let response = client
         .read_resource(ReadResourceRequestParams::new(uri.clone()))
         .await?;
@@ -659,7 +1119,6 @@ async fn capture_local_symbol_examples(
     );
     let syntax = capture_query(client, json!({"query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")})).await?;
     queries.insert("source-syntax".to_owned(), syntax);
-    check_local_symbol_examples(&symbol, queries)?;
     capture_flows_example(client, &symbol, queries).await
 }
 
@@ -675,12 +1134,92 @@ async fn capture_flows_example(
     let address = |name: &str| -> TestResult<Value> {
         Ok(crate::workspace_client::symbol_request(&format!("{config}#{name}"))?["symbol"].clone())
     };
-    let (from, through, to) = (
-        address("load_default_config")?,
-        address("load_config")?,
-        address("parse_config")?,
+    let (from, to) = (address("load_default_config")?, address("parse_config")?);
+    let example = capture_tool(client, "flows", json!({"from": from, "to": to})).await?;
+    queries.insert("flows".to_owned(), example);
+    Ok(())
+}
+
+fn check_other_examples(queries: &Map<String, Value>) -> TestResult {
+    let missing = &queries["missing-symbol"];
+    assert_eq!(
+        missing["json"]["symbols"][0]["sources"],
+        json!([]),
+        "{missing}"
     );
-    let example = capture_tool(client, "flows", json!({"from": from, "to": to}), false).await?;
+    assert!(
+        missing["json"]["symbols"][0]["closest"].is_array(),
+        "{missing}"
+    );
+    let all = &queries["multi-declaration-full"];
+    let next = &queries["multi-declaration-next"];
+    let address = next["arguments"]["symbol"]
+        .as_str()
+        .ok_or("paged symbol address")?;
+    assert_eq!(
+        all["json"]["symbols"][0]["sources"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{all}"
+    );
+    assert_eq!(next["json"]["symbols"][0]["page"], 2, "{next}");
+    let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
+    assert_eq!(lines.next(), Some(address), "{next}");
+    assert_eq!(
+        lines.next(),
+        Some("context: worktree=. (main worktree)"),
+        "{next}"
+    );
+    assert_eq!(lines.next(), Some(""), "{next}");
+    assert_eq!(
+        lines.next().map(str::trim),
+        Some("sources (2/2):"),
+        "{next}"
+    );
+    let providers = &queries["edge-provider-set"];
+    assert!(
+        workspace_client::query::rows(&providers["json"])?
+            .iter()
+            .any(|row| row["edge"]["providers"] == json!(["static"])),
+        "{providers}"
+    );
+    assert!(
+        providers["text"]
+            .as_str()
+            .is_some_and(|text| text.lines().skip(4).any(|row| row.starts_with("| _:"))),
+        "{providers}"
+    );
+    let collected = workspace_client::symbol_request(&global_api::collected_identity(
+        SymbolFixture::Valid,
+        "beacon",
+    ))?;
+    let collected = collected["symbol"]
+        .as_str()
+        .ok_or("collected symbol address")?;
+    let local = "rift://symbol/rust/docs_example#beacon";
+    for &(name, _) in PACKAGE_QUERIES {
+        let example = &queries[name];
+        let rows = workspace_client::query::rows(&example["json"])?;
+        assert!(
+            rows.iter().any(|row| {
+                workspace_client::query::iri(row, "id").ok() == Some(collected)
+                    && workspace_client::query::literal(row, "registry").ok() == Some("crates.io")
+            }),
+            "{name} must return the collected package symbol: {example}"
+        );
+        if name == "pinned-package" {
+            assert!(
+                rows.iter()
+                    .any(|row| workspace_client::query::iri(row, "id").ok() == Some(local)),
+                "the all-scope example must include the local symbol: {example}"
+            );
+        }
+    }
+    let example = &queries["flows"];
+    let from = example["arguments"]["from"].clone();
+    let to = example["arguments"]["to"].clone();
+    let through = queries["local-symbol"]["arguments"]["symbol"].clone();
     assert_eq!(
         example["json"]["flows"],
         json!([{"steps": [
@@ -690,7 +1229,6 @@ async fn capture_flows_example(
         ]}]),
         "{example}"
     );
-    queries.insert("flows".to_owned(), example);
     Ok(())
 }
 
@@ -971,6 +1509,510 @@ fn check_generated_capture(artifact: &Path, generated: &str) -> TestResult {
     Ok(())
 }
 
+fn search_checker_example(answer: &Value) -> Value {
+    json!({
+        "tool": "search",
+        "arguments": {"query": "SELECT ?symbol { ?symbol a :Symbol }"},
+        "text": "rows",
+        "json": {"answer": answer}
+    })
+}
+
+#[test]
+fn docs_checker_rejects_read_conditions_in_both_answer_forms() {
+    for word in ["unresolved", "unavailable"] {
+        for example in [
+            json!({"text": format!("out 1/1:\n  calls | {word}: target")}),
+            json!({"json": {"flows": [{"steps": [{"state": word}]}]}}),
+            json!({"json": {"symbols": [{word: []}]}}),
+        ] {
+            assert!(
+                check_answer_content(&example)
+                    .iter()
+                    .any(|issue| issue == &format!("answer contains {word}")),
+                "{example}"
+            );
+        }
+    }
+    assert!(check_answer_content(&json!({"arguments": {"query": "unresolved unavailable"}, "text": "sources (1/1):", "json": {"sources": []}})).is_empty());
+}
+
+#[test]
+fn docs_checker_rejects_internal_version_requirements() {
+    for example in [
+        json!({"text": "rust stdlib Version requirement: >=0"}),
+        json!({"json": {"packages": [{"name": "rust", "version": ">=0"}]}}),
+    ] {
+        assert!(
+            check_answer_content(&example)
+                .iter()
+                .any(|issue| issue == "answer contains >=0")
+        );
+    }
+    assert!(
+        check_answer_content(&json!({"text": "Version: 1.98.0", "json": {"version": "~1.98"}}))
+            .is_empty()
+    );
+}
+
+#[test]
+fn docs_checker_requires_symbol_addresses_and_accepts_structural_nodes() {
+    for example in [
+        json!({"text": "| ?symbol | ?name |\n| --- | --- |\n| _:b50_... | main |"}),
+        json!({"json": {"flows": [{"steps": [{"symbol": "_:b50_..."}]}]}}),
+        json!({"json": {"answer": {"bindings": [{"arbitrary": {"type": "blank_node", "value": "b50_616263_6_73796d626f6c_"}}]}}}),
+        json!({"json": {"answer": {"bindings": [{"arbitrary": {"type": "blank_node", "value": "b24_726966743a2f2f73796d626f6c2f727573742f64656d6f2366_9_6372617465732e696f_"}}]}}}),
+    ] {
+        assert!(
+            check_answer_content(&example)
+                .iter()
+                .any(|issue| issue == "symbol has no address"),
+            "{example}"
+        );
+    }
+    let structural = json!({
+        "text": "| ?edge |\n| --- |\n| _:b4_65646765... |",
+        "json": {"answer": {"bindings": [{"edge": {"type": "blank_node", "value": "b4_65646765_1_61_"}, "element": {"type": "blank_node", "value": "b1_61_1_30_"}}]}}
+    });
+    assert!(check_answer_content(&structural).is_empty());
+}
+
+#[test]
+fn docs_checker_finds_page_uses_including_nested_pages() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::create_dir(directory.path().join("developer"))?;
+    fs::write(
+        directory.path().join("mcp.mdx"),
+        "<ReadExample name=\"symbols\" />\n<WorkspaceMapExample />",
+    )?;
+    fs::write(
+        directory.path().join("developer/errors.mdx"),
+        "<ReadExample\n name = 'error'\n />",
+    )?;
+    fs::write(
+        directory.path().join("ignored.tsx"),
+        "<ReadExample name=\"component\" />",
+    )?;
+    let used = used_examples(directory.path())?;
+    assert_eq!(
+        used,
+        BTreeSet::from(["symbols".to_owned(), "error".to_owned(), "map".to_owned()])
+    );
+    let comments = "{/* <ReadExample name=\"comment\" /> */}\n<!-- <WorkspaceMapExample /> -->\n```mdx\n<ReadExample name=\"fence\" />\n```\n<ReadExampleOther name=\"other\" />";
+    assert!(page_examples(comments).is_empty());
+    let mut capture = json!({"map": {"json": {"worktrees": [{}]}}, "queries": {"unused": search_checker_example(&json!({"result": "boolean", "value": true}))}});
+    assert!(
+        check_examples(&mut capture)
+            .expect_err("unused example")
+            .to_string()
+            .contains("docs example unused failed: example is not used by a page")
+    );
+    Ok(())
+}
+
+#[test]
+fn docs_checker_collects_every_answer_address() {
+    let project = "rift://symbol/rust/example_project/config#load_config";
+    let dependency = "rift://symbol/rust/core/result#Result/Ok";
+    let source = "rift://source?namespace=local&path=src/config.rs#218-361";
+    let mut example = json!({
+        "arguments": {"symbol": "rift://symbol/rust/example_project#request_only"},
+        "text": format!("{project}\n  {source} :\n| <{dependency}> |"),
+        "json": {"flows": [{"steps": [{"symbol": project}]}]}
+    });
+    assert_eq!(
+        answer_addresses(&example),
+        BTreeSet::from([project.to_owned(), dependency.to_owned(), source.to_owned()])
+    );
+    example["_expect"] = json!("empty");
+    example["json"] =
+        json!({"symbols": [{"symbol": project, "sources": [], "closest": [dependency]}]});
+    assert_eq!(
+        answer_addresses(&example),
+        BTreeSet::from([dependency.to_owned(), source.to_owned()])
+    );
+    example["_expect"] = json!("answer");
+    assert!(answer_addresses(&example).contains(project));
+    example["_expect"] = json!({"error": "invalid_request"});
+    example["_error"] = json!("invalid_request");
+    assert!(answer_addresses(&example).is_empty());
+    example["_error"] = json!("resource_not_found");
+    assert!(answer_addresses(&example).contains(project));
+}
+
+#[test]
+fn docs_checker_reports_address_and_content_failures_together() {
+    let address = "rift://symbol/rust/example_project#absent";
+    let failure =
+        symbol_address_failure(address, &json!({"symbols": []}), "").expect("missing source");
+    let mut example = search_checker_example(&json!({"result": "boolean", "value": true}));
+    example["text"] = json!("unresolved unavailable >=0\n| ?symbol |\n| _:b50_... |");
+    example["_address_failures"] = json!([failure]);
+    let mut capture =
+        json!({"map": {"json": {"worktrees": [{}]}}, "queries": {"select-symbols": example}});
+    let failure = check_examples(&mut capture)
+        .expect_err("failed answer checks")
+        .to_string();
+    for reason in [
+        "answer contains unresolved",
+        "answer contains unavailable",
+        "answer contains >=0",
+        "symbol has no address",
+        "address does not resolve",
+        address,
+    ] {
+        assert!(failure.contains(reason), "{failure}");
+    }
+    assert!(
+        failure.ends_with("1 of 2 examples failed. Run `just generate` to repeat this check."),
+        "{failure}"
+    );
+}
+
+#[test]
+fn docs_checker_accepts_recorded_content_and_page_uses() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let capture: Value = serde_json::from_str(&fs::read_to_string(
+        root.join("docs/src/components/workspace-examples.generated.json"),
+    )?)?;
+    let used = used_examples(&root.join("docs/content"))?;
+    for (name, example) in std::iter::once(("map", &capture["map"])).chain(
+        capture["queries"]
+            .as_object()
+            .ok_or("recorded examples")?
+            .iter()
+            .map(|(name, example)| (name.as_str(), example)),
+    ) {
+        assert!(
+            check_answer_content(example).is_empty(),
+            "{name}: {example}"
+        );
+        assert!(
+            used.contains(name),
+            "docs example {name} is not used by a page"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn docs_checker_requires_a_source_or_a_named_dependency_version() {
+    let address = "rift://symbol/rust/core/result#Result/Ok";
+    let mut answer = json!({"symbols": [{"symbol": address, "sources": []}]});
+    assert!(symbol_address_failure(address, &answer, "").is_some());
+    assert!(symbol_address_failure(address, &Value::Null, "error").is_some());
+    answer["symbols"][0]["sources"] = json!([{}]);
+    assert!(symbol_address_failure(address, &answer, "").is_some());
+    answer["symbols"][0]["sources"] = json!([{"source": "invalid"}]);
+    assert!(symbol_address_failure(address, &answer, "").is_some());
+    answer["symbols"][0]["sources"] =
+        json!([{"source": "rift://source?namespace=local&path=src/lib.rs#0-1"}]);
+    assert!(symbol_address_failure(address, &answer, "").is_none());
+    answer["symbols"][0]["sources"] = json!([]);
+    answer["symbols"][0]["library"] = json!({"name": "rust", "version": "1.98.0"});
+    let text = format!(
+        "{address} belongs to the standard library, rust 1.98.0.\ncontext: worktree=. (main worktree)\n\nRift does not read that library here, so it cannot check whether the symbol exists.\n"
+    );
+    assert!(symbol_address_failure(address, &answer, &text).is_none());
+    for text in [
+        String::new(),
+        text.replace("1.98.0", "1.97.0"),
+        text.replace("Rift does not read", "Rift reads"),
+    ] {
+        assert!(symbol_address_failure(address, &answer, &text).is_some());
+    }
+    for library in [
+        json!({"name": "rust"}),
+        json!({"name": "rust", "version": ">=0"}),
+        json!({"name": "", "version": "1.98.0"}),
+    ] {
+        answer["symbols"][0]["library"] = library;
+        assert!(symbol_address_failure(address, &answer, &text).is_some());
+    }
+}
+
+#[tokio::test]
+async fn docs_checker_reads_package_query_addresses() -> TestResult {
+    let mut examples = Map::new();
+    Box::pin(capture_routed_examples(&mut examples)).await?;
+    for &(name, _) in PACKAGE_QUERIES {
+        assert_eq!(
+            examples[name]["_address_failures"],
+            json!([]),
+            "{name}: {}",
+            examples[name]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn docs_checker_reads_project_dependency_and_source_addresses() -> TestResult {
+    let files: Vec<_> = FIXTURE
+        .iter()
+        .map(|&(path, _, source)| (path, source))
+        .collect();
+    let (_directory, client, server) = served_workspace(&files, None).await?;
+    let address = captured_seed(&client, "load_config", "src/config.rs").await?;
+    let mut example = capture_tool(&client, "symbols", symbol_request(&address)?).await?;
+    check_addresses(&client, &mut example, &[]).await?;
+    assert_eq!(example["_address_failures"], json!([]), "{example}");
+    example = json!({"text": "rift://symbol/rust/core/result#Result/Ok"});
+    check_addresses(&client, &mut example, &[]).await?;
+    assert_eq!(example["_address_failures"], json!([]), "{example}");
+    example = json!({"text": "rift://symbol/rust/example_project#absent\nrift://source?namespace=local&path=absent.rs#0-1"});
+    check_addresses(&client, &mut example, &[]).await?;
+    assert_eq!(
+        example["_address_failures"].as_array().map(Vec::len),
+        Some(2),
+        "{example}"
+    );
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
+#[test]
+fn docs_checker_accepts_only_the_declared_error() -> TestResult {
+    let schemas = ExampleSchemas::published()?;
+    let example = search_checker_example(&json!({"result": "boolean", "value": false}));
+    assert!(schemas.check(&example, Expect::Answer, None).is_empty());
+    for code in [
+        ErrorCode::InvalidRequest,
+        ErrorCode::ResourceNotFound,
+        ErrorCode::LimitExceeded,
+    ] {
+        assert!(
+            schemas
+                .check(&example, Expect::Error(code), Some(code))
+                .is_empty()
+        );
+        assert!(
+            schemas
+                .check(&example, Expect::Answer, Some(code))
+                .iter()
+                .any(|issue| issue.starts_with("unexpected error"))
+        );
+        assert!(
+            schemas
+                .check(&example, Expect::Empty, Some(code))
+                .iter()
+                .any(|issue| issue.starts_with("unexpected error"))
+        );
+        assert!(
+            schemas
+                .check(&example, Expect::Error(code), None)
+                .iter()
+                .any(|issue| issue.starts_with("expected error"))
+        );
+    }
+    let issues = schemas.check(
+        &example,
+        Expect::Error(ErrorCode::InvalidRequest),
+        Some(ErrorCode::ResourceNotFound),
+    );
+    assert!(issues[0].contains("expected: invalid_request"));
+    assert!(issues[0].contains("answer:   resource_not_found"));
+    Ok(())
+}
+
+#[test]
+fn docs_checker_rejects_declared_server_errors() -> TestResult {
+    use strum::VariantArray;
+    let schemas = ExampleSchemas::published()?;
+    let example = search_checker_example(&json!({"result": "boolean", "value": true}));
+    for &code in ErrorCode::VARIANTS {
+        let issues = schemas.check(&example, Expect::Error(code), Some(code));
+        if matches!(
+            code,
+            ErrorCode::InvalidRequest | ErrorCode::ResourceNotFound | ErrorCode::LimitExceeded
+        ) {
+            assert!(issues.is_empty(), "{code:?}: {issues:?}");
+        } else {
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.contains("cannot be declared as an expected error")),
+                "{code:?}: {issues:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn docs_checker_requires_entries_unless_declared_empty() -> TestResult {
+    let schemas = ExampleSchemas::published()?;
+    let example = search_checker_example(
+        &json!({"result": "bindings", "variables": ["symbol"], "bindings": []}),
+    );
+    assert!(
+        schemas
+            .check(&example, Expect::Answer, None)
+            .iter()
+            .any(|issue| issue.starts_with("empty answer"))
+    );
+    assert!(schemas.check(&example, Expect::Empty, None).is_empty());
+    for answer in [
+        json!({"answer": {"result": "bindings", "bindings": [{}]}}),
+        json!({"answer": {"result": "graph", "triples": [{}]}}),
+        json!({"answer": {"result": "boolean", "value": false}}),
+        json!({"symbols": [{"sources": [{"source": "rift://source?namespace=local&path=src/lib.rs#0-1"}]}]}),
+        json!({"symbols": [{"edges": {"in": {"items": [{}]}, "out": {"items": []}}}]}),
+        json!({"symbols": [{"edges": {"in": {"items": []}, "out": {"items": [{}]}}}]}),
+        json!({"flows": [{"steps": [{}]}]}),
+        json!({"changes": [{}]}),
+        json!({"contents": [{"text": "x"}]}),
+        json!({"contents": [{"blob": "eA=="}]}),
+        json!({"worktrees": [{}]}),
+    ] {
+        assert!(has_answer(&answer), "{answer}");
+    }
+    for answer in [
+        json!({"symbols": [{"sources": [], "closest": ["rift://symbol/rust/docs_example#beacon"]}]}),
+        json!({"symbols": [{"edges": {"in": {"total": 2, "items": []}, "out": {"total": 3, "items": []}}}]}),
+        json!({"flows": []}),
+        json!({"changes": []}),
+        json!({"contents": [{"text": ""}]}),
+        json!({"contents": [{"blob": ""}]}),
+        json!({"worktrees": []}),
+    ] {
+        assert!(!has_answer(&answer), "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn docs_checker_validates_published_input_and_output_schemas() -> TestResult {
+    let schemas = ExampleSchemas::published()?;
+    let mut example = search_checker_example(&json!({"result": "boolean", "value": true}));
+    example["arguments"]["page"] = json!(0);
+    assert!(
+        schemas
+            .check(&example, Expect::Answer, None)
+            .iter()
+            .any(|issue| issue.starts_with("input schema mismatch"))
+    );
+    example["arguments"] = json!({});
+    assert!(
+        schemas
+            .check(&example, Expect::Empty, None)
+            .iter()
+            .any(|issue| issue.starts_with("input schema mismatch"))
+    );
+    // The malformed-symbol example documents an input the schema rejects.
+    assert!(
+        schemas
+            .check(
+                &example,
+                Expect::Error(ErrorCode::InvalidRequest),
+                Some(ErrorCode::InvalidRequest)
+            )
+            .is_empty()
+    );
+    assert!(
+        schemas
+            .check(
+                &example,
+                Expect::Error(ErrorCode::ResourceNotFound),
+                Some(ErrorCode::ResourceNotFound)
+            )
+            .iter()
+            .any(|issue| issue.starts_with("input schema mismatch"))
+    );
+    example["arguments"] = json!({"query": "ASK {}"});
+    example["json"] = json!({"answer": {"result": "boolean", "value": "true"}});
+    assert!(
+        schemas
+            .check(&example, Expect::Empty, None)
+            .iter()
+            .any(|issue| issue.starts_with("output schema mismatch"))
+    );
+    example["tool"] = json!("missing-tool");
+    assert!(
+        schemas
+            .check(&example, Expect::Empty, None)
+            .iter()
+            .any(|issue| issue.contains("no published schema"))
+    );
+    Ok(())
+}
+
+#[test]
+fn docs_checker_rejects_v0_0_126_edges_error() {
+    for (expect, reason) in [
+        (Expect::Answer, "unexpected error"),
+        (
+            Expect::Error(ErrorCode::TemporarilyUnavailable),
+            "invalid expected error",
+        ),
+    ] {
+        let mut capture = json!({
+            "map": {"json": {"worktrees": [{}]}},
+            "queries": {
+                "edges": {
+                    "tool": "edges",
+                    "arguments": {"symbol": "rift://symbol/rust/example_project/config#load_config"},
+                    "text": "error - temporarily unavailable\nworkspace index is unavailable during edges: detail no_results_found\n",
+                    "json": {"isError": true},
+                    "_error": "temporarily_unavailable",
+                    "_expect": expect
+                }
+            }
+        });
+        let failure = check_examples(&mut capture)
+            .expect_err("the v0.0.126 edges error must fail the docs check")
+            .to_string();
+        assert!(
+            failure.starts_with(&format!("docs example edges failed: {reason}\n")),
+            "{failure}"
+        );
+        assert!(
+            failure.contains("temporarily_unavailable cannot be declared as an expected error"),
+            "{failure}"
+        );
+        assert!(
+            failure.ends_with("1 of 2 examples failed. Run `just generate` to repeat this check."),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn docs_checker_reports_the_request_answer_and_failed_example_count() {
+    let arguments = json!({"symbol": "rift://symbol/rust/example_project/config#load_config"});
+    let mut capture = json!({
+        "map": {"json": {"worktrees": [{}]}},
+        "queries": {
+            "edges": {
+                "tool": "edges", "arguments": arguments,
+                "text": "error - temporarily unavailable\nworkspace index is unavailable during edges: detail no_results_found\n",
+                "json": {"isError": true}, "_error": "temporarily_unavailable"
+            },
+            "empty": search_checker_example(&json!({"result": "bindings", "variables": [], "bindings": []}))
+        }
+    });
+    let failure = check_examples(&mut capture)
+        .expect_err("failed examples")
+        .to_string();
+    let expected = concat!(
+        "docs example edges failed: unexpected error\n",
+        "\trequest:  {\"symbol\":\"rift://symbol/rust/example_project/config#load_config\"}\n",
+        "\tanswer:   temporarily_unavailable - workspace index is unavailable during edges: detail no_results_found\n",
+        "\texpected: an answer\n",
+        "\tFix the tool or the request. temporarily_unavailable cannot be declared as an expected error."
+    );
+    assert!(failure.starts_with(expected), "{failure}");
+    assert!(
+        failure.contains("docs example empty failed: empty answer"),
+        "{failure}"
+    );
+    assert!(
+        failure.ends_with("2 of 3 examples failed. Run `just generate` to repeat this check."),
+        "{failure}"
+    );
+}
+
 #[test]
 fn tree_revision_normalization_preserves_content() {
     let capture = |first: &str, second: &str| {
@@ -1117,7 +2159,7 @@ async fn docs_edges_example_answers_both_directions() -> TestResult {
         .as_str()
         .ok_or("public address")?
         .to_owned();
-    let example = capture_tool(&client, "edges", local_edges_request(&symbol)?, false).await?;
+    let example = capture_tool(&client, "edges", local_edges_request(&symbol)?).await?;
     check_local_edges(&address, &example)?;
     client.cancel().await?;
     server.await?;
@@ -1168,6 +2210,11 @@ async fn capture_docs_examples() -> TestResult {
     let mut map = capture_resource(&client, MAP_URI).await?;
     normalize_map_worktrees(&mut map)?;
 
+    check_addresses(&client, &mut map, &[]).await?;
+    for example in queries.values_mut() {
+        check_addresses(&client, example, &[]).await?;
+    }
+
     client.cancel().await?;
     server.await?;
     Box::pin(capture_routed_examples(&mut queries)).await?;
@@ -1180,6 +2227,16 @@ async fn capture_docs_examples() -> TestResult {
         })
         .collect();
     let mut capture = json!({ "map": map, "queries": queries, "files": files });
+    check_examples(&mut capture)?;
+    let queries = capture["queries"]
+        .as_object()
+        .ok_or("docs example queries")?;
+    check_search_examples(queries)?;
+    check_other_examples(queries)?;
+    let symbol = queries["local-symbol"]["json"]["symbols"][0]["symbol"]
+        .as_str()
+        .ok_or("local symbol address")?;
+    check_local_symbol_examples(symbol, queries)?;
     normalize_tree_revisions(&mut capture);
     normalize_context_worktrees(&mut capture);
     let generated = serde_json::to_string_pretty(&capture)? + "\n";
