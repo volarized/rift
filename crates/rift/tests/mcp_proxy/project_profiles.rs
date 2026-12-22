@@ -182,8 +182,15 @@ async fn assert_reads_across_projects(
                 .as_str()
                 .ok_or("symbol source")?,
         )?;
+        // An answer leaves out `project=local`, the served project.
+        let owner = |address: &rift_protocol::identity::SourceAddress, key: &str| {
+            address
+                .selector(key)
+                .filter(|value| key != "project" || *value != "local")
+                .map(str::to_owned)
+        };
         for key in ["project", "profile"] {
-            assert_eq!(uri.selector(key), selected.selector(key), "{answer}");
+            assert_eq!(owner(&uri, key), owner(&selected, key), "{answer}");
         }
         for direction in ["in", "out"] {
             let items = entry["edges"][direction]["items"].as_array();
@@ -196,7 +203,7 @@ async fn assert_reads_across_projects(
                     at["source"].as_str().ok_or("edge source")?,
                 )?;
                 for key in ["project", "profile"] {
-                    assert_eq!(place.selector(key), selected.selector(key), "{answer}");
+                    assert_eq!(owner(&place, key), owner(&selected, key), "{answer}");
                 }
             }
         }
