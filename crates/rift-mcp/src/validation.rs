@@ -2005,6 +2005,8 @@ pub(crate) fn workspace_watcher(
     root: &Path,
     validation: &Arc<IndexValidation>,
 ) -> Result<notify::RecommendedWatcher, RiftError> {
+    #[cfg(test)]
+    watcher_hold::wait(root);
     let roots = WatchRoots::resolve(root)?;
     let event_roots = roots.clone();
     let validation = Arc::clone(validation);
@@ -2046,18 +2048,33 @@ pub(crate) fn workspace_watcher(
     Ok(watcher)
 }
 
-/// A native watcher that is starting, or one that already runs.
+/// A native watcher that waits for its turn on the build lane, or one that already runs.
 ///
-/// Native setup takes seconds on a large tree, so a served workspace starts it on the
-/// blocking pool and goes on: every read captures the tree itself, so a change made before
-/// the watcher runs is read by the next request, and the watcher only wakes the supervisor
-/// for the changes after it.
+/// Native setup takes seconds on a large tree, so a served workspace starts it after the
+/// workspace is admitted, after a background turn of the process's collection gate and under a
+/// collection lane permit, and goes on: every read captures the tree itself, so a change made
+/// before the watcher runs is read by the next request, and the watcher only wakes the
+/// supervisor for the changes after it.
 pub(crate) enum PendingWatcher {
     /// A watcher that already runs.
     Running(notify::RecommendedWatcher),
-    /// A watcher the blocking pool is creating.
-    Starting(JoinHandle<Result<notify::RecommendedWatcher, RiftError>>),
+    /// A watcher start that waits for a build lane turn.
+    Waiting(WatcherStart),
 }
+
+/// The start of one native watcher, held until its build lane turn.
+pub(crate) struct WatcherStart {
+    root: PathBuf,
+    validation: Arc<IndexValidation>,
+    span: rift_tracing::Span,
+    watch: BoxedWatchWorkspace,
+}
+
+/// One watcher start, boxed to wait in [`WatcherStart`].
+type BoxedWatchWorkspace = Box<
+    dyn FnOnce(&Path, &Arc<IndexValidation>) -> Result<notify::RecommendedWatcher, RiftError>
+        + Send,
+>;
 
 impl From<notify::RecommendedWatcher> for PendingWatcher {
     fn from(watcher: notify::RecommendedWatcher) -> Self {
@@ -2066,35 +2083,80 @@ impl From<notify::RecommendedWatcher> for PendingWatcher {
 }
 
 impl PendingWatcher {
-    /// Starts `watch` over `root` on the blocking pool without waiting for it.
+    /// Holds `watch` over `root` until [`Self::settle`] takes its turn.
     pub(crate) fn start(
         root: &Path,
         validation: &Arc<IndexValidation>,
         watch: impl WatchWorkspace,
     ) -> Self {
-        let root = root.to_path_buf();
-        let validation = Arc::clone(validation);
-        let span = rift_tracing::info_span!(
-            "index.watch",
-            component = "index",
-            operation = "watch.setup"
-        );
-        Self::Starting(tokio::task::spawn_blocking(move || {
-            span.in_scope(|| watch(&root, &validation))
-        }))
+        Self::Waiting(WatcherStart {
+            root: root.to_path_buf(),
+            validation: Arc::clone(validation),
+            span: rift_tracing::info_span!(
+                "index.watch",
+                component = "index",
+                operation = "watch.setup"
+            ),
+            watch: Box::new(watch),
+        })
     }
 
-    /// Waits for the watcher. A refused start is a watch failure, which refuses every
-    /// rebuild, as a watcher that failed while running does.
-    async fn settle(self, validation: &Arc<IndexValidation>) -> Option<WatchRunning> {
-        let failure = match self {
+    /// Waits for a collection turn of `lanes` at background priority, behind every build of
+    /// the process, then for a permit of the collection lane, and creates the watcher on
+    /// the blocking pool under that permit. A refused start is a watch
+    /// failure, which refuses every rebuild, as a watcher that failed while running does.
+    /// A cancellation before or during the wait starts nothing.
+    async fn settle(
+        self,
+        lanes: &crate::blocking::WorkerLanes,
+        validation: &Arc<IndexValidation>,
+    ) -> Option<WatchRunning> {
+        let start = match self {
             Self::Running(watcher) => return Some(WatchRunning::new(watcher, validation)),
-            Self::Starting(start) => match start.await {
-                Ok(Ok(watcher)) => return Some(WatchRunning::new(watcher, validation)),
-                Ok(Err(error)) => error.to_string(),
-                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(error) => error.to_string(),
-            },
+            Self::Waiting(start) => start,
+        };
+        // The turn orders the start behind the builds of the process and is released at
+        // once: a rebuild a read waits on takes its own turn while the setup runs.
+        drop(
+            lanes
+                .gate
+                .turn(
+                    &start.root,
+                    crate::collection_gate::CollectionPriority::Background,
+                    &validation.cancellation,
+                )
+                .await?,
+        );
+        // The setup holds one permit of the collection lane, so the lane's configured
+        // limit bounds concurrent setups and builds together.
+        let permit = loop {
+            match lanes
+                .collection
+                .admit("workspace watch", &validation.cancellation)
+                .await
+            {
+                Ok(permit) => break permit,
+                Err(_) if validation.cancellation.is_cancelled() => return None,
+                Err(_) => {}
+            }
+        };
+        let WatcherStart {
+            root,
+            validation: start_validation,
+            span,
+            watch,
+        } = start;
+        let started = tokio::task::spawn_blocking(move || {
+            let started = span.in_scope(|| watch(&root, &start_validation));
+            drop(permit);
+            started
+        })
+        .await;
+        let failure = match started {
+            Ok(Ok(watcher)) => return Some(WatchRunning::new(watcher, validation)),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => error.to_string(),
         };
         rift_tracing::error!(
             component = "index",
@@ -2104,6 +2166,91 @@ impl PendingWatcher {
         );
         let _ = validation.observe_watch_failure();
         None
+    }
+}
+
+/// A test's hold on the native watcher start of one root: the start blocks until the hold
+/// drops, and the hold reports that the start reached it.
+#[cfg(test)]
+pub(crate) mod watcher_hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+
+    #[derive(Default)]
+    struct State {
+        reached: bool,
+        released: bool,
+    }
+
+    type Shared = Arc<(Mutex<State>, Condvar)>;
+
+    static HELD: LazyLock<Mutex<Vec<(PathBuf, Shared)>>> = LazyLock::new(Mutex::default);
+
+    /// The hold on `root`'s watcher start, released on drop.
+    pub(crate) struct WatcherHold {
+        root: PathBuf,
+        shared: Shared,
+    }
+
+    /// Holds the next native watcher start over `root` until the answer drops.
+    #[must_use]
+    pub(crate) fn hold(root: &Path) -> WatcherHold {
+        let shared = Shared::default();
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((root.to_path_buf(), Arc::clone(&shared)));
+        WatcherHold {
+            root: root.to_path_buf(),
+            shared,
+        }
+    }
+
+    impl WatcherHold {
+        /// Whether a watcher start reached the hold.
+        pub(crate) fn reached(&self) -> bool {
+            self.shared
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reached
+        }
+    }
+
+    impl Drop for WatcherHold {
+        fn drop(&mut self) {
+            let (state, changed) = &*self.shared;
+            state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .released = true;
+            changed.notify_all();
+            HELD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(root, _)| *root != self.root);
+        }
+    }
+
+    /// Blocks the calling thread while a hold names `root`.
+    pub(super) fn wait(root: &Path) {
+        let canonical = std::fs::canonicalize(root).ok();
+        let shared = HELD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(held, _)| {
+                held == root
+                    || canonical.as_deref().is_some_and(|canonical| {
+                        std::fs::canonicalize(held).is_ok_and(|held| held == canonical)
+                    })
+            })
+            .map(|(_, shared)| Arc::clone(shared));
+        let Some(shared) = shared else { return };
+        let (state, changed) = &*shared;
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reached = true;
+        while !state.released {
+            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -5705,9 +5852,31 @@ pub(crate) async fn run_index_supervisor_with(
 ) {
     // The loop never waits for the watcher: its reads capture the tree themselves.
     let validation = Arc::clone(&context.validation);
+    let lanes = context.lanes.clone();
     let pending = watcher.into();
-    let watch = tokio::spawn(async move { pending.settle(&validation).await });
-    Box::pin(run_index_supervisor_loop(invalidations, context, capture)).await;
+    // The watcher asks for its turn once the initial build is done, so it never takes the
+    // lane ahead of the build a read waits on.
+    let (prepared, prepared_signal) = tokio::sync::oneshot::channel::<()>();
+    let watch = tokio::spawn(async move {
+        let pending = match pending {
+            PendingWatcher::Running(watcher) => {
+                return Some(WatchRunning::new(watcher, &validation));
+            }
+            waiting @ PendingWatcher::Waiting(_) => waiting,
+        };
+        tokio::select! {
+            () = validation.cancellation.cancelled() => return None,
+            Ok(()) = prepared_signal => {}
+        }
+        pending.settle(&lanes, &validation).await
+    });
+    Box::pin(run_index_supervisor_loop(
+        invalidations,
+        context,
+        capture,
+        prepared,
+    ))
+    .await;
     match watch.await {
         Ok(Some(running)) => running.shutdown().await,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -5720,6 +5889,7 @@ async fn run_index_supervisor_loop(
     invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
     capture: impl CaptureWorkspace + Clone + Send + 'static,
+    prepared: tokio::sync::oneshot::Sender<()>,
 ) {
     let validation = Arc::clone(&context.validation);
     // The guard reports the supervisor's end however it comes: a return, a cancellation, or
@@ -5732,10 +5902,14 @@ async fn run_index_supervisor_loop(
     // A panic keeps its payload for the refusal every later read answers with, before the
     // guard clears the running flag and the panic goes on to end the task.
     ensure_dependency_context_read(&context).await;
-    let supervised =
-        std::panic::AssertUnwindSafe(Box::pin(supervise(invalidations, context, capture)))
-            .catch_unwind()
-            .await;
+    let supervised = std::panic::AssertUnwindSafe(Box::pin(supervise(
+        invalidations,
+        context,
+        capture,
+        prepared,
+    )))
+    .catch_unwind()
+    .await;
     if let Err(payload) = supervised {
         let _ = validation
             .supervisor_panic
@@ -5750,6 +5924,7 @@ async fn supervise(
     mut invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
     capture: impl CaptureWorkspace + Clone + Send + 'static,
+    prepared: tokio::sync::oneshot::Sender<()>,
 ) {
     let validation = Arc::clone(&context.validation);
     let published = Arc::clone(&context.published);
@@ -5768,6 +5943,8 @@ async fn supervise(
     {
         publish_rebuild_failure(&context, epoch, failure.error).await;
     }
+    // A closed receiver means the watcher task ended, which needs no start.
+    let _ = prepared.send(());
     // Whether the last rebuild turn ended superseded, so its work is owed again.
     let mut superseded = false;
     loop {
