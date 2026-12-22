@@ -362,6 +362,61 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
     Ok(entries)
 }
 
+/// Deletes the stored records of worktrees that no longer exist, or whose record names
+/// another creation (a removed checkout of the same name), and answers how many it deleted.
+/// A folder outside any Git repository has none.
+///
+/// # Errors
+/// Reports unreadable worktrees or an undeletable record file.
+pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
+    let Some(repository) = open_repository(root)? else {
+        return Ok(0);
+    };
+    let directory = records_directory(&repository);
+    let live: std::collections::BTreeMap<String, Option<u64>> = repository
+        .worktrees()?
+        .into_iter()
+        .map(|worktree| {
+            (
+                record_file(worktree.name()),
+                worktree.created().map(unix_millis),
+            )
+        })
+        .collect();
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(disk(&directory, error)),
+    };
+    let _held = RECORDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut deleted = 0;
+    for (read, entry) in entries.enumerate() {
+        if read >= RECORDS_MAX {
+            return Err(refuse(&directory, "repository exceeds its worktree bound"));
+        }
+        let entry = entry.map_err(|error| disk(&directory, error))?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if std::path::Path::new(&file)
+            .extension()
+            .is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let current = match live.get(&file) {
+            Some(created) => read_record(&path)?.is_some_and(|record| record.created == *created),
+            None => false,
+        };
+        if !current {
+            std::fs::remove_file(&path).map_err(|error| disk(&path, error))?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 /// Whether the index of `entry` matches the worktree as it is now: indexed at the commit
 /// `HEAD` names, with no file changed since the build read the working tree.
 ///

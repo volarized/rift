@@ -18,8 +18,8 @@ pub(crate) use state::write_counts;
 pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
 pub use worktree_state::{
     SyncStart, WorktreeEntry, WorktreeRecord, WorktreeState, leaving_worktrees,
-    record_worktree_synced, set_worktree_activity, set_worktree_state, sync_start, unix_millis,
-    worktree_current, worktree_states, write_worktree_record,
+    prune_removed_worktrees, record_worktree_synced, set_worktree_activity, set_worktree_state,
+    sync_start, unix_millis, worktree_current, worktree_states, write_worktree_record,
 };
 
 use crate::{BuildCheckout, WorkspaceStorage};
@@ -398,7 +398,8 @@ pub struct Pruned {
     pub free_bytes: u64,
 }
 
-/// Removes stored Git revisions of the repository at `root` and its worktrees. Every
+/// Removes stored Git revisions of the repository at `root` and its worktrees, and the
+/// stored state of worktrees that were removed. Every
 /// worktree's checked-out commit stays, and so do the commits its `[providers.history]`
 /// configuration selects. Reports `progress` as each worktree's history store is visited,
 /// counted out of the worktrees. A project outside Git prunes nothing. A worktree whose
@@ -409,7 +410,9 @@ pub struct Pruned {
 /// Reports a refused repository or a refused configuration at `root`, a worktree whose
 /// checked-out commit cannot be read, a held history writer, or a failed trim.
 pub fn prune(root: &Path, progress: &dyn Fn(usize, usize)) -> Result<Pruned, RiftError> {
-    history::prune(root, progress)
+    let pruned = history::prune(root, progress)?;
+    prune_removed_worktrees(root)?;
+    Ok(pruned)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

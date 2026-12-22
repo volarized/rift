@@ -1554,3 +1554,50 @@ async fn info_tree_reads_current_folder_and_live_project_counts_once() -> TestRe
     server.abort();
     Ok(())
 }
+
+/// A worktree removed with `git worktree remove` leaves every list at once, and `rift index
+/// prune` deletes the state it stored.
+#[test]
+fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
+    use rift_mcp::index_management::{self, WorktreeState};
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let states = index_management::worktree_states(&main)?;
+    let codex = states
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("codex-1"))
+        .ok_or("codex-1")?;
+    index_management::set_worktree_state(
+        &main,
+        (codex.name.as_deref(), codex.created),
+        WorktreeState::Queued,
+    )?;
+    let records = main.join(".git/.rift/worktree-state");
+    let record = records.join("linked-codex-1.json");
+    assert!(record.exists(), "the state is stored: {record:?}");
+    let before =
+        String::from_utf8(rift(&main, home.path(), &["index", "info", "--worktrees"])?.stdout)?;
+    assert!(before.contains("worktree=codex-1"), "{before}");
+
+    git(
+        &main,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktrees[1].to_str().ok_or("UTF-8")?,
+        ],
+    )?;
+    let after =
+        String::from_utf8(rift(&main, home.path(), &["index", "info", "--worktrees"])?.stdout)?;
+    assert!(!after.contains("codex-1"), "{after}");
+    assert!(after.contains("worktrees: 0/3 indexed"), "{after}");
+
+    let pruned = rift(&main, home.path(), &["index", "prune"])?;
+    assert!(pruned.status.success(), "{pruned:?}");
+    assert!(
+        !record.exists(),
+        "prune deletes the removed worktree's state"
+    );
+    Ok(())
+}
