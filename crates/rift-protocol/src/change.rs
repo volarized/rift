@@ -64,10 +64,10 @@ impl LocalState {
 #[schemars(extend("rift:since" = "v0.0.126"))]
 #[schemars(extend("examples" = [{"from":"revision=HEAD"}]))]
 pub struct ChangeParams {
-    /// First state, as a context: `revision=main`. Omitted, the live files.
+    /// First state, as a context: `revision=main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<crate::context::ReadContext>,
-    /// Second state, as a context. Omitted, the live files.
+    /// Second state, as a context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<crate::context::ReadContext>,
     /// Page of the answer. Starts at 1.
@@ -187,4 +187,112 @@ pub struct ChangeResult {
     pub changes: Vec<ContributionChange>,
     /// The requested page and full comparison size.
     pub pagination: crate::read::Pagination,
+}
+
+/// One side of a change as the `change` tool answers it: where the contribution is.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [{"source":"rift://source?namespace=local&path=src/config.rs#218-361","path":"src/config.rs","line":11}]))]
+pub struct ChangeSide {
+    /// Exact source of the contribution.
+    pub source: SourceAddress,
+    /// Path of the file below the repository root.
+    pub path: String,
+    /// One-based line where the contribution begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+}
+
+impl From<&ChangeIdentity> for ChangeSide {
+    fn from(identity: &ChangeIdentity) -> Self {
+        let path = match identity.source.target() {
+            SourceTarget::Path(path) => path.clone(),
+            _ => String::new(),
+        };
+        Self {
+            source: identity.source.clone(),
+            path,
+            line: identity.line,
+        }
+    }
+}
+
+/// One changed symbol as the `change` tool answers it.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeEntry {
+    /// How the comparison affected the symbol.
+    pub kind: ChangeKind,
+    /// Public address of the symbol, when the selected module establishes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolAddress>,
+    /// The symbol before the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ChangeSide>,
+    /// The symbol after the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<ChangeSide>,
+}
+
+impl From<&ContributionChange> for ChangeEntry {
+    fn from(change: &ContributionChange) -> Self {
+        let named = change.after.as_ref().or(change.before.as_ref());
+        Self {
+            kind: change.kind,
+            symbol: named.and_then(|side| side.fqdn.clone()),
+            before: change.before.as_ref().map(ChangeSide::from),
+            after: change.after.as_ref().map(ChangeSide::from),
+        }
+    }
+}
+
+/// The answer of the `change` tool: the two states, the changed symbols and the page counts.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [{"changes":[],"total":0,"page":1,"pages":0}]))]
+pub struct ChangeToolResult {
+    /// The first state, as its `from:` line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<crate::context::AnswerContext>,
+    /// The second state, as its `to:` line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<crate::context::AnswerContext>,
+    /// The changed symbols of this page, in stable order.
+    pub changes: Vec<ChangeEntry>,
+    /// Changed symbols in all pages.
+    pub total: u64,
+    /// The page this answer serves, from 1.
+    pub page: u64,
+    /// Pages in all, zero without a change.
+    pub pages: u64,
+    /// Entries per page, which numbers the rows of a later page in the text.
+    #[serde(skip)]
+    pub max_results: u64,
+}
+
+impl From<ChangeResult> for ChangeToolResult {
+    fn from(result: ChangeResult) -> Self {
+        Self {
+            from: result.from,
+            to: result.to,
+            changes: result.changes.iter().map(ChangeEntry::from).collect(),
+            total: result.pagination.total,
+            page: result.pagination.page,
+            pages: result.pagination.pages,
+            max_results: result.pagination.max_results,
+        }
+    }
+}
+
+impl ChangeToolResult {
+    /// The page counts of this answer as the paging of the other tools states them.
+    #[must_use]
+    pub const fn pagination(&self) -> crate::read::Pagination {
+        crate::read::Pagination {
+            page: self.page,
+            pages: self.pages,
+            max_results: self.max_results,
+            total: self.total,
+        }
+    }
 }

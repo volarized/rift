@@ -1951,7 +1951,7 @@ pub struct SymbolsResult {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerContext {
-    /// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.
+    /// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.
     pub value: String,
     /// Folder of the worktree.
     pub worktree: String,
@@ -1966,7 +1966,7 @@ pub struct AnswerContext {
     /// Commit the revision names.
     pub commit: Option<String>,
 }
-/// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.
+/// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.
 pub type Context = String;
 /// Candidates of one requested symbol address.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2499,24 +2499,15 @@ pub struct FlowSelection {
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
-/// The flows between two endpoints, or a typed cause of unavailability.
+/// The flows between two endpoints, or the typed cause of a failed read.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum FlowsToolResult {
-    /// An endpoint selection failed, or the read found no flow.
+    /// An endpoint selection or the read failed. A walk that finds no flow is `Flows`.
     #[default]
     Object(FlowsToolResultObject),
     /// Both endpoints are selected and the walk ran.
     Object2(FlowsToolResultObject2),
-}
-/// A symbol whose calls have several possible targets, so the walk does not follow them.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SeveralTargets {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub symbol: String,
-    /// Calls in the symbol that have several possible targets.
-    pub calls: u64,
 }
 /// One path of edges between two endpoints.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2548,6 +2539,15 @@ pub struct CandidateFlowStep {
     /// Name of the package or runtime release that holds the declaration, when it is outside
     /// the project, as in `stdlib/rust@1.98.1`.
     pub release: Option<String>,
+}
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: String,
+    /// Calls in the symbol that have several possible targets.
+    pub calls: u64,
 }
 /// Reads the edges of each selected candidate of one symbol address, or of a list, at one
 /// namespace and revision: the request of the global API and of a resolved `edges` call.
@@ -4079,7 +4079,7 @@ pub struct DeclarationPositionResultSourcePosition {
     /// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
     pub position: SourcePosition,
 }
-/// An endpoint selection failed, or the read found no flow.
+/// An endpoint selection or the read failed. A walk that finds no flow is `Flows`.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsToolResultObject {
@@ -4095,13 +4095,8 @@ pub struct FlowsToolResultObject {
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
-    /// Symbols with calls the walk did not follow because each has several possible
-    /// targets. Read their edges to see the targets.
-    pub several_targets: Option<Vec<SeveralTargets>>,
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -4117,15 +4112,18 @@ pub struct FlowsToolResultObject2 {
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// Distinct flows, shortest first.
+    /// Distinct flows of this page, shortest first.
     pub flows: Vec<CandidateFlow>,
-    /// Page of the answer. Starts at 1.
+    /// Flows the bounded walk found, in all pages.
+    pub total: u64,
+    /// The page this answer serves, from 1.
     #[default(Some(1u64))]
     pub page: Option<u64>,
-    /// Whether a flow follows the last one of this page.
-    pub more: Option<bool>,
+    /// Pages in all, zero without a flow.
+    pub pages: u64,
+    /// Symbols with calls the walk did not follow because each has several possible
+    /// targets, when it found no flow. Read their edges to see the targets.
+    pub several_targets: Option<Vec<SeveralTargets>>,
 }
 
 /// Stable warning code.

@@ -2046,11 +2046,7 @@ impl RiftMcp {
             .server_configuration()
     }
 
-    /// Sends a feedback report over HTTPS to the Rift intake, which collects and aggregates
-    /// reports. The server sends the caller's text and any diagnostic fields named in `include`.
-    /// The caller MUST omit secrets, personal data, and private source material. Before including
-    /// an exact excerpt from the conversation, the caller MUST show the user that excerpt and get
-    /// approval to send it in this report.
+    #[doc = "Sends a report about Rift to its developers over HTTPS.\n\nLeave out secrets, personal data and private source. Show the user any exact excerpt from the conversation, and ask before you send it."]
     #[tool(
         title = "Send feedback",
         annotations(
@@ -2069,15 +2065,12 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Lists the symbols that differ between two states of the repository.
-    ///
-    /// `from` and `to` are contexts, written as in the other tools. Each names its worktree as
-    /// in the other tools; with one checkout, each defaults to its live files.
+    #[doc = "Lists the symbols that differ between two states of the repository.\n\n`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files."]
     #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,
         Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
-    ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
+    ) -> Result<Json<rift_protocol::change::ChangeToolResult>, ToolFailure> {
         let root = self.root.clone();
         let (params, from, to) = self
             .lanes
@@ -2117,7 +2110,7 @@ impl RiftMcp {
             .map(|mut answer| {
                 answer.from = Some(from);
                 answer.to = Some(to);
-                Json(answer)
+                Json(answer.into())
             })
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
@@ -2134,10 +2127,13 @@ impl RiftMcp {
             Ok(_) => self.call_context(params.context.as_ref()).await,
             Err(error) => Err(error),
         };
-        let result =
-            match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => {
-                    let selected = request.clone();
+        let result = match resolved
+            .and_then(|(commit, context)| Ok((params.request(commit)?, context)))
+        {
+            Ok((request, context)) => {
+                let selected = request.clone();
+                // The symbol read and the placing of its edges share one readiness budget.
+                self.under_one_deadline(Box::pin(async {
                     match Box::pin(self.read_symbols_with_libraries(request)).await {
                         Ok(Json(mut answer)) => {
                             answer.context = Some(context);
@@ -2155,9 +2151,11 @@ impl RiftMcp {
                             &context,
                         )),
                     }
-                }
-                Err(error) => Err(candidates::read_failure(error)),
-            };
+                }))
+                .await
+            }
+            Err(error) => Err(candidates::read_failure(error)),
+        };
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
@@ -2226,10 +2224,7 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
-    /// Finds the paths from one symbol to another along their edges, shortest first.
-    ///
-    /// Each step names the kind of the edge that reaches it. `page` and `max_results` page the
-    /// flows.
+    #[doc = "Finds the paths from one symbol to another along their edges, shortest first.\n\nEach step names the kind of the edge that reaches it."]
     #[tool(title = "Find flows", annotations(read_only_hint = true))]
     async fn flows(
         &self,
@@ -2246,19 +2241,7 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
-    /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
-    /// and flows between them. Search supports queries in SPARQL language, and follows the
-    /// [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
-    /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
-    /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
-    /// `exclude` lists for several globs.
-    /// The `context` argument supplies the default for every service. A service's
-    /// `:context "worktree=agent-a&revision=HEAD~1"` selects its own worktree and commit.
-    ///
-    /// A query answers from the facts the selected analyses established, and `page` and
-    /// `max_results` page every row of the answer. A read that finds no answer reports
-    /// `no_results_found`. A query that outlasts its deadline fails and returns no rows. The
-    /// server records missing source evidence in its operator logs.
+    #[doc = "Runs a SPARQL query over symbols, sources, edges and commits.\n\n`SERVICE :search` finds text and names. Pass an address from the answer to `symbols`."]
     #[tool(name = "search", title = "Search", annotations(read_only_hint = true))]
     async fn search_query(
         &self,
@@ -7433,8 +7416,8 @@ done
                 end: "pub fn beacon() {}".len() as u64
             })
         );
-        assert_eq!(source_uri.selector("project"), Some("local"));
-        assert_eq!(source_uri.selector("worktree"), Some("local"));
+        assert_eq!(source_uri.selector("project"), None);
+        assert_eq!(source_uri.selector("worktree"), None);
         assert!(structured.get("view").is_none());
 
         Ok(source_uri)
@@ -12458,20 +12441,19 @@ done
             let mut page = 1;
             let mut revision = None;
             loop {
-                let answer =
-                    serde_json::to_value(query(terms, selector, page, revision.clone()).await?.0)?;
+                let output = query(terms, selector, page, revision.clone()).await?.0;
+                if let rift_protocol::query::QueryReadResult::Results(result) = &output.result {
+                    revision.clone_from(&result.revision);
+                }
+                let answer = serde_json::to_value(output)?;
                 assert_ne!(answer["outcome"], "unavailable", "{answer}");
                 let bindings = answer["answer"]["bindings"]
                     .as_array()
                     .ok_or_else(|| format!("bindings expected: {answer}"))?;
                 assert!(bindings.len() <= 2, "{answer}");
                 rows.extend(bindings.iter().cloned());
-                revision = serde_json::from_value(answer["revision"].clone())?;
-                if page == answer["pagination"]["pages"].as_u64().ok_or("page count")? {
-                    assert_eq!(
-                        rows.len() as u64,
-                        answer["pagination"]["total"].as_u64().ok_or("total")?
-                    );
+                if page == answer["pages"].as_u64().ok_or("page count")? {
+                    assert_eq!(rows.len() as u64, answer["total"].as_u64().ok_or("total")?);
                     break;
                 }
                 page += 1;

@@ -370,11 +370,82 @@ async fn a_query_row_names_the_worktree_of_an_iri_and_keeps_its_literals()
 
     let result = named_result(worktrees, output(LIVE)?).await?;
 
-    assert_eq!(result.structured_content, Some(row(NAMED)));
+    let mut wire = row(NAMED);
+    wire.as_object_mut()
+        .ok_or("answer object")?
+        .remove("pagination");
+    wire["total"] = 1.into();
+    wire["page"] = 1.into();
+    wire["pages"] = 1.into();
+    assert_eq!(result.structured_content, Some(wire));
     let text = text_of_result(&result).ok_or("answer text")?;
     assert_eq!(text, expected_text);
     assert_eq!(text.matches(NAMED).count(), 2, "{text}");
     assert_eq!(text.matches(&format!("\"{LIVE}\"")).count(), 2, "{text}");
     assert!(text.contains(&format!("\"{LIVE}\"@en")), "{text}");
+    Ok(())
+}
+
+/// A search answer whose one hit is placed by `unit`.
+fn answer_placed_by(unit: &str) -> Result<SearchResult, serde_json::Error> {
+    serde_json::from_value(serde_json::json!({
+        "results": [{
+            "hit": {"target": "symbol", "symbol": {
+                "language": "rust", "name": "a", "kind": "function", "kinds": ["callable"],
+                "origin": {"location": "project", "source_kind": "authored"},
+            }},
+            "source": "pub fn a() {}",
+            "line": 1,
+            "unit": unit,
+        }],
+        "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1},
+    }))
+}
+
+/// The structured `unit` of the one hit of `answer`, encoded inside a tool call that names
+/// `worktrees`.
+async fn placed_unit(
+    worktrees: Option<crate::context::AddressWorktrees>,
+    unit: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let answer = answer_placed_by(unit)?;
+    let response =
+        super::naming_worktrees(worktrees, async { Json(answer).into_call_tool_result() }).await?;
+    let CallToolResponse::Complete(result) = response else {
+        return Err("the answer completes".into());
+    };
+    let structured = result.structured_content.ok_or("structured answer")?;
+    Ok(structured["results"][0]["unit"]
+        .as_str()
+        .ok_or("unit address")?
+        .to_owned())
+}
+
+const EXPLICIT: &str = "rift://source?namespace=local&project=local&worktree=local&path=a.rs";
+
+/// With one checkout an address names neither the served project nor its worktree, whether
+/// the reader wrote the explicit form or not; another registered project stays named.
+#[tokio::test]
+async fn one_checkout_writes_the_short_address() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(placed_unit(None, EXPLICIT).await?, LIVE);
+    assert_eq!(placed_unit(None, LIVE).await?, LIVE);
+    let other = "rift://source?namespace=local&project=sample&worktree=local&path=a.rs";
+    assert_eq!(placed_unit(None, other).await?, other);
+    let commit = "rift://source?namespace=local&project=local&worktree=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs";
+    assert_eq!(
+        placed_unit(None, commit).await?,
+        "rift://source?namespace=local&revision=5b0e1c7d4a92f3860c1de7745a0b9e2f61c8d304&path=a.rs"
+    );
+    Ok(())
+}
+
+/// With several checkouts an address names the worktree that reads the file and never the
+/// served project, from the explicit form as from the short one.
+#[tokio::test]
+async fn several_checkouts_write_the_worktree_form() -> Result<(), Box<dyn std::error::Error>> {
+    let (_directory, worktrees) = agent_worktrees()?;
+    assert_eq!(placed_unit(Some(worktrees), EXPLICIT).await?, NAMED);
+    let (_directory, worktrees) = agent_worktrees()?;
+    assert_eq!(placed_unit(Some(worktrees), LIVE).await?, NAMED);
     Ok(())
 }

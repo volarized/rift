@@ -1097,8 +1097,8 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
                 .as_ref()
                 .ok_or("all proxy must return structured content")?;
             assert_proxy_texts(&all, &text, &request, &all_result, &text_result).await?;
-            let page = reference["pagination"]["page"].as_u64().unwrap_or(1);
-            let pages = reference["pagination"]["pages"].as_u64().unwrap_or(0);
+            let page = reference["page"].as_u64().unwrap_or(1);
+            let pages = reference["pages"].as_u64().unwrap_or(0);
             if page >= pages {
                 break;
             }

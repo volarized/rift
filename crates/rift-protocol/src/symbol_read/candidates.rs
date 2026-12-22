@@ -210,6 +210,10 @@ impl SymbolCandidatesParams {
             .all(|key| {
                 selected.selector(key).is_none_or(|value| {
                     source.selector(key) == Some(value)
+                        || (matches!(*key, "project" | "worktree")
+                            && value == "local"
+                            && source.selector(key).is_none()
+                            && selected.namespace() == crate::identity::SourceNamespace::Local)
                         || (resolved_reference
                             && *key == "revision"
                             && selected.namespace() == crate::identity::SourceNamespace::Local

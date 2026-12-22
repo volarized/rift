@@ -230,6 +230,102 @@ pub struct QueryResult {
     pub warnings: Vec<ReadWarning>,
 }
 
+/// One page of answer rows as the `search` tool answers it: the context it read, the answer
+/// and the page counts. A boolean answer has no page.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryToolPage {
+    /// What the answer read, as its context line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::context::AnswerContext>,
+    /// The result form selected by the query.
+    pub answer: QueryAnswer,
+    /// Rows in all pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// The page this answer serves, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u64>,
+    /// Pages in all, zero without a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u64>,
+    /// Conditions affecting the query result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReadWarning>,
+}
+
+/// The answer of the `search` tool: a page of rows, or the typed cause preventing evaluation.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::require_result_object)]
+#[schemars(extend("examples" = [
+    {
+        "answer": {
+            "result": "bindings",
+            "variables": ["name"],
+            "bindings": [{"name": {
+                "type": "literal",
+                "value": "ReadService",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+            }}]
+        },
+        "total": 1,
+        "page": 1,
+        "pages": 1
+    },
+    {"answer": {"result": "boolean", "value": true}}
+]))]
+pub enum QueryToolResult {
+    /// An answer evaluated over every required fact.
+    Page(Box<QueryToolPage>),
+    /// Required facts cannot be established.
+    Unavailable(SearchUnavailable),
+}
+
+impl From<&QueryReadResult> for QueryToolResult {
+    fn from(result: &QueryReadResult) -> Self {
+        match result {
+            QueryReadResult::Results(result) => Self::Page(Box::new(QueryToolPage {
+                context: result.context.clone(),
+                answer: result.answer.clone(),
+                total: result.pagination.as_ref().map(|page| page.total),
+                page: result.pagination.as_ref().map(|page| page.page),
+                pages: result.pagination.as_ref().map(|page| page.pages),
+                warnings: result.warnings.clone(),
+            })),
+            QueryReadResult::Unavailable(unavailable) => Self::Unavailable(unavailable.clone()),
+        }
+    }
+}
+
+impl QueryToolResult {
+    /// The result the tool answer reads back as, for a call that asked `max_results` rows a
+    /// page. Nothing of the stored view or the revision comes back.
+    #[must_use]
+    pub fn into_result(self, max_results: u64) -> QueryReadResult {
+        match self {
+            Self::Page(page) => {
+                let page = *page;
+                let pagination = match (page.total, page.page) {
+                    (Some(total), Some(number)) if max_results > 0 => {
+                        Some(Pagination::new(number, max_results, total))
+                    }
+                    _ => None,
+                };
+                QueryReadResult::Results(Box::new(QueryResult {
+                    context: page.context,
+                    answer: page.answer,
+                    view: None,
+                    pagination,
+                    revision: None,
+                    warnings: page.warnings,
+                }))
+            }
+            Self::Unavailable(unavailable) => QueryReadResult::Unavailable(unavailable),
+        }
+    }
+}
+
 /// A complete query answer or the typed cause preventing evaluation.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged)]

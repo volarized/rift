@@ -15,7 +15,7 @@ use super::{SymbolCandidateReads, SymbolInclude, SymbolsParams};
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","name":"parse","sources":[{"source":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","path":"parser.ts","line":1,"kind":"function","visibility":"export","preview":"export function parse() {}","lines":1}],"page":1,"pages":1}]},
+    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","name":"parse","sources":[{"source":"rift://source?namespace=local&path=parser.ts#0-24","path":"parser.ts","line":1,"kind":"function","visibility":"export","preview":"export function parse() {}","lines":1}],"page":1,"pages":1}]},
     {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#absent","sources":[],"closest":["rift://symbol/typescript/app/parser#parse"]}]},
 ]))]
 pub struct SymbolsResult {

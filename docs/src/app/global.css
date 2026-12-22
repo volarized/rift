@@ -247,11 +247,6 @@
   }
 }
 
-/*
- * Motion lives in react-spring, not here. See components/reveal.tsx for the
- * entry reveal and components/line-object.tsx for the r3f line objects.
- */
-
 /* Match the docs layout width and include the header border in its height.
  * The sticky home header already occupies space in the document flow. */
 #nd-home-layout {

@@ -243,7 +243,7 @@ pub struct CandidateFlow {
     pub steps: Vec<CandidateFlowStep>,
 }
 
-/// The flows between two endpoints, or a typed cause of unavailability.
+/// The flows between two endpoints, or the typed cause of a failed read.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(transform = crate::schema::require_result_object)]
@@ -251,23 +251,25 @@ pub struct CandidateFlow {
     {
         "from": "rift://symbol/typescript/@acme/ui/src/Button#Button",
         "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
-        "revision": "aaaaaaaaaaaaaaaa.1",
-        "page": 1,
         "flows": [{"steps": [
             {"symbol": "rift://symbol/typescript/@acme/ui/src/Button#Button"},
             {"symbol": "rift://symbol/typescript/@acme/ui/src/label#formatLabel", "kind": "calls"}
-        ]}]
+        ]}],
+        "total": 1,
+        "page": 1,
+        "pages": 1
     },
     {
-        "outcome": "unavailable",
         "from": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
         "to": "rift://symbol/typescript/@acme/ui/src/Button#Button",
-        "revision": "aaaaaaaaaaaaaaaa.1",
-        "reason": "no_results_found"
+        "flows": [],
+        "total": 0,
+        "page": 1,
+        "pages": 0
     }
 ]))]
 pub enum FlowsToolResult {
-    /// An endpoint selection failed, or the read found no flow.
+    /// An endpoint selection or the read failed. A walk that finds no flow is `Flows`.
     Unavailable {
         /// What the answer read, as its context line names it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,15 +278,8 @@ pub enum FlowsToolResult {
         from: FlowEndpoint,
         /// The requested end.
         to: FlowEndpoint,
-        /// Publication the selection was attempted in.
-        revision: Revision,
-        /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
-        /// selection or read failure.
+        /// The typed selection or read failure.
         reason: SymbolUnavailableReason,
-        /// Symbols with calls the walk did not follow because each has several possible
-        /// targets. Read their edges to see the targets.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -299,17 +294,20 @@ pub enum FlowsToolResult {
         from: FlowEndpoint,
         /// The requested end.
         to: FlowEndpoint,
-        /// Publication the walk read.
-        revision: Revision,
-        /// Distinct flows, shortest first.
+        /// Distinct flows of this page, shortest first.
         #[schemars(length(max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
-        /// Page of the answer. Starts at 1.
+        /// Flows the bounded walk found, in all pages.
+        total: u64,
+        /// The page this answer serves, from 1.
         #[serde(default = "default_page")]
         page: u64,
-        /// Whether a flow follows the last one of this page.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        more: bool,
+        /// Pages in all, zero without a flow.
+        pages: u64,
+        /// Symbols with calls the walk did not follow because each has several possible
+        /// targets, when it found no flow. Read their edges to see the targets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -317,20 +315,14 @@ pub enum FlowsToolResult {
 }
 
 impl FlowsToolResult {
-    /// The answer for `request` when an endpoint selection failed or the read found nothing.
+    /// The answer for `request` when an endpoint selection or the read failed.
     #[must_use]
-    pub fn unavailable(
-        request: &FlowsToolParams,
-        revision: Revision,
-        reason: SymbolUnavailableReason,
-    ) -> Self {
+    pub fn unavailable(request: &FlowsToolParams, reason: SymbolUnavailableReason) -> Self {
         Self::Unavailable {
             context: None,
             from: request.from.clone(),
             to: request.to.clone(),
-            revision,
             reason,
-            several_targets: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -372,29 +364,34 @@ impl FlowsToolResult {
         }
     }
 
-    /// Checks that an answer echoes the requested endpoints and lists flows within its bounds.
+    /// Checks that an answer echoes the requested endpoints, names the state the request
+    /// selects and lists flows within its bounds. A walk that found no flow is a `Flows`
+    /// answer, so `Unavailable` never carries `no_results_found`.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &FlowsToolParams) -> bool {
-        let (Self::Unavailable { revision, .. } | Self::Flows { revision, .. }) = self;
         let echoed = self.endpoints() == (&request.from, &request.to)
-            && (revision.answers_for(&request.context)
-                || (request.context.is_local()
-                    && request.from.source().is_some_and(|source| {
-                        source.namespace() != crate::identity::SourceNamespace::Local
-                    })))
-            && request.revision.as_ref().is_none_or(|requested| {
-                requested == revision
-                    || matches!(
-                        (requested.point(), revision.point()),
-                        (
-                            crate::revision::RevisionPoint::Reference(_),
-                            crate::revision::RevisionPoint::Commit(_)
-                        )
-                    )
-            });
-        let Self::Flows { flows, .. } = self else {
+            && names_requested_state(self.context(), request)
+            && !matches!(
+                self,
+                Self::Unavailable {
+                    reason: SymbolUnavailableReason::NoResultsFound,
+                    ..
+                }
+            );
+        let Self::Flows {
+            flows,
+            total,
+            page,
+            pages,
+            ..
+        } = self
+        else {
             return echoed;
         };
+        let per_page = request.max_results.max(1);
+        let listed = total
+            .saturating_sub(page.saturating_sub(1).saturating_mul(per_page))
+            .min(per_page);
         let endpoint_matches = |endpoint: &FlowEndpoint, step: &CandidateFlowStep| match endpoint {
             FlowEndpoint::Symbol(symbol) => step.symbol == *symbol,
             FlowEndpoint::Selection(selection) => step.symbol == selection.fqdn,
@@ -416,12 +413,45 @@ impl FlowsToolResult {
                     .all(|(index, step)| step.kind.is_some() == (index > 0))
         };
         echoed
-            && u64::try_from(flows.len()).is_ok_and(|count| count <= request.max_results)
+            && *page == request.page
+            && *pages == total.div_ceil(per_page)
+            && u64::try_from(flows.len()).is_ok_and(|count| count == listed)
             && flows.iter().all(steps)
             && flows
                 .windows(2)
                 .all(|pair| pair[0].steps.len() <= pair[1].steps.len())
     }
+}
+
+/// Whether `context` names the namespace, release and commit `request` selects. An answer
+/// that read no checkout, as the global index gives, carries no context; a request for a
+/// commit or reference needs the commit the context names.
+fn names_requested_state(
+    context: Option<&crate::context::AnswerContext>,
+    request: &FlowsToolParams,
+) -> bool {
+    use crate::revision::RevisionPoint;
+
+    let requested = request.revision.as_ref().map(Revision::point);
+    let Some(context) = context else {
+        return !matches!(
+            requested,
+            Some(RevisionPoint::Commit(_) | RevisionPoint::Reference(_))
+        );
+    };
+    let Ok((owner, release)) = crate::identity::candidate_context(Some(&context.value)) else {
+        return false;
+    };
+    let released = match requested {
+        Some(RevisionPoint::Release(..)) => release.as_ref() == request.revision.as_ref(),
+        _ => release.is_none(),
+    };
+    let committed = match requested {
+        Some(RevisionPoint::Commit(commit)) => context.commit.as_deref() == Some(commit),
+        Some(RevisionPoint::Reference(_)) => context.commit.is_some(),
+        _ => true,
+    };
+    owner == request.context && released && committed
 }
 
 fn default_max_results() -> u64 {
@@ -439,22 +469,39 @@ mod tests {
 
     const FROM: &str = "rift://symbol/rust/app#main";
     const TO: &str = "rift://symbol/rust/app/parser#parse";
-    const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
+
+    /// A `Flows` answer for the test pair that found nothing, read at `context`.
+    fn answer_at(context: Option<serde_json::Value>) -> Result<FlowsToolResult, serde_json::Error> {
+        let mut answer = json!({"from": FROM, "to": TO, "flows": [],
+            "total": 0, "page": 1, "pages": 0});
+        if let Some(context) = context {
+            answer["context"] = context;
+        }
+        serde_json::from_value(answer)
+    }
 
     #[test]
-    fn selected_context_and_revision_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
+    fn selected_context_and_release_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
     {
         let owner =
             crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "demo")?;
-        let revision = crate::revision::Revision::release(&owner, "1.0.0")?;
+        let revision = Revision::release(&owner, "1.0.0")?;
         let mut request: FlowsToolParams = serde_json::from_value(json!({
             "from": FROM, "to": TO, "context": owner, "revision": revision
         }))?;
-        let answer: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": revision,
-            "flows": [{"steps": [{"symbol":FROM},{"symbol":TO,"kind":"calls"}]}]
-        }))?;
+        let at = |value: &str| json!({"value": value, "worktree": "/work/example-project"});
+        let answer = answer_at(Some(at("package=pkg:cargo/demo@1.0.0")))?;
         assert!(answer.is_valid_for_request(&request));
+        for other in [
+            "package=pkg:cargo/demo@2.0.0",
+            "package=pkg:cargo/other@1.0.0",
+            "worktree=.",
+        ] {
+            assert!(
+                !answer_at(Some(at(other)))?.is_valid_for_request(&request),
+                "{other}"
+            );
+        }
         request.context =
             crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "other")?;
         assert!(!answer.is_valid_for_request(&request));
@@ -463,19 +510,43 @@ mod tests {
     }
 
     #[test]
-    fn reference_requests_accept_resolved_commits() -> Result<(), Box<dyn std::error::Error>> {
-        let request: FlowsToolParams = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": "main"
-        }))?;
-        let mut answer: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": "a".repeat(40), "flows": []
-        }))?;
-        assert!(answer.is_valid_for_request(&request));
-        let FlowsToolResult::Flows { revision, .. } = &mut answer else {
-            return Err("flow answer".into());
+    fn requested_commits_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let (commit, other) = ("a".repeat(40), "b".repeat(40));
+        let read = |commit: Option<&str>| {
+            let mut context =
+                json!({"value": "revision=main", "worktree": "/work/example-project"});
+            if let Some(commit) = commit {
+                context["commit"] = json!(commit);
+            }
+            answer_at(Some(context))
         };
-        *revision = Revision::parse(TREE)?;
-        assert!(!answer.is_valid_for_request(&request));
+        for revision in [commit.as_str(), "main"] {
+            let request: FlowsToolParams = serde_json::from_value(json!({
+                "from": FROM, "to": TO, "revision": revision
+            }))?;
+            assert!(read(Some(&commit))?.is_valid_for_request(&request));
+            assert!(!read(None)?.is_valid_for_request(&request), "no commit");
+            assert!(
+                !answer_at(None)?.is_valid_for_request(&request),
+                "no context"
+            );
+        }
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": commit
+        }))?;
+        assert!(!read(Some(&other))?.is_valid_for_request(&request));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_read_is_never_the_no_flow_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let request: FlowsToolParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
+        let failed = FlowsToolResult::unavailable(&request, SymbolUnavailableReason::ReadFailed);
+        assert!(failed.is_valid_for_request(&request));
+        let nothing =
+            FlowsToolResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound);
+        assert!(!nothing.is_valid_for_request(&request));
+        assert!(answer_at(None)?.is_valid_for_request(&request));
         Ok(())
     }
 
@@ -485,7 +556,7 @@ mod tests {
         assert_eq!(request.max_results, FLOWS_MAX_RESULTS_DEFAULT);
         let middle = "rift://symbol/rust/app/config#load";
         let answer: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": TREE,
+            "from": FROM, "to": TO,
             "flows": [
                 {"steps": [{"symbol": FROM}, {"symbol": TO, "kind": "calls"}]},
                 {"steps": [
@@ -493,7 +564,8 @@ mod tests {
                     {"symbol": middle, "kind": "calls"},
                     {"symbol": TO, "kind": "calls"}
                 ]}
-            ]
+            ],
+            "total": 2, "page": 1, "pages": 1
         }))?;
         assert!(answer.is_valid_for_request(&request));
         let mut unrelated = serde_json::to_value(&answer)?;
@@ -502,12 +574,13 @@ mod tests {
             !serde_json::from_value::<FlowsToolResult>(unrelated)?.is_valid_for_request(&request)
         );
         let unlabeled: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": TREE,
-            "flows": [{"steps": [{"symbol": FROM}, {"symbol": TO}]}]
+            "from": FROM, "to": TO,
+            "flows": [{"steps": [{"symbol": FROM}, {"symbol": TO}]}],
+            "total": 1, "page": 1, "pages": 1
         }))?;
         assert!(!unlabeled.is_valid_for_request(&request));
         let reversed: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": TREE,
+            "from": FROM, "to": TO,
             "flows": [
                 {"steps": [
                     {"symbol": FROM},
@@ -515,9 +588,15 @@ mod tests {
                     {"symbol": TO, "kind": "calls"}
                 ]},
                 {"steps": [{"symbol": FROM}, {"symbol": TO, "kind": "calls"}]}
-            ]
+            ],
+            "total": 2, "page": 1, "pages": 1
         }))?;
         assert!(!reversed.is_valid_for_request(&request));
+        let mut counted = serde_json::to_value(&answer)?;
+        counted["total"] = json!(3);
+        assert!(
+            !serde_json::from_value::<FlowsToolResult>(counted)?.is_valid_for_request(&request)
+        );
         let schema = serde_json::to_value(schemars::schema_for!(FlowsToolParams))?;
         let validator = jsonschema::validator_for(&schema)?;
         assert!(validator.is_valid(&json!({"from": FROM, "to": TO, "max_results": 32})));
@@ -534,9 +613,9 @@ mod tests {
             "from": {"fqdn": FROM, "source": source, "binding": {"resolver":"selected"}},
             "to": source, "page": 2
         }))?;
-        let answer = json!({"from":request.from,"to":request.to,"revision":"pkg:cargo/demo@1.0.0",
+        let answer = json!({"from":request.from,"to":request.to,
             "flows":[{"steps":[{"symbol":FROM,"source":source,"binding":{"resolver":"selected"}}, {"symbol":TO,"kind":"calls","source":source}]}],
-            "page": 2, "more": true});
+            "total": 6, "page": 2, "pages": 2});
         let decoded: FlowsToolResult = serde_json::from_value(answer.clone())?;
         assert!(decoded.is_valid_for_request(&request));
         assert_eq!(serde_json::to_value(decoded)?, answer);
@@ -617,7 +696,7 @@ mod tests {
             serde_json::from_value(json!({"from": to, "to": from, "max_results": 2}))?;
         assert!(matches!(source.from, FlowEndpoint::Source(_)));
         let walked: FlowsToolResult = serde_json::from_value(json!({
-            "from": source.from, "to": source.to, "revision": TREE,
+            "from": source.from, "to": source.to,
             "flows": [
                 {"steps": [{"symbol": from}, {"symbol": from, "kind": "calls"}]},
                 {"steps": [
@@ -625,15 +704,13 @@ mod tests {
                     {"symbol": "rift://symbol/typescript/app#load", "kind": "aliases"},
                     {"symbol": from, "kind": "calls"}
                 ]}
-            ]
+            ],
+            "total": 2, "page": 1, "pages": 1
         }))?;
         assert!(walked.is_valid_for_request(&source));
         assert!(!walked.is_valid_for_request(&request), "another pair");
-        let mut unavailable = FlowsToolResult::unavailable(
-            &request,
-            Revision::parse(TREE)?,
-            SymbolUnavailableReason::Selection,
-        );
+        let mut unavailable =
+            FlowsToolResult::unavailable(&request, SymbolUnavailableReason::Selection);
         assert_eq!(
             serde_json::to_value(&unavailable)?["outcome"],
             json!("unavailable")

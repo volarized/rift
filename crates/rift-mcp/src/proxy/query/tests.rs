@@ -211,15 +211,20 @@ impl rmcp::ServerHandler for RecordingUpstream {
                     "from": side("from"),
                     "to": side("to"),
                     "changes": [{"kind": "added", "after": {
-                        "source": "rift://source?namespace=local&path=lib.rs#0-14"
+                        "source": "rift://source?namespace=local&path=lib.rs#0-14",
+                        "path": "lib.rs"
                     }}],
-                    "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+                    "total": 1,
+                    "page": 1,
+                    "pages": 1
                 }))
                 .into())
             }
             "search" => Ok(CallToolResult::structured(json!({
                 "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
-                "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                "total": 0,
+                "page": 1,
+                "pages": 0
             }))
             .into()),
             other => Err(ErrorData::invalid_params(
@@ -539,13 +544,26 @@ async fn service_context_resolves_a_worktree_revision_before_forwarding() -> Tes
     Ok(())
 }
 
+/// The page the search tool answered, read back with `max_results` rows a page.
+fn tool_page(structured: Value, max_results: u64) -> TestResult<QueryResult> {
+    match serde_json::from_value::<rift_protocol::query::QueryToolResult>(structured)?
+        .into_result(max_results)
+    {
+        rift_protocol::query::QueryReadResult::Results(result) => Ok(*result),
+        rift_protocol::query::QueryReadResult::Unavailable(_) => Err("a page".into()),
+    }
+}
+
 /// The bindings one completed query answer carries.
 fn binding_count(response: CallToolResponse) -> TestResult<usize> {
     let CallToolResponse::Complete(answer) = response else {
         return Err("the query answers a complete result".into());
     };
-    let result: QueryResult =
+    let result: rift_protocol::query::QueryToolResult =
         serde_json::from_value(answer.structured_content.ok_or("typed query result")?)?;
+    let rift_protocol::query::QueryToolResult::Page(result) = result else {
+        return Err("the query answers a page".into());
+    };
     let QueryAnswer::Bindings { bindings, .. } = result.answer else {
         return Err("the query answers bindings".into());
     };
@@ -665,9 +683,7 @@ async fn test_a_combined_query_pages_in_its_context() -> TestResult {
         let CallToolResponse::Complete(answer) = response else {
             return Err("the query answers a complete result".into());
         };
-        Ok(serde_json::from_value(
-            answer.structured_content.ok_or("typed query result")?,
-        )?)
+        tool_page(answer.structured_content.ok_or("typed query result")?, 1)
     };
 
     let CallToolResponse::Complete(answered) = proxy.query_forward(&paged(1)?).await?? else {
@@ -686,13 +702,6 @@ async fn test_a_combined_query_pages_in_its_context() -> TestResult {
             .map(|context| (format!("context: {context}"), context.worktree.clone()))
     };
     assert_eq!(named(&first), Some((line.to_owned(), main.clone())));
-    let revision = first
-        .revision
-        .ok_or("a combined answer names its revision")?;
-    let pinned = revision.to_string();
-    for digit in ["a", "b"] {
-        assert_ne!(pinned, format!("{}.1", digit.repeat(16)));
-    }
     let pagination = first.pagination.ok_or("first page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (1, 2));
 
@@ -705,7 +714,6 @@ async fn test_a_combined_query_pages_in_its_context() -> TestResult {
         .id
         .clone();
     let second = result(proxy.query_forward(&paged(2)?).await??)?;
-    assert_eq!(second.revision.as_ref(), Some(&revision));
     assert_eq!(named(&second), Some((line.to_owned(), main)));
     let pagination = second.pagination.ok_or("second page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (2, 2));
@@ -778,9 +786,7 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
         let CallToolResponse::Complete(answer) = response else {
             return Err("the query answers a complete result".into());
         };
-        Ok(serde_json::from_value(
-            answer.structured_content.ok_or("typed query result")?,
-        )?)
+        tool_page(answer.structured_content.ok_or("typed query result")?, 10)
     };
     let worktree = |answer: &QueryResult| {
         answer
@@ -851,7 +857,7 @@ async fn test_services_that_swap_contexts_read_their_new_rows() -> TestResult {
         Ok(CallToolRequestParams::new("search")
             .with_arguments(serde_json::from_value(json!({"query": statement}))?))
     };
-    let answered = |response: CallToolResponse| -> TestResult<(QueryResult, String)> {
+    let answered = |response: CallToolResponse| -> TestResult<String> {
         let CallToolResponse::Complete(answer) = response else {
             return Err("the query answers a complete result".into());
         };
@@ -863,19 +869,12 @@ async fn test_services_that_swap_contexts_read_their_new_rows() -> TestResult {
             .find_map(|binding| binding["first"]["value"].as_str())
             .ok_or("the first service binds a symbol")?
             .to_owned();
-        Ok((serde_json::from_value(structured)?, first))
+        Ok(first)
     };
     let symbol = |commit: &str| format!("rift://symbol/rust/app#beacon_{commit}");
 
-    let (ordered, ordered_first) =
-        answered(proxy.query_forward(&statement("HEAD~1", "HEAD")?).await??)?;
-    let (swapped, swapped_first) =
-        answered(proxy.query_forward(&statement("HEAD", "HEAD~1")?).await??)?;
-    assert_eq!(
-        ordered.revision, swapped.revision,
-        "both orders read one producer revision set"
-    );
-    assert!(ordered.revision.is_some(), "the answers are retained");
+    let ordered_first = answered(proxy.query_forward(&statement("HEAD~1", "HEAD")?).await??)?;
+    let swapped_first = answered(proxy.query_forward(&statement("HEAD", "HEAD~1")?).await??)?;
     assert_eq!(ordered_first, symbol(&parent));
     assert_eq!(swapped_first, symbol(&head));
     assert_eq!(tools(&local), ["search_retrieval"; 4]);
@@ -1053,9 +1052,9 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                     let CallToolResponse::Complete(result) = answer else {
                         return Err("complete answer".into());
                     };
-                    let result: rift_protocol::query::QueryReadResult =
+                    let result: rift_protocol::query::QueryToolResult =
                         serde_json::from_value(result.structured_content.ok_or("typed result")?)?;
-                    assert!(matches!(result, rift_protocol::query::QueryReadResult::Unavailable(
+                    assert!(matches!(result, rift_protocol::query::QueryToolResult::Unavailable(
                         rift_protocol::search_read::SearchUnavailable::Unavailable {
                             reason: rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext, ..
                         })), "pattern={pattern}, empty={empty}: {result:?}");

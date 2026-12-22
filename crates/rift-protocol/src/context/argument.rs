@@ -26,7 +26,7 @@ pub const CONTEXT_KEYS: [&str; 6] = [
 pub const MAIN_WORKTREE_NOTE: &str = "(main worktree)";
 
 /// Description of the context argument in every tool schema.
-pub const CONTEXT_DESCRIPTION: &str = "What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.";
+pub const CONTEXT_DESCRIPTION: &str = "What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site`. `revision` reads commits only; live files come from `worktree`. Each answer repeats the context it read.";
 
 const WORKTREE_KEY: &str = "worktree";
 const REVISION_KEY: &str = "revision";

@@ -24,7 +24,7 @@ pub const TOOLS_REFERENCE_FILE: &str = "tools.md";
 /// the skill, so it leads with the trigger case.
 pub const SKILL_DESCRIPTION: &str = "Use when preparing a workspace for Rift or reading code \
     through Rift: check the map and configuration, search declarations and source text, read \
-    exact symbol FQDNs, and inspect contributions.";
+    exact symbol addresses, and inspect contributions.";
 /// The plugin manifest's `description`: the canonical product sentence.
 const PLUGIN_DESCRIPTION: &str = "Rift is a codebase intelligence layer for agents and humans.";
 /// POSIX installer command, verbatim from the docs landing page.
@@ -97,7 +97,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
         note: Some("with `:pattern` in `SERVICE :search`"),
     },
     DecisionRow {
-        situation: "The exact symbol FQDN is known.",
+        situation: "The exact symbol address is known.",
         tools: &["symbols"],
         note: None,
     },
@@ -105,7 +105,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
         situation: "A package or runtime declaration is needed.",
         tools: &["search"],
         note: Some(
-            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`",
+            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol address with `symbols`",
         ),
     },
     DecisionRow {
@@ -113,21 +113,21 @@ const DECISION_TABLE: &[DecisionRow] = &[
                     needed.",
         tools: &["search"],
         note: Some(
-            "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol FQDN with \
-                    `symbols`, naming the hit's release as `revision`",
+            "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol address with \
+                    `symbols`, selecting the hit's release with `package` in `context`",
         ),
     },
     DecisionRow {
         situation: "The symbols that one known symbol calls, references, or is referenced by \
                     are needed.",
         tools: &["edges"],
-        note: Some("with `fqdn`; each edge names its direction, `in` or `out`"),
+        note: Some("with `symbol`; each edge names its direction, `in` or `out`"),
     },
     DecisionRow {
         situation: "The source and syntax structure of a symbol's declarations are needed.",
-        tools: &["symbols", "search"],
+        tools: &["symbols", "sources", "search"],
         note: Some(
-            "read declarations with `symbols`; query `:SyntaxElement` with `search`; read source addresses with `resources/read`",
+            "read outlines with `symbols`, code at returned source addresses with `sources`, and `:SyntaxElement` with `search`",
         ),
     },
     DecisionRow {
@@ -144,8 +144,8 @@ const DECISION_TABLE: &[DecisionRow] = &[
     DecisionRow {
         situation: "The declarations two revisions, or a revision and the working tree, hold \
                     differently are needed.",
-        tools: &["search"],
-        note: Some("with `:change` in `SERVICE :search`"),
+        tools: &["change"],
+        note: Some("with `from` and `to` context strings"),
     },
     DecisionRow {
         situation: "The commit that made a change, found by its message, is needed.",
@@ -215,14 +215,14 @@ fn skill_markdown(form: SkillForm) -> String {
     rendered.push_str("# Rift\n\n");
     rendered.push_str(
         "Rift indexes this workspace's source and serves it over MCP: structured search, \
-         exact symbol reads, and syntax inspection.\n\n",
+         symbol outlines, source code, and syntax inspection.\n\n",
     );
     rendered.push_str("Rift writes no source: apply a change with your own edit tools.\n\n");
     rendered.push_str(
         "Read `rift://map` first for the selected workspace's layout, served languages, and \
          language server recommendations. When preparing that workspace, run the relevant \
-         `rift config set` commands listed in the map from that workspace's root. Ask the \
-         user before running an install step the map lists. Read its map again after a \
+         `rift config set` commands listed in the map from that workspace's root.\n\n\
+         Ask the user before running an install step the map lists. Read its map again after a \
          configuration update.\n\n\
          After creating a named profile, reconnect MCP to use its `local:name` scope. \
          Profiles are defined in the root `rift.toml`. The owner \
@@ -239,24 +239,30 @@ fn skill_markdown(form: SkillForm) -> String {
     rendered.push('\n');
     rendered.push_str(
         "## Search queries\n\n\
-         `search` takes required `query` text and optional `language`, default `sparql`. \
-         Replace `<symbol-fqdn>` with a symbol FQDN returned by Rift.\n\n\
+         `search` takes required SPARQL `query` text. \
+         Replace `<symbol-address>` with a symbol address returned by Rift.\n\n\
          - Name: `SELECT ?s {?s a :Symbol; :name \"load_config\"}`\n\
-         - Usages: `SELECT ?u {<symbol-fqdn> :usages ?u}`\n\
-         - Locations: `SELECT * {<symbol-fqdn> :usages/:range [:unit ?u; :start ?s; :end ?e]}`\n\
-         - Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-fqdn>}`\n\
-         - Third-level callees: `SELECT ?s {<symbol-fqdn> :calls/:calls/:calls ?s}`\n\
+         - Usages: `SELECT ?u {<symbol-address> :usages ?u}`\n\
+         - Locations: `SELECT * {<symbol-address> :usages/:range [:unit ?u; :start ?s; :end ?e]}`\n\
+         - Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-address>}`\n\
+         - Third-level callees: `SELECT ?s {<symbol-address> :calls/:calls/:calls ?s}`\n\
          - Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {?flow :query \"load_config\"; \
          :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`\n\
          - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n\
-         - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`\n\n\
-         Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and contributions \
-         with the selected `revision`. Missing required facts return a typed unavailable outcome.\n\n",
+         - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}`\n\n\
+         Pass `page` and `max_results` to read another page with the same `context`. Live files can \
+         change between pages, so an entry can repeat or be missed. Use `revision` inside `context` \
+         for committed source.\n\n\
+         `symbols` shows documentation, up to 5 edges per direction and the \
+         first 100 lines of each source by default. Use `sources` for code and `edges` for all edges.\n\n",
     );
     rendered.push_str("## When a call refuses\n\n");
     rendered.push_str(
-        "Read `rift server logs` when a refusal alone does not say why; it carries the \
-         workspace's own recorded diagnostics.\n\n",
+        "For `invalid_request`, correct the argument the message names. A missing worktree context \
+         lists the available checkouts; choose the folder holding your working directory. \
+         If `temporarily_unavailable` reports indexing in progress, wait before retrying.\n\n\
+         A missing symbol returns an empty source list with nearby addresses. Read `rift server logs` \
+         when the message needs the workspace's recorded diagnostics.\n\n",
     );
     let _ = writeln!(
         rendered,
@@ -314,9 +320,20 @@ fn decision_row_markdown(row: &DecisionRow) -> String {
 fn worktree_guidance_markdown() -> String {
     "## Name the worktree\n\n\
      When the repository has more than one checkout, every call that reads code passes \
-     `context`, starting with `worktree=` and the worktree name or the folder you work in, \
-     for example `worktree=agent-a`. A call without it is refused, and the refusal lists \
-     the worktrees. Each answer repeats the context it read.\n\n"
+     `context`. Use `worktree=.` for the main worktree, `worktree=agent-a` for a linked one, \
+     or `worktree=/work/example-project` for an absolute folder inside a checkout. Rift \
+     selects the deepest worktree containing that folder.\n\n\
+     Each answer repeats the context \
+     it read; copy that value for later calls and check it against your working directory.\n\n\
+     With one checkout, an omitted context reads its live files. With several, a call without \
+     context is refused and lists the worktree names, folders and branches. Client helpers \
+     can fill a missing value: Codex supplies its working folder, and \
+     `rift configure mcp --agent claude` installs a hook for Claude Code in linked worktrees.\n\n\
+     An explicit context wins. The plugin alone installs no hook.\n\n\
+     Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, \
+     `worktree=.&staged=true` reads the Git index, and `package=pkg:cargo/serde@1.0.228` \
+     selects a package release. `project=docs-site&profile=docs` selects a registered \
+     project's profile. `change` takes a context on each side as `from` and `to`.\n\n"
         .to_owned()
 }
 
@@ -512,7 +529,7 @@ mod tests {
         for form in [SkillForm::Installed, SkillForm::Plugin] {
             let rendered = skill_markdown(form);
             assert!(rendered.contains("`search` (with `:packages` and `:scope"));
-            assert!(rendered.contains("naming the hit's release as `revision`"));
+            assert!(rendered.contains("selecting the hit's release with `package` in `context`"));
         }
     }
 
@@ -520,7 +537,7 @@ mod tests {
     fn decision_table_reads_known_ids_and_discovers_package_names() {
         let known = DECISION_TABLE
             .iter()
-            .find(|row| row.situation == "The exact symbol FQDN is known.")
+            .find(|row| row.situation == "The exact symbol address is known.")
             .expect("known identities must have a read route");
         assert_eq!(known.tools, &["symbols"]);
         assert!(known.note.is_none());
@@ -537,13 +554,13 @@ mod tests {
     }
 
     #[test]
-    fn decision_table_routes_a_revision_comparison_to_search() {
+    fn decision_table_routes_a_revision_comparison_to_change() {
         for form in [SkillForm::Installed, SkillForm::Plugin] {
             let rendered = skill_markdown(form);
             assert!(
                 rendered.contains(
                     "| The declarations two revisions, or a revision and the working tree, hold \
-                     differently are needed. | `search` (with `:change` in `SERVICE :search`) |"
+                     differently are needed. | `change` (with `from` and `to` context strings) |"
                 ),
                 "{rendered}"
             );

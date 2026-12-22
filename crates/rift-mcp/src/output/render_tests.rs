@@ -3612,11 +3612,12 @@ fn walked_flows(
 
     FlowsToolResult::Flows {
         context: Some(answer_context("worktree=.")),
+        total: flows.len() as u64,
+        several_targets: Vec::new(),
         page: 1,
-        more: false,
+        pages: u64::from(!flows.is_empty()),
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
-        revision: tree_revision(),
         flows,
         warnings: Vec::new(),
     }
@@ -3737,19 +3738,20 @@ fn two_flows_each_carry_their_context_a_blank_line_between_them() {
     );
 }
 
-/// An unavailable flows answer from `parse_config` to `load_default_config`.
-fn unavailable_flows(
-    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+/// A flows answer from `parse_config` to `load_default_config` whose walk found no flow.
+fn no_flow_answer(
     several_targets: Vec<rift_protocol::mcp_flows::SeveralTargets>,
 ) -> rift_protocol::mcp_flows::FlowsToolResult {
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
-    FlowsToolResult::Unavailable {
+    FlowsToolResult::Flows {
         context: Some(answer_context("worktree=.")),
         from: FlowEndpoint::Symbol(config_address("parse_config")),
         to: FlowEndpoint::Symbol(config_address("load_default_config")),
-        revision: tree_revision(),
-        reason,
+        flows: Vec::new(),
+        total: 0,
+        page: 1,
+        pages: 0,
         several_targets,
         warnings: Vec::new(),
     }
@@ -3757,10 +3759,8 @@ fn unavailable_flows(
 
 #[test]
 fn no_flow_names_the_requested_pair_and_its_context() {
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-
     golden(
-        &unavailable_flows(SymbolUnavailableReason::NoResultsFound, Vec::new()),
+        &no_flow_answer(Vec::new()),
         &[
             "no flow from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
@@ -3772,7 +3772,6 @@ fn no_flow_names_the_requested_pair_and_its_context() {
 #[test]
 fn no_flow_names_each_caller_whose_calls_have_several_targets() {
     use rift_protocol::mcp_flows::SeveralTargets;
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
 
     let several = vec![
         SeveralTargets {
@@ -3785,7 +3784,7 @@ fn no_flow_names_each_caller_whose_calls_have_several_targets() {
         },
     ];
     golden(
-        &unavailable_flows(SymbolUnavailableReason::NoResultsFound, several),
+        &no_flow_answer(several),
         &[
             "no flow from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
@@ -3800,11 +3799,18 @@ fn no_flow_names_each_caller_whose_calls_have_several_targets() {
 }
 
 #[test]
-fn an_empty_flow_walk_names_the_requested_pair() {
+fn a_failed_flow_read_names_the_pair_and_its_reason() {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
     use rift_protocol::symbol_read::SymbolUnavailableReason;
 
     golden(
-        &unavailable_flows(SymbolUnavailableReason::Selection, Vec::new()),
+        &FlowsToolResult::Unavailable {
+            context: Some(answer_context("worktree=.")),
+            from: FlowEndpoint::Symbol(config_address("parse_config")),
+            to: FlowEndpoint::Symbol(config_address("load_default_config")),
+            reason: SymbolUnavailableReason::Selection,
+            warnings: Vec::new(),
+        },
         &[
             "flows from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
@@ -4012,7 +4018,8 @@ fn a_change_answer_names_both_states_under_its_title() {
         },
     };
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text,
@@ -4106,7 +4113,8 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
         },
     );
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text,
@@ -4138,7 +4146,8 @@ fn a_change_answer_past_its_last_page_names_the_page_and_the_total() {
         },
     );
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text.lines().next(),

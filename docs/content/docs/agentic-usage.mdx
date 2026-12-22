@@ -124,12 +124,14 @@ rift configure mcp --path <FILE>
 ## Agents in worktrees [#agents-in-worktrees]
 
 When a repository has more than one checkout, every call that reads code passes `context`, starting
-with `worktree=` and the worktree name or the folder the agent works in. A call without it is
-refused, and the refusal lists the worktrees.
+with `worktree=` and the Git worktree name or an absolute folder inside the checkout. Use
+`worktree=.` for the main worktree. A call without it is refused, and the refusal lists each
+worktree's name, folder and branch so the agent can choose the folder holding its working directory.
 
 ```text
+worktree=.
 worktree=agent-a
-worktree=/work/example-project
+worktree=/work/example-project/.claude/worktrees/agent-a
 worktree=agent-a&revision=HEAD~1
 ```
 
@@ -138,6 +140,27 @@ worktree=agent-a&revision=HEAD~1
 - Claude Code gets the same fill from a hook that `rift configure mcp --agent claude` writes into
   `.claude/settings.json` (see [`rift configure`](/docs/cli#rift-configure)). In the main worktree
   the hook adds nothing, so the agent names its worktree.
+
+Each answer repeats the context it read. Copy that value for later calls and check the folder
+before using the answer to edit code. An explicit context takes priority over a client helper.
+With one checkout, a call without context reads that checkout's live files.
+
+The Claude Code plugin supplies the skill and MCP entry. To add the worktree hook, use
+`rift configure mcp --agent claude` and keep one MCP entry as described in
+[Claude Code plugin](/docs/cli#claude-code-plugin).
+
+The server indexes the newest worktrees automatically, up to
+[`server.workspaces`](/docs/developer/configuration#server). To prepare a checkout before its
+first read or inspect indexing progress, run:
+
+```sh
+rift index sync --worktree agent-a
+rift index info --worktrees
+```
+
+A read can report that its worktree is still indexing. Wait before retrying the same context.
+A commit read uses `revision` inside the context, for example
+`worktree=agent-a&revision=HEAD~1`; a context naming only a worktree follows its live files.
 
 ## Projects and profiles [#projects-and-profiles]
 
@@ -222,8 +245,8 @@ with this `symbols` request:
 
 ```json
 {
-  "fqdn": "rift://symbol/python/app/main#health",
-  "context": { "kind": "profile_local", "name": "backend" }
+  "symbol": "rift://symbol/python/app/main#health",
+  "context": "worktree=.&profile=backend"
 }
 ```
 

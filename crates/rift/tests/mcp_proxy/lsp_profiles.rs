@@ -396,7 +396,7 @@ async fn require_original_profile_hit(
 }
 
 #[tokio::test]
-async fn cli_profiles_combine_search_preserve_views_and_select_each_project_engine() -> TestResult {
+async fn cli_profiles_combine_search_pages_and_select_each_project_engine() -> TestResult {
     let main_source = format!("{MAIN_SOURCE}mod caller;\n");
     let docs_source = format!("{DOCS_SOURCE}mod caller;\n");
     let directory = laid_out_workspace(
@@ -436,10 +436,7 @@ async fn cli_profiles_combine_search_preserve_views_and_select_each_project_engi
     let mut request = search()?;
     request["max_results"] = json!(1);
     let first = proxied_call(&client, "search", &request).await?;
-    assert_eq!(first["pagination"]["pages"], 2, "{first}");
-    let view = first["view"].clone();
-    let _: rift_protocol::symbol_read::CapturedView = serde_json::from_value(view.clone())
-        .map_err(|error| format!("merged search view absent or invalid: {error}; {first}"))?;
+    assert_eq!(first["pages"], 2, "{first}");
     request["page"] = json!(2);
     let second = proxied_call(&client, "search", &request).await?;
     let hits = [hit(&first)?, hit(&second)?];

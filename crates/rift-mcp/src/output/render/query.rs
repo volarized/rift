@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult, RdfDirection, RdfTerm};
+use rift_protocol::query::{
+    QueryAnswer, QueryReadResult, QueryResult, QueryToolResult, RdfDirection, RdfTerm,
+};
 use rift_protocol::revision::{REVISION_FIELD, is_commit_id};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_search::sparql::VOCABULARY_NAMESPACE;
@@ -87,14 +89,20 @@ fn blank_prefix(answer: &QueryAnswer) -> usize {
         .unwrap_or(0)
 }
 
-// Keep the QueryReadResult schema and examples on the wire. Display data is used by text.
-#[derive(Clone, JsonSchema, Serialize)]
-#[serde(transparent)]
-#[schemars(with = "QueryReadResult")]
+// The wire is the page the search tool answers, not the stored result: no view and no
+// revision, and `total`, `page` and `pages` in place of the pagination. Display data is used
+// by text.
+#[derive(Clone, JsonSchema)]
+#[schemars(with = "QueryToolResult")]
 pub(crate) struct QueryOutput {
     pub(crate) result: QueryReadResult,
-    #[serde(skip)]
     display: QueryDisplay,
+}
+
+impl Serialize for QueryOutput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        QueryToolResult::from(&self.result).serialize(serializer)
+    }
 }
 
 impl QueryOutput {
@@ -124,11 +132,21 @@ impl From<QueryReadResult> for QueryOutput {
 
 impl Render for QueryOutput {
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
-        // The blank node label width is no part of the structured content.
-        Some(
-            serde::Deserialize::deserialize(structured)
-                .map(|result| Self::new(result, self.display.clone())),
-        )
+        // The blank node label width and the page size are no part of the structured content.
+        let named = match QueryToolResult::deserialize(structured) {
+            Ok(named) => named,
+            Err(error) => return Some(Err(error)),
+        };
+        let result = match (&self.result, named) {
+            (QueryReadResult::Results(result), QueryToolResult::Page(page)) => {
+                let mut result = result.clone();
+                result.context = page.context;
+                result.answer = page.answer;
+                QueryReadResult::Results(result)
+            }
+            (_, named) => named.into_result(rift_protocol::read::MAX_RESULTS_DEFAULT),
+        };
+        Some(Ok(Self::new(result, self.display.clone())))
     }
 
     fn metadata(&self) -> Result<Option<MetaObject>, serde_json::Error> {

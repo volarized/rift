@@ -106,18 +106,17 @@ between symbols, resolved types, diagnostics, and history. A family no provider 
 refuses with `capability_unavailable`. Signatures and documentation travel on the symbol itself,
 covered under the `types` family.
 
-A search result carries the answer and `pagination` for paged results. A successful exact
-symbol lookup carries the `symbol` and the `revision` it was read at. A paged symbol answer
-also carries declaration `pagination`. See [Reads](/docs/mcp#reads) for
+A search result carries the answer, with `total`, `page` and `pages` for paged results. An exact symbol
+lookup carries each requested `symbol` and its `sources`, with `page` and `pages` when sources
+exist. Each read repeats its `context`. See [Reads](/docs/mcp#reads) for
 paging and the diagnostic records available through `rift server logs`.
 
 `SymbolOrigin` keeps source location separate from
 source kind. A synthetic symbol carries neither a location nor a package. Dependency and
 standard-library symbols can carry facts even when their provider cannot return source bytes.
-The declaration's own source-catalog unit, where its location differs from the project, rides on
-a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` instead
-of the `path` a project declaration carries. The logical symbol address remains separate from
-that physical source address.
+Each [`symbols`](/docs/mcp#tool-symbols) source has a physical source address. Its `path` and
+`line` locate the declaration when its bytes are served. The logical symbol address remains
+separate from that physical source address.
 
 ## Address codecs
 
@@ -139,7 +138,7 @@ from an absent member fragment.
 naming in the producer. `SourceUnitSpan::saved_worktree_address` projects a project unit and
 range after the caller selects the saved worktree. Captures and routing retain namespace-scoped
 `SymbolFqdn` identities and source addresses. Distinct owners can share one public symbol
-address; the address does not select an owner or candidate.
+address; the read's context selects its owner.
 
 ## Edge provider
 

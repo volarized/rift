@@ -304,8 +304,8 @@ collected OSS package versions. A `global` search reaches collected package and 
 context. Explicit `packages` replaces versions of named packages or adds packages the context
 lacks. An omitted list keeps the snapshot context unchanged. An `all` search merges global results with the
 primary project and accepted projects. A package declaration is a
-`Symbol` like any other, and its returned `fqdn`
-selects one exact [`symbols`](/docs/mcp#symbols-scope) read.
+`Symbol` like any other, and its returned address
+selects one exact [`symbols`](/docs/mcp#symbols-scope) read through `symbol`.
 
 The local server analyzes no package source itself.
 [Package analysis](/docs/developer/implementation#package-analysis) describes how one package's
@@ -435,7 +435,7 @@ expires first, the read fails with indexing progress and the analyzed/total comm
 
 The task follows a declaration across files as it analyzes each commit. A deletion and an
 addition carrying one blob id are a rename, and a declaration an added file holds with the exact
-bytes a deleted file held is a move. A blob id or a declaration with more than one candidate pairs
+bytes a deleted file held is a move. A blob id or a declaration matching several additions pairs
 nothing, since no evidence says which addition answers which deletion.
 
 ### Custom
@@ -488,9 +488,9 @@ revisions it uses. Later writes create new revisions. They do not alter the capt
 request addresses one page with `page`, and a page past the end returns an empty page
 with the true `pages`.
 
-Normalization validates equivalence evidence without using provider order, candidate names, or
-provider composition as identity evidence. It retains unresolved and conflicting records instead
-of forcing one `SymbolFqdn`. When Rift assembles a readable Symbol, provider order selects scalar
+Normalization validates equivalence evidence without using provider order, declaration names, or
+provider composition as identity evidence. It retains records with no established identity and
+conflicting records instead of forcing one `SymbolFqdn`. When Rift assembles a readable Symbol, provider order selects scalar
 presentation fields and combines list facts without discarding conflicting Contributions.
 
 ## Index
@@ -650,9 +650,9 @@ hit. Under `target: "all"`, an attached comment keeps its symbol result when tha
 A file match outside the comment remains a file result.
 
 For example, a guide containing the inline code `Compass` can contribute context to
-`symbols` with that symbol's established `fqdn`. Documentation is selected by default.
+`symbols` with that symbol's established address in `symbol`. Documentation is selected by default.
 The reference resolves when the selected declaration set establishes one exact target.
-Ambiguous names remain unresolved.
+Ambiguous names establish no exact target.
 The read returns every reference to the symbol with its whole excerpt. The server logs missing
 bytes.
 
@@ -674,8 +674,8 @@ widens only the unquoted terms with `OR`, so `"impact radius" graph search` rend
 `"impact radius" AND ("graph"* OR "search"*)`.
 
 Every selected index runs the precise phase first and the results fuse together. Only when that
-merged answer leaves the candidate pool short does the broad phase join, and its identities
-append after every precise one. One index's widened hit therefore cannot displace another
+merged answer has too few hits does the broad phase join, and its identities append after every
+precise one. One index's widened hit therefore cannot displace another
 index's exact hit.
 
 #### Ranking inputs and fusion
@@ -693,7 +693,7 @@ escape set` reaches `encode_path` without the caller quoting it. A plain prose w
 nothing here, because it reaches the full-text ranking through its own input.
 
 Each ranking scores in units nothing converts between: a match class and a BM25 rank. What they
-agree on is the position they put a candidate in, so fusion reads positions
+agree on is the position of each hit, so fusion reads positions
 alone and combines them by weighted reciprocal rank.
 [`[search.ranking]`](/docs/developer/configuration#search) carries that decision:
 `identifier_weight`, `lexical_weight`, and `history_weight` set each input's share, and a rank
@@ -737,15 +737,15 @@ body matches use, which is how a symbol hit names the declaration holding a matc
 
 ### Retrieve symbol
 
-[`symbols`](/docs/mcp#tool-symbols) reads one logical symbol by its canonical `fqdn`.
-The answer separates the symbol from its declaration bindings and includes their source and
-documentation by default, when available. [`search`](/docs/mcp#tool-search) reads the syntax
-elements of each source. The symbol answer names the `revision` it was read at, and
-`page` selects declarations at that revision.
+[`symbols`](/docs/mcp#tool-symbols) reads a logical symbol address passed in `symbol`.
+The answer lists each declaration as a source, with documentation, nearby edges and a code
+preview by default. [`sources`](/docs/mcp#tool-sources) reads code at those source addresses,
+and [`search`](/docs/mcp#tool-search) reads their syntax elements.
 
-A Symbol carries `fqdn` when the index established one identity for the declaration. A symbol
-the providers could not settle answers without an `fqdn`. The server logs a retained provider
-disagreement as `symbol_disagreement`.
+Each answer repeats the selected `context`; `page` and `max_results` select sources at that
+context. A live worktree can change between pages. A `revision` in context selects committed
+source for later reads at the same commit.
 
-Asking for history attaches the symbol's history edges to the same answer: the commits that
-introduced, changed, renamed, or removed it, and the symbols those commits changed beside it.
+The index retains provider disagreements as `symbol_disagreement` in the server logs.
+Search reads symbol history through `:introducedIn`, `:changedIn`, `:removedIn` and `:coChanges`;
+see [Changes and commits](/docs/mcp#search-change).

@@ -799,7 +799,7 @@ fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
         vec![vec!["main".to_owned(), "end0".to_owned()]]
     );
 
-    assert!(first.more);
+    assert_eq!(first.total, 4);
     let second = run(
         &mut claims,
         &caller,
@@ -809,7 +809,7 @@ fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
     assert_ne!(first.flows[0], second.flows[0]);
     let full = run(&mut claims, &caller, &every, LIMITS)?;
     assert_eq!([first.flows, second.flows].concat(), full.flows);
-    assert!(!second.more);
+    assert_eq!(second.total, 4);
     Ok(())
 }
 
@@ -862,6 +862,19 @@ fn a_dense_graph_ends_the_walk_at_its_step_budget() -> TestResult {
         walked.err(),
         Some(format!("{:?}", SymbolUnavailableReason::ResultBound))
     );
+    let mut page = |flows_max, skip| {
+        run(
+            &mut claims,
+            &start,
+            &end(&[&finish]),
+            FlowWalkLimits { flows_max, skip },
+        )
+    };
+    let total = page(1, 0)?.total;
+    let size = total - 1;
+    assert!(size > 1, "the bounded walk counts several flows: {total}");
+    let last = page(size, size)?;
+    assert_eq!((last.flows.len(), last.total), (1, total));
     Ok(())
 }
 
@@ -1129,7 +1142,7 @@ fn a_page_walks_a_long_branching_graph_without_listing_every_path() -> TestResul
     )?;
     assert_eq!(page.flows.len(), 1);
     assert_eq!(page.flows[0].len(), 22);
-    assert!(page.more);
+    assert!(page.total > 1);
     let empty = walk(
         vec![caller.clone()],
         &end(&[&leaf]),

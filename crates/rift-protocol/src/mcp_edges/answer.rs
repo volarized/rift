@@ -14,7 +14,7 @@ use super::EdgesParams;
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","edges":{"out":{"total":1,"items":[{"kind":"calls","symbol":"rift://symbol/typescript/app/lexer#next","path":"lexer.ts","line":1,"at":[{"source":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","line":3,"derivation":"resolution"}]}]}},"page":1,"pages":1}]},
+    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","edges":{"out":{"total":1,"items":[{"kind":"calls","symbol":"rift://symbol/typescript/app/lexer#next","path":"lexer.ts","line":1,"at":[{"source":"rift://source?namespace=local&path=parser.ts#0-48","line":3,"derivation":"resolution"}]}]}},"page":1,"pages":1}]},
 ]))]
 pub struct EdgesToolResult {
     /// What the answer read, as its context line names it.

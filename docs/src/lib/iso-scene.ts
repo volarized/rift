@@ -163,7 +163,7 @@ export type IsoRoute = (
  * to `RIGHT * (x - z)` across the page and `-RISE * (x + z)` down it, and a height
  * `y` to `LIFT * y` up it. That is the whole of the projection, and the only
  * reason this module knows it is `frameSpan` - a caller has to reserve the
- * right amount of page before three.js has drawn anything.
+ * right amount of page before the scene has drawn anything.
  */
 const RIGHT = Math.SQRT1_2;
 const RISE = 1 / Math.sqrt(6);
