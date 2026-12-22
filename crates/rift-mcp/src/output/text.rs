@@ -4,7 +4,7 @@
 //! characters of a single-line fact readable.
 
 use std::borrow::Cow;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::iter;
 
 use serde::ser;
@@ -132,28 +132,7 @@ pub(crate) fn quoted<'a>(text: &'a str, delimiters: &[&str]) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
-/// `text` with each control character written as an escape, so one fact stays on one line.
-///
-/// The escapes are `\n`, `\r`, `\t`, and `\u{HEX}`. Other characters, backslash and quote
-/// included, stay as they are; [`quoted`] escapes those inside a quoted value.
-pub(crate) fn visible(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            LINE_FEED => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other if other.is_control() => {
-                let _ = write!(out, "\\u{{{:x}}}", u32::from(other));
-            }
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
+pub(crate) use rift_core::visible;
 
 #[cfg(test)]
 #[path = "text_tests.rs"]

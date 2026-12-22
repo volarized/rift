@@ -1227,7 +1227,7 @@ fn sync_worktrees_beyond_the_limit_prints_the_note_and_the_leaving_worktree() ->
     let stdout = String::from_utf8(newest.stdout)?;
     let older = stdout
         .lines()
-        .find_map(|line| line.trim().strip_prefix("rift index sync --worktree "))
+        .find_map(|line| line.trim().strip_prefix("rift index sync --worktree="))
         .ok_or_else(|| format!("the sync hint: {stdout}"))?
         .to_owned();
     assert_eq!(
@@ -1239,7 +1239,7 @@ fn sync_worktrees_beyond_the_limit_prints_the_note_and_the_leaving_worktree() ->
              \x20 This restarts the server, so that it uses the new limit, and reads in progress fail.\n\
              \x20 To restart later, add --no-restart and run rift server restart when it suits you.\n\n\
              \x20 Or index a specific worktree by running (the oldest indexed worktree leaves the index):\n\n\
-             \x20   rift index sync --worktree {older}\n"
+             \x20   rift index sync --worktree={older}\n"
         )
     );
     let output = rift(&main, home.path(), &["index", "sync", "--worktree", &older])?;
@@ -1508,7 +1508,7 @@ fn info_tree_reads_stored_worktree_states_and_older_head() -> TestResult {
         "{text}"
     );
     assert!(
-        text.contains("rift index sync --worktree agent-b"),
+        text.contains("rift index sync --worktree=agent-b"),
         "{text}"
     );
     assert!(
@@ -1531,7 +1531,7 @@ fn info_tree_reads_stored_worktree_states_and_older_head() -> TestResult {
     );
     assert!(text.contains("HEAD moved after the last index"), "{text}");
     assert!(
-        text.contains("rift index sync --worktree agent-a"),
+        text.contains("rift index sync --worktree=agent-a"),
         "{text}"
     );
     Ok(())

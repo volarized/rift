@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use rift_core::{index_sync_command, visible};
 use rift_error::RiftError;
 use rift_mcp::index_management::{self, SharedIndex, WorkspaceIndexInfo, WorktreeState};
 use rift_protocol::identity::SymbolNamespace;
@@ -70,6 +71,19 @@ struct Worktree {
     indexed_head: Option<String>,
 }
 
+/// How many submodule levels below the project the tree reads.
+const DEPTH_MAX: usize = 8;
+
+/// The canonical folder of the submodule at `path`, or `None` when the entry is a symlink or
+/// does not resolve to a folder strictly below `canonical_root`.
+fn submodule_folder(path: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    (canonical != canonical_root && canonical.starts_with(canonical_root)).then_some(canonical)
+}
+
 #[derive(Default)]
 struct ReadState {
     folders: BTreeMap<PathBuf, u64>,
@@ -90,11 +104,15 @@ impl ReadState {
         root: &Path,
         name: String,
         kind: Option<String>,
+        depth: usize,
     ) -> Result<Project, RiftError> {
+        let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.visited.insert(canonical_root.clone());
         let home = std::env::home_dir();
         let info = index_management::current_info(root, home.as_deref())?;
         let own = &info.workspaces[0];
-        self.visited.insert(own.root.clone());
+        self.visited
+            .insert(std::fs::canonicalize(&own.root).unwrap_or_else(|_| own.root.clone()));
         self.count(own);
         let mut project = Project {
             name,
@@ -145,10 +163,20 @@ impl ReadState {
         let mut children: Vec<_> = children.into_iter().collect();
         children.sort_by(|left, right| left.1.0.cmp(&right.1.0));
         for (path, (name, kind)) in children {
-            if !self.visited.contains(&path) {
+            if depth >= DEPTH_MAX {
+                break;
+            }
+            let canonical = if kind == "submodule" {
+                submodule_folder(&path, &canonical_root)
+            } else {
+                std::fs::canonicalize(&path).ok()
+            };
+            if let Some(canonical) = canonical
+                && self.visited.insert(canonical)
+            {
                 project
                     .projects
-                    .push(self.project(&path, name, Some(kind))?);
+                    .push(self.project(&path, name, Some(kind), depth + 1)?);
             }
         }
         Ok(project)
@@ -210,7 +238,7 @@ pub(super) async fn read(expanded: bool, list_worktrees: bool) -> Result<InfoRep
             .to_string_lossy()
             .into_owned();
         let mut state = ReadState::default();
-        let project = state.project(&root, name, None)?;
+        let project = state.project(&root, name, None, 0)?;
         let shared_repository_bytes = SharedIndex::total_bytes(&state.shared);
         Ok(InfoReport {
             bytes: state
@@ -438,16 +466,27 @@ impl Worktrees {
             )],
             worktree: false,
         });
+        let sync =
+            |tree: &Worktree| index_sync_command(tree.context.trim_start_matches("worktree="));
         for tree in &self.items {
             if tree.indexed_head.is_some() {
-                notes.insert(format!("* The server is stopped, and HEAD moved after the last index. The next read or sync updates it:\n  rift index sync --worktree {}", tree.context.trim_start_matches("worktree=")));
+                notes.insert(match sync(tree) {
+                    Some(command) => format!("* The server is stopped, and HEAD moved after the last index. The next read or sync updates it:\n  {command}"),
+                    None => "* The server is stopped, and HEAD moved after the last index. The next read or sync updates it.".to_owned(),
+                });
             }
         }
         if let Some(tree) = self.items.iter().find(|tree| tree.state == "not_indexed") {
+            let run = sync(tree).map_or_else(
+                || ".".to_owned(),
+                |command| format!(", or run this command:\n  {command}"),
+            );
             if u64::try_from(self.total).unwrap_or(u64::MAX) > project.limit {
-                notes.insert(format!("* These worktrees weren't changed or read as recently as the {} newest,\n  the number server.workspaces sets in rift.toml.\n  Read them directly to trigger indexing, or run this command:\n  rift index sync --worktree {}\n  Keep more worktrees indexed: rift config set server.workspaces {}", project.limit, tree.context.trim_start_matches("worktree="), self.total));
+                notes.insert(format!("* These worktrees weren't changed or read as recently as the {} newest,\n  the number server.workspaces sets in rift.toml.\n  Read them directly to trigger indexing{run}\n  Keep more worktrees indexed: rift config set server.workspaces {}", project.limit, self.total));
             } else {
-                notes.insert(format!("* These worktrees are not indexed. Read them directly to trigger indexing, or run this command:\n  rift index sync --worktree {}", tree.context.trim_start_matches("worktree=")));
+                notes.insert(format!(
+                    "* These worktrees are not indexed. Read them directly to trigger indexing{run}"
+                ));
             }
         }
         if show {
@@ -529,6 +568,11 @@ impl InfoReport {
                 &mut notes,
             );
         }
+        for row in &mut rows {
+            for cell in &mut row.cells {
+                *cell = visible(cell).into_owned();
+            }
+        }
         let mut widths = [0; 5];
         for row in &rows {
             if row.cells.len() == 5 {
@@ -570,5 +614,130 @@ impl InfoReport {
             .into_iter()
             .map(|line| StatusLine::bare().plain(line))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::{Project, ReadState, Row, TreeOptions, Worktree, Worktrees, submodule_folder};
+
+    fn tree(name: &str, state: &str, indexed_head: Option<&str>) -> Worktree {
+        Worktree {
+            context: format!("worktree={name}"),
+            path: PathBuf::from("/work/example-project"),
+            branch: Some("main".to_owned()),
+            head: Some("0123456789".to_owned()),
+            state: state.to_owned(),
+            progress: None,
+            bytes: None,
+            indexed_head: indexed_head.map(str::to_owned),
+        }
+    }
+
+    fn project(items: Vec<Worktree>, limit: u64) -> Project {
+        Project {
+            name: "example-project".to_owned(),
+            kind: None,
+            path: PathBuf::from("/work/example-project"),
+            bytes: 0,
+            symbols: None,
+            edges: None,
+            profiles: Vec::new(),
+            worktrees: Some(Worktrees {
+                indexed: 0,
+                total: items.len(),
+                items,
+            }),
+            projects: Vec::new(),
+            limit,
+        }
+    }
+
+    fn notes_of(items: Vec<Worktree>, limit: u64) -> String {
+        let project = project(items, limit);
+        let mut rows: Vec<Row> = Vec::new();
+        let mut notes = BTreeSet::new();
+        let options = TreeOptions {
+            projects: false,
+            worktrees: false,
+        };
+        project.rows("p".to_owned(), "", options, None, &mut rows, &mut notes);
+        notes.into_iter().collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_note_names_a_command_only_for_a_command_word() {
+        for name in ["a;touch x", "-rf"] {
+            for (state, head) in [("not_indexed", None), ("indexed", Some("abc"))] {
+                for limit in [0, 9] {
+                    let notes = notes_of(vec![tree(name, state, head)], limit);
+                    assert!(!notes.contains("rift index sync"), "{name}: {notes}");
+                    assert!(!notes.contains("run this command"), "{name}: {notes}");
+                }
+            }
+        }
+        let notes = notes_of(vec![tree("codex-1", "not_indexed", None)], 9);
+        assert!(
+            notes.contains("  rift index sync --worktree=codex-1"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn hostile_cells_print_escaped() {
+        let mut project = project(vec![tree("a\u{1b}[2Jb\u{202e}c", "indexed", None)], 9);
+        project.name = "sub\u{1b}m".to_owned();
+        let report = super::InfoReport {
+            bytes: 0,
+            shared_repository_bytes: 0,
+            sync: "idle".to_owned(),
+            projects: vec![project],
+            expanded: false,
+            list_worktrees: true,
+        };
+        let text: String = report
+            .lines()
+            .iter()
+            .map(crate::style::StatusLine::words)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(text.contains("a\\u{1b}[2Jb\\u{202e}c"), "{text}");
+        assert!(text.contains("sub\\u{1b}m"), "{text}");
+    }
+
+    #[test]
+    fn a_submodule_outside_or_at_the_root_or_through_a_symlink_is_skipped() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(temp.path())?;
+        let inside = root.join("sub");
+        std::fs::create_dir(&inside)?;
+        assert_eq!(submodule_folder(&inside, &root), Some(inside.clone()));
+        assert_eq!(submodule_folder(&root.join("sub/.."), &root), None);
+        assert_eq!(submodule_folder(&root, &root), None);
+        let outside = tempfile::tempdir()?;
+        assert_eq!(submodule_folder(outside.path(), &root), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join("back"))?;
+            std::os::unix::fs::symlink(&inside, root.join("alias"))?;
+            assert_eq!(submodule_folder(&root.join("back"), &root), None);
+            assert_eq!(submodule_folder(&root.join("alias"), &root), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_visited_once_is_not_walked_again() {
+        let mut state = ReadState::default();
+        let folder = PathBuf::from("/work/example-project/sub");
+        assert!(state.visited.insert(folder.clone()));
+        assert!(!state.visited.insert(folder));
     }
 }
