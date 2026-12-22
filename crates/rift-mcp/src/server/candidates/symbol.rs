@@ -396,7 +396,9 @@ impl RiftMcp {
                     .warnings_mut()
                     .extend(resolved.context_pending.clone());
                 answer.echo(&params);
-                return finish_flow(answer).map(Json).map_err(read_failure);
+                return finish_flow(answer, params.revision.as_ref())
+                    .map(Json)
+                    .map_err(read_failure);
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -715,7 +717,7 @@ fn flow_read(
     })?;
     answer.echo(params);
     place_outside_hops(&mut answer, standard);
-    finish_flow(answer)
+    finish_flow(answer, params.revision.as_ref())
 }
 
 /// Gives each step that stands on an accepted declaration outside the project its file, line
@@ -736,20 +738,16 @@ fn place_outside_hops(answer: &mut FlowsToolResult, standard: &StandardTargets) 
     }
 }
 
-fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
+fn finish_flow(
+    answer: FlowsToolResult,
+    revision: Option<&rift_protocol::revision::Revision>,
+) -> Result<FlowsToolResult, RiftError> {
     let FlowsToolResult::Unavailable {
-        from,
-        to,
-        reason,
-        revision,
-        ..
+        from, to, reason, ..
     } = &answer
     else {
         return Ok(answer);
     };
-    if *reason == SymbolUnavailableReason::NoResultsFound {
-        return Ok(answer);
-    }
     let detail = format!(
         "from {}, to {}",
         SymbolReadErrorContext::endpoint(from).detail,
@@ -758,7 +756,7 @@ fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     Err(reason.read_error(
         "flows",
         &SymbolReadErrorContext {
-            release: Some(revision.to_string()),
+            release: revision.map(ToString::to_string),
             selection: SymbolReadErrorContext::endpoint(from)
                 .selection
                 .or_else(|| SymbolReadErrorContext::endpoint(to).selection),
@@ -1815,8 +1813,9 @@ mod tests {
         let Json(answer) = server.read_flows(reversed).await?;
         assert!(matches!(
             answer,
-            FlowsToolResult::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
+            FlowsToolResult::Flows {
+                total: 0,
+                pages: 0,
                 ..
             }
         ));

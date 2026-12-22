@@ -336,6 +336,13 @@ impl RiftProxy {
         if !selected.is_valid_for_request(&dispatched_request) {
             return Err(invalid("from", "the project answered another pair"));
         }
+        // A project read a checkout, so its answer names the revision and package asked.
+        let asked = dispatched.context.clone().unwrap_or_default();
+        if !selected.context().is_some_and(|read| {
+            read.value.revision() == asked.revision() && read.value.package() == asked.package()
+        }) {
+            return Err(invalid("context", "the project answered another state"));
+        }
         let mut answer: FlowsToolResult = serde_json::from_value(value)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         super::super::identity::qualify_flows(&mut answer, name)?;

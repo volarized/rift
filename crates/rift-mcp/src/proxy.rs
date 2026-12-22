@@ -5485,7 +5485,6 @@ mod tests {
         ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
             let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let context = json!({"value": "worktree=.", "worktree": self.worktree});
-            let revision = "aaaaaaaaaaaaaaaa.1";
             let answer = match request.name.as_ref() {
                 "symbols" => json!({
                     "context": context,
@@ -5506,12 +5505,13 @@ mod tests {
                     }]
                 }),
                 "flows" => json!({
-                    "outcome": "unavailable",
                     "context": context,
                     "from": arguments["from"],
                     "to": arguments["to"],
-                    "revision": revision,
-                    "reason": "no_results_found"
+                    "flows": [],
+                    "total": 0,
+                    "page": 1,
+                    "pages": 0
                 }),
                 other => {
                     return std::future::ready(Err(ErrorData::invalid_params(

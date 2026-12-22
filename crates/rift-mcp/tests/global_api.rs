@@ -490,11 +490,9 @@ fn flows_unavailable_response(
     reason: rift_protocol::symbol_read::SymbolUnavailableReason,
 ) -> Response {
     let request = serde_json::from_value(body.clone()).expect("flow request");
-    let revision =
-        rift_protocol::revision::Revision::parse("pkg:cargo/demo@1.0.0").expect("fixture release");
     state.response(
         serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
-            &request, revision, reason,
+            &request, reason,
         ))
         .expect("flow failure"),
     )

@@ -91,7 +91,7 @@ impl ReadService {
     /// Walks the flows from `request.from` to `request.to` over the published and supplied claims of this
     /// snapshot in `context`. Both endpoints are selected before the walk. Selectors that
     /// disagree return an invalid request; a missing endpoint returns an error naming it.
-    /// A walk that finds no flow returns `Unavailable` with `NoResultsFound` and its warnings.
+    /// A walk that finds no flow lists none, with the callers it did not follow and its warnings.
     ///
     /// # Errors
     /// Returns revision, selection, missing endpoint and publication failures.
@@ -140,17 +140,12 @@ impl ReadService {
         };
         let walked = walk_endpoints(self, &mut evidence, request, &served)?;
         let warnings = walk_warnings(&walked);
-        if walked.flows.is_empty() && request.page == 1 {
-            return Ok(FlowsToolResult::Unavailable {
-                context: None,
-                from: request.from.clone(),
-                to: request.to.clone(),
-                revision: served,
-                reason: SymbolUnavailableReason::NoResultsFound,
-                several_targets: several_targets(&walked),
-                warnings,
-            });
-        }
+        // Only an answer without a flow names the callers the walk did not follow.
+        let several_targets = if walked.flows.is_empty() && request.page == 1 {
+            several_targets(&walked)
+        } else {
+            Vec::new()
+        };
         let flows = walked
             .flows
             .iter()
@@ -170,6 +165,7 @@ impl ReadService {
             total,
             page: request.page,
             pages: total.div_ceil(request.max_results.max(1)),
+            several_targets,
             warnings,
         })
     }

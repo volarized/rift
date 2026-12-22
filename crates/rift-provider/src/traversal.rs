@@ -676,9 +676,9 @@ fn competing_targets<'a>(targets: impl Iterator<Item = &'a (ExactKind, Occurrenc
     })
 }
 
-/// Most hops one flow walk may try. A walk past it before the page is full ends with
-/// [`SymbolUnavailableReason::ResultBound`], not a partial page; past it after the page is
-/// full, the walk stops and the total counts the flows found so far.
+/// Most hops one flow walk may try. A walk past it stops, and the total counts the flows
+/// found so far; a page with none of them ends with
+/// [`SymbolUnavailableReason::ResultBound`].
 pub const FLOW_STEPS_MAX: usize = 1 << 20;
 
 /// A partial flow: the nodes it passed and the kinds of the hops between them.
@@ -740,11 +740,11 @@ fn list_flows(
         state[next] += 1;
         steps += 1;
         if steps > FLOW_STEPS_MAX {
-            // A full page keeps its flows, and the total counts what the bounded walk found.
-            return if flows.len() == limits.flows_max {
-                Ok((flows, found))
-            } else {
+            // Every page the total counts is readable, the final short one included.
+            return if flows.is_empty() {
                 Err(SymbolUnavailableReason::ResultBound)
+            } else {
+                Ok((flows, found))
             };
         }
         let accepted = end.accepts(&reach.nodes[hop.to].visit);

@@ -258,33 +258,29 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
     /// whose calls have several possible targets.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_flows::FlowsToolResult;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
 
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
         let context = layout::context_label(self.context());
         let no_flow = format!("no flow from {from} to {to}");
         match self {
-            FlowsToolResult::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
-                several_targets,
-                ..
-            } => {
-                flow::no_flow(out, &no_flow, &context)?;
-                if !several_targets.is_empty() {
-                    out.blank_line()?;
-                    flow::several_targets(out, several_targets)?;
-                }
-            }
             FlowsToolResult::Unavailable { reason, .. } => {
                 layout::element(out, &format!("flows from {from} to {to}"), &context)?;
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
-                flows, page, pages, ..
+                flows,
+                page,
+                pages,
+                several_targets,
+                ..
             } => {
                 if flows.is_empty() {
                     flow::no_flow(out, &no_flow, &context)?;
+                    if !several_targets.is_empty() {
+                        out.blank_line()?;
+                        flow::several_targets(out, several_targets)?;
+                    }
                 }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {

@@ -2269,7 +2269,8 @@ fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
         "from": "rift://symbol/typescript/index#main",
         "to": "rift://symbol/typescript/index#unreached"
     }))?;
-    let FlowsToolResult::Unavailable {
+    let FlowsToolResult::Flows {
+        total: 0,
         several_targets,
         warnings,
         ..

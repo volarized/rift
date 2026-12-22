@@ -411,12 +411,13 @@ async fn flows_tool_names_the_caller_of_a_call_with_several_targets() -> TestRes
     assert_eq!(
         answer,
         serde_json::json!({
-            "outcome": "unavailable",
             "from": caller,
             "to": unreached,
-            "revision": answer["revision"],
             "context": answer_context(&answer, "worktree=.", fixture.path())?,
-            "reason": "no_results_found",
+            "flows": [],
+            "total": 0,
+            "page": 1,
+            "pages": 0,
             "several_targets": [{"symbol": caller, "calls": 1}]
         })
     );
@@ -484,12 +485,13 @@ fn unreached() {}
     assert_eq!(
         answer,
         serde_json::json!({
-            "outcome": "unavailable",
             "from": entry,
             "to": unreached,
-            "revision": answer["revision"],
             "context": answer_context(&answer, "worktree=.", fixture.path())?,
-            "reason": "no_results_found"
+            "flows": [],
+            "total": 0,
+            "page": 1,
+            "pages": 0
         })
     );
     client.cancel().await?;

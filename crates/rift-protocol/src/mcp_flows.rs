@@ -243,7 +243,7 @@ pub struct CandidateFlow {
     pub steps: Vec<CandidateFlowStep>,
 }
 
-/// The flows between two endpoints, or a typed cause of unavailability.
+/// The flows between two endpoints, or the typed cause of a failed read.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(transform = crate::schema::require_result_object)]
@@ -260,15 +260,16 @@ pub struct CandidateFlow {
         "pages": 1
     },
     {
-        "outcome": "unavailable",
         "from": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
         "to": "rift://symbol/typescript/@acme/ui/src/Button#Button",
-        "revision": "aaaaaaaaaaaaaaaa.1",
-        "reason": "no_results_found"
+        "flows": [],
+        "total": 0,
+        "page": 1,
+        "pages": 0
     }
 ]))]
 pub enum FlowsToolResult {
-    /// An endpoint selection failed, or the read found no flow.
+    /// An endpoint selection or the read failed. A walk that finds no flow is `Flows`.
     Unavailable {
         /// What the answer read, as its context line names it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,15 +278,8 @@ pub enum FlowsToolResult {
         from: FlowEndpoint,
         /// The requested end.
         to: FlowEndpoint,
-        /// Publication the selection was attempted in.
-        revision: Revision,
-        /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
-        /// selection or read failure.
+        /// The typed selection or read failure.
         reason: SymbolUnavailableReason,
-        /// Symbols with calls the walk did not follow because each has several possible
-        /// targets. Read their edges to see the targets.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -310,6 +304,10 @@ pub enum FlowsToolResult {
         page: u64,
         /// Pages in all, zero without a flow.
         pages: u64,
+        /// Symbols with calls the walk did not follow because each has several possible
+        /// targets, when it found no flow. Read their edges to see the targets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -317,20 +315,14 @@ pub enum FlowsToolResult {
 }
 
 impl FlowsToolResult {
-    /// The answer for `request` when an endpoint selection failed or the read found nothing.
+    /// The answer for `request` when an endpoint selection or the read failed.
     #[must_use]
-    pub fn unavailable(
-        request: &FlowsToolParams,
-        revision: Revision,
-        reason: SymbolUnavailableReason,
-    ) -> Self {
+    pub fn unavailable(request: &FlowsToolParams, reason: SymbolUnavailableReason) -> Self {
         Self::Unavailable {
             context: None,
             from: request.from.clone(),
             to: request.to.clone(),
-            revision,
             reason,
-            several_targets: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -373,42 +365,19 @@ impl FlowsToolResult {
     }
 
     /// Checks that an answer echoes the requested endpoints, names the state the request
-    /// selects and lists flows within its bounds.
+    /// selects and lists flows within its bounds. A walk that found no flow is a `Flows`
+    /// answer, so `Unavailable` never carries `no_results_found`.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &FlowsToolParams) -> bool {
         let echoed = self.endpoints() == (&request.from, &request.to)
-            && match self {
-                Self::Unavailable { revision, .. } => {
-                    (revision.answers_for(&request.context)
-                        || (request.context.is_local()
-                            && request.from.source().is_some_and(|source| {
-                                source.namespace() != crate::identity::SourceNamespace::Local
-                            })))
-                        && request.revision.as_ref().is_none_or(|requested| {
-                            requested == revision
-                                || matches!(
-                                    (requested.point(), revision.point()),
-                                    (
-                                        crate::revision::RevisionPoint::Reference(_),
-                                        crate::revision::RevisionPoint::Commit(_)
-                                    )
-                                )
-                        })
+            && names_requested_state(self.context(), request)
+            && !matches!(
+                self,
+                Self::Unavailable {
+                    reason: SymbolUnavailableReason::NoResultsFound,
+                    ..
                 }
-                Self::Flows { context, .. } => request.revision.as_ref().is_none_or(|requested| {
-                    match (
-                        requested.point(),
-                        context
-                            .as_ref()
-                            .and_then(|context| context.commit.as_deref()),
-                    ) {
-                        (crate::revision::RevisionPoint::Commit(requested), Some(read)) => {
-                            requested == read
-                        }
-                        _ => true,
-                    }
-                }),
-            };
+            );
         let Self::Flows {
             flows,
             total,
@@ -454,6 +423,37 @@ impl FlowsToolResult {
     }
 }
 
+/// Whether `context` names the namespace, release and commit `request` selects. An answer
+/// that read no checkout, as the global index gives, carries no context; a request for a
+/// commit or reference needs the commit the context names.
+fn names_requested_state(
+    context: Option<&crate::context::AnswerContext>,
+    request: &FlowsToolParams,
+) -> bool {
+    use crate::revision::RevisionPoint;
+
+    let requested = request.revision.as_ref().map(Revision::point);
+    let Some(context) = context else {
+        return !matches!(
+            requested,
+            Some(RevisionPoint::Commit(_) | RevisionPoint::Reference(_))
+        );
+    };
+    let Ok((owner, release)) = crate::identity::candidate_context(Some(&context.value)) else {
+        return false;
+    };
+    let released = match requested {
+        Some(RevisionPoint::Release(..)) => release.as_ref() == request.revision.as_ref(),
+        _ => release.is_none(),
+    };
+    let committed = match requested {
+        Some(RevisionPoint::Commit(commit)) => context.commit.as_deref() == Some(commit),
+        Some(RevisionPoint::Reference(_)) => context.commit.is_some(),
+        _ => true,
+    };
+    owner == request.context && released && committed
+}
+
 fn default_max_results() -> u64 {
     FLOWS_MAX_RESULTS_DEFAULT
 }
@@ -469,22 +469,39 @@ mod tests {
 
     const FROM: &str = "rift://symbol/rust/app#main";
     const TO: &str = "rift://symbol/rust/app/parser#parse";
-    const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
+
+    /// A `Flows` answer for the test pair that found nothing, read at `context`.
+    fn answer_at(context: Option<serde_json::Value>) -> Result<FlowsToolResult, serde_json::Error> {
+        let mut answer = json!({"from": FROM, "to": TO, "flows": [],
+            "total": 0, "page": 1, "pages": 0});
+        if let Some(context) = context {
+            answer["context"] = context;
+        }
+        serde_json::from_value(answer)
+    }
 
     #[test]
-    fn selected_context_and_revision_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
+    fn selected_context_and_release_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
     {
         let owner =
             crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "demo")?;
-        let revision = crate::revision::Revision::release(&owner, "1.0.0")?;
+        let revision = Revision::release(&owner, "1.0.0")?;
         let mut request: FlowsToolParams = serde_json::from_value(json!({
             "from": FROM, "to": TO, "context": owner, "revision": revision
         }))?;
-        let answer: FlowsToolResult = serde_json::from_value(json!({
-            "outcome": "unavailable", "from": FROM, "to": TO, "revision": revision,
-            "reason": "no_results_found"
-        }))?;
+        let at = |value: &str| json!({"value": value, "worktree": "/work/example-project"});
+        let answer = answer_at(Some(at("package=pkg:cargo/demo@1.0.0")))?;
         assert!(answer.is_valid_for_request(&request));
+        for other in [
+            "package=pkg:cargo/demo@2.0.0",
+            "package=pkg:cargo/other@1.0.0",
+            "worktree=.",
+        ] {
+            assert!(
+                !answer_at(Some(at(other)))?.is_valid_for_request(&request),
+                "{other}"
+            );
+        }
         request.context =
             crate::identity::SymbolNamespace::registry_package("cargo", "crates.io", "other")?;
         assert!(!answer.is_valid_for_request(&request));
@@ -493,20 +510,43 @@ mod tests {
     }
 
     #[test]
-    fn reference_requests_accept_resolved_commits() -> Result<(), Box<dyn std::error::Error>> {
-        let request: FlowsToolParams = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": "main"
-        }))?;
-        let mut answer: FlowsToolResult = serde_json::from_value(json!({
-            "outcome": "unavailable", "from": FROM, "to": TO, "revision": "a".repeat(40),
-            "reason": "no_results_found"
-        }))?;
-        assert!(answer.is_valid_for_request(&request));
-        let FlowsToolResult::Unavailable { revision, .. } = &mut answer else {
-            return Err("flow answer".into());
+    fn requested_commits_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let (commit, other) = ("a".repeat(40), "b".repeat(40));
+        let read = |commit: Option<&str>| {
+            let mut context =
+                json!({"value": "revision=main", "worktree": "/work/example-project"});
+            if let Some(commit) = commit {
+                context["commit"] = json!(commit);
+            }
+            answer_at(Some(context))
         };
-        *revision = Revision::parse(TREE)?;
-        assert!(!answer.is_valid_for_request(&request));
+        for revision in [commit.as_str(), "main"] {
+            let request: FlowsToolParams = serde_json::from_value(json!({
+                "from": FROM, "to": TO, "revision": revision
+            }))?;
+            assert!(read(Some(&commit))?.is_valid_for_request(&request));
+            assert!(!read(None)?.is_valid_for_request(&request), "no commit");
+            assert!(
+                !answer_at(None)?.is_valid_for_request(&request),
+                "no context"
+            );
+        }
+        let request: FlowsToolParams = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": commit
+        }))?;
+        assert!(!read(Some(&other))?.is_valid_for_request(&request));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_read_is_never_the_no_flow_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let request: FlowsToolParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
+        let failed = FlowsToolResult::unavailable(&request, SymbolUnavailableReason::ReadFailed);
+        assert!(failed.is_valid_for_request(&request));
+        let nothing =
+            FlowsToolResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound);
+        assert!(!nothing.is_valid_for_request(&request));
+        assert!(answer_at(None)?.is_valid_for_request(&request));
         Ok(())
     }
 
@@ -669,11 +709,8 @@ mod tests {
         }))?;
         assert!(walked.is_valid_for_request(&source));
         assert!(!walked.is_valid_for_request(&request), "another pair");
-        let mut unavailable = FlowsToolResult::unavailable(
-            &request,
-            Revision::parse(TREE)?,
-            SymbolUnavailableReason::Selection,
-        );
+        let mut unavailable =
+            FlowsToolResult::unavailable(&request, SymbolUnavailableReason::Selection);
         assert_eq!(
             serde_json::to_value(&unavailable)?["outcome"],
             json!("unavailable")

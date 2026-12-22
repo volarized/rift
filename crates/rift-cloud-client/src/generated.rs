@@ -2499,24 +2499,15 @@ pub struct FlowSelection {
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
-/// The flows between two endpoints, or a typed cause of unavailability.
+/// The flows between two endpoints, or the typed cause of a failed read.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum FlowsToolResult {
-    /// An endpoint selection failed, or the read found no flow.
+    /// An endpoint selection or the read failed. A walk that finds no flow is `Flows`.
     #[default]
     Object(FlowsToolResultObject),
     /// Both endpoints are selected and the walk ran.
     Object2(FlowsToolResultObject2),
-}
-/// A symbol whose calls have several possible targets, so the walk does not follow them.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SeveralTargets {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub symbol: String,
-    /// Calls in the symbol that have several possible targets.
-    pub calls: u64,
 }
 /// One path of edges between two endpoints.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2548,6 +2539,15 @@ pub struct CandidateFlowStep {
     /// Name of the package or runtime release that holds the declaration, when it is outside
     /// the project, as in `stdlib/rust@1.98.1`.
     pub release: Option<String>,
+}
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: String,
+    /// Calls in the symbol that have several possible targets.
+    pub calls: u64,
 }
 /// Reads the edges of each selected candidate of one symbol address, or of a list, at one
 /// namespace and revision: the request of the global API and of a resolved `edges` call.
@@ -4079,7 +4079,7 @@ pub struct DeclarationPositionResultSourcePosition {
     /// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
     pub position: SourcePosition,
 }
-/// An endpoint selection failed, or the read found no flow.
+/// An endpoint selection or the read failed. A walk that finds no flow is `Flows`.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsToolResultObject {
@@ -4095,13 +4095,8 @@ pub struct FlowsToolResultObject {
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
-    /// Symbols with calls the walk did not follow because each has several possible
-    /// targets. Read their edges to see the targets.
-    pub several_targets: Option<Vec<SeveralTargets>>,
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -4126,6 +4121,9 @@ pub struct FlowsToolResultObject2 {
     pub page: Option<u64>,
     /// Pages in all, zero without a flow.
     pub pages: u64,
+    /// Symbols with calls the walk did not follow because each has several possible
+    /// targets, when it found no flow. Read their edges to see the targets.
+    pub several_targets: Option<Vec<SeveralTargets>>,
 }
 
 /// Stable warning code.

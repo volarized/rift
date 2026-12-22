@@ -862,6 +862,19 @@ fn a_dense_graph_ends_the_walk_at_its_step_budget() -> TestResult {
         walked.err(),
         Some(format!("{:?}", SymbolUnavailableReason::ResultBound))
     );
+    let mut page = |flows_max, skip| {
+        run(
+            &mut claims,
+            &start,
+            &end(&[&finish]),
+            FlowWalkLimits { flows_max, skip },
+        )
+    };
+    let total = page(1, 0)?.total;
+    let size = total - 1;
+    assert!(size > 1, "the bounded walk counts several flows: {total}");
+    let last = page(size, size)?;
+    assert_eq!((last.flows.len(), last.total), (1, total));
     Ok(())
 }
 
