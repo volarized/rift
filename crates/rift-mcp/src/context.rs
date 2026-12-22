@@ -282,14 +282,14 @@ fn answer_address(
 /// Writes every typed address of a live file in `structured`, the structured content of
 /// an answer, in the one spelling answers use (see [`answer_address`]), and says whether
 /// any changed. A typed address is a string value that is one whole address. Documentation, signatures, the source text of
-/// a search hit, the spelling of a type and every RDF term of a query row but an IRI hold
+/// a read and a search hit, previews, the spelling of a type and every RDF term of a query row but an IRI hold
 /// authored bytes and keep them.
 pub(crate) fn name_typed(
     worktrees: Option<&AddressWorktrees>,
     structured: &mut serde_json::Value,
 ) -> bool {
     /// Fields that hold authored bytes: an address inside them is content.
-    const AUTHORED_FIELDS: [&str; 2] = ["documentation", "signatures"];
+    const AUTHORED_FIELDS: [&str; 4] = ["documentation", "signatures", "text", "preview"];
     /// The `type` of each RDF term whose `value` is not an address: a literal's lexical
     /// form and a blank node's label.
     const AUTHORED_TERMS: [&str; 3] = ["literal", "language_literal", "blank_node"];

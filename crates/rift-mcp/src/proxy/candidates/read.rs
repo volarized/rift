@@ -493,7 +493,7 @@ pub(in crate::proxy) fn restore_owner(
 }
 
 /// `answered`, the address a project read, with the project and profile that project is
-/// registered as, and the worktree the request named when it named one.
+/// registered as, and the worktree the request named when it named one other than `local`.
 fn restored_source(
     answered: &rift_protocol::identity::SourceAddress,
     requested: &rift_protocol::identity::SourceAddress,
@@ -508,9 +508,16 @@ fn restored_source(
     if let Some(profile) = profile {
         restored = restored.selector("profile", profile);
     }
+    // `local` is the explicit spelling of the served worktree; the project's own answer
+    // names a worktree only where it has several checkouts.
     if let Some(worktree) = requested
         .selector("worktree")
-        .or_else(|| answered.selector("worktree"))
+        .filter(|worktree| *worktree != "local")
+        .or_else(|| {
+            answered
+                .selector("worktree")
+                .filter(|worktree| *worktree != "local")
+        })
     {
         restored = restored.selector("worktree", worktree);
     }

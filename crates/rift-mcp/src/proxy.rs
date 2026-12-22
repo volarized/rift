@@ -4922,7 +4922,20 @@ mod tests {
         assert_eq!(sources[2]["last_line"], 2);
         assert_eq!(
             sources[2]["source"],
-            "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+            "rift://source?namespace=local&project=sample&path=index.ts"
+        );
+        let explicit =
+            CallToolRequestParams::new("sources").with_arguments(serde_json::from_value(json!({
+                "source": "rift://source?namespace=local&project=local&worktree=local&path=main.ts"
+            }))?);
+        let CallToolResponse::Complete(explicit) =
+            proxy.routed_read(&explicit).await?.ok_or("routed read")??
+        else {
+            return Err("complete sources answer".into());
+        };
+        assert_eq!(
+            explicit.structured_content.ok_or("structured sources")?["sources"][0]["source"],
+            "rift://source?namespace=local&path=main.ts"
         );
         root_serving.cancel().await?;
         project_serving.cancel().await?;
