@@ -316,14 +316,15 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
             serde_json::json!({
                 "from": entry,
                 "to": finish,
-                "revision": answer["revision"],
                 "context": answer_context(
                     &answer,
                     if linked { "worktree=agent-a" } else { "worktree=." },
                     &checkout
                 )?,
                 "flows": expected_flows,
-                "page": 1
+                "total": 4,
+                "page": 1,
+                "pages": 1
             })
         );
         for step in answer["flows"]
@@ -453,14 +454,15 @@ fn unreached() {}
         serde_json::json!({
             "from": entry,
             "to": finish,
-            "revision": answer["revision"],
             "context": answer_context(&answer, "worktree=.", fixture.path())?,
             "flows": [{"steps": [
                 {"symbol": entry, "path": RUST_PATH, "line": 2},
                 {"symbol": middle, "kind": "calls", "path": RUST_PATH, "line": 3},
                 {"symbol": finish, "kind": "calls", "path": RUST_PATH, "line": 7}
             ]}],
-            "page": 1
+            "total": 1,
+            "page": 1,
+            "pages": 1
         })
     );
     let tools = client.list_all_tools().await?;

@@ -4117,15 +4117,15 @@ pub struct FlowsToolResultObject2 {
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// Distinct flows, shortest first.
+    /// Distinct flows of this page, shortest first.
     pub flows: Vec<CandidateFlow>,
-    /// Page of the answer. Starts at 1.
+    /// Flows the bounded walk found, in all pages.
+    pub total: u64,
+    /// The page this answer serves, from 1.
     #[default(Some(1u64))]
     pub page: Option<u64>,
-    /// Whether a flow follows the last one of this page.
-    pub more: Option<bool>,
+    /// Pages in all, zero without a flow.
+    pub pages: u64,
 }
 
 /// Stable warning code.

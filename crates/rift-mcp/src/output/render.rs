@@ -281,7 +281,7 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
-                flows, page, more, ..
+                flows, page, pages, ..
             } => {
                 if flows.is_empty() {
                     flow::no_flow(out, &no_flow, &context)?;
@@ -292,7 +292,7 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                     }
                     flow::flow(out, index.saturating_add(1), self.context(), candidate)?;
                 }
-                if *more {
+                if page < pages {
                     out.raw_line(0, &format!("next page {}", page.saturating_add(1)))?;
                 }
             }

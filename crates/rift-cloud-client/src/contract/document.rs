@@ -437,11 +437,13 @@ fn flows() -> Value {
                                 "value": {
                                     "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
                                     "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
-                                    "revision": "pkg:pypi/idna@3.12",
                                     "flows": [{"steps": [
                                         {"symbol": "rift://symbol/python/idna/codec#Codec/encode"},
                                         {"symbol": "rift://symbol/python/idna/core#encode", "kind": "calls"},
                                     ]}],
+                                    "total": 1,
+                                    "page": 1,
+                                    "pages": 1,
                                 },
                             },
                         },

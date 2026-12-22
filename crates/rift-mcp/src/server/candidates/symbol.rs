@@ -1834,34 +1834,37 @@ mod tests {
         let Json(full) = server.read_flows(params.clone()).await?;
         let FlowsToolResult::Flows {
             flows: full,
-            revision,
-            more,
+            total,
+            pages,
             ..
         } = full
         else {
             return Err("full flow set".into());
         };
-        assert!(!more);
-        assert!(u64::try_from(full.len())? < params.max_results);
+        assert_eq!((total, pages), (u64::try_from(full.len())?, 1));
+        assert!(total < params.max_results);
         assert!(!full.is_empty());
-        params.revision = Some(revision);
         for size in [1, 2] {
             params.max_results = size;
             let mut collected = Vec::new();
-            for page in 1..=u64::try_from(full.len())? {
+            for page in 1..=total.div_ceil(size) {
                 params.page = page;
                 let Json(answer) = server.read_flows(params.clone()).await?;
-                let FlowsToolResult::Flows { flows, more, .. } = answer else {
+                let FlowsToolResult::Flows {
+                    flows,
+                    total: counted,
+                    pages,
+                    ..
+                } = answer
+                else {
                     return Err("flow page continues".into());
                 };
+                assert_eq!((counted, pages), (total, total.div_ceil(size)));
                 assert!(u64::try_from(flows.len())? <= size);
                 assert!(flows.iter().all(|flow| !collected.contains(flow)));
                 let end = collected.len() + flows.len();
                 assert_eq!(flows, full[collected.len()..end]);
                 collected.extend(flows);
-                if !more {
-                    break;
-                }
             }
             assert_eq!(collected, full);
         }

@@ -409,8 +409,10 @@ to `rift://symbol/rust/std/fs#read_to_string`. The last step names the file and 
 
 With the global index off, no flow reaches the standard library.
 
-The answer repeats `from` and `to`, names the `revision` it read, and lists each flow under
-`flows` with its `steps`, `from` first and `to` last. The `context` names the root read and
+The answer repeats `from` and `to` and lists each flow of the page under `flows` with its
+`steps`, `from` first and `to` last. `total` counts the flows found in all pages, `page` names
+the page served and `pages` counts them; the text ends with `next page` while one follows. A
+graph too large to walk in full counts the flows found before the walk stopped. The `context` names the root read and
 its Git worktree name; branch and HEAD appear when that root is the checkout root.
 The text shows a context line below each flow title.
 

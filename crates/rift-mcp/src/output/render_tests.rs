@@ -3612,11 +3612,11 @@ fn walked_flows(
 
     FlowsToolResult::Flows {
         context: Some(answer_context("worktree=.")),
+        total: flows.len() as u64,
         page: 1,
-        more: false,
+        pages: u64::from(!flows.is_empty()),
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
-        revision: tree_revision(),
         flows,
         warnings: Vec::new(),
     }

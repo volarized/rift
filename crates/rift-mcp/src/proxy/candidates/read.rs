@@ -801,7 +801,7 @@ mod tests {
         let answers = |worktree: &str, served: Option<&Worktree>| {
             selected_answer::<FlowsToolResult>(
                 json!({"from": source(worktree, "parser.ts"), "to": TO,
-                    "revision": "aaaaaaaaaaaaaaaa.1", "flows": []}),
+                    "flows": [], "total": 0, "page": 1, "pages": 0}),
                 served,
             )
             .map(|answer| answer.is_valid_for_request(&request))

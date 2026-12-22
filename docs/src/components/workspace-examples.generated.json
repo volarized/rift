@@ -1713,7 +1713,6 @@
         },
         "from": "rift://symbol/rust/example_project/config#load_default_config",
         "to": "rift://symbol/rust/example_project/config#parse_config",
-        "revision": "0000000000000001.0",
         "flows": [
           {
             "steps": [
@@ -1737,7 +1736,9 @@
             ]
           }
         ],
-        "page": 1
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "stdlib-flow": {
@@ -1756,7 +1757,6 @@
         },
         "from": "rift://symbol/rust/example_project/config#load_default_config",
         "to": "rift://symbol/rust/std/fs#read_to_string",
-        "revision": "0000000000000001.0",
         "flows": [
           {
             "steps": [
@@ -1781,7 +1781,9 @@
             ]
           }
         ],
-        "page": 1
+        "total": 1,
+        "page": 1,
+        "pages": 1
       }
     },
     "stdlib-symbol": {

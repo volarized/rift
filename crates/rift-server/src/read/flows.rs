@@ -161,14 +161,15 @@ impl ReadService {
                     .collect(),
             })
             .collect();
+        let total = u64::try_from(walked.total).unwrap_or(u64::MAX);
         Ok(FlowsToolResult::Flows {
             context: None,
             from: request.from.clone(),
             to: request.to.clone(),
-            revision: served,
             flows,
+            total,
             page: request.page,
-            more: walked.more,
+            pages: total.div_ceil(request.max_results.max(1)),
             warnings,
         })
     }
