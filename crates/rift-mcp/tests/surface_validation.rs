@@ -111,19 +111,15 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     );
     if name == "symbols" {
         let include = request["include"].as_array();
-        for candidate in structured["candidates"].as_array().into_iter().flatten() {
-            for source in candidate["sources"].as_array().into_iter().flatten() {
-                assert!(source["language"].is_string(), "{source:#}");
-                assert!(source["origin"].is_object(), "{source:#}");
-                for field in ["signatures", "documentation"] {
-                    if !include
-                        .is_some_and(|fields| fields.iter().any(|selected| selected == field))
-                    {
-                        assert!(
-                            source.get(field).is_none(),
-                            "unrequested {field}: {source:#}"
-                        );
-                    }
+        for source in structured["sources"].as_array().into_iter().flatten() {
+            assert!(source["source"].is_string(), "{source:#}");
+            assert!(source["kind"].is_string(), "{source:#}");
+            for field in ["documentation", "edges", "preview"] {
+                if include.is_some_and(|fields| !fields.iter().any(|selected| selected == field)) {
+                    assert!(
+                        source.get(field).is_none(),
+                        "unrequested {field}: {source:#}"
+                    );
                 }
             }
         }
@@ -511,9 +507,8 @@ async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResul
     let request = absent_request(&client, "beacon_ane", "rust", None).await?;
     assert_validates(input, &request, "symbols request");
     assert!(
-        input.is_valid(
-            &json!({"symbol": request["symbol"], "include":["signatures","documentation"]})
-        )
+        input
+            .is_valid(&json!({"symbol": request["symbol"], "include":["documentation","preview"]}))
     );
     for invalid in [
         json!({"symbol":request["symbol"], "include":["history","edges"]}),
@@ -545,10 +540,15 @@ fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResu
         .ok_or("structured answer absent")?;
     assert_validates(output, answer, "symbols miss");
     let miss = &answer["symbols"][0];
-    let id = miss["fqdn"].as_str().ok_or("the missing address")?;
-    assert_eq!(text.lines().next(), Some(id));
-    assert_eq!(miss["candidates"], json!([]));
-    assert_eq!(miss["pagination"]["total"], 0);
+    let id = miss["symbol"].as_str().ok_or("the missing address")?;
+    assert!(
+        text.lines()
+            .next()
+            .is_some_and(|line| line.starts_with(&format!("{id} does not exist"))),
+        "{text}"
+    );
+    assert_eq!(miss["sources"], json!([]));
+    assert!(miss.get("page").is_none(), "{miss}");
     assert!(miss.get("outcome").is_none());
     Ok(())
 }
@@ -628,28 +628,42 @@ struct CorpusArms {
     search_dependency_units: usize,
     literal_at_identities: usize,
     escaped_identities: usize,
-    release_candidates: usize,
+    release_sources: usize,
     query_forms: BTreeSet<String>,
     query_terms: BTreeSet<String>,
 }
 
 impl CorpusArms {
+    /// Counts the sources of the candidates the global API client answers, whose wire form
+    /// groups the sources of a symbol under candidates.
+    fn observe_release(&mut self, reads: &Value) {
+        for entry in reads["symbols"].as_array().into_iter().flatten() {
+            for candidate in entry["candidates"].as_array().into_iter().flatten() {
+                for source in candidate["sources"].as_array().into_iter().flatten() {
+                    self.release_sources += 1;
+                    if source["uri"]
+                        .as_str()
+                        .is_some_and(|uri| !uri.starts_with("rift://source?namespace=local&"))
+                    {
+                        self.dependency_units += 1;
+                    }
+                }
+            }
+        }
+    }
+
     fn observe(&mut self, structured: &Value) {
         self.dependency_units += dependency_unit_count(&structured["declarations"]);
         self.search_dependency_units += dependency_unit_count(&structured["answer"]["bindings"]);
         for entry in structured["symbols"].as_array().into_iter().flatten() {
-            for candidate in entry["candidates"].as_array().into_iter().flatten() {
-                self.release_candidates += 1;
-                self.dependency_units += candidate["sources"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|source| {
-                        source["uri"]
-                            .as_str()
-                            .is_some_and(|uri| !uri.starts_with("rift://source?namespace=local&"))
-                    })
-                    .count();
+            for source in entry["sources"].as_array().into_iter().flatten() {
+                self.release_sources += 1;
+                if source["source"]
+                    .as_str()
+                    .is_some_and(|uri| !uri.starts_with("rift://source?namespace=local&"))
+                {
+                    self.dependency_units += 1;
+                }
             }
         }
         for identity in source_units(structured) {
@@ -694,8 +708,8 @@ impl CorpusArms {
             "query bindings retain package source units"
         );
         assert!(
-            self.release_candidates > 0,
-            "released symbol candidates retain their source addresses"
+            self.release_sources > 0,
+            "released symbol sources retain their source addresses"
         );
         assert!(
             self.literal_at_identities > 0 && self.escaped_identities > 0,
@@ -737,7 +751,7 @@ fn source_units(structured: &Value) -> Vec<String> {
                         }
                         _ => None,
                     };
-                    if matches!(key.as_str(), "unit" | "uri")
+                    if matches!(key.as_str(), "unit" | "uri" | "source")
                         && let Some(identity) = identity
                         && identity.starts_with("rift://source?namespace=local&")
                     {
@@ -889,7 +903,7 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
         }
     }
     assert_complete_remote_binding(&validators, &mut arms).await?;
-    arms.observe(&release_symbol(&fixture).await?);
+    arms.observe_release(&release_symbol(&fixture).await?);
     arms.assert_proven();
     client.cancel().await?;
     server_task.await?;
@@ -1259,9 +1273,9 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         if name == "symbols" {
             assert!(
                 failure.message.contains("tool symbols")
-                    && failure.message.contains(
-                        "accepted binding, context, include, max_results, page, source, symbol"
-                    )
+                    && failure
+                        .message
+                        .contains("accepted context, include, max_results, page, source, symbol")
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
                 failure.message
@@ -1394,7 +1408,7 @@ async fn reads_report_their_revision_and_cached_sources_read_the_index() -> Test
     let address = request["symbol"].clone();
     let at_main = json!({ "symbol": address, "context": "revision=main" });
     let committed = structured_answer(&client, "symbols", &at_main).await?;
-    let source = &committed["symbols"][0]["candidates"][0]["sources"][0]["uri"];
+    let source = &committed["symbols"][0]["sources"][0]["source"];
     let uri =
         rift_protocol::identity::SourceAddress::parse(source.as_str().ok_or("commit source")?)?;
     let commit_id = uri.selector("revision").ok_or("source commit")?;
@@ -1406,8 +1420,7 @@ async fn reads_report_their_revision_and_cached_sources_read_the_index() -> Test
         let source = format!(
             "rift://source?namespace=local&project=local&worktree=local&revision={revision}&path=lib.rs"
         );
-        let request =
-            json!({"symbol":address,"context":"revision=main","source":source,"binding":{}});
+        let request = json!({"symbol":address,"context":"revision=main","source":source});
         if expected {
             let answer = structured_answer(&client, "symbols", &request).await?;
             assert_eq!(answer, committed, "references to the same commit agree");
@@ -1432,7 +1445,7 @@ async fn reads_report_their_revision_and_cached_sources_read_the_index() -> Test
         json!({"symbol":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
     let staged = structured_answer(&client, "symbols", &cached).await?;
     let staged_source = rift_protocol::identity::SourceAddress::parse(
-        staged["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+        staged["symbols"][0]["sources"][0]["source"]
             .as_str()
             .ok_or("index source")?,
     )?;
@@ -1743,23 +1756,30 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
-            let answer = if matches!(name, "symbols") {
-                answer["symbols"][0].clone()
-            } else {
-                answer
-            };
+            let expected = usize::from(page <= total);
+            if name == "symbols" {
+                let entry = &answer["symbols"][0];
+                assert_eq!(
+                    (entry["page"].as_u64(), entry["pages"].as_u64()),
+                    (Some(page), Some(total)),
+                    "{entry}"
+                );
+                assert_eq!(
+                    entry["sources"].as_array().ok_or("entry sources")?.len(),
+                    expected
+                );
+                continue;
+            }
             assert_eq!(
                 answer["pagination"],
                 json!({"page":page,"pages":total,"max_results":1,"total":total})
             );
-            let rows = if name == "search" {
-                &answer["answer"]["bindings"]
-            } else {
-                &answer["candidates"]
-            };
             assert_eq!(
-                rows.as_array().ok_or("answer rows")?.len(),
-                usize::from(page <= total)
+                answer["answer"]["bindings"]
+                    .as_array()
+                    .ok_or("answer rows")?
+                    .len(),
+                expected
             );
         }
         for (field, value) in [
@@ -1820,25 +1840,26 @@ async fn assert_page_refusal(
     Ok(())
 }
 
-async fn assert_candidate_source(
+async fn assert_symbol_source(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     source: &Value,
 ) -> TestResult {
-    assert_eq!(source["language"], "typescript");
+    assert_eq!(source["path"], "index.ts");
+    assert_eq!(source["kind"], "function");
     assert!(
-        !source["signatures"]
-            .as_array()
-            .ok_or("overload signatures")?
-            .is_empty()
+        source["documentation"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{source}"
     );
     assert!(
-        !source["documentation"]
-            .as_array()
-            .ok_or("source documentation")?
-            .is_empty()
+        source["preview"]
+            .as_str()
+            .is_some_and(|text| text.contains("open")),
+        "{source}"
     );
     let uri = rift_protocol::identity::SourceAddress::parse(
-        source["uri"].as_str().ok_or("source address")?,
+        source["source"].as_str().ok_or("source address")?,
     )?;
     assert_eq!(uri.selector("project"), Some("local"));
     assert_eq!(uri.selector("worktree"), Some("local"));
@@ -1862,32 +1883,28 @@ async fn assert_candidate_source(
 }
 
 #[tokio::test]
-async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool() -> TestResult {
+async fn symbols_select_one_source_through_the_served_tool() -> TestResult {
     let (_directory, client, server_task) = workspace_client::served_workspace(&[
         ("package.json", "{}"),
         ("index.ts", "/** String form. */\nexport function open(value: string): string;\n/** Number form. */\nexport function open(value: number): number;\n/** Implementation. */\nexport function open(value: unknown) { return value; }\nexport interface Merge { value: string }\nexport function Merge() {}\nexport type Pair = number;\nexport const Pair = 0;\n"),
     ], None).await?;
     workspace_client::await_workspace_ready(&client).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
-    let (input, output) = validators
-        .get("symbols")
-        .ok_or("candidate tool validators")?;
-    let request = json!({"symbol":"rift://symbol/typescript/index#open","include":["signatures","documentation"]});
-    assert_validates(input, &request, "candidate request");
+    let (input, output) = validators.get("symbols").ok_or("symbols validators")?;
+    let request = json!({"symbol":"rift://symbol/typescript/index#open","include":["documentation","preview"]});
+    assert_validates(input, &request, "symbols request");
     let result = client
         .call_tool(tools_call_request("symbols", &request)?)
         .await?;
     assert_eq!(result.is_error, Some(false), "{result:?}");
     text_complete::assert_text_states("symbols", &result);
-    let answer = result.structured_content.ok_or("candidate result")?;
-    assert_validates(output, &answer, "candidate response");
+    let answer = result.structured_content.ok_or("symbols result")?;
+    assert_validates(output, &answer, "symbols response");
     let entry = &answer["symbols"][0];
-    let candidates = entry["candidates"].as_array().ok_or("candidate list")?;
-    assert_eq!(candidates.len(), 1);
-    let sources = candidates[0]["sources"].as_array().ok_or("source list")?;
+    let sources = entry["sources"].as_array().ok_or("source list")?;
     assert_eq!(sources.len(), 3);
     for source in sources {
-        assert_candidate_source(&client, source).await?;
+        assert_symbol_source(&client, source).await?;
     }
     let owner = workspace_client::captured_seed(&client, "open", "index.ts").await?;
     let mut selected = workspace_client::symbol_source_request(
@@ -1895,23 +1912,21 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
         &rift_protocol::identity::SymbolNamespace::Local,
         "index.ts",
     )?;
-    selected["source"] = sources[0]["uri"].clone();
-    selected["binding"] = json!({});
-    selected["include"] = json!(["signatures", "documentation"]);
-    assert_validates(input, &selected, "source and binding request");
+    selected["source"] = sources[0]["source"].clone();
+    selected["include"] = json!(["documentation", "preview"]);
+    assert_validates(input, &selected, "source request");
     let result = client
         .call_tool(tools_call_request("symbols", &selected)?)
         .await?;
     assert_eq!(result.is_error, Some(false), "{result:?}");
-    let selected_answer = result.structured_content.ok_or("selected candidate")?;
-    assert_validates(output, &selected_answer, "selected candidate response");
+    let selected_answer = result.structured_content.ok_or("selected source")?;
+    assert_validates(output, &selected_answer, "selected source response");
     assert_eq!(
-        selected_answer["symbols"][0]["candidates"][0]["sources"],
+        selected_answer["symbols"][0]["sources"],
         json!([sources[0]])
     );
     for selection in [
-        json!({"source":sources[0]["uri"],"binding":{"module":"other"}}),
-        json!({"source":"rift://source?namespace=local&project=local&worktree=other&path=index.ts","binding":{}}),
+        json!({"source":"rift://source?namespace=local&project=local&worktree=other&path=index.ts"}),
     ] {
         let mut conflicting = selected.clone();
         conflicting
@@ -1925,17 +1940,17 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
         assert_eq!(failure.code, ErrorCode::InvalidRequest);
         assert!(failure.text.contains("selection"), "{}", failure.text);
     }
-    for (name, count) in [("Merge", 1), ("Pair", 2), ("absent", 0)] {
+    for (name, count) in [("Merge", 2), ("Pair", 2), ("absent", 0)] {
         let request = json!({"symbol":format!("rift://symbol/typescript/index#{name}")});
         let result = client
             .call_tool(tools_call_request("symbols", &request)?)
             .await?;
-        let answer = result.structured_content.ok_or("candidate grouping")?;
-        assert_validates(output, &answer, "candidate grouping response");
+        let answer = result.structured_content.ok_or("source grouping")?;
+        assert_validates(output, &answer, "source grouping response");
         assert_eq!(
-            answer["symbols"][0]["candidates"]
+            answer["symbols"][0]["sources"]
                 .as_array()
-                .ok_or("candidates")?
+                .ok_or("sources")?
                 .len(),
             count
         );

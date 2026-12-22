@@ -5,13 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
 use crate::read::ExactKind;
-use crate::symbol_read::{SYMBOL_CLOSEST_MAX, SymbolCandidatesResult, SymbolLibrary};
+use crate::symbol_read::{
+    SYMBOL_CLOSEST_MAX, SymbolCandidatesParams, SymbolCandidatesResult, SymbolLibrary,
+};
 
 use super::{SymbolCandidateReads, SymbolInclude, SymbolsParams};
 
 /// Each requested symbol with its sources, in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [
+    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","name":"parse","sources":[{"source":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","path":"parser.ts","line":1,"kind":"function","visibility":"export","preview":"export function parse() {}","lines":1}],"page":1,"pages":1}]},
+    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#absent","sources":[],"closest":["rift://symbol/typescript/app/parser#parse"]}]},
+]))]
 pub struct SymbolsResult {
     /// What the answer read, as its context line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +139,6 @@ impl SymbolsResult {
     /// symbol, with the parts `params` includes.
     #[must_use]
     pub fn present(reads: SymbolCandidateReads, params: &SymbolsParams) -> Self {
-        let documentation = params.includes(SymbolInclude::Documentation);
         let SymbolCandidateReads {
             context,
             symbols,
@@ -144,7 +149,7 @@ impl SymbolsResult {
             context,
             symbols: symbols
                 .into_iter()
-                .map(|read| SymbolEntry::present(read, documentation))
+                .map(|read| SymbolEntry::present(read, params))
                 .collect(),
             warnings,
         }
@@ -158,12 +163,23 @@ impl SymbolsResult {
                 .symbols
                 .iter()
                 .zip(&params.symbol)
-                .all(|(entry, symbol)| &entry.symbol == symbol && entry.is_valid())
+                .all(|(entry, symbol)| {
+                    &entry.symbol == symbol
+                        && entry.is_valid()
+                        && entry.sources.iter().all(|source| {
+                            params.source.as_ref().is_none_or(|selected| {
+                                SymbolCandidatesParams::accepts_selected_source(
+                                    selected,
+                                    &source.source,
+                                )
+                            })
+                        })
+                })
     }
 }
 
 impl SymbolEntry {
-    fn present(read: SymbolCandidatesResult, documentation: bool) -> Self {
+    fn present(read: SymbolCandidatesResult, params: &SymbolsParams) -> Self {
         let SymbolCandidatesResult {
             fqdn,
             candidates,
@@ -182,13 +198,7 @@ impl SymbolEntry {
                 candidate
                     .sources
                     .into_iter()
-                    .map(move |source| SymbolSourceEntry::present(source, kind.clone()))
-            })
-            .map(|mut source| {
-                if !documentation {
-                    source.documentation = None;
-                }
-                source
+                    .map(move |source| SymbolSourceEntry::present(source, kind.clone(), params))
             })
             .collect();
         Self {
@@ -215,12 +225,18 @@ impl SymbolEntry {
 }
 
 impl SymbolSourceEntry {
-    fn present(source: crate::symbol_read::SymbolSource, kind: ExactKind) -> Self {
+    fn present(
+        source: crate::symbol_read::SymbolSource,
+        kind: ExactKind,
+        params: &SymbolsParams,
+    ) -> Self {
         let path = match (source.uri.namespace(), source.uri.target()) {
             (SourceNamespace::Local, SourceTarget::Path(path)) => Some(path.clone()),
             _ => None,
         };
-        let documentation = (!source.documentation.is_empty()).then(|| {
+        let documentation = (params.includes(SymbolInclude::Documentation)
+            && !source.documentation.is_empty())
+        .then(|| {
             source
                 .documentation
                 .iter()
@@ -236,8 +252,11 @@ impl SymbolSourceEntry {
             dialect: source.language.dialect,
             documentation,
             edges: None,
-            preview: None,
-            lines: None,
+            preview: params
+                .includes(SymbolInclude::Preview)
+                .then_some(source.preview)
+                .flatten(),
+            lines: source.lines,
             source: source.uri,
         }
     }

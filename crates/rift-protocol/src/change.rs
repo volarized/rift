@@ -137,6 +137,9 @@ pub struct ChangeIdentity {
     pub fqdn: Option<SymbolAddress>,
     /// Exact selected source contribution.
     pub source: SourceAddress,
+    /// One-based line where the contribution begins in the state it was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
     /// Stored resolver facts distinguishing this contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,

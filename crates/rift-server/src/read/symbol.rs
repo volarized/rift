@@ -10,6 +10,9 @@ use rift_index::WorkspaceSymbolView;
 
 use super::ReadService;
 
+/// The most lines of code a source preview holds.
+const SYMBOL_PREVIEW_LINES: usize = 100;
+
 /// Whether the project tree a service serves holds one owner-qualified symbol.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SymbolPresence {
@@ -144,7 +147,23 @@ impl ReadService {
                 continue;
             };
             if let Some(file) = self.index.file(&path) {
-                source.line = Some(rift_core::line::line_number_at(file.source(), range.start));
+                let text = file.source();
+                source.line = Some(rift_core::line::line_number_at(text, range.start));
+                let code = usize::try_from(range.start)
+                    .ok()
+                    .zip(usize::try_from(range.end).ok())
+                    .and_then(|(start, end)| text.get(start..end.min(text.len())));
+                if let Some(code) = code {
+                    let code = code.trim_end_matches('\n');
+                    source.lines =
+                        Some(u64::try_from(code.split('\n').count()).unwrap_or(u64::MAX));
+                    source.preview = Some(
+                        code.split('\n')
+                            .take(SYMBOL_PREVIEW_LINES)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
             }
         }
     }
@@ -154,7 +173,10 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the index read failure.
-    fn closest_to_missing(&self, id: &SymbolAddress) -> Result<Vec<SymbolAddress>, RiftError> {
+    pub(super) fn closest_to_missing(
+        &self,
+        id: &SymbolAddress,
+    ) -> Result<Vec<SymbolAddress>, RiftError> {
         let view = self.index.symbol_view()?;
         if view.objects().any(|(candidate, _)| candidate == id) {
             return Ok(Vec::new());
@@ -176,7 +198,7 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the index read failure.
-    fn unread_library(
+    pub(super) fn unread_library(
         &self,
         id: &SymbolAddress,
     ) -> Result<Option<rift_protocol::symbol_read::SymbolLibrary>, RiftError> {
@@ -371,23 +393,27 @@ fn symbol_read_error(
 }
 
 /// The served symbols whose addresses come closest to `symbol`, nearest first: the same
-/// language, then the same module, then the longest common prefix of the address.
+/// language, then the same module, then the name ranking of `rift-ranking` (identifier
+/// match class, then shared trigrams of the name), then the address.
 pub(super) fn closest_symbols<'a>(
     symbol: &rift_protocol::identity::SymbolAddress,
     symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
 ) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
     let language = symbol.language();
     let module = symbol.path().module().to_vec();
+    let wanted = symbol_name(symbol);
+    let matcher = rift_ranking::IdentifierMatcher::new(&wanted);
+    let wanted_trigrams = rift_ranking::trigram_set(&wanted);
     let mut closest = Vec::with_capacity(SYMBOL_CLOSEST_MAX);
     for id in symbols.filter(|id| id.language() == language) {
-        let rank = (
-            id.path().module() == module,
-            id.as_str()
-                .bytes()
-                .zip(symbol.as_str().bytes())
-                .take_while(|(left, right)| left == right)
-                .count(),
-        );
+        let name = symbol_name(id);
+        let class = matcher
+            .matches(&name, &id.qualified_path().join("::"))
+            .map(|found| std::cmp::Reverse(found.class()));
+        let shared = rift_ranking::trigram_set(&name)
+            .intersection(&wanted_trigrams)
+            .count();
+        let rank = (id.path().module() == module, class, shared);
         let position = closest
             .iter()
             .position(
@@ -402,6 +428,11 @@ pub(super) fn closest_symbols<'a>(
         }
     }
     closest.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The last path segment of `id`, the name a ranking compares.
+fn symbol_name(id: &rift_protocol::identity::SymbolAddress) -> String {
+    id.qualified_path().last().cloned().unwrap_or_default()
 }
 
 #[cfg(test)]

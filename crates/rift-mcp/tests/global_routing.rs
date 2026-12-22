@@ -2398,13 +2398,11 @@ fn package_edges_request(ids: &[String]) -> TestResult<Value> {
 }
 
 fn assert_occurrence(entry: &Value, target: &Value) -> TestResult {
-    let _: rift_protocol::mcp_edges::SymbolEdgesResult = serde_json::from_value(entry.clone())?;
-    let candidate = &entry["candidates"][0];
-    let edge = &candidate["edges"][0];
-    assert_eq!(edge["from"], candidate["sources"][0], "{entry:#}");
-    assert_eq!(&edge["to"], target, "{entry:#}");
+    let _: rift_protocol::mcp_edges::SymbolEdges = serde_json::from_value(entry.clone())?;
+    let edge = &entry["edges"]["out"]["items"][0];
+    assert_eq!(&edge["symbol"], target, "{entry:#}");
     assert_eq!(edge["kind"], "contains", "{entry:#}");
-    assert!(edge["entries"][0]["range"].is_object(), "{entry:#}");
+    assert!(edge["at"][0]["source"].is_string(), "{entry:#}");
     Ok(())
 }
 
@@ -2447,8 +2445,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     let target = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let request = package_edges_request(std::slice::from_ref(&id))?;
     let answer = call_tool(&client, "edges", request.clone()).await?;
-    assert_eq!(answer["revision"], "pkg:cargo/demo@1.0.0", "{answer:#}");
-    assert_eq!(answer["symbols"][0]["fqdn"], request["symbol"][0]);
+    assert_eq!(answer["symbols"][0]["symbol"], request["symbol"][0]);
     assert_occurrence(
         &answer["symbols"][0],
         &workspace_client::symbol_request(&target)?["symbol"],
@@ -2478,7 +2475,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
         .filter_map(|request| request.body.as_ref())
         .collect::<Vec<_>>();
     assert_eq!(symbols.len(), 1);
-    assert_eq!(symbols[0]["revision"], answer["revision"]);
+    assert_eq!(symbols[0]["revision"], "pkg:cargo/demo@1.0.0");
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -2549,16 +2546,19 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
     let request = package_edges_request(std::slice::from_ref(&id))?;
     let read = call_tool(&client, "edges", request).await?;
     let release = "pkg:cargo/demo@1.0.0";
-    assert_eq!(read["revision"], release, "{read:#}");
     assert!(
-        !read["symbols"][0]["candidates"][0]["edges"]
+        !read["symbols"][0]["edges"]["out"]["items"]
             .as_array()
             .ok_or("edges")?
             .is_empty()
     );
-    let sources = read["symbols"][0]["candidates"][0]["sources"]
+    let sources = read["symbols"][0]["edges"]["out"]["items"]
         .as_array()
-        .ok_or("sources")?;
+        .ok_or("edges")?
+        .iter()
+        .flat_map(|item| item["at"].as_array().into_iter().flatten())
+        .map(|at| &at["source"])
+        .collect::<Vec<_>>();
     assert!(
         sources.iter().all(|source| source
             .as_str()
@@ -2581,7 +2581,7 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
     let pinned = rift_protocol::identity::SourceAddress::parse(
         "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
     )?;
-    let candidate = workspace_client::follow_release_symbol(
+    let entry = workspace_client::follow_release_symbol(
         &client,
         &id,
         &package,
@@ -2590,7 +2590,7 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
         "pub fn beacon() {}",
     )
     .await?;
-    assert_eq!(candidate["symbol"]["name"], "beacon", "{candidate}");
+    assert_eq!(entry["name"], "beacon", "{entry}");
     let absent = workspace_client::symbol_request(&global_api::collected_identity(
         SymbolFixture::Valid,
         "absent",
@@ -2602,10 +2602,9 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
         json!({"symbol": absent, "source": pinned}),
     )
     .await?;
-    assert_eq!(missing["revision"], release, "{missing:#}");
     assert_eq!(
         missing["symbols"],
-        json!([{"fqdn": absent, "candidates": [], "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}}]),
+        json!([{"symbol": absent, "sources": [], "closest": []}]),
         "{missing:#}"
     );
     // A revision resolves inside Git, so the workspace commits its files on `main`.
@@ -2650,12 +2649,11 @@ async fn a_package_edges_list_keeps_read_entries_beside_a_missing_symbol() -> Te
     let Some([first, missing, last]) = answer["symbols"].as_array().map(Vec::as_slice) else {
         return Err(format!("one entry per symbol: {answer:#}").into());
     };
-    assert_eq!(first["fqdn"], request["symbol"][0]);
+    assert_eq!(first["symbol"], request["symbol"][0]);
     assert_occurrence(first, &request["symbol"][0])?;
-    assert_eq!(missing["fqdn"], request["symbol"][1]);
-    assert_eq!(missing["candidates"], json!([]));
-    assert_eq!(missing["pagination"]["total"], 0);
-    assert_eq!(last["fqdn"], request["symbol"][2]);
+    assert_eq!(missing["symbol"], request["symbol"][1]);
+    assert_eq!(missing["edges"]["out"], json!({"total": 0, "items": []}));
+    assert_eq!(last["symbol"], request["symbol"][2]);
     assert_occurrence(last, &request["symbol"][0])?;
     let requests = fixture
         .requests()
@@ -2693,9 +2691,9 @@ async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
         .iter()
         .zip(request["symbol"].as_array().ok_or("addresses")?)
     {
-        assert_eq!(&entry["fqdn"], expected);
+        assert_eq!(&entry["symbol"], expected);
         assert!(
-            !entry["candidates"][0]["edges"]
+            !entry["edges"]["out"]["items"]
                 .as_array()
                 .ok_or("edges")?
                 .is_empty(),
@@ -2752,19 +2750,13 @@ async fn source_selected_package_edges_keep_release_candidates_and_occurrences()
         "source": "rift://source?namespace=cargo&registry=crates.io&package=demo&path=src/lib.rs",
         "direction": "out"
     }))).await?;
-    assert_eq!(answer["revision"], "pkg:cargo/demo@1.0.0", "{answer}");
     let symbols = answer["symbols"].as_array().ok_or("candidate entries")?;
     assert_eq!(symbols.len(), 2, "{answer}");
     for (entry, expected) in symbols.iter().zip(&addresses) {
-        assert_eq!(&entry["fqdn"], expected, "{answer}");
-        let candidate = &entry["candidates"][0];
-        let source = &candidate["sources"][0];
-        assert_eq!(&candidate["edges"][0]["from"], source, "{answer}");
-        assert!(
-            candidate["edges"][0]["entries"][0]["range"].is_object(),
-            "{answer}"
-        );
-        assert_eq!(candidate["edges"][0]["kind"], "contains", "{answer}");
+        assert_eq!(&entry["symbol"], expected, "{answer}");
+        let edge = &entry["edges"]["out"]["items"][0];
+        assert!(edge["at"][0]["source"].is_string(), "{answer}");
+        assert_eq!(edge["kind"], "contains", "{answer}");
     }
     let requests = fixture.requests().await;
     let symbols = requests

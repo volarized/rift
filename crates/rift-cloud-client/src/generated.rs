@@ -1766,6 +1766,8 @@ pub struct ChangeIdentity {
     pub fqdn: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub source: String,
+    /// One-based line where the contribution begins in the state it was read from.
+    pub line: Option<u64>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
@@ -2028,6 +2030,10 @@ pub struct SymbolSource {
     pub signatures: Option<Vec<Signature>>,
     /// Requested documentation in its authored markup.
     pub documentation: Option<Vec<Documentation>>,
+    /// The first lines of the code of a local source, from the served file.
+    pub preview: Option<String>,
+    /// The number of lines of the code of a local source.
+    pub lines: Option<u64>,
 }
 /// The requested page and the size of its complete result set.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2624,6 +2630,10 @@ pub struct SymbolEdgesResult {
     pub pagination: Pagination,
     /// Opaque continuation of edge entries within this candidate page.
     pub next_cursor: Option<String>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    pub closest: Option<Vec<String>>,
 }
 /// One selected candidate and its edges.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2667,6 +2677,10 @@ pub struct EdgeEntry {
     pub range: Option<TextRange>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub source: Option<String>,
+    /// One-based line where the occurrence is written, in the file that holds
+    /// it: the line of `range`, or where `from` begins when there is no range. Absent when the
+    /// file is not served.
+    pub line: Option<u64>,
     /// How this edge was established. Every edge reaches Rift from a provider, and this field
     /// records whether the provider resolved the edge semantically, read it from syntax, or
     /// inferred it.

@@ -207,7 +207,7 @@ async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str)
 }
 
 #[tokio::test]
-async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selector() -> TestResult {
+async fn syntax_elements_match_symbol_source_pages_and_refuse_another_selector() -> TestResult {
     use workspace_client::served_workspace;
 
     let (_directory, client, task) = served_workspace(
@@ -238,7 +238,6 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         tool_request("symbols", &json!({"symbol":symbol,"max_results":4})),
     )
     .await?;
-    let revision = &read["revision"];
     let first = &read["symbols"][0];
     let next = call_retrying_acceptance(
         &client,
@@ -250,31 +249,20 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
     .await?;
     let next = &next["symbols"][0];
     assert_eq!(
-        first["pagination"],
-        json!({"page":1,"pages":2,"max_results":4,"total":6}),
+        (first["page"].as_u64(), first["pages"].as_u64()),
+        (Some(1), Some(2)),
         "{first}"
     );
     assert_eq!(
-        next["pagination"],
-        json!({"page":2,"pages":2,"max_results":4,"total":6}),
+        (next["page"].as_u64(), next["pages"].as_u64()),
+        (Some(2), Some(2)),
         "{next}"
     );
-    assert_eq!(
-        (
-            first["candidates"].as_array().map(Vec::len),
-            next["candidates"].as_array().map(Vec::len)
-        ),
-        (Some(1), Some(1)),
-        "one candidate continues over both source pages"
-    );
-    assert_eq!(
-        first["candidates"][0]["symbol"],
-        next["candidates"][0]["symbol"]
-    );
+    assert_eq!(first["name"], next["name"]);
     let syntax = workspace_client::syntax_rows(&client, symbol, None).await?;
     let (head, tail) = (
-        syntax_source_spans(&first["candidates"][0], &syntax)?,
-        syntax_source_spans(&next["candidates"][0], &syntax)?,
+        syntax_source_spans(first, &syntax)?,
+        syntax_source_spans(next, &syntax)?,
     );
     assert_eq!((head.len(), tail.len()), (4, 2));
     let contributions = head.into_iter().chain(tail).collect::<Vec<_>>();
@@ -302,7 +290,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
     let refused = client
         .call_tool(tool_request(
             "symbols",
-            &json!({"path":"index.js", "position":17, "max_results":4,"revision":revision}),
+            &json!({"path":"index.js", "position":17, "max_results":4}),
         ))
         .await?;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
@@ -311,16 +299,16 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
     Ok(())
 }
 
-/// The path and start of each source of `candidate`, each matched to the syntax root that
+/// The path and start of each source of `entry`, each matched to the syntax root that
 /// starts and ends at its range.
-fn syntax_source_spans(candidate: &Value, syntax: &[Value]) -> TestResult<Vec<(String, u64)>> {
-    candidate["sources"]
+fn syntax_source_spans(entry: &Value, syntax: &[Value]) -> TestResult<Vec<(String, u64)>> {
+    entry["sources"]
         .as_array()
-        .ok_or("candidate sources")?
+        .ok_or("entry sources")?
         .iter()
         .map(|source| {
             let uri = rift_protocol::identity::SourceAddress::parse(
-                source["uri"].as_str().ok_or("source address")?,
+                source["source"].as_str().ok_or("source address")?,
             )?;
             let rift_protocol::identity::SourceTarget::Path(path) = uri.target() else {
                 return Err("a file source".into());

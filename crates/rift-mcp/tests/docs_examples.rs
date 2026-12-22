@@ -545,6 +545,10 @@ async fn capture_missing_examples(
         json!([]),
         "{missing}"
     );
+    assert!(
+        missing["json"]["symbols"][0]["closest"].is_array(),
+        "{missing}"
+    );
     examples.insert("missing-symbol".to_owned(), missing);
     let mut unavailable = capture_tool(
         client,
@@ -605,17 +609,12 @@ async fn capture_local_symbol_examples(
 ) -> TestResult<()> {
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
     for (name, tool, arguments, expected_error) in [
-        (
-            "local-symbol",
-            "symbols",
-            json!({"symbol": symbol_request(&symbol)?["symbol"], "include":["documentation"]}),
-            false,
-        ),
+        ("local-symbol", "symbols", symbol_request(&symbol)?, false),
         ("local-edges", "edges", local_edges_request(&symbol)?, false),
         (
             "local-symbol-selection",
             "symbols",
-            json!({"symbol": symbol_request(&symbol)?["symbol"], "include": []}),
+            json!({"symbol": symbol_request(&symbol)?["symbol"], "include": ["edges"]}),
             false,
         ),
         (
@@ -701,12 +700,13 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         local_text.contains("sources (1/1):\n")
             && local_text.contains("rift://source?")
             && local_text.contains("Loads the workspace configuration")
-            && !local_text.lines().any(|line| line == "edges:"),
+            && local_text.contains("  edges:\n")
+            && local_text.contains("  preview:\n"),
         "{local}"
     );
-    assert!(local_json.get("edges").is_none(), "{local}");
     let source = &local_json["sources"][0];
-    assert!(source.is_object(), "{local}");
+    assert_eq!(source["kind"], "function", "{local}");
+    assert_eq!(source["visibility"], "pub", "{local}");
     assert_eq!(
         source["source"], queries["source-bytes"]["arguments"]["uri"],
         "{local}"
@@ -715,6 +715,20 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         source["documentation"], "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
+    assert_eq!(source["edges"]["in"]["total"], 2, "{local}");
+    assert_eq!(source["edges"]["out"]["total"], 6, "{local}");
+    assert_eq!(
+        source["edges"]["out"]["items"].as_array().map(Vec::len),
+        Some(5),
+        "{local}"
+    );
+    assert!(
+        source["preview"]
+            .as_str()
+            .is_some_and(|preview| preview.starts_with("pub fn load_config")),
+        "{local}"
+    );
+    assert_eq!(source["lines"], 4, "{local}");
     check_local_edges(&address, &queries["local-edges"])?;
     let projected = &queries["local-symbol-selection"];
     let projected_json = &projected["json"]["symbols"][0];
@@ -723,6 +737,8 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         projected_source.get("documentation").is_none(),
         "{projected}"
     );
+    assert!(projected_source.get("preview").is_none(), "{projected}");
+    assert!(projected_source["edges"].is_object(), "{projected}");
     assert_eq!(projected_source["source"], source["source"], "{projected}");
     let source_example = &queries["source-bytes"];
     let text = source_example["text"].as_str().ok_or("source text")?;
@@ -767,15 +783,12 @@ fn local_edges_request(symbol: &str) -> TestResult<Value> {
     Ok(json!({"symbol": symbol_request(symbol)?["symbol"], "include": ["providers"]}))
 }
 
-/// Checks the edges of `load_config`: two incoming edges named by their source symbol and six
-/// outgoing edges from its one source, each a static claim with evidence, listed in the text.
+/// Checks the edges of `load_config`: two incoming edges and six outgoing edges, each named by
+/// its other symbol, found by the static analysis and written on a line, listed in the text.
 fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
     let listing = example["text"].as_str().ok_or("local edges text")?;
     assert_eq!(listing.lines().next(), Some(address), "{example}");
-    let candidate = &example["json"]["symbols"][0]["candidates"][0];
-    let edges = candidate["edges"].as_array().ok_or("local edges")?;
-    let source = &candidate["sources"][0];
-    assert!(source.is_string(), "{example}");
+    let edges = &example["json"]["symbols"][0]["edges"];
     let incoming = [
         (
             "calls",
@@ -800,44 +813,47 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
         ("has_type", "rift://symbol/rust/core/result#Result"),
         ("has_type", "rift://symbol/rust/std/path#Path"),
     ];
-    assert_eq!(edges.len(), incoming.len() + outgoing.len(), "{example}");
-    let claimed = |edge: &Value, kind: &str| {
-        edge["kind"] == kind
-            && edge["kinds"] == json!([kind])
-            && edge["providers"] == json!(["static"])
-            && edge["entries"]
-                .as_array()
-                .is_some_and(|entries| !entries.is_empty())
-    };
-    for (kind, from) in incoming {
-        assert!(
-            edges.iter().any(|edge| claimed(edge, kind)
-                && edge["from_symbol"] == from
-                && edge["to"] == address),
-            "incoming {kind} from {from}: {example}"
-        );
-        assert!(
-            listing
-                .lines()
-                .any(|line| line == format!("\t{kind} | {from} | {address} | static")),
-            "incoming {kind} from {from}: {listing}"
-        );
+    for (direction, expected) in [("in", &incoming[..]), ("out", &outgoing[..])] {
+        let items = edges[direction]["items"].as_array().ok_or("edge items")?;
+        assert_eq!(edges[direction]["total"], expected.len(), "{example}");
+        assert_eq!(items.len(), expected.len(), "{example}");
+        let order = items
+            .iter()
+            .map(|item| (item["kind"].as_str(), item["symbol"].as_str()))
+            .collect::<Vec<_>>();
+        let wanted = expected
+            .iter()
+            .map(|(kind, other)| (Some(*kind), Some(*other)))
+            .collect::<Vec<_>>();
+        assert_eq!(order, wanted, "{direction} order: {example}");
+        for (kind, other) in expected {
+            assert!(
+                items.iter().any(|item| item["kind"] == *kind
+                    && item["symbol"] == *other
+                    && item["providers"] == json!(["static"])
+                    && item["at"].as_array().is_some_and(|at| !at.is_empty()
+                        && at
+                            .iter()
+                            .all(|at| at["source"].is_string() && at["line"].is_u64()))),
+                "{direction} {kind} {other}: {example}"
+            );
+            assert!(
+                listing
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(kind)
+                        && line.contains(&format!("| {other}"))
+                        && line.contains("| at src/config.rs:")
+                        && line.ends_with("| found by static")),
+                "{direction} {kind} {other}: {listing}"
+            );
+        }
     }
-    for (kind, to) in outgoing {
-        assert!(
-            edges.iter().any(|edge| claimed(edge, kind)
-                && edge["from"] == *source
-                && edge.get("from_symbol").is_none()
-                && edge["to"] == to),
-            "outgoing {kind} to {to}: {example}"
-        );
-        let from = source.as_str().ok_or("candidate source")?;
-        assert!(
-            listing
-                .lines()
-                .any(|line| line == format!("\t{kind} | {from} | {to} | static")),
-            "outgoing {kind} to {to}: {listing}"
-        );
+    let ranges = [("in", 0, "#478-513"), ("out", 0, "#334-359")];
+    for (direction, index, range) in ranges {
+        let source = edges[direction]["items"][index]["at"][0]["source"]
+            .as_str()
+            .ok_or("occurrence source")?;
+        assert!(source.ends_with(range), "{direction}: {example}");
     }
     Ok(())
 }
@@ -1068,7 +1084,7 @@ async fn docs_map_example_uses_the_example_project_folder() -> TestResult {
         map["json"]["worktrees"][0]["folder"],
         "/work/example-project"
     );
-    assert_eq!(map["json"]["worktrees"][0]["state"]["state"], "indexed");
+    assert_eq!(map["json"]["worktrees"][0]["indexed"], true);
     client.cancel().await?;
     server.await?;
     Ok(())

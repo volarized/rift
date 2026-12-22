@@ -1,3 +1,5 @@
+mod edge_answer;
+mod edges_of_source;
 mod remote_edges;
 
 use super::RiftMcp;
@@ -932,6 +934,91 @@ mod tests {
         Ok(answer)
     }
 
+    /// The answer of `symbols` for `name`, with the parts the tool shows.
+    async fn symbols_of(
+        server: &RiftMcp,
+        name: &str,
+    ) -> TestResult<rift_protocol::mcp_symbol::SymbolsResult> {
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": format!("rift://symbol/typescript/index#{name}"),
+        }))?;
+        let request = params.request(None)?;
+        let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+        let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        server
+            .attach_source_edges(&mut result, &params, &request)
+            .await;
+        Ok(result)
+    }
+
+    #[tokio::test]
+    async fn a_source_shows_5_edges_per_direction_with_their_totals() -> TestResult {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for index in 0..7 {
+            writeln!(body, "export function callee{index}() {{}}").expect("write");
+        }
+        body.push_str("export function hub() {\n");
+        for index in 0..7 {
+            writeln!(body, "  callee{index}();").expect("write");
+        }
+        body.push_str("}\n");
+        for index in 0..6 {
+            writeln!(body, "export function caller{index}() {{ hub(); }}").expect("write");
+        }
+        let (_directory, server) = edge_server(&body).await?;
+        let result = symbols_of(&server, "hub").await?;
+        let [entry] = result.symbols.as_slice() else {
+            return Err(format!("one symbol: {result:#?}").into());
+        };
+        let [source] = entry.sources.as_slice() else {
+            return Err(format!("one source: {entry:#?}").into());
+        };
+        let edges = source.edges.as_ref().ok_or("edges")?;
+        assert_eq!(edges.outgoing.items.len(), 5, "{edges:#?}");
+        assert!(edges.outgoing.total >= 7, "{edges:#?}");
+        assert_eq!(edges.incoming.items.len(), 5, "{edges:#?}");
+        assert!(edges.incoming.total >= 6, "{edges:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edge_stands_under_the_source_it_leaves_or_reaches() -> TestResult {
+        let body = "export function helper() {}\nexport function other() {}\nexport type Label = { text: string };\nexport const Label = (text: string) => { helper(); return { text }; };\nexport function user() { return Label('a'); }\n";
+        let (_directory, server) = edge_server(body).await?;
+        let result = symbols_of(&server, "Label").await?;
+        let [entry] = result.symbols.as_slice() else {
+            return Err(format!("one symbol: {result:#?}").into());
+        };
+        assert_eq!(entry.sources.len(), 2, "{entry:#?}");
+        let holding = |direction: fn(&rift_protocol::mcp_symbol::SourceEdges) -> &[_],
+                       tail: &str| {
+            entry
+                .sources
+                .iter()
+                .filter(|source| {
+                    source.edges.as_ref().is_some_and(|edges| {
+                        direction(edges).iter().any(
+                            |edge: &rift_protocol::mcp_symbol::SourceEdge| {
+                                edge.symbol.as_str().ends_with(tail)
+                            },
+                        )
+                    })
+                })
+                .count()
+        };
+        assert_eq!(
+            holding(|edges| &edges.outgoing.items, "#helper"),
+            1,
+            "{entry:#?}"
+        );
+        assert!(
+            holding(|edges| &edges.incoming.items, "#user") >= 1,
+            "{entry:#?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn edges_carry_every_established_kind_in_both_directions() -> TestResult {
         let (_directory, server) = edge_server(
@@ -1251,6 +1338,84 @@ mod tests {
             })
             .collect();
         Ok((steps, warnings.is_empty()))
+    }
+
+    #[tokio::test]
+    async fn a_list_with_a_missing_symbol_answers_the_others() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )
+        .await?;
+        let list = json!([
+            "rift://symbol/typescript/index#mainn",
+            "rift://symbol/typescript/index#leaf"
+        ]);
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({ "symbol": list }))?;
+        let Json(reads) = Box::pin(server.read_symbols(params.request(None)?)).await?;
+        let result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        let [missing, found] = result.symbols.as_slice() else {
+            return Err(format!("two answers: {result:#?}").into());
+        };
+        assert!(missing.sources.is_empty(), "{missing:#?}");
+        assert_eq!(
+            missing
+                .closest
+                .as_deref()
+                .and_then(<[_]>::first)
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/typescript/index#main"),
+            "{missing:#?}"
+        );
+        assert_eq!(found.sources.len(), 1, "{found:#?}");
+        let params: rift_protocol::mcp_edges::EdgesParams =
+            serde_json::from_value(json!({ "symbol": list }))?;
+        let request = params.request(None)?;
+        let edges = server.edges_answer(request, &params).await?;
+        let [missing, found] = edges.symbols.as_slice() else {
+            return Err(format!("two edge answers: {edges:#?}").into());
+        };
+        assert_eq!(
+            missing
+                .closest
+                .as_deref()
+                .and_then(<[_]>::first)
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/typescript/index#main"),
+            "{missing:#?}"
+        );
+        assert!(found.closest.is_none(), "{found:#?}");
+        let text = crate::output::resource_text(&edges).map_err(|error| error.to_string())?;
+        assert!(
+            text.starts_with("rift://symbol/typescript/index#mainn does not exist. Closest:\n")
+                && text.contains("\nrift://symbol/typescript/index#main\n"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edges_request_that_spent_its_deadline_fails_with_the_typed_failure() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )
+        .await?;
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#leaf"
+        }))?;
+        let request = params.request(None)?;
+        let spent = crate::server::RequestDeadline::starting(Duration::ZERO);
+        let answer = crate::server::LIST_DEADLINE
+            .scope(spent, server.edges_answer(request, &params))
+            .await;
+        let Err(ToolFailure::Registered(failure, _)) = answer else {
+            return Err("a spent deadline must fail the request".into());
+        };
+        assert_eq!(
+            failure.registered().slug(),
+            errors::server::read_unavailable::SLUG
+        );
+        Ok(())
     }
 
     #[tokio::test]

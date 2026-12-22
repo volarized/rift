@@ -137,46 +137,25 @@ pub(super) fn qualify_symbol_result(
     Ok(())
 }
 
-/// Qualifies every local source of one candidate edge answer with `backend`.
+/// Qualifies every local source of one edge answer with `backend`.
 pub(super) fn qualify_edges_result(
-    result: &mut rift_protocol::mcp_edges::SymbolEdgesResult,
+    result: &mut rift_protocol::mcp_edges::SymbolEdges,
     backend: &str,
 ) -> Result<(), RiftError> {
     let owner = backend_source_owner(backend);
-    let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = result;
+    let rift_protocol::mcp_edges::EdgeDirections { incoming, outgoing } = &mut result.edges;
+    for item in incoming
+        .iter_mut()
+        .chain(outgoing.iter_mut())
+        .flat_map(|page| &mut page.items)
     {
-        for candidate in candidates {
-            for source in &mut candidate.sources {
-                qualify_source(source, "edges", &owner)?;
-            }
-            for edge in &mut candidate.edges {
-                qualify_candidate_edge(edge, "edges", &owner)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Qualifies all physical sources of a candidate edge for one connection.
-fn qualify_candidate_edge(
-    edge: &mut rift_protocol::mcp_edges::CandidateEdge,
-    tool: &'static str,
-    owner: &(String, Option<String>),
-) -> Result<(), RiftError> {
-    qualify_source(&mut edge.from, tool, owner)?;
-    for entry in &mut edge.entries {
-        for source in [
-            entry.source.as_mut(),
-            entry.target_source.as_mut(),
-            entry
-                .target_binding
-                .as_mut()
-                .and_then(|binding| binding.source.as_mut()),
-        ]
-        .into_iter()
-        .flatten()
+        for source in item
+            .at
+            .iter_mut()
+            .map(|at| &mut at.source)
+            .chain(item.target.as_mut())
         {
-            qualify_source(source, tool, owner)?;
+            qualify_source(source, "edges", &owner)?;
         }
     }
     Ok(())

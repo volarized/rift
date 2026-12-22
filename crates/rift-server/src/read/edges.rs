@@ -163,6 +163,7 @@ impl ReadService {
             .into_iter()
             .map(|(identity, adjacency)| adjacency.finish(identity.binding()))
             .collect();
+        self.place_entries(&mut candidates);
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
         let evidence = match self.index.occurrence_evidence() {
@@ -189,12 +190,54 @@ impl ReadService {
             }
             Err(reason) => return unavailable(reason),
         };
+        let closest = if pagination.total == 0 && self.unread_library(&request.fqdn)?.is_none() {
+            self.closest_to_missing(&request.fqdn)?
+        } else {
+            Vec::new()
+        };
         Ok(SymbolEdgesResult {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
             next_cursor,
+            closest,
         })
+    }
+}
+
+impl ReadService {
+    /// Sets the line of each occurrence, read from the served file that holds it: the line of
+    /// its byte range, or of the start of its owner when it has none. An occurrence whose
+    /// file the index does not hold keeps no line.
+    fn place_entries(&self, candidates: &mut [CandidateEdges]) {
+        let mut files = BTreeMap::<String, Option<Vec<usize>>>::new();
+        for edge in candidates
+            .iter_mut()
+            .flat_map(|candidate| candidate.edges.iter_mut())
+        {
+            for entry in &mut edge.entries {
+                let (file, start) = match (&entry.source, &entry.range) {
+                    (Some(occurrence), _) => (
+                        occurrence.without_range(),
+                        occurrence.range().map(|range| range.start),
+                    ),
+                    (None, Some(range)) => (edge.from.without_range(), Some(range.start)),
+                    (None, None) => (
+                        edge.from.without_range(),
+                        edge.from.range().map(|range| range.start),
+                    ),
+                };
+                let starts = files.entry(file.to_string()).or_insert_with(|| {
+                    let path = super::source_bytes::publication_path(&file).ok()?;
+                    let served = self.index.file(&path)?;
+                    Some(rift_core::line::line_starts(served.source()))
+                });
+                entry.line = starts
+                    .as_ref()
+                    .zip(start)
+                    .map(|(starts, start)| rift_core::line::line_of(starts, start));
+            }
+        }
     }
 }
 
@@ -412,6 +455,7 @@ pub(super) fn entry(
     let facts = binding(&target.candidate.binding);
     EdgeEntry {
         range: local.then(|| occurrence.range().cloned()).flatten(),
+        line: None,
         source: (!local).then(|| occurrence.clone()),
         derivation: record.derivation,
         confidence: record.confidence,

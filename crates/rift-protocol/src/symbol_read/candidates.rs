@@ -237,6 +237,13 @@ pub struct SymbolSource {
     /// Requested documentation in its authored markup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documentation: Vec<Documentation>,
+    /// The first lines of the code of a local source, from the served file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// The number of lines of the code of a local source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub lines: Option<u64>,
 }
 
 /// Language-established contributions belonging to one independent candidate.

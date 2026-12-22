@@ -114,6 +114,7 @@ impl SelectedEdges {
                 candidates: projected,
                 pagination,
                 next_cursor: None,
+                closest: Vec::new(),
             });
         }
         Ok(Self {

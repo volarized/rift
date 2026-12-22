@@ -57,25 +57,21 @@ async fn main_only_rust_symbols_answer_search_symbols_edges_and_flows() -> TestR
         );
         let request = workspace_client::symbol_request(address)?;
         let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
-        assert_eq!(symbol["symbols"][0]["fqdn"], address, "{symbol}");
-        assert_eq!(
-            symbol["symbols"][0]["candidates"][0]["symbol"]["name"], name,
-            "{symbol}"
-        );
+        assert_eq!(symbol["symbols"][0]["symbol"], address, "{symbol}");
+        assert_eq!(symbol["symbols"][0]["name"], name, "{symbol}");
     }
     for (address, direction) in [(main, "out"), (print_root, "in")] {
         let request = json!({"symbol": address, "direction": direction});
         let edges = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
-        assert_eq!(edges["symbols"][0]["fqdn"], address, "{edges}");
-        let entries = edges["symbols"][0]["candidates"][0]["edges"]
+        assert_eq!(edges["symbols"][0]["symbol"], address, "{edges}");
+        let entries = edges["symbols"][0]["edges"][direction]["items"]
             .as_array()
             .ok_or("symbol edges")?;
+        let other = if direction == "out" { print_root } else { main };
         assert!(
-            entries.iter().any(|edge| {
-                edge["to"] == print_root
-                    && edge["kind"] == "calls"
-                    && (direction == "out" || edge["from_symbol"] == main)
-            }),
+            entries
+                .iter()
+                .any(|edge| edge["symbol"] == other && edge["kind"] == "calls"),
             "{edges}"
         );
     }
@@ -149,11 +145,11 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
         let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request))
             .await
             .map_err(|error| format!("{path} ({id}): {error}"))?;
-        let candidate = &symbol["symbols"][0]["candidates"][0];
-        assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
-        assert_eq!(candidate["symbol"]["fqdn"], logical, "{symbol}");
+        let entry = &symbol["symbols"][0];
+        assert_eq!(entry["name"], name, "{symbol}");
+        assert_eq!(entry["symbol"], logical, "{symbol}");
         assert_eq!(
-            candidate["sources"].as_array().map(Vec::len),
+            entry["sources"].as_array().map(Vec::len),
             Some(1),
             "{symbol}"
         );

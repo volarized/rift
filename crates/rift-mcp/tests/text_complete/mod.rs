@@ -95,28 +95,36 @@ fn element_context(
     Ok(())
 }
 
+/// Checks a `change` answer: the title counts the changes shown and names the page, a `from:`
+/// and a `to:` line name the states, then each change opens a head with its kind and symbol
+/// address and lists a `before` and an `after` side line with the source that reads it.
 fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let changes = structured["changes"].as_array().ok_or("$.changes")?;
+    let pagination: rift_protocol::read::Pagination =
+        serde_json::from_value(structured["pagination"].clone())
+            .map_err(|error| format!("$.pagination: {error}"))?;
     let mut lines = text.lines();
-    let noun = if changes.len() == 1 {
-        "result"
+    let shown = changes.len();
+    let noun = if shown == 1 { "change" } else { "changes" };
+    let late = pagination.pages > 1 || pagination.page != 1;
+    let title = if pagination.total == 0 {
+        let mut title = format!("{shown} {noun}");
+        if late {
+            write!(title, " | page {}/{}", pagination.page, pagination.pages)
+                .map_err(|error| error.to_string())?;
+        }
+        title
     } else {
-        "results"
+        let first = pagination.offset() + 1;
+        let last = pagination.offset() + shown;
+        let range = match (shown, pagination.total) {
+            (0, total) => format!("0 changes of {total}"),
+            (1, 1) => "change 1".to_owned(),
+            (1, total) => format!("change {first} of {total}"),
+            (_, total) => format!("changes {first}-{last} of {total}"),
+        };
+        format!("{range} | page {}/{}", pagination.page, pagination.pages)
     };
-    let mut title = format!("{} {noun}", changes.len());
-    let page = structured["pagination"]["page"]
-        .as_u64()
-        .ok_or("$.pagination.page")?;
-    let pages = structured["pagination"]["pages"]
-        .as_u64()
-        .ok_or("$.pagination.pages")?;
-    if pages > 1 || page != 1 {
-        let total = structured["pagination"]["total"]
-            .as_u64()
-            .ok_or("$.pagination.total")?;
-        write!(title, " | page {page}/{pages}, total {total} results")
-            .map_err(|error| error.to_string())?;
-    }
     if lines.next() != Some(title.as_str()) {
         return Err("change count or page differs from structured output".to_owned());
     }
@@ -141,15 +149,35 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
         return Err("missing the empty line under the contexts".to_owned());
     }
     for change in changes {
-        let line = lines.next().ok_or("missing contribution change")?;
-        let rendered: serde_json::Value =
-            serde_json::from_str(line).map_err(|error| error.to_string())?;
-        if &rendered != change {
-            return Err("contribution change differs from structured output".to_owned());
+        let head = lines.next().ok_or("missing change head")?;
+        let kind = change["kind"].as_str().ok_or("$.changes[].kind")?;
+        let side = change["after"]
+            .as_object()
+            .or_else(|| change["before"].as_object())
+            .ok_or("$.changes[] names no side")?;
+        let address = side
+            .get("fqdn")
+            .or_else(|| side.get("source"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or("$.changes[].after.source")?;
+        if head.starts_with('\t') || !head.starts_with(kind) || !head.contains(address) {
+            return Err(format!(
+                "change head `{head}` differs from structured output"
+            ));
+        }
+        for label in ["before", "after"] {
+            let Some(side) = change.get(label).filter(|side| !side.is_null()) else {
+                continue;
+            };
+            let source = side["source"].as_str().ok_or("$.changes[].side.source")?;
+            let line = lines.next().ok_or("missing side line")?;
+            if !line.starts_with('\t') || !line.contains(label) || !line.contains(source) {
+                return Err(format!("side line `{line}` differs from structured output"));
+            }
         }
     }
     if lines.next().is_some() {
-        return Err("unexpected contribution change".to_owned());
+        return Err("unexpected change line".to_owned());
     }
     Ok(())
 }
@@ -197,54 +225,34 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
-/// Checks an `edges` answer: each entry opens with its address, and each candidate lists
-/// its sources, then each edge as `kind | from | to` with
-/// every occurrence of that edge below it.
+/// Checks an `edges` answer: each entry opens with its address, or states that the address does
+/// not exist, then each edge of each direction is a row led by its kind and naming the symbol at
+/// its other end.
 fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
     let mut lines = text.lines().map(str::trim);
     for entry in entries {
-        let id = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
+        let id = entry["symbol"].as_str().ok_or("$.symbols[].symbol")?;
+        if entry.get("closest").is_some() {
+            let missing = format!("{id} does not exist");
+            if !lines.any(|line| line.starts_with(&missing)) {
+                return Err(format!("missing the absence of {id}"));
+            }
+            continue;
+        }
         if !lines.any(|line| line == id) {
             return Err(format!("missing the block of {id}"));
         }
-        let candidates = entry["candidates"]
-            .as_array()
-            .ok_or("$.symbols[].candidates")?;
-        for candidate in candidates {
-            for source in candidate["sources"]
+        for direction in ["in", "out"] {
+            let items = entry["edges"][direction]["items"]
                 .as_array()
-                .ok_or("$.candidates[].sources")?
-            {
-                let source = source.as_str().ok_or("$.candidates[].sources[]")?;
-                if !lines.any(|line| line == source) {
-                    return Err(format!("missing the source `{source}` of {id}"));
-                }
-            }
-            for edge in candidate["edges"].as_array().into_iter().flatten() {
-                let from = edge["from_symbol"]
-                    .as_str()
-                    .or_else(|| edge["from"].as_str())
-                    .ok_or("$.edges[].from")?;
-                let line = format!(
-                    "{} | {from} | {}",
-                    edge["kind"].as_str().ok_or("$.edges[].kind")?,
-                    edge["to"].as_str().ok_or("$.edges[].to")?
-                );
-                if !lines.any(|text| text.starts_with(&line)) {
-                    return Err(format!("missing the edge `{line}` of {id}"));
-                }
-                for occurrence in edge["entries"].as_array().ok_or("$.edges[].entries")? {
-                    let place = match occurrence["range"].as_object() {
-                        Some(range) => format!("{}-{}", range["start"], range["end"]),
-                        None => occurrence["source"]
-                            .as_str()
-                            .ok_or("$.entries[].source")?
-                            .to_owned(),
-                    };
-                    if !lines.any(|text| text.starts_with(&place)) {
-                        return Err(format!("missing the occurrence `{place}` of {id}"));
-                    }
+                .into_iter()
+                .flatten();
+            for edge in items {
+                let kind = edge["kind"].as_str().ok_or("$.edges.items[].kind")?;
+                let other = edge["symbol"].as_str().ok_or("$.edges.items[].symbol")?;
+                if !lines.any(|line| line.starts_with(kind) && line.contains(other)) {
+                    return Err(format!("missing the edge `{kind} {other}` of {id}"));
                 }
             }
         }
@@ -252,77 +260,66 @@ fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
-/// Checks each public address, candidate source and requested metadata in result order.
+/// Checks each symbol, its sources and the metadata `include` asked for, in result order.
 fn symbols_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
-    let mut lines = text.lines();
-    for entry in entries {
-        let address = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
-        if !lines.any(|line| line == address) {
-            return Err(format!("missing the block of {address}"));
-        }
-        canonical_text_states(text, entry)?;
-    }
-    Ok(())
-}
-
-/// Checks source addresses, language and metadata, including fileless sources.
-fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
-    token(text, &structured["fqdn"], "$.fqdn")?;
     if structured.get("warnings").is_some() {
         return Err("symbol diagnostics in the response".into());
     }
-    if structured["outcome"] == "unavailable" {
-        if !structured["reason"].is_string()
-            || (!text.contains("unavailable") && !text.contains("Indexing in progress,"))
-        {
-            return Err("missing typed symbol unavailability".into());
+    let mut lines = text.lines();
+    for entry in entries {
+        let address = entry["symbol"].as_str().ok_or("$.symbols[].symbol")?;
+        if entry.get("library").is_some() {
+            if !lines.any(|line| line.starts_with(address) && line.contains("standard library")) {
+                return Err(format!("missing the library of {address}"));
+            }
+            continue;
         }
-        return Ok(());
-    }
-    let candidates = structured["candidates"].as_array().ok_or("$.candidates")?;
-    for candidate in candidates {
-        if let Some(binding) = candidate["binding"].as_object() {
-            for (key, value) in binding {
-                token(text, value, key)?;
+        if entry.get("page").is_none() {
+            let missing = format!("{address} does not exist");
+            if !lines.any(|line| line.starts_with(&missing)) {
+                return Err(format!("missing the absence of {address}"));
+            }
+            continue;
+        }
+        if !lines.any(|line| line == address) {
+            return Err(format!("missing the block of {address}"));
+        }
+        let heading = format!("sources ({}/{}):", entry["page"], entry["pages"]);
+        if !lines.any(|line| line == heading) {
+            return Err(format!("missing `{heading}` of {address}"));
+        }
+        for source in entry["sources"].as_array().ok_or("$.symbols[].sources")? {
+            let source = source["source"].as_str().ok_or("$.sources[].source")?;
+            if !lines.any(|line| line.trim() == format!("{source} :")) {
+                return Err(format!("missing the source `{source}` of {address}"));
             }
         }
-        for source in candidate["sources"]
-            .as_array()
-            .ok_or("$.candidates[].sources")?
-        {
-            token(text, &source["uri"], "$.candidates[].sources[].uri")?;
-            token(
-                text,
-                &source["language"],
-                "$.candidates[].sources[].language",
-            )?;
-            for signature in source["signatures"].as_array().into_iter().flatten() {
-                source_lines(text, &signature["display"], "\t\t")?;
+        let block = |field: &str| -> Result<(), String> {
+            for source in entry["sources"].as_array().into_iter().flatten() {
+                for line in source[field].as_str().into_iter().flat_map(str::lines) {
+                    if !line.is_empty() && !text.contains(line) {
+                        return Err(format!("$.sources[].{field}: missing `{line}`"));
+                    }
+                }
             }
-            for block in source["documentation"].as_array().into_iter().flatten() {
-                source_lines(text, &block["text"], "\t\t")?;
+            Ok(())
+        };
+        block("documentation")?;
+        block("preview")?;
+        for source in entry["sources"].as_array().into_iter().flatten() {
+            for direction in ["in", "out"] {
+                let items = source["edges"][direction]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten();
+                for edge in items {
+                    let other = edge["symbol"].as_str().ok_or("$.edges.items[].symbol")?;
+                    if !text.contains(other) {
+                        return Err(format!("missing the edge symbol `{other}`"));
+                    }
+                }
             }
-        }
-    }
-    Ok(())
-}
-
-fn token(text: &str, value: &serde_json::Value, at: &str) -> Result<(), String> {
-    let value = value.as_str().ok_or_else(|| at.to_owned())?;
-    if !text.contains(value) {
-        return Err(format!("{at}: missing {value}"));
-    }
-    Ok(())
-}
-
-fn source_lines(text: &str, value: &serde_json::Value, indent: &str) -> Result<(), String> {
-    let source = value.as_str().ok_or("source string")?;
-    for line in source.lines() {
-        if !text.lines().any(|actual| {
-            actual.strip_prefix(indent) == Some(line) || (line.is_empty() && actual.is_empty())
-        }) {
-            return Err(format!("original source line: {line}"));
         }
     }
     Ok(())
@@ -671,15 +668,6 @@ mod tests {
     }
 
     #[test]
-    fn canonical_declaration_source_keeps_two_layout_tabs_and_original_bytes() {
-        let source = json!("pub fn beacon() {\n\tlet original = 1;\n\n}\n");
-        let text = "\t\tpub fn beacon() {\n\t\t\tlet original = 1;\n\n\t\t}\n";
-        assert_eq!(source_lines(text, &source, "\t\t"), Ok(()));
-        assert!(source_lines(&text.replace("original", "changed"), &source, "\t\t").is_err());
-        assert!(source_lines(&text.replacen("\t\tpub", "\tpub", 1), &source, "\t\t").is_err());
-    }
-
-    #[test]
     fn a_result_without_structured_content_or_text_is_refused() {
         let no_structured =
             CallToolResult::success(vec![ContentBlock::text("0 syntax elements\n")]);
@@ -709,9 +697,9 @@ mod tests {
         assert!(text_states(SYMBOLS_TOOL, &search).is_err());
         assert!(text_states(EDGES_TOOL, &search).is_err());
         let syntax_elements = result_of(
-            "rift://symbol/rust/app#beacon\n",
+            "rift://symbol/rust/app#beacon does not exist.\n",
             json!({"symbols": [{
-                "fqdn": "rift://symbol/rust/app#beacon", "candidates": []
+                "symbol": "rift://symbol/rust/app#beacon", "sources": []
             }]}),
         );
         assert_eq!(text_states(SYMBOLS_TOOL, &syntax_elements), Ok(()));

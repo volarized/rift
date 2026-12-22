@@ -393,14 +393,11 @@ async fn assert_symbol_found(root: &std::path::Path) -> TestResult {
     assert_eq!(result.is_error, Some(false), "{result:?}");
     let answer = result.structured_content.ok_or("found symbol absent")?;
     let answer = &answer["symbols"][0];
+    assert!(answer["symbol"].is_string(), "{answer}");
     assert!(
-        answer["candidates"][0]["symbol"]["fqdn"].is_string(),
-        "{answer}"
-    );
-    assert!(
-        !answer["candidates"][0]["sources"]
+        !answer["sources"]
             .as_array()
-            .ok_or("candidate sources")?
+            .ok_or("symbol sources")?
             .is_empty(),
         "{answer}"
     );
@@ -429,7 +426,7 @@ async fn revision_read_without_a_repository_names_the_remedy() -> TestResult {
 }
 
 #[tokio::test]
-async fn symbol_without_a_repository_keeps_the_found_candidates() -> TestResult {
+async fn symbol_without_a_repository_keeps_the_found_sources() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
@@ -467,7 +464,7 @@ async fn symbol_include_refuses_the_former_boolean_map() -> TestResult {
 }
 
 #[tokio::test]
-async fn symbol_history_disabled_keeps_the_found_candidates() -> TestResult {
+async fn symbol_history_disabled_keeps_the_found_sources() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(

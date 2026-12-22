@@ -602,12 +602,10 @@ async fn repository_beacon(
         matches!(row.get("kind"), Some(RdfTerm::Literal { value, .. }) if value == "function"),
         "{answer}"
     );
-    let Some(RdfTerm::Literal {
-        value: revision, ..
-    }) = row.get("revision")
-    else {
-        return Err("captured revision".into());
-    };
+    assert!(
+        matches!(row.get("revision"), Some(RdfTerm::Literal { .. })),
+        "captured revision: {answer}"
+    );
     let request = crate::workspace_client::symbol_source_request(
         identity,
         &rift_protocol::identity::SymbolNamespace::Local,
@@ -617,10 +615,9 @@ async fn repository_beacon(
         .await?
         .structured_content
         .ok_or("candidate result")?;
-    let candidate = &lookup["symbols"][0]["candidates"][0];
-    assert_eq!(candidate["symbol"]["fqdn"], request["symbol"], "{lookup}");
-    assert_eq!(candidate["symbol"]["name"], "beacon", "{lookup}");
-    assert_eq!(lookup["revision"], revision.as_str(), "{lookup}");
+    let candidate = &lookup["symbols"][0];
+    assert_eq!(candidate["symbol"], request["symbol"], "{lookup}");
+    assert_eq!(candidate["name"], "beacon", "{lookup}");
     let [declaration] = candidate["sources"]
         .as_array()
         .ok_or("source declarations")?
@@ -629,7 +626,9 @@ async fn repository_beacon(
         return Err(format!("one original seed binding: {lookup}").into());
     };
     let uri = rift_protocol::identity::SourceAddress::parse(
-        declaration["uri"].as_str().ok_or("original source URI")?,
+        declaration["source"]
+            .as_str()
+            .ok_or("original source URI")?,
     )?;
     assert_eq!(
         uri.target(),

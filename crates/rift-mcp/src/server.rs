@@ -2122,8 +2122,7 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
-    /// Reads the sources of each `symbol`, in request order, in what `context` names.
-    /// `source` selects one source; `include` names the parts of each source.
+    #[doc = "Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used)."]
     #[tool(title = "Read symbols", annotations(read_only_hint = true))]
     async fn symbols(
         &self,
@@ -2137,23 +2136,26 @@ impl RiftMcp {
         };
         let result =
             match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => Box::pin(self.read_symbols(request))
-                    .await
-                    .map(|Json(mut answer)| {
-                        answer.context = Some(context.clone());
-                        Json(rift_protocol::mcp_symbol::SymbolsResult::present(
-                            answer, &params,
-                        ))
-                    })
-                    .map_err(|failure| {
-                        candidates::naming_context(
+                Ok((request, context)) => {
+                    let selected = request.clone();
+                    match Box::pin(self.read_symbols(request)).await {
+                        Ok(Json(mut answer)) => {
+                            answer.context = Some(context);
+                            let mut result =
+                                rift_protocol::mcp_symbol::SymbolsResult::present(answer, &params);
+                            self.attach_source_edges(&mut result, &params, &selected)
+                                .await;
+                            Ok(Json(result))
+                        }
+                        Err(failure) => Err(candidates::naming_context(
                             failure,
                             "symbols",
                             &params.symbol,
                             params.source.as_ref(),
                             &context,
-                        )
-                    }),
+                        )),
+                    }
+                }
                 Err(error) => Err(candidates::read_failure(error)),
             };
         if let Err(ToolFailure::Registered(failure, _)) = &result
@@ -2164,21 +2166,19 @@ impl RiftMcp {
         result
     }
 
-    /// Reads every edge of each `symbol`, in request order, in what `context` names.
-    /// `source` and `binding` select candidates; `page` and `max_results` page them.
-    /// `direction` reads `in` or `out` alone. Use `flows` for a path between two symbols.
+    #[doc = "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.\n\nUse `flows` for a path between two symbols."]
     #[tool(title = "Read edges", annotations(read_only_hint = true))]
     async fn edges(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
-    ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
+    ) -> Result<Json<rift_protocol::mcp_edges::EdgesToolResult>, ToolFailure> {
         params.request(None).map_err(candidates::read_failure)?;
         let (commit, context) = self
             .call_context(params.context.as_ref())
             .await
             .map_err(candidates::read_failure)?;
         let request = params.request(commit).map_err(candidates::read_failure)?;
-        let Json(mut answer) = Box::pin(self.read_edges(request))
+        let mut answer = Box::pin(self.edges_answer(request, &params))
             .await
             .map_err(|failure| {
                 candidates::naming_context(
@@ -7314,7 +7314,7 @@ done
             .structured_content
             .ok_or("symbols must return structured content")?;
         let structured = &structured["symbols"][0];
-        let source_uri = beacon_candidate_source(structured, &id)?;
+        let source_uri = beacon_entry_source(structured, &id)?;
 
         let search = client
             .call_tool(
@@ -7371,23 +7371,17 @@ done
         Ok(())
     }
 
-    fn beacon_candidate_source(
+    fn beacon_entry_source(
         structured: &serde_json::Value,
         id: &rift_protocol::read::SymbolAddress,
     ) -> TestResult<rift_protocol::identity::SourceAddress> {
         assert!(structured.get("outcome").is_none());
-        assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
-        assert_eq!(structured["fqdn"], symbol_request(id)?["symbol"]);
-        let candidates = structured["candidates"]
-            .as_array()
-            .ok_or("candidate array")?;
-        assert_eq!(candidates.len(), 1);
-        let sources = candidates[0]["sources"]
-            .as_array()
-            .ok_or("candidate sources")?;
+        assert_eq!(structured["name"], "beacon");
+        assert_eq!(structured["symbol"], symbol_request(id)?["symbol"]);
+        let sources = structured["sources"].as_array().ok_or("entry sources")?;
         assert_eq!(sources.len(), 1);
         let source_uri = rift_protocol::identity::SourceAddress::parse(
-            sources[0]["uri"].as_str().ok_or("source address")?,
+            sources[0]["source"].as_str().ok_or("source address")?,
         )?;
         assert_eq!(
             source_uri.target(),

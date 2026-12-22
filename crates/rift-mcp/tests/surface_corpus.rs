@@ -20,15 +20,15 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
-        // Explicit metadata selection is preserved in each candidate source.
+        // Explicit metadata selection is preserved in each source.
         (
             "symbols",
-            json!({ "name": "beacon_one", "include":["signatures"] }),
+            json!({ "name": "beacon_one", "include":["preview"] }),
         ),
-        // Requested signatures and documentation share the candidate source.
+        // Requested edges and documentation share the source.
         (
             "symbols",
-            json!({ "name": "beacon_one", "include":["signatures","documentation"] }),
+            json!({ "name": "beacon_one", "include":["edges","documentation"] }),
         ),
         ("search", json!({ "query": "beacon", "scope": "all" })),
         // Documentation remains available independently of source bytes.

@@ -41,11 +41,8 @@ async fn public_symbol_constants_join_and_replay_through_symbols() -> TestResult
         workspace_client::tool_request("symbols", &request),
     )
     .await?;
-    assert_eq!(answer["symbols"][0]["fqdn"], address);
-    assert_eq!(
-        answer["symbols"][0]["candidates"][0]["symbol"]["name"],
-        "root"
-    );
+    assert_eq!(answer["symbols"][0]["symbol"], address);
+    assert_eq!(answer["symbols"][0]["name"], "root");
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -1024,18 +1021,10 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
         let request =
             workspace_client::tool_request("symbols", &workspace_client::symbol_request(expected)?);
         let read = workspace_client::call_retrying_acceptance(&client, request).await?;
-        let candidates = read["symbols"][0]["candidates"]
+        let sources = read["symbols"][0]["sources"]
             .as_array()
-            .ok_or("symbol candidates")?;
-        assert_eq!(
-            candidates
-                .iter()
-                .filter_map(|candidate| candidate["sources"].as_array())
-                .map(Vec::len)
-                .sum::<usize>(),
-            2,
-            "{read}"
-        );
+            .ok_or("symbol sources")?;
+        assert_eq!(sources.len(), 2, "{read}");
     }
     let params = QueryParams {
         context: rift_protocol::identity::SymbolNamespace::Local,
@@ -1167,11 +1156,11 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     );
     let read = workspace_client::call_retrying_acceptance(&client, request).await?;
     let read = &read["symbols"][0];
-    assert_eq!(read["pagination"]["total"], json!(1), "{read}");
+    assert_eq!(read["sources"].as_array().map(Vec::len), Some(1), "{read}");
     let source = rift_protocol::identity::SourceAddress::parse(
-        read["candidates"][0]["sources"][0]["uri"]
+        read["sources"][0]["source"]
             .as_str()
-            .ok_or("candidate source")?,
+            .ok_or("symbol source")?,
     )?;
     assert_eq!(
         source.target(),
@@ -1329,6 +1318,57 @@ async fn test_candidates_of_one_address_merge_rows_and_count_per_resolution() ->
         "1",
         "{answer}"
     );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn edges_name_the_line_of_each_call_and_page_each_direction() -> TestResult {
+    let source = "export function root() {\n  alpha();\n  beta();\n}\nfunction alpha() {}\nfunction beta() {}\n";
+    let (_directory, client, task) = served_workspace(&[("entry.mjs", source)], None).await?;
+    let root = captured_seed(&client, "root", "entry.mjs").await?;
+    let symbol = workspace_client::symbol_request(&root)?["symbol"].clone();
+    let page = |page: u64| {
+        workspace_client::tool_request(
+            "edges",
+            &json!({"symbol": symbol, "direction": "out", "max_results": 1, "page": page}),
+        )
+    };
+    let first = workspace_client::call_retrying_acceptance(&client, page(1)).await?;
+    let entry = &first["symbols"][0];
+    assert_eq!(
+        (&entry["page"], &entry["pages"]),
+        (&json!(1), &json!(4)),
+        "{first}"
+    );
+    assert!(entry["edges"].get("in").is_none(), "{first}");
+    let out = &entry["edges"]["out"];
+    assert_eq!(out["total"], 4, "{first}");
+    assert_eq!(out["items"].as_array().map(Vec::len), Some(1), "{first}");
+    assert!(out.get("first").is_none(), "{first}");
+    assert_eq!(out["items"][0]["kind"], "calls", "{first}");
+    assert!(
+        out["items"][0]["symbol"]
+            .as_str()
+            .is_some_and(|symbol| symbol.ends_with("#alpha")),
+        "{first}"
+    );
+    assert_eq!(out["items"][0]["at"][0]["line"], 2, "{first}");
+    let second = workspace_client::call_retrying_acceptance(&client, page(2)).await?;
+    let out = &second["symbols"][0]["edges"]["out"];
+    assert_eq!(
+        (&out["total"], &out["first"]),
+        (&json!(4), &json!(2)),
+        "{second}"
+    );
+    assert!(
+        out["items"][0]["symbol"]
+            .as_str()
+            .is_some_and(|symbol| symbol.ends_with("#beta")),
+        "{second}"
+    );
+    assert_eq!(out["items"][0]["at"][0]["line"], 3, "{second}");
     client.cancel().await?;
     task.await?;
     Ok(())

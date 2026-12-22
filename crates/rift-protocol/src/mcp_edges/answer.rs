@@ -1,0 +1,133 @@
+//! The `edges` tool answer: each symbol with its edges, paged in each direction on its own.
+
+use std::collections::BTreeSet;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::identity::{SourceAddress, SymbolAddress};
+use crate::read::{EdgeDerivation, EdgeProvider};
+
+use super::EdgesParams;
+
+/// Each requested symbol with the page of its edges, in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [
+    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","edges":{"out":{"total":1,"items":[{"kind":"calls","symbol":"rift://symbol/typescript/app/lexer#next","path":"lexer.ts","line":1,"at":[{"source":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","line":3,"derivation":"resolution"}]}]}},"page":1,"pages":1}]},
+]))]
+pub struct EdgesToolResult {
+    /// What the answer read, as its context line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::context::AnswerContext>,
+    /// One entry for each requested address.
+    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
+    pub symbols: Vec<SymbolEdges>,
+    /// Read conditions recorded in the server log.
+    #[serde(skip)]
+    pub warnings: Vec<crate::read::ReadWarning>,
+}
+
+/// One requested symbol and the page of its edges.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolEdges {
+    /// The requested address.
+    pub symbol: SymbolAddress,
+    /// The edges on this page, in the directions the request names.
+    pub edges: EdgeDirections,
+    /// The served symbols closest to an address that does not exist, nearest first.
+    /// Present only for such an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = crate::symbol_read::SYMBOL_CLOSEST_MAX))]
+    pub closest: Option<Vec<SymbolAddress>>,
+    /// The page. Starts at 1.
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// The number of pages: the most any direction needs, at least 1.
+    #[schemars(range(min = 1_u64))]
+    pub pages: u64,
+}
+
+/// The edges of one symbol, one group for each direction the request names.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeDirections {
+    /// Edges that reach the symbol.
+    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
+    pub incoming: Option<EdgePage>,
+    /// Edges that leave the symbol.
+    #[serde(default, rename = "out", skip_serializing_if = "Option::is_none")]
+    pub outgoing: Option<EdgePage>,
+}
+
+/// One page of the edges of one direction, and the total of that direction.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgePage {
+    /// The number of edges in this direction.
+    pub total: u64,
+    /// The position of the first item of this page among all edges of the direction.
+    /// Absent on the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 2_u64))]
+    pub first: Option<u64>,
+    /// The edges of this page.
+    pub items: Vec<EdgeItem>,
+}
+
+/// One edge: its kind, the symbol at its other end, and each line where it is written.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeItem {
+    /// The kind of relation, such as `calls` or `has_type`.
+    pub kind: String,
+    /// The symbol at the other end.
+    pub symbol: SymbolAddress,
+    /// The file of the other symbol, or of the source of it that this edge reaches.
+    /// Absent for a package without indexed source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The line of the other symbol, or of the source of it that this edge reaches.
+    /// Absent with `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+    /// The source of the other symbol that this edge reaches. Present only when the other
+    /// symbol has several sources, such as the overloads of a Java method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SourceAddress>,
+    /// Where the relation is written.
+    #[schemars(length(min = 1))]
+    pub at: Vec<EdgeAt>,
+    /// The tools that found the edge, with `include` providers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub providers: BTreeSet<EdgeProvider>,
+}
+
+/// One place where an edge is written.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeAt {
+    /// The source that holds the line. Pass it to `sources` to read the code.
+    pub source: SourceAddress,
+    /// The line where the relation is written. Absent when the bytes are not served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+    /// How the tool established the relation.
+    pub derivation: EdgeDerivation,
+}
+
+impl EdgesToolResult {
+    /// Whether the answer names the requested addresses in request order.
+    #[must_use]
+    pub fn is_valid_for_request(&self, params: &EdgesParams) -> bool {
+        self.symbols.len() == params.symbol.as_slice().len()
+            && self
+                .symbols
+                .iter()
+                .zip(&params.symbol)
+                .all(|(entry, symbol)| &entry.symbol == symbol && entry.page <= entry.pages)
+    }
+}
