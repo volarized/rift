@@ -7,7 +7,7 @@ use rift_protocol::mcp_edges::{EdgesRequest, EdgesResult};
 use rift_protocol::mcp_symbol::{
     EdgeGroup, SourceEdge, SourceEdges, SymbolInclude, SymbolsParams, SymbolsRequest, SymbolsResult,
 };
-use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
+use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS};
 
 use super::super::RiftMcp;
 use super::edge_answer::PlacedFirst;
@@ -15,6 +15,9 @@ use crate::output::Json;
 
 /// The edges one direction shows; `edges` reads the rest.
 const EDGES_PER_DIRECTION: usize = 5;
+
+/// The most edges of one direction placed by a lookup; the rest stay listed without a place.
+pub(super) const EDGES_EXAMINED_MAX: usize = 2 * SYMBOL_FQDNS_MAX;
 
 /// The most pages of edge entries read to count the edges of one source.
 const EDGE_PAGES_MAX: usize = 64;
@@ -31,30 +34,34 @@ impl RiftMcp {
         if !params.includes(SymbolInclude::Edges) || !request.context.is_local() {
             return;
         }
-        for entry in &mut result.symbols {
-            for source in &mut entry.sources {
-                if !matches!(
-                    source.source.namespace(),
-                    SourceNamespace::Local | SourceNamespace::Stdlib
-                ) {
-                    continue;
-                }
-                if let Ok(edges) = self
-                    .edges_of_source(request, &entry.symbol, &source.source)
-                    .await
-                {
-                    source.edges = Some(edges);
-                } else {
-                    rift_tracing::warn!(
-                        component = "mcp",
-                        operation = "symbols",
-                        symbol = %entry.symbol,
-                        source = %source.source,
-                        "the edges of a source could not be read"
-                    );
+        self.under_one_deadline(Box::pin(async {
+            let deadline = self.request_deadline().await;
+            for entry in &mut result.symbols {
+                for source in &mut entry.sources {
+                    if !matches!(
+                        source.source.namespace(),
+                        SourceNamespace::Local | SourceNamespace::Stdlib
+                    ) {
+                        continue;
+                    }
+                    if let Ok(edges) = self
+                        .edges_of_source(request, &entry.symbol, &source.source, deadline)
+                        .await
+                    {
+                        source.edges = Some(edges);
+                    } else {
+                        rift_tracing::warn!(
+                            component = "mcp",
+                            operation = "symbols",
+                            symbol = %entry.symbol,
+                            source = %source.source,
+                            "the edges of a source could not be read"
+                        );
+                    }
                 }
             }
-        }
+        }))
+        .await;
     }
 
     async fn edges_of_source(
@@ -62,12 +69,16 @@ impl RiftMcp {
         request: &SymbolsRequest,
         symbol: &SymbolAddress,
         source: &SourceAddress,
+        deadline: crate::server::RequestDeadline,
     ) -> Result<SourceEdges, super::super::ToolFailure> {
         let mut incoming = BTreeMap::new();
         let mut outgoing = BTreeMap::new();
         let mut cursor: Option<String> = None;
         let library = source.namespace() == SourceNamespace::Stdlib;
         for _ in 0..EDGE_PAGES_MAX {
+            if deadline.is_spent() {
+                break;
+            }
             let edges: EdgesRequest = serde_json::from_value(serde_json::json!({
                 "fqdn": symbol,
                 "source": source,
@@ -122,111 +133,108 @@ impl RiftMcp {
             }
         }
         Ok(SourceEdges {
-            incoming: self.edge_group(request, source, incoming, library).await,
-            outgoing: self.edge_group(request, source, outgoing, library).await,
+            incoming: self
+                .edge_group(request, source, incoming, library, deadline)
+                .await
+                .0,
+            outgoing: self
+                .edge_group(request, source, outgoing, library, deadline)
+                .await
+                .0,
         })
     }
 
     /// The first edges of one direction in the order of `edges`: by kind, then edges whose
     /// symbol has a file before those without, then address.
-    async fn edge_group(
+    ///
+    /// The lookups are bounded, not only the output: at most [`EDGES_EXAMINED_MAX`] edges are
+    /// placed by a lookup, in batches of one list each, and none once `deadline` is spent.
+    /// The edges past that stay listed without a place. Also gives how many edges were
+    /// looked up.
+    pub(super) async fn edge_group(
         &self,
         request: &SymbolsRequest,
         near: &SourceAddress,
         edges: BTreeMap<(String, SymbolAddress), Option<SourceAddress>>,
         library: bool,
-    ) -> EdgeGroup {
+        deadline: crate::server::RequestDeadline,
+    ) -> (EdgeGroup, usize) {
         let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
         let edges: Vec<_> = edges.into_iter().collect();
         let mut items = Vec::new();
+        let mut examined = 0_usize;
         for kind in edges.chunk_by(|left, right| left.0.0 == right.0.0) {
             let wanted = EDGES_PER_DIRECTION.saturating_sub(items.len());
             if wanted == 0 {
                 break;
             }
             let mut ordered = PlacedFirst::default();
-            for ((kind, symbol), reached) in kind {
-                let item = self
-                    .source_edge(request, near, kind, symbol, reached.as_ref(), library)
-                    .await;
-                let placed = item.path.is_some();
-                ordered.push(item, placed);
+            for batch in kind.chunks(SYMBOL_FQDNS_MAX) {
+                let mut held = Vec::with_capacity(batch.len());
+                let mut asked = Vec::<SymbolAddress>::new();
+                for ((_, symbol), reached) in batch {
+                    let place = reached.as_ref().filter(|_| !library).and_then(|target| {
+                        self.release_places(&BTreeSet::from([target.clone()]))
+                            .remove(target)
+                    });
+                    let may_look = !deadline.is_spent()
+                        && examined.saturating_add(asked.len()) < EDGES_EXAMINED_MAX;
+                    if place.is_none() && may_look && !asked.contains(symbol) {
+                        asked.push(symbol.clone());
+                    }
+                    held.push((place, may_look));
+                }
+                examined = examined.saturating_add(asked.len());
+                let located = if asked.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    self.local_sources_of(request.revision.as_ref(), &asked)
+                        .await
+                };
+                for (((kind, symbol), _), (place, may_look)) in batch.iter().zip(held) {
+                    let item = if let Some(place) = place {
+                        SourceEdge {
+                            kind: kind.clone(),
+                            symbol: symbol.clone(),
+                            path: Some(place.path),
+                            line: place.line,
+                            release: Some(place.release),
+                        }
+                    } else {
+                        let (mut path, mut line) = located
+                            .get(symbol)
+                            .map_or((None, None), |sources| nearest_place(near, sources));
+                        if library
+                            && path.is_none()
+                            && may_look
+                            && examined < EDGES_EXAMINED_MAX
+                            && !deadline.is_spent()
+                        {
+                            // A neighbor of a library source is placed in the release of that source.
+                            examined += 1;
+                            (path, line) = self
+                                .library_place(near, symbol)
+                                .await
+                                .map_or((None, None), |(path, line)| (Some(path), line));
+                        }
+                        SourceEdge {
+                            kind: kind.clone(),
+                            symbol: symbol.clone(),
+                            path,
+                            line,
+                            release: None,
+                        }
+                    };
+                    let placed = item.path.is_some();
+                    ordered.push(item, placed);
+                }
                 if ordered.placed_len() >= wanted {
                     break;
                 }
             }
             items.extend(ordered.into_ordered().take(wanted));
         }
-        EdgeGroup { total, items }
-    }
-
-    async fn source_edge(
-        &self,
-        request: &SymbolsRequest,
-        near: &SourceAddress,
-        kind: &str,
-        symbol: &SymbolAddress,
-        reached: Option<&SourceAddress>,
-        library: bool,
-    ) -> SourceEdge {
-        let held = reached.and_then(|target| {
-            self.release_places(&BTreeSet::from([target.clone()]))
-                .remove(target)
-        });
-        let (path, line, release) = if let Some(held) = held.filter(|_| !library) {
-            (Some(held.path), held.line, Some(held.release))
-        } else {
-            let (mut path, mut line) = self.place_symbol(request, near, symbol).await;
-            if library && path.is_none() {
-                // A neighbor of a library source is placed in the release of that source.
-                (path, line) = self
-                    .library_place(near, symbol)
-                    .await
-                    .map_or((None, None), |(path, line)| (Some(path), line));
-            }
-            (path, line, None)
-        };
-        SourceEdge {
-            kind: kind.to_owned(),
-            symbol: symbol.clone(),
-            path,
-            line,
-            release,
-        }
-    }
-
-    /// The file and line of the local source of `symbol` in the file of `near`, else its first
-    /// local source; none when it has no file. A module spelled in two dialects is placed in
-    /// the dialect of the source whose edges are shown.
-    async fn place_symbol(
-        &self,
-        request: &SymbolsRequest,
-        near: &SourceAddress,
-        symbol: &SymbolAddress,
-    ) -> (Option<String>, Option<u64>) {
-        let sources = self.local_sources(request.revision.as_ref(), symbol).await;
-        let nearest = match near.target() {
-            SourceTarget::Path(path) => sources.iter().find(|source| &source.path == path),
-            _ => None,
-        };
-        nearest
-            .or_else(|| sources.first())
-            .map_or((None, None), |source| {
-                (Some(source.path.clone()), source.line)
-            })
-    }
-
-    /// The local sources of `symbol` with their files and lines, in answer order; empty when
-    /// the symbol has none or cannot be read.
-    pub(in crate::server) async fn local_sources(
-        &self,
-        revision: Option<&rift_protocol::revision::Revision>,
-        symbol: &SymbolAddress,
-    ) -> Vec<PlacedSource> {
-        self.local_sources_of(revision, std::slice::from_ref(symbol))
-            .await
-            .remove(symbol)
-            .unwrap_or_default()
+        (EdgeGroup { total, items }, examined)
     }
 
     /// The local sources of each of `symbols` (at most [`rift_protocol::symbol_read::SYMBOL_FQDNS_MAX`] distinct ones)
@@ -272,6 +280,21 @@ impl RiftMcp {
             })
             .collect()
     }
+}
+
+/// The file and line of the source of a symbol in the file of `near`, else its first source;
+/// none when it has none. A module spelled in two dialects is placed in the dialect of the
+/// source whose edges are shown.
+fn nearest_place(near: &SourceAddress, sources: &[PlacedSource]) -> (Option<String>, Option<u64>) {
+    let nearest = match near.target() {
+        SourceTarget::Path(path) => sources.iter().find(|source| &source.path == path),
+        _ => None,
+    };
+    nearest
+        .or_else(|| sources.first())
+        .map_or((None, None), |source| {
+            (Some(source.path.clone()), source.line)
+        })
 }
 
 /// One local source of a symbol with its file and line.
