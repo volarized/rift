@@ -2000,7 +2000,7 @@ impl<Watch> WatchWorkspace for Watch where
 {
 }
 
-/// Creates one native watcher rooted before the initial index scan.
+/// Creates one native watcher over the workspace root and the Git paths beside it.
 pub(crate) fn workspace_watcher(
     root: &Path,
     validation: &Arc<IndexValidation>,
@@ -2017,37 +2017,94 @@ pub(crate) fn workspace_watcher(
             .detail(error.to_string())
             .error()
     })?;
-    watcher
-        .watch(roots.canonical(), RecursiveMode::Recursive)
-        .map_err(|error| {
-            errors::server::read_unavailable()
-                .operation("workspace watch")
-                .detail(error.to_string())
-                .error()
-        })?;
+    // One `commit` creates one native stream over every path. A `watch` call per path
+    // restarts the stream each time, and on macOS each restart costs a stream teardown
+    // and creation.
+    let refused = |error: notify::Error| {
+        errors::server::read_unavailable()
+            .operation("workspace watch")
+            .detail(error.to_string())
+            .error()
+    };
+    let mut paths = watcher.paths_mut();
+    paths
+        .add(roots.canonical(), RecursiveMode::Recursive)
+        .map_err(refused)?;
     if let Some(git_directory) = &roots.git_directory {
-        watcher
-            .watch(git_directory, RecursiveMode::NonRecursive)
-            .map_err(|error| {
-                errors::server::read_unavailable()
-                    .operation("workspace watch")
-                    .detail(error.to_string())
-                    .error()
-            })?;
+        paths
+            .add(git_directory, RecursiveMode::NonRecursive)
+            .map_err(refused)?;
     }
     if let Some(directory) = roots.git_exclude.as_deref().and_then(Path::parent)
         && directory.is_dir()
     {
-        watcher
-            .watch(directory, RecursiveMode::NonRecursive)
-            .map_err(|error| {
-                errors::server::read_unavailable()
-                    .operation("workspace watch")
-                    .detail(error.to_string())
-                    .error()
-            })?;
+        paths
+            .add(directory, RecursiveMode::NonRecursive)
+            .map_err(refused)?;
     }
+    paths.commit().map_err(refused)?;
     Ok(watcher)
+}
+
+/// A native watcher that is starting, or one that already runs.
+///
+/// Native setup takes seconds on a large tree, so a served workspace starts it on the
+/// blocking pool and goes on: every read captures the tree itself, so a change made before
+/// the watcher runs is read by the next request, and the watcher only wakes the supervisor
+/// for the changes after it.
+pub(crate) enum PendingWatcher {
+    /// A watcher that already runs.
+    Running(notify::RecommendedWatcher),
+    /// A watcher the blocking pool is creating.
+    Starting(JoinHandle<Result<notify::RecommendedWatcher, RiftError>>),
+}
+
+impl From<notify::RecommendedWatcher> for PendingWatcher {
+    fn from(watcher: notify::RecommendedWatcher) -> Self {
+        Self::Running(watcher)
+    }
+}
+
+impl PendingWatcher {
+    /// Starts `watch` over `root` on the blocking pool without waiting for it.
+    pub(crate) fn start(
+        root: &Path,
+        validation: &Arc<IndexValidation>,
+        watch: impl WatchWorkspace,
+    ) -> Self {
+        let root = root.to_path_buf();
+        let validation = Arc::clone(validation);
+        let span = rift_tracing::info_span!(
+            "index.watch",
+            component = "index",
+            operation = "watch.setup"
+        );
+        Self::Starting(tokio::task::spawn_blocking(move || {
+            span.in_scope(|| watch(&root, &validation))
+        }))
+    }
+
+    /// Waits for the watcher. A refused start is a watch failure, which refuses every
+    /// rebuild, as a watcher that failed while running does.
+    async fn settle(self, validation: &Arc<IndexValidation>) -> Option<WatchRunning> {
+        let failure = match self {
+            Self::Running(watcher) => return Some(WatchRunning::new(watcher, validation)),
+            Self::Starting(start) => match start.await {
+                Ok(Ok(watcher)) => return Some(WatchRunning::new(watcher, validation)),
+                Ok(Err(error)) => error.to_string(),
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => error.to_string(),
+            },
+        };
+        rift_tracing::error!(
+            component = "index",
+            operation = "watch.setup",
+            error = %failure,
+            "workspace watch did not start"
+        );
+        let _ = validation.observe_watch_failure();
+        None
+    }
 }
 
 /// A watcher on no path for one-shot captures and tests that move the epoch themselves.
@@ -4594,7 +4651,7 @@ pub(crate) enum RebuildOutcome {
 /// would hold the whole reconciliation loop for as long as that pass ran, and the filesystem
 /// does not stop moving meanwhile.
 pub(crate) async fn run_index_supervisor(
-    watcher: notify::RecommendedWatcher,
+    watcher: impl Into<PendingWatcher>,
     invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
 ) {
@@ -5641,14 +5698,21 @@ fn publish_preparation(
 /// A cancelled rebuild ends the loop: the token is cancelled only at shutdown, and the
 /// capture it interrupted finishes on its own thread with nothing left to publish.
 pub(crate) async fn run_index_supervisor_with(
-    watcher: notify::RecommendedWatcher,
+    watcher: impl Into<PendingWatcher>,
     invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
     capture: impl CaptureWorkspace + Clone + Send + 'static,
 ) {
-    let watch = WatchRunning::new(watcher, &context.validation);
+    // The loop never waits for the watcher: its reads capture the tree themselves.
+    let validation = Arc::clone(&context.validation);
+    let pending = watcher.into();
+    let watch = tokio::spawn(async move { pending.settle(&validation).await });
     Box::pin(run_index_supervisor_loop(invalidations, context, capture)).await;
-    watch.shutdown().await;
+    match watch.await {
+        Ok(Some(running)) => running.shutdown().await,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Ok(None) | Err(_) => {}
+    }
 }
 
 /// Reconciles observations until cancellation, before the native watcher releases.
