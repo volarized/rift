@@ -3809,11 +3809,7 @@ mod tests {
             drop(held);
             let started = tokio::time::Instant::now();
             let answer = tokio::time::timeout(readiness(&main), &mut asked).await??;
-            assert_eq!(
-                answer.entry["candidates"][0]["symbol"]["name"], "cedar",
-                "{:?}",
-                answer.entry
-            );
+            assert_eq!(answer.entry["name"], "cedar", "{:?}", answer.entry);
             rift_tracing::info!(elapsed = ?started.elapsed(), "the asked worktree answered");
         }
         stop_server(server).await

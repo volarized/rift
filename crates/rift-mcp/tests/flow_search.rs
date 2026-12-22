@@ -963,8 +963,7 @@ async fn with_the_global_index_off_the_standard_library_target_is_unknown_and_no
         text,
         format!(
             "error - resource not found\nno result exists during flows: {DOCS_TO} does not exist. \
-             Closest:\\n  rift://symbol/rust/example_project#print_root\\n  {DOCS_THROUGH}; \
-             use one of the closest names, or search for a symbol or source\n"
+             Closest:\n  rift://symbol/rust/example_project#print_root\n  {DOCS_THROUGH}\n"
         )
     );
     client.cancel().await?;
