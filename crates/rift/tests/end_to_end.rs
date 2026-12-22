@@ -347,8 +347,8 @@ async fn declaration_pages(
     let syntax_request = json!({"query":query,"page":1,"max_results":1});
     let syntax = proxied_call(client, "search", &syntax_request).await?;
     assert_eq!(
-        syntax["pagination"],
-        json!({"page":1,"pages":1,"max_results":1,"total":1})
+        (&syntax["page"], &syntax["pages"], &syntax["total"]),
+        (&json!(1), &json!(1), &json!(1))
     );
     let rows = crate::workspace_client::query::rows(&syntax)?;
     assert_eq!(rows.len(), 1);
@@ -386,17 +386,10 @@ async fn declaration_pages(
             &selected[field]
         };
         assert_eq!(rows, &json!([]), "{answer}");
-        if tool == "search" {
-            assert_eq!(
-                selected["pagination"],
-                json!({"page":2,"pages":1,"max_results":1,"total":1})
-            );
-        } else {
-            assert_eq!(
-                (&selected["page"], &selected["pages"]),
-                (&json!(2), &json!(1))
-            );
-        }
+        assert_eq!(
+            (&selected["page"], &selected["pages"]),
+            (&json!(2), &json!(1))
+        );
     }
 
     Ok(())
