@@ -1,6 +1,7 @@
 //! Real-binary checks of `rift index`: the counts a sync reports equal what `rift index
 //! info` reads afterwards, and the stage lines a pipe reads.
 
+use crate::harness::printed_path;
 use crate::test_case;
 
 use std::path::Path;
@@ -1033,12 +1034,12 @@ fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResul
     Ok(())
 }
 
-/// `text` as the CLI reference writes it: the folder of the fixture as `/work`, the time of
-/// each line as `TIME`, each short head as `HEAD`, and the counts and seconds of a build as
-/// `BUILT`.
+/// `text` as the CLI reference writes it: the folder of the fixture as `/work` with `/`
+/// between the folders below it, the time of each line as `TIME`, each short head as `HEAD`,
+/// and the counts and seconds of a build as `BUILT`.
 fn as_documented(text: &str, directory: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let folder = std::fs::canonicalize(directory)?;
-    let text = text.replace(folder.to_str().ok_or("temporary path is UTF-8")?, "/work");
+    let folder = printed_path(directory)?;
+    let text = text.replace(&folder, "/work").replace("/work\\", "/work/");
     let time = regex::Regex::new(r"^\[rift\]\[\d\d:\d\d:\d\d\]")?;
     let head = regex::Regex::new(r"HEAD [0-9a-f]{8}")?;
     let built = regex::Regex::new(r"\d+ symbols?, \d+ edges?, \d+\.\d s")?;
@@ -1092,7 +1093,7 @@ fn sync_worktree_indexes_the_named_worktree() -> TestResult {
     assert_eq!(row["context"], "worktree=codex-1", "{synced}");
     assert_eq!(row["state"], "indexed", "{synced}");
     assert_eq!(row["branch"], serde_json::Value::Null, "{synced}");
-    assert_eq!(row["path"].as_str(), codex.to_str(), "{synced}");
+    assert_eq!(row["path"], printed_path(&codex)?, "{synced}");
     assert_eq!(row["head"].as_str().map(str::len), Some(40), "{synced}");
     assert!(row["symbols"].as_u64().is_some_and(|n| n > 0), "{synced}");
     assert!(row["elapsed_ms"].is_u64(), "{synced}");
@@ -1109,7 +1110,7 @@ fn sync_worktree_indexes_the_named_worktree() -> TestResult {
         .as_array()
         .ok_or("rows")?
         .iter()
-        .find(|row| row["path"].as_str() == codex.to_str())
+        .find(|row| row["context"] == "worktree=codex-1")
         .ok_or_else(|| format!("the worktree is listed: {info}"))?;
     assert_eq!(row["state"], "indexed", "{info}");
     Ok(())
@@ -1333,10 +1334,7 @@ fn sync_worktrees_answers_one_entry_per_worktree() -> TestResult {
         .collect();
     assert_eq!(
         paths,
-        [
-            worktrees[0].to_str().ok_or("utf8")?,
-            worktrees[1].to_str().ok_or("utf8")?
-        ],
+        [printed_path(&worktrees[0])?, printed_path(&worktrees[1])?],
         "{two}"
     );
     let newest = json(&rift(
@@ -1489,7 +1487,7 @@ fn info_tree_reads_stored_worktree_states_and_older_head() -> TestResult {
         .ok_or("codex")?;
     assert_eq!(codex["state"], "indexing");
     assert_eq!(codex["progress"], 0.4);
-    assert_eq!(codex["path"].as_str(), worktrees[1].to_str());
+    assert_eq!(codex["path"], printed_path(&worktrees[1])?);
     assert_eq!(codex["head"].as_str().map(str::len), Some(40));
     let older = states
         .iter()
@@ -1652,8 +1650,8 @@ async fn info_tree_reads_current_folder_and_live_project_counts_once() -> TestRe
     )?)?;
     assert_eq!(info["projects"][0]["name"], "web", "{info}");
     assert_eq!(
-        info["projects"][0]["path"].as_str(),
-        root.join("web").canonicalize()?.to_str()
+        info["projects"][0]["path"],
+        printed_path(&root.join("web"))?
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     server.abort();

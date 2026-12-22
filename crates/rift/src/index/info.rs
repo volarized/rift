@@ -148,8 +148,10 @@ impl ReadState {
                 let name = path
                     .strip_prefix(root)
                     .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned();
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 (path, (name, "submodule".to_owned()))
             })
             .collect();
@@ -277,6 +279,9 @@ pub(super) async fn read(expanded: bool, list_worktrees: bool) -> Result<InfoRep
             }
         }
     }
+    for project in &mut report.projects {
+        project.print_paths();
+    }
     Ok(report)
 }
 
@@ -286,6 +291,20 @@ impl Project {
         paths.extend(self.profiles.iter().map(|profile| profile.path.clone()));
         for project in &self.projects {
             project.paths(paths);
+        }
+    }
+
+    /// Gives every folder the form outputs print, once no path is compared any more.
+    fn print_paths(&mut self) {
+        let worktrees = self.worktrees.iter_mut().flat_map(|trees| &mut trees.items);
+        for path in std::iter::once(&mut self.path)
+            .chain(self.profiles.iter_mut().map(|profile| &mut profile.path))
+            .chain(worktrees.map(|worktree| &mut worktree.path))
+        {
+            *path = rift_core::without_verbatim_prefix(path).to_path_buf();
+        }
+        for project in &mut self.projects {
+            project.print_paths();
         }
     }
 

@@ -829,7 +829,7 @@ fn worktree_header(
     } else {
         " of "
     };
-    let place = format!("{place}{}", first.main.display());
+    let place = format!("{place}{}", shown_folder(&first.main));
     let total = u64::try_from(first.states.len()).unwrap_or(u64::MAX);
     if newest && total > first.limit {
         return format!(
@@ -921,12 +921,12 @@ fn print_leavers(output: &Output, repository: &SyncedRepository, built: &Path) {
 
 /// The line that says which index a build starts from and how many files differ from it.
 fn start_line(start: &index_management::SyncStart) -> StatusLine {
-    let name = start.from.as_deref().unwrap_or(".");
+    let name = rift_core::visible(start.from.as_deref().unwrap_or("."));
     let line = StatusLine::new(Glyph::Info).text("Starts from the index of ");
     let line = if start.own {
-        line.value(name.to_owned()).text(" on disk")
+        line.value(name.into_owned()).text(" on disk")
     } else {
-        line.text("worktree ").value(name.to_owned())
+        line.text("worktree ").value(name.into_owned())
     };
     line.text(", ")
         .value(counted(start.files_differ, "file", "files"))
@@ -993,7 +993,7 @@ async fn sync_listed_worktrees(
             .find(|entry| entry.root == target.root)
             .cloned();
         let name = entry.as_ref().map_or_else(
-            || target.root.display().to_string(),
+            || shown_folder(&target.root),
             |entry| rift_core::visible(worktree_name(entry)).into_owned(),
         );
         if *skipped {
@@ -1217,7 +1217,7 @@ impl WorktreeSyncReport {
             };
             report.worktrees.push(SyncedWorktree {
                 context: format!("worktree={}", worktree_name(entry)),
-                path: entry.root.clone(),
+                path: rift_core::without_verbatim_prefix(&entry.root).to_path_buf(),
                 branch: entry.branch.clone(),
                 head: entry.head.clone(),
                 state: state.to_owned(),
@@ -1331,7 +1331,7 @@ fn selected_worktrees(
                 .iter()
                 .find(|entry| entry.root == folder)
                 .map_or_else(
-                    || folder.display().to_string(),
+                    || shown_folder(&folder),
                     |entry| entry.name.clone().unwrap_or_else(|| ".".to_owned()),
                 );
             targets.push((
@@ -1347,6 +1347,12 @@ fn selected_worktrees(
         }
     }
     Ok(targets)
+}
+
+/// `folder` as a status line names it.
+fn shown_folder(folder: &Path) -> String {
+    let folder = rift_core::without_verbatim_prefix(folder).display();
+    rift_core::visible(&folder.to_string()).into_owned()
 }
 
 /// The refusal of a `--worktree` value the repository has no worktree for, listing the
@@ -1369,14 +1375,14 @@ fn unknown_worktree(
         states.iter().map(text).max().unwrap_or(0)
     };
     let contexts = widest(&|entry| context(entry).chars().count());
-    let folders = widest(&|entry| entry.root.display().to_string().chars().count());
+    let folders = widest(&|entry| shown_folder(&entry.root).chars().count());
     let rows = states
         .iter()
         .map(|entry| {
             format!(
                 "  {:<contexts$} | {:<folders$} | {}",
                 context(entry),
-                entry.root.display(),
+                shown_folder(&entry.root),
                 rift_core::visible(entry.branch.as_deref().unwrap_or("detached")),
             )
         })
@@ -1385,7 +1391,9 @@ fn unknown_worktree(
     let project = states
         .iter()
         .find(|entry| entry.name.is_none())
-        .map_or_else(|| PathBuf::from("."), |entry| entry.root.clone());
+        .map_or(Path::new("."), |entry| {
+            rift_core::without_verbatim_prefix(&entry.root)
+        });
     errors::cli::index_worktree_unknown()
         .project(project)
         .worktree(value)
@@ -2726,6 +2734,18 @@ mod tests {
                 Cli::try_parse_from(["rift", "index", "sync"].into_iter().chain(flags)).is_err()
             );
         }
+    }
+
+    #[test]
+    fn start_line_escapes_the_worktree_name() {
+        let start = rift_mcp::index_management::SyncStart {
+            from: Some("a\u{1b}[31m\u{202e}b".to_owned()),
+            own: false,
+            files_differ: 2,
+        };
+        let text = super::start_line(&start).render(OutputStyle::plain());
+        assert!(text.contains("a\\u{1b}[31m\\u{202e}b"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}']));
     }
 
     #[test]
