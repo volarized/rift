@@ -284,6 +284,13 @@ with the entry. When `rust-toolchain.toml` pins `1.80.0` and the machine lacks t
 toolchain, the entry goes out as `stdlib/rust@1.80.0`, and the record carries
 `rustc --version: error: toolchain '1.80.0-aarch64-apple-darwin' is not installed`.
 
+Rift reads the standard library through the global index, as it reads a package. A target
+outside the project that the static analysis names, such as `rift://symbol/rust/std/fs#read_to_string`,
+goes to the global symbols endpoint with the release of its `stdlib` entry. The answer gives its
+file, line and source address. The server keeps each answer for its whole life, keyed by address and
+release: a release never changes, so an answer cannot go stale. An address the index does not hold is
+kept for a short time. `flows` takes such an accepted target as the last step of a flow.
+
 The [`[languages.<name>] stdlib`](/docs/developer/configuration#languages-and-lsp) key turns a
 language's entries off. The entries join the request to the global index alone: nothing is
 installed, downloaded, or written.

@@ -25,6 +25,16 @@ use workspace_client::{
 
 const MAP_URI: &str = "rift://map";
 const FIXTURE_CONFIGURATION: &str = include_str!("fixtures/docs-example/rift.toml");
+
+/// Keeps the capture's loopback endpoint out of the illustrated configuration and tree digest.
+fn served_configuration(endpoint: &str) -> String {
+    format!(
+        "{FIXTURE_CONFIGURATION}\n\
+         [global]\nenabled = true\nendpoint = \"{endpoint}\"\nattempts = 1\n\n\
+         [source]\nexclude = [\"rift.toml\"]\n"
+    )
+}
+
 const PACKAGE_QUERIES: &[(&str, &str)] = &[
     (
         "package-scope",
@@ -1119,7 +1129,115 @@ async fn capture_local_symbol_examples(
     );
     let syntax = capture_query(client, json!({"query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")})).await?;
     queries.insert("source-syntax".to_owned(), syntax);
-    capture_flows_example(client, &symbol, queries).await
+    capture_flows_example(client, &symbol, queries).await?;
+    capture_standard_library_flow(client, &symbol, queries).await
+}
+
+const READ_TO_STRING: &str = "rift://symbol/rust/std/fs#read_to_string";
+
+/// Captures the flow from `load_default_config` into the standard library.
+async fn capture_standard_library_flow(
+    client: &RunningService<RoleClient, ()>,
+    symbol: &str,
+    queries: &mut Map<String, Value>,
+) -> TestResult<()> {
+    let config = symbol
+        .strip_suffix("#load_config")
+        .ok_or("load_config identity")?;
+    let target = symbol_request(READ_TO_STRING)?["symbol"].clone();
+    let from = symbol_request(&format!("{config}#load_default_config"))?["symbol"].clone();
+    let flow = capture_tool(client, "flows", json!({"from": from, "to": target})).await?;
+    let flows = flow["json"]["flows"].as_array().ok_or("stdlib flows")?;
+    assert_eq!(flows.len(), 1, "{flow}");
+    let steps = flows[0]["steps"].as_array().ok_or("stdlib flow steps")?;
+    assert_eq!(steps.len(), 3, "{flow}");
+    assert_eq!(steps[2]["symbol"], target, "{flow}");
+    assert_eq!(steps[2]["release"], "stdlib/rust@1.98.1", "{flow}");
+    queries.insert("stdlib-flow".to_owned(), flow);
+    let request = json!({
+        "symbol": target,
+        "include": ["documentation", "edges", "preview"],
+    });
+    let read = capture_tool(client, "symbols", request).await?;
+    let sources = read["json"]["symbols"][0]["sources"]
+        .as_array()
+        .ok_or("stdlib symbol sources")?;
+    assert_eq!(sources.len(), 1, "{read}");
+    let text = read["text"].as_str().ok_or("stdlib symbol text")?;
+    assert!(
+        text.contains("path=std/src/fs.rs") && text.contains("revision=1.98.1"),
+        "{read}"
+    );
+    assert!(text.contains("Reads the entire contents"), "{read}");
+    assert!(
+        text.contains("preview:") && text.contains("pub fn read_to_string"),
+        "{read}"
+    );
+    assert!(
+        text.contains("rift://symbol/rust/example_project/config#load_config"),
+        "{read}"
+    );
+    queries.insert("stdlib-symbol".to_owned(), read);
+    Ok(())
+}
+
+/// Captures the edges of `load_config` on a project whose global index is off: the standard
+/// library rows keep their address and carry no source, and the answer warns once.
+async fn capture_global_off_example(
+    symbol: &str,
+    queries: &mut Map<String, Value>,
+) -> TestResult<()> {
+    let files: Vec<_> = FIXTURE
+        .iter()
+        .map(|&(path, _, source)| (path, source))
+        .collect();
+    let (directory, client, server) = served_prepared_workspace(&files, None, |workspace| {
+        fs::write(
+            workspace.join("rift.toml"),
+            format!(
+                "{FIXTURE_CONFIGURATION}\n[global]\nenabled = false\n\n\
+                 [source]\nexclude = [\"rift.toml\"]\n"
+            ),
+        )
+        .expect("write the global-off configuration");
+        init(workspace);
+        commit_all_at(
+            workspace,
+            "Add workspace configuration reader",
+            "2024-01-02T00:00:00Z",
+        );
+    })
+    .await?;
+    let example = capture_tool(&client, "edges", local_edges_request(symbol)?).await?;
+    let text = example["text"].as_str().ok_or("global-off edges text")?;
+    assert!(
+        text.contains("global_access_disabled: 3 standard library targets have no source"),
+        "{example}"
+    );
+    let out = example["json"]["symbols"][0]["edges"]["out"]["items"]
+        .as_array()
+        .ok_or("global-off out edges")?;
+    for target in [
+        READ_TO_STRING,
+        "rift://symbol/rust/core/result#Result",
+        "rift://symbol/rust/std/path#Path",
+    ] {
+        let row = out
+            .iter()
+            .find(|item| item["symbol"] == target)
+            .ok_or("global-off standard library row")?;
+        assert!(
+            row.get("path").is_none() && row.get("release").is_none(),
+            "{example}"
+        );
+    }
+    let mut example = example;
+    check_addresses(&client, &mut example, &[]).await?;
+    queries.insert("global-off-edges".to_owned(), example);
+    client.cancel().await?;
+    server.await?;
+    drop(directory);
+    Ok(())
 }
 
 /// Captures the flow from `load_default_config` through `load_config` to `parse_config`.
@@ -1347,6 +1465,7 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
             "rift://symbol/rust/example_project/config#parse_config",
         ),
         ("calls", "rift://symbol/rust/std/fs#read_to_string"),
+        ("has_type", "rift://symbol/rust/core/result#Result"),
         (
             "has_type",
             "rift://symbol/rust/example_project/config#Config",
@@ -1355,9 +1474,35 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
             "has_type",
             "rift://symbol/rust/example_project/error#ConfigError",
         ),
-        ("has_type", "rift://symbol/rust/core/result#Result"),
         ("has_type", "rift://symbol/rust/std/path#Path"),
     ];
+    for (target, path, line) in [
+        (
+            "rift://symbol/rust/std/fs#read_to_string",
+            "std/src/fs.rs",
+            382,
+        ),
+        (
+            "rift://symbol/rust/core/result#Result",
+            "core/src/result.rs",
+            557,
+        ),
+        ("rift://symbol/rust/std/path#Path", "std/src/path.rs", 2356),
+    ] {
+        let row = edges["out"]["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["symbol"] == target))
+            .ok_or("standard library row")?;
+        assert_eq!(
+            (
+                row["path"].as_str(),
+                row["line"].as_u64(),
+                row["release"].as_str()
+            ),
+            (Some(path), Some(line), Some("stdlib/rust@1.98.1")),
+            "{example}"
+        );
+    }
     for (direction, expected) in [("in", &incoming[..]), ("out", &outgoing[..])] {
         let items = edges[direction]["items"].as_array().ok_or("edge items")?;
         assert_eq!(edges[direction]["total"], expected.len(), "{example}");
@@ -2143,6 +2288,11 @@ async fn docs_map_example_uses_the_example_project_folder() -> TestResult {
 /// fast test tier fails when the edges answer of the docs example changes.
 #[tokio::test]
 async fn docs_edges_example_answers_both_directions() -> TestResult {
+    let global = GlobalFixture::start_with(FixtureOptions {
+        computed_standard_library: true,
+        ..FixtureOptions::default()
+    })
+    .await?;
     let files: Vec<_> = FIXTURE
         .iter()
         .map(|&(path, _, source)| (path, source))
@@ -2152,6 +2302,11 @@ async fn docs_edges_example_answers_both_directions() -> TestResult {
             .expect("write the canonical fixture configuration");
         init(workspace);
         commit_all_at(workspace, "Add the docs example", "2024-01-01T00:00:00Z");
+        fs::write(
+            workspace.join("rift.toml"),
+            served_configuration(&global.endpoint),
+        )
+        .expect("write the served fixture configuration");
     })
     .await?;
     let symbol = captured_seed(&client, "load_config", "src/config.rs").await?;
@@ -2161,6 +2316,17 @@ async fn docs_edges_example_answers_both_directions() -> TestResult {
         .to_owned();
     let example = capture_tool(&client, "edges", local_edges_request(&symbol)?).await?;
     check_local_edges(&address, &example)?;
+    let requests = global.requests().await;
+    assert!(
+        requests.iter().any(|request| {
+            request.uri.ends_with("/symbols")
+                && request.body.as_ref().is_some_and(|body| {
+                    body["revision"] == "pkg:stdlib/rust@1.98.1"
+                        && body.to_string().contains("/rust/std/fs#read_to_string")
+                })
+        }),
+        "the served docs fixture must read the pinned standard library from its fake: {requests:?}"
+    );
     client.cancel().await?;
     server.await?;
     drop(directory);
@@ -2173,6 +2339,11 @@ async fn capture_docs_examples() -> TestResult {
     let mode = std::env::var("RIFT_DOCS_EXAMPLES")?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let artifact = root.join("docs/src/components/workspace-examples.generated.json");
+    let global = GlobalFixture::start_with(FixtureOptions {
+        computed_standard_library: true,
+        ..FixtureOptions::default()
+    })
+    .await?;
     let files: Vec<_> = FIXTURE
         .iter()
         .map(|&(path, _, source)| (path, source))
@@ -2200,12 +2371,18 @@ async fn capture_docs_examples() -> TestResult {
             "Document configuration loading",
             "2024-01-02T00:00:00Z",
         );
+        fs::write(
+            workspace.join("rift.toml"),
+            served_configuration(&global.endpoint),
+        )
+        .expect("write the served fixture configuration");
     })
     .await?;
 
     let mut queries = Map::new();
     capture_local_search_examples(&client, &mut queries).await?;
     capture_local_symbol_examples(&client, &mut queries).await?;
+    let load_config = captured_seed(&client, "load_config", "src/config.rs").await?;
 
     let mut map = capture_resource(&client, MAP_URI).await?;
     normalize_map_worktrees(&mut map)?;
@@ -2217,6 +2394,7 @@ async fn capture_docs_examples() -> TestResult {
 
     client.cancel().await?;
     server.await?;
+    capture_global_off_example(&load_config, &mut queries).await?;
     Box::pin(capture_routed_examples(&mut queries)).await?;
     let files: Vec<_> = FIXTURE
         .iter()
@@ -2252,5 +2430,68 @@ async fn capture_docs_examples() -> TestResult {
         _ => return Err("expected RIFT_DOCS_EXAMPLES=generate or check".into()),
     }
     drop(directory);
+    Ok(())
+}
+
+/// Runs the capture with a compiler that names an empty sysroot, without changing the
+/// installed toolchain or the environment of other tests.
+#[cfg(unix)]
+#[test]
+fn docs_capture_without_rust_src_reports_the_install_command() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let directory = tempfile::tempdir()?;
+    let sysroot = directory.path().join("sysroot");
+    fs::create_dir(&sysroot)?;
+    let rustc = directory.path().join("rustc");
+    fs::write(
+        &rustc,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             --version) printf '%s\\n' 'rustc {}' ;;\n\
+             '--print sysroot') printf '%s\\n' \"$RIFT_TEST_SYSROOT\" ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+            global_api::rust_runtime::VERSION,
+        ),
+    )?;
+    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755))?;
+    let inherited = std::env::var_os("PATH").ok_or("the test process has a PATH")?;
+    let paths =
+        std::iter::once(directory.path().to_path_buf()).chain(std::env::split_paths(&inherited));
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "capture_docs_examples",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("PATH", std::env::join_paths(paths)?)
+        .env("RIFT_TEST_SYSROOT", &sysroot)
+        .env("RIFT_DOCS_EXAMPLES", "check")
+        .output()?;
+    let printed = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(!output.status.success(), "{printed}");
+    assert!(
+        printed.contains("rust-src file std/src/lib.rs is missing from"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&sysroot.display().to_string()),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&format!(
+            "run rustup toolchain install {} --profile minimal --component rust-src",
+            global_api::rust_runtime::VERSION,
+        )),
+        "{printed}"
+    );
     Ok(())
 }

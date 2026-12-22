@@ -310,6 +310,12 @@ A malformed symbol address fails validation before lookup.
 
 <ReadExample name="malformed-symbol" error="invalid_request" />
 
+A symbol the project only uses, such as `rift://symbol/rust/std/fs#read_to_string`, is read from
+the global index at the release of the dependency context. The answer holds the library
+source, its documentation, a preview and the incoming edge from the project:
+
+<ReadExample name="stdlib-symbol" />
+
 <McpTool name="symbols" />
 
 ## Source resources [#resource-source]
@@ -349,6 +355,15 @@ A selection Rift cannot establish answers `outcome: unavailable` with a typed `r
 
 <ReadExample name="local-edges" />
 
+A target in the standard library shows the file inside `library/` of the Rust sources and the
+release of the dependency context, here `stdlib/rust@1.98.1`. The source address of such a
+target carries the same release, `runtime=rust&revision=1.98.1`.
+
+With `[global]` off or unavailable, those rows keep their address and name no source. The
+answer adds the warning `global_access_disabled`, or the warning of the failed request:
+
+<ReadExample name="global-off-edges" />
+
 Use [`search`](#tool-search) for walks over several edges.
 
 <McpTool name="edges" />
@@ -365,6 +380,13 @@ the same endpoints and `revision`. Path enumeration stops at the page end. This 
 `load_config` to `parse_config`:
 
 <ReadExample name="flows" />
+
+A flow can end in the standard library. This request reads the flow from `load_default_config`
+to `rift://symbol/rust/std/fs#read_to_string`. The last step names the file and the release:
+
+<ReadExample name="stdlib-flow" />
+
+With the global index off, no flow reaches the standard library.
 
 The answer repeats `from` and `to`, names the `revision` it read, and lists each flow under
 `flows` with its `steps`, `from` first and `to` last. The `context` names the root read and

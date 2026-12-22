@@ -15,7 +15,8 @@ mod hermetic_search;
 
 use std::collections::BTreeSet;
 
-use rift_protocol::query::QueryParams;
+use global_api::rust_runtime;
+use rift_protocol::{identity::SymbolAddress, query::QueryParams, revision::Revision};
 use serde_json::{Value, json};
 use workspace_client::{TestResult, captured_seed, populated_answer, served_workspace};
 
@@ -1327,4 +1328,247 @@ async fn with_the_global_index_off_flows_find_no_flow_into_the_standard_library(
     client.cancel().await?;
     task.await?;
     Ok(())
+}
+
+async fn computed_answer(
+    fixture: &global_api::GlobalFixture,
+    endpoint: &str,
+    body: Value,
+) -> TestResult<Value> {
+    let response = reqwest::Client::new()
+        .post(format!("{}/{endpoint}", fixture.endpoint))
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{endpoint}");
+    Ok(response.json().await?)
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one answer read through three endpoints"
+)]
+async fn the_fake_answers_read_to_string_from_the_computed_slice() -> TestResult {
+    const RELEASE: &str = "pkg:stdlib/rust@1.98.1";
+    const READ: &str = "rift://symbol/rust/std/fs#read_to_string";
+    const PATH: &str = "rift://symbol/rust/std/path#Path";
+    const RESULT: &str = "rift://symbol/rust/core/result#Result";
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        computed_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let symbols = computed_answer(
+        &fixture,
+        "symbols",
+        json!({"revision": RELEASE, "fqdn": [READ, PATH, RESULT], "max_results": 10}),
+    )
+    .await?;
+    assert_eq!(symbols["revision"], RELEASE, "{symbols}");
+    let places = symbols["symbols"]
+        .as_array()
+        .ok_or("symbols")?
+        .iter()
+        .map(|symbol| {
+            let source = &symbol["candidates"][0]["sources"][0];
+            (
+                symbol["fqdn"].as_str().unwrap_or_default().to_owned(),
+                source["uri"].as_str().unwrap_or_default().to_owned(),
+                source["line"].as_u64(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let uri = |path: &str, range: &str| {
+        format!("rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path={path}#{range}")
+    };
+    assert_eq!(
+        places[0],
+        (
+            READ.to_owned(),
+            uri("std/src/fs.rs", "14024-14496"),
+            Some(382)
+        )
+    );
+    assert_eq!(places[1].2, Some(2356), "{symbols}");
+    assert!(places[1].1.contains("path=std/src/path.rs"), "{symbols}");
+    assert_eq!(places[2].2, Some(557), "{symbols}");
+    assert!(places[2].1.contains("path=core/src/result.rs"), "{symbols}");
+    let unknown = computed_answer(
+        &fixture,
+        "symbols",
+        json!({"revision": RELEASE, "fqdn": "rift://symbol/rust/std/io#Result"}),
+    )
+    .await?;
+    assert_eq!(unknown["symbols"][0]["candidates"], json!([]), "{unknown}");
+
+    let module = computed_answer(
+        &fixture,
+        "symbols",
+        json!({"revision": RELEASE, "fqdn": "rift://symbol/rust/std/fs"}),
+    )
+    .await?;
+    let module_source = &module["symbols"][0]["candidates"][0]["sources"][0];
+    assert_eq!(module_source["line"], 628, "{module}");
+
+    let edges = computed_answer(
+        &fixture,
+        "edges",
+        json!({"revision": RELEASE, "fqdn": READ, "max_results": 10}),
+    )
+    .await?;
+    let candidate = &edges["symbols"][0]["candidates"][0];
+    assert_eq!(
+        candidate["sources"][0], symbols["symbols"][0]["candidates"][0]["sources"][0]["uri"],
+        "{edges}"
+    );
+    let listed = candidate["edges"].as_array().ok_or("edges")?;
+    let rows = |incoming: bool| {
+        listed
+            .iter()
+            .filter(|edge| edge.get("from_symbol").is_some() == incoming)
+            .map(|edge| {
+                (
+                    edge["kind"].as_str().unwrap_or_default(),
+                    edge["from_symbol"]
+                        .as_str()
+                        .or(edge["to"].as_str())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(true),
+        [("contains", "rift://symbol/rust/std/fs")],
+        "{edges}"
+    );
+    assert_eq!(
+        rows(false),
+        [
+            ("calls", "rift://symbol/rust/std/fs#read_to_string/inner"),
+            ("contains", "rift://symbol/rust/std/fs#read_to_string/inner"),
+            ("has_type", PATH),
+        ],
+        "{edges}"
+    );
+    let incoming = listed
+        .iter()
+        .find(|edge| edge.get("from_symbol").is_some())
+        .ok_or("incoming edge")?;
+    assert_eq!(incoming["from"], module_source["uri"], "{edges}");
+    assert_eq!(
+        incoming["entries"][0]["target_source"],
+        candidate["sources"][0]
+    );
+    let path = listed
+        .iter()
+        .find(|edge| edge["to"] == PATH)
+        .ok_or("has_type edge")?;
+    assert_eq!(
+        path["entries"][0]["target_source"],
+        symbols["symbols"][1]["candidates"][0]["sources"][0]["uri"],
+        "{edges}"
+    );
+
+    let source =
+        computed_answer(&fixture, "sources", json!({"uri": candidate["sources"][0]})).await?;
+    let text = source["contents"][0]["text"]
+        .as_str()
+        .ok_or("source text")?;
+    assert!(
+        text.starts_with("pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {"),
+        "{source}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_slice_publishes_std_and_core_at_the_release() {
+    let (library, release) = rust_runtime::toolchain();
+    let publication = rust_runtime::publication(&library, &release);
+    assert_eq!(publication.units.len(), rust_runtime::FILES.len());
+    for file in rust_runtime::FILES {
+        let unit = publication
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == file)
+            .unwrap_or_else(|| panic!("{file} has no source unit"));
+        assert!(unit.source_complete, "{file} source is complete");
+    }
+    assert_eq!(
+        publication.revision,
+        Revision::release(&rust_runtime::namespace(), rust_runtime::VERSION)
+            .expect("Rust release revision")
+    );
+    let primary = rust_runtime::primary_declarations(&publication);
+    let declared = |address: &str| {
+        let address = SymbolAddress::parse(address).expect("standard library address");
+        let declaration = primary
+            .get(&address)
+            .unwrap_or_else(|| panic!("{address} has no declaration"));
+        (
+            declaration.unit.to_string(),
+            declaration.line,
+            declaration.syntax_element_kind.clone().unwrap_or_default(),
+        )
+    };
+    let unit = |path: &str| format!("rift://source?namespace=stdlib&runtime=rust&path={path}");
+    for (address, path, line, kind) in [
+        (
+            "rift://symbol/rust/std/fs",
+            "std/src/lib.rs",
+            628,
+            "mod_item",
+        ),
+        (
+            "rift://symbol/rust/std/fs#read_to_string",
+            "std/src/fs.rs",
+            382,
+            "function_item",
+        ),
+        (
+            "rift://symbol/rust/std/fs#read_to_string/inner",
+            "std/src/fs.rs",
+            383,
+            "function_item",
+        ),
+        (
+            "rift://symbol/rust/std/path#Path",
+            "std/src/path.rs",
+            2356,
+            "struct_item",
+        ),
+        (
+            "rift://symbol/rust/core/result#Result",
+            "core/src/result.rs",
+            557,
+            "enum_item",
+        ),
+    ] {
+        assert_eq!(
+            declared(address),
+            (unit(path), line, kind.to_owned()),
+            "{address}"
+        );
+    }
+    let read_to_string = SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")
+        .expect("standard library address");
+    let range = &primary[&read_to_string].range;
+    assert_eq!((range.start, range.end), (14024, 14496));
+}
+
+#[test]
+fn the_slice_publication_bytes_are_identical_across_runs() {
+    let (library, release) = rust_runtime::toolchain();
+    let analyze = || {
+        serde_json::to_vec(&rust_runtime::publication(&library, &release))
+            .expect("Rust standard library publication bytes")
+    };
+    let first = analyze();
+    let second = analyze();
+    assert!(
+        first == second,
+        "Rust standard library publication bytes differ"
+    );
 }

@@ -3,7 +3,7 @@
     "arguments": {
       "uri": "rift://map"
     },
-    "text": "workspace map\nworktrees (1/1 indexed):\n\tcontext: worktree=. | /work/example-project | main | HEAD da4e3537 | indexed\nlanguages:\n\tmarkdown: 1 file | 1 symbol\n\t\tinclude: **/*.md, **/*.markdown, **/*.mdx\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\trust: 4 files | 10 symbols\n\t\tinclude: **/*.rs\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\ttoml: 3 files | 15 symbols\n\t\tinclude: **/*.toml\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\tunused, but can be configured: [c, cpp, css, cython, html, html:angular, java, javascript, json, jsonc, kotlin, kotlin:kts, python, svelte, typescript, typescript:tsx, vue, yaml]\ndirectories:\n\tsrc | 4 files\nentry points:\n\trift://symbol/rust/example_project#main\ndocumentation:\n\tREADME.md\npackages:\n\ttokio (cargo) | Version requirement: ^1.53.1 | Cargo.toml\n\trust (stdlib) | Version: 1.98.1 | rust-toolchain.toml\nlanguage server recommendations:\n\trust | .\n\t\tinstall once the user confirms: rustup component add --toolchain 1.98.1 rust-analyzer\n\t\trift config set languages.rust.lsp.package_manager cargo\n",
+    "text": "workspace map\nworktrees (1/1 indexed):\n\tcontext: worktree=. | /work/example-project | main | HEAD b51a65d9 | indexed\nlanguages:\n\tmarkdown: 1 file | 1 symbol\n\t\tinclude: **/*.md, **/*.markdown, **/*.mdx\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\trust: 4 files | 10 symbols\n\t\tinclude: **/*.rs\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\ttoml: 2 files | 11 symbols\n\t\tinclude: **/*.toml\n\t\tenabled: true\n\t\tsyntax: true\n\t\texecution: false\n\tunused, but can be configured: [c, cpp, css, cython, html, html:angular, java, javascript, json, jsonc, kotlin, kotlin:kts, python, svelte, typescript, typescript:tsx, vue, yaml]\ndirectories:\n\tsrc | 4 files\nentry points:\n\trift://symbol/rust/example_project#main\ndocumentation:\n\tREADME.md\npackages:\n\ttokio (cargo) | Version requirement: ^1.53.1 | Cargo.toml\n\trust (stdlib) | Version: 1.98.1 | rust-toolchain.toml\nlanguage server recommendations:\n\trust | .\n\t\tinstall once the user confirms: rustup component add --toolchain 1.98.1 rust-analyzer\n\t\trift config set languages.rust.lsp.package_manager cargo\n",
     "json": {
       "revision": "0000000000000001.0",
       "worktrees": [
@@ -11,7 +11,7 @@
           "context": "worktree=.",
           "folder": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1",
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb",
           "state": {
             "state": "indexed"
           }
@@ -45,8 +45,8 @@
         },
         {
           "language": "toml",
-          "files": 3,
-          "symbols": 15,
+          "files": 2,
+          "symbols": 11,
           "enabled": true,
           "execution": false,
           "syntax": true,
@@ -372,26 +372,6 @@
           "references": 0
         },
         {
-          "symbol": "rift://symbol/toml/rift.toml#dependencies",
-          "kind": "table",
-          "references": 0
-        },
-        {
-          "symbol": "rift://symbol/toml/rift.toml#dependencies%20%3E%20resolution",
-          "kind": "member",
-          "references": 0
-        },
-        {
-          "symbol": "rift://symbol/toml/rift.toml#global",
-          "kind": "table",
-          "references": 0
-        },
-        {
-          "symbol": "rift://symbol/toml/rift.toml#global%20%3E%20enabled",
-          "kind": "member",
-          "references": 0
-        },
-        {
           "symbol": "rift://symbol/toml/rust-toolchain.toml#toolchain",
           "kind": "table",
           "references": 0
@@ -456,7 +436,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -542,7 +522,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -595,7 +575,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -637,7 +617,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -717,7 +697,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -772,7 +752,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "boolean",
@@ -792,7 +772,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -840,7 +820,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -876,7 +856,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -924,7 +904,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -965,7 +945,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -1013,7 +993,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -1049,13 +1029,13 @@
       "arguments": {
         "query": "SELECT ?message ?revision {\n  SERVICE :search {\n    ?hit :target \"commit\"; :query \"configuration\"; :hit ?record .\n    ?record :commit ?commit .\n    ?commit :message ?message; :revision ?revision .\n  }\n}\nORDER BY ?message ?revision"
       },
-      "text": "rows 1-2 of 2 | page 1/1\ncontext: worktree=. (main worktree)\n\n| ?message                               | ?revision  |\n| -------------------------------------- | ---------- |\n| \"Add workspace configuration reader\\n\" | \"b083d1ce\" |\n| \"Document configuration loading\\n\"     | \"da4e3537\" |\n",
+      "text": "rows 1-2 of 2 | page 1/1\ncontext: worktree=. (main worktree)\n\n| ?message                               | ?revision  |\n| -------------------------------------- | ---------- |\n| \"Add workspace configuration reader\\n\" | \"d8bc99be\" |\n| \"Document configuration loading\\n\"     | \"b51a65d9\" |\n",
       "json": {
         "context": {
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -1072,7 +1052,7 @@
               },
               "revision": {
                 "type": "literal",
-                "value": "b083d1ce370d2eded2718c8b441731474b37c56a",
+                "value": "d8bc99be30575088d7f2088934a281819ce3635e",
                 "datatype": "http://www.w3.org/2001/XMLSchema#string"
               }
             },
@@ -1084,7 +1064,7 @@
               },
               "revision": {
                 "type": "literal",
-                "value": "da4e3537df3e667daa1b2683046af43ba107b3e1",
+                "value": "b51a65d983433485b72ceff124d75ccf6bf9c6fb",
                 "datatype": "http://www.w3.org/2001/XMLSchema#string"
               }
             }
@@ -1113,7 +1093,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -1155,13 +1135,13 @@
       "arguments": {
         "symbol": "rift://symbol/rust/example_project/config#load_config"
       },
-      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 :\n    doc: Loads the workspace configuration from `rift.toml`.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string\n        has_type | rift://symbol/rust/core/result#Result\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n    preview:\n      pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n          let text = std::fs::read_to_string(path)?;\n          parse_config(path, &text)\n      }\n",
+      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 :\n    doc: Loads the workspace configuration from `rift.toml`.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n    preview:\n      pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n          let text = std::fs::read_to_string(path)?;\n          parse_config(path, &text)\n      }\n",
       "json": {
         "context": {
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "symbols": [
           {
@@ -1204,11 +1184,17 @@
                       },
                       {
                         "kind": "calls",
-                        "symbol": "rift://symbol/rust/std/fs#read_to_string"
+                        "symbol": "rift://symbol/rust/std/fs#read_to_string",
+                        "path": "std/src/fs.rs",
+                        "line": 382,
+                        "release": "stdlib/rust@1.98.1"
                       },
                       {
                         "kind": "has_type",
-                        "symbol": "rift://symbol/rust/core/result#Result"
+                        "symbol": "rift://symbol/rust/core/result#Result",
+                        "path": "core/src/result.rs",
+                        "line": 557,
+                        "release": "stdlib/rust@1.98.1"
                       },
                       {
                         "kind": "has_type",
@@ -1243,13 +1229,13 @@
           "providers"
         ]
       },
-      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nedges:\n  in 2/2:\n    calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17 | at src/config.rs:18 | found by static\n    contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1     | at src/config.rs:11 | found by static\n  out 6/6:\n    calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21 | at src/config.rs:13 | found by static\n    calls    | rift://symbol/rust/std/fs#read_to_string                      |                  | at src/config.rs:12 | found by static\n    has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6  | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2   | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/core/result#Result                         |                  | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/std/path#Path                              |                  | at src/config.rs:11 | found by static\nwarnings:\n  global_access_disabled: 3 standard library targets have no source; set [global] enabled = true\n",
+      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nedges:\n  in 2/2:\n    calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17                             | at src/config.rs:18 | found by static\n    contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1                                 | at src/config.rs:11 | found by static\n  out 6/6:\n    calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21                             | at src/config.rs:13 | found by static\n    calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1      | at src/config.rs:12 | found by static\n    has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1 | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6                              | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2                               | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/std/path#Path                              | std/src/path.rs:2356 in stdlib/rust@1.98.1   | at src/config.rs:11 | found by static\n",
       "json": {
         "context": {
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "symbols": [
           {
@@ -1314,11 +1300,31 @@
                   {
                     "kind": "calls",
                     "symbol": "rift://symbol/rust/std/fs#read_to_string",
+                    "path": "std/src/fs.rs",
+                    "line": 382,
+                    "release": "stdlib/rust@1.98.1",
                     "at": [
                       {
                         "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#298-327",
                         "line": 12,
-                        "derivation": "syntax"
+                        "derivation": "resolution"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "has_type",
+                    "symbol": "rift://symbol/rust/core/result#Result",
+                    "path": "core/src/result.rs",
+                    "line": 557,
+                    "release": "stdlib/rust@1.98.1",
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#253-259",
+                        "line": 11,
+                        "derivation": "resolution"
                       }
                     ],
                     "providers": [
@@ -1359,26 +1365,15 @@
                   },
                   {
                     "kind": "has_type",
-                    "symbol": "rift://symbol/rust/core/result#Result",
-                    "at": [
-                      {
-                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#253-259",
-                        "line": 11,
-                        "derivation": "syntax"
-                      }
-                    ],
-                    "providers": [
-                      "static"
-                    ]
-                  },
-                  {
-                    "kind": "has_type",
                     "symbol": "rift://symbol/rust/std/path#Path",
+                    "path": "std/src/path.rs",
+                    "line": 2356,
+                    "release": "stdlib/rust@1.98.1",
                     "at": [
                       {
                         "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#244-248",
                         "line": 11,
-                        "derivation": "syntax"
+                        "derivation": "resolution"
                       }
                     ],
                     "providers": [
@@ -1391,12 +1386,6 @@
             "page": 1,
             "pages": 1
           }
-        ],
-        "warnings": [
-          {
-            "code": "global_access_disabled",
-            "targets": 3
-          }
         ]
       }
     },
@@ -1408,13 +1397,13 @@
           "edges"
         ]
       },
-      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 :\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string\n        has_type | rift://symbol/rust/core/result#Result\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n",
+      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#218-361 :\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string                      | std/src/fs.rs:382 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/core/result#Result                         | core/src/result.rs:557 in stdlib/rust@1.98.1\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n",
       "json": {
         "context": {
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "symbols": [
           {
@@ -1456,11 +1445,17 @@
                       },
                       {
                         "kind": "calls",
-                        "symbol": "rift://symbol/rust/std/fs#read_to_string"
+                        "symbol": "rift://symbol/rust/std/fs#read_to_string",
+                        "path": "std/src/fs.rs",
+                        "line": 382,
+                        "release": "stdlib/rust@1.98.1"
                       },
                       {
                         "kind": "has_type",
-                        "symbol": "rift://symbol/rust/core/result#Result"
+                        "symbol": "rift://symbol/rust/core/result#Result",
+                        "path": "core/src/result.rs",
+                        "line": 557,
+                        "release": "stdlib/rust@1.98.1"
                       },
                       {
                         "kind": "has_type",
@@ -1508,31 +1503,31 @@
         "from": "revision=baseline",
         "to": "revision=HEAD"
       },
-      "text": "change 1 | page 1/1\nfrom: worktree=.&revision=baseline (main worktree)\nto: worktree=.&revision=HEAD (main worktree)\n\nmodified | rift://symbol/rust/example_project/config#load_config\n  before src/config.rs:11 | rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361\n  after  src/config.rs:11 | rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361\n",
+      "text": "change 1 | page 1/1\nfrom: worktree=.&revision=baseline (main worktree)\nto: worktree=.&revision=HEAD (main worktree)\n\nmodified | rift://symbol/rust/example_project/config#load_config\n  before src/config.rs:11 | rift://source?namespace=local&revision=d8bc99be30575088d7f2088934a281819ce3635e&path=src/config.rs#218-361\n  after  src/config.rs:11 | rift://source?namespace=local&revision=b51a65d983433485b72ceff124d75ccf6bf9c6fb&path=src/config.rs#218-361\n",
       "json": {
         "from": {
           "value": "worktree=.&revision=baseline",
           "worktree": "/work/example-project",
           "ref": "refs/heads/baseline",
-          "commit": "b083d1ce370d2eded2718c8b441731474b37c56a"
+          "commit": "d8bc99be30575088d7f2088934a281819ce3635e"
         },
         "to": {
           "value": "worktree=.&revision=HEAD",
           "worktree": "/work/example-project",
           "ref": "HEAD",
-          "commit": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "commit": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "changes": [
           {
             "kind": "modified",
             "before": {
               "fqdn": "rift://symbol/rust/example_project/config#load_config",
-              "source": "rift://source?namespace=local&revision=b083d1ce370d2eded2718c8b441731474b37c56a&path=src/config.rs#218-361",
+              "source": "rift://source?namespace=local&revision=d8bc99be30575088d7f2088934a281819ce3635e&path=src/config.rs#218-361",
               "line": 11
             },
             "after": {
               "fqdn": "rift://symbol/rust/example_project/config#load_config",
-              "source": "rift://source?namespace=local&revision=da4e3537df3e667daa1b2683046af43ba107b3e1&path=src/config.rs#218-361",
+              "source": "rift://source?namespace=local&revision=b51a65d983433485b72ceff124d75ccf6bf9c6fb&path=src/config.rs#218-361",
               "line": 11
             }
           }
@@ -1571,7 +1566,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "answer": {
           "result": "bindings",
@@ -1774,7 +1769,7 @@
           "value": "worktree=.",
           "worktree": "/work/example-project",
           "branch": "main",
-          "head": "da4e3537df3e667daa1b2683046af43ba107b3e1"
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
         },
         "from": "rift://symbol/rust/example_project/config#load_default_config",
         "to": "rift://symbol/rust/example_project/config#parse_config",
@@ -1803,6 +1798,295 @@
           }
         ],
         "page": 1
+      }
+    },
+    "stdlib-flow": {
+      "tool": "flows",
+      "arguments": {
+        "from": "rift://symbol/rust/example_project/config#load_default_config",
+        "to": "rift://symbol/rust/std/fs#read_to_string"
+      },
+      "text": "flow 1 (2 hops):\ncontext: worktree=. (main worktree)\n\nrift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n↳ calls | rift://symbol/rust/example_project/config#load_config | src/config.rs:11\n↳ calls | rift://symbol/rust/std/fs#read_to_string              | std/src/fs.rs:382 in stdlib/rust@1.98.1\n",
+      "json": {
+        "context": {
+          "value": "worktree=.",
+          "worktree": "/work/example-project",
+          "branch": "main",
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
+        },
+        "from": "rift://symbol/rust/example_project/config#load_default_config",
+        "to": "rift://symbol/rust/std/fs#read_to_string",
+        "revision": "0000000000000001.0",
+        "flows": [
+          {
+            "steps": [
+              {
+                "symbol": "rift://symbol/rust/example_project/config#load_default_config",
+                "path": "src/config.rs",
+                "line": 17
+              },
+              {
+                "symbol": "rift://symbol/rust/example_project/config#load_config",
+                "kind": "calls",
+                "path": "src/config.rs",
+                "line": 11
+              },
+              {
+                "symbol": "rift://symbol/rust/std/fs#read_to_string",
+                "kind": "calls",
+                "path": "std/src/fs.rs",
+                "line": 382,
+                "release": "stdlib/rust@1.98.1"
+              }
+            ]
+          }
+        ],
+        "page": 1
+      }
+    },
+    "stdlib-symbol": {
+      "tool": "symbols",
+      "arguments": {
+        "symbol": "rift://symbol/rust/std/fs#read_to_string",
+        "include": [
+          "documentation",
+          "edges",
+          "preview"
+        ]
+      },
+      "text": "rift://symbol/rust/std/fs#read_to_string\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496 :\n    doc: Reads the entire contents of a file into a string.\n\n      This is a convenience function for using [`File::open`] and [`read_to_string`]\n      with fewer imports and without an intermediate variable.\n\n      [`read_to_string`]: Read::read_to_string\n\n      # Errors\n\n      This function will return an error if `path` does not already exist.\n      Other errors may also be returned according to [`OpenOptions::open`].\n\n      If the contents of the file are not valid UTF-8, then an error will also be\n      returned.\n\n      While reading from the file, this function handles [`io::ErrorKind::Interrupted`]\n      with automatic retries. See [io::Read] documentation for details.\n\n      # Examples\n\n      ```no_run\n      use std::fs;\n      use std::error::Error;\n\n      fn main() -> Result<(), Box<dyn Error>> {\n          let message: String = fs::read_to_string(\"message.txt\")?;\n          println!(\"{}\", message);\n          Ok(())\n      }\n      ```\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_config | src/config.rs:11\n        contains | rift://symbol/rust/std/fs                             | std/src/lib.rs:628\n      out 3/3:\n        calls    | rift://symbol/rust/std/fs#read_to_string/inner        | std/src/fs.rs:383\n        contains | rift://symbol/rust/std/fs#read_to_string/inner        | std/src/fs.rs:383\n        has_type | rift://symbol/rust/std/path#Path                      | std/src/path.rs:2356\n    preview:\n      pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n          fn inner(path: &Path) -> io::Result<String> {\n              let mut file = File::open(path)?;\n      8 more lines: call `sources` with rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496\n",
+      "json": {
+        "context": {
+          "value": "worktree=.",
+          "worktree": "/work/example-project",
+          "branch": "main",
+          "head": "b51a65d983433485b72ceff124d75ccf6bf9c6fb"
+        },
+        "symbols": [
+          {
+            "symbol": "rift://symbol/rust/std/fs#read_to_string",
+            "name": "read_to_string",
+            "sources": [
+              {
+                "source": "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496",
+                "line": 382,
+                "kind": "function",
+                "documentation": "Reads the entire contents of a file into a string.\n\nThis is a convenience function for using [`File::open`] and [`read_to_string`]\nwith fewer imports and without an intermediate variable.\n\n[`read_to_string`]: Read::read_to_string\n\n# Errors\n\nThis function will return an error if `path` does not already exist.\nOther errors may also be returned according to [`OpenOptions::open`].\n\nIf the contents of the file are not valid UTF-8, then an error will also be\nreturned.\n\nWhile reading from the file, this function handles [`io::ErrorKind::Interrupted`]\nwith automatic retries. See [io::Read] documentation for details.\n\n# Examples\n\n```no_run\nuse std::fs;\nuse std::error::Error;\n\nfn main() -> Result<(), Box<dyn Error>> {\n    let message: String = fs::read_to_string(\"message.txt\")?;\n    println!(\"{}\", message);\n    Ok(())\n}\n```",
+                "edges": {
+                  "in": {
+                    "total": 2,
+                    "items": [
+                      {
+                        "kind": "calls",
+                        "symbol": "rift://symbol/rust/example_project/config#load_config",
+                        "path": "src/config.rs",
+                        "line": 11
+                      },
+                      {
+                        "kind": "contains",
+                        "symbol": "rift://symbol/rust/std/fs",
+                        "path": "std/src/lib.rs",
+                        "line": 628
+                      }
+                    ]
+                  },
+                  "out": {
+                    "total": 3,
+                    "items": [
+                      {
+                        "kind": "calls",
+                        "symbol": "rift://symbol/rust/std/fs#read_to_string/inner",
+                        "path": "std/src/fs.rs",
+                        "line": 383
+                      },
+                      {
+                        "kind": "contains",
+                        "symbol": "rift://symbol/rust/std/fs#read_to_string/inner",
+                        "path": "std/src/fs.rs",
+                        "line": 383
+                      },
+                      {
+                        "kind": "has_type",
+                        "symbol": "rift://symbol/rust/std/path#Path",
+                        "path": "std/src/path.rs",
+                        "line": 2356
+                      }
+                    ]
+                  }
+                },
+                "preview": "pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n    fn inner(path: &Path) -> io::Result<String> {\n        let mut file = File::open(path)?;",
+                "lines": 11
+              }
+            ],
+            "page": 1,
+            "pages": 1
+          }
+        ]
+      }
+    },
+    "global-off-edges": {
+      "tool": "edges",
+      "arguments": {
+        "symbol": "rift://symbol/rust/example_project/config#load_config",
+        "include": [
+          "providers"
+        ]
+      },
+      "text": "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nedges:\n  in 2/2:\n    calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17 | at src/config.rs:18 | found by static\n    contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1     | at src/config.rs:11 | found by static\n  out 6/6:\n    calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21 | at src/config.rs:13 | found by static\n    calls    | rift://symbol/rust/std/fs#read_to_string                      |                  | at src/config.rs:12 | found by static\n    has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6  | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2   | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/core/result#Result                         |                  | at src/config.rs:11 | found by static\n    has_type | rift://symbol/rust/std/path#Path                              |                  | at src/config.rs:11 | found by static\nwarnings:\n  global_access_disabled: 3 standard library targets have no source; set [global] enabled = true\n",
+      "json": {
+        "context": {
+          "value": "worktree=.",
+          "worktree": "/work/example-project",
+          "branch": "main",
+          "head": "39913fd09a3cd31c4b2fc313ad1ed065370e6892"
+        },
+        "symbols": [
+          {
+            "symbol": "rift://symbol/rust/example_project/config#load_config",
+            "edges": {
+              "in": {
+                "total": 2,
+                "items": [
+                  {
+                    "kind": "calls",
+                    "symbol": "rift://symbol/rust/example_project/config#load_default_config",
+                    "path": "src/config.rs",
+                    "line": 17,
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#478-513",
+                        "line": 18,
+                        "derivation": "resolution"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "contains",
+                    "symbol": "rift://symbol/rust/example_project/config",
+                    "path": "src/lib.rs",
+                    "line": 1,
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#225-236",
+                        "line": 11,
+                        "derivation": "syntax"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  }
+                ]
+              },
+              "out": {
+                "total": 6,
+                "items": [
+                  {
+                    "kind": "calls",
+                    "symbol": "rift://symbol/rust/example_project/config#parse_config",
+                    "path": "src/config.rs",
+                    "line": 21,
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#334-359",
+                        "line": 13,
+                        "derivation": "resolution"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "calls",
+                    "symbol": "rift://symbol/rust/std/fs#read_to_string",
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#298-327",
+                        "line": 12,
+                        "derivation": "syntax"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "has_type",
+                    "symbol": "rift://symbol/rust/example_project/config#Config",
+                    "path": "src/config.rs",
+                    "line": 6,
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#260-266",
+                        "line": 11,
+                        "derivation": "resolution"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "has_type",
+                    "symbol": "rift://symbol/rust/example_project/error#ConfigError",
+                    "path": "src/error.rs",
+                    "line": 2,
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#268-279",
+                        "line": 11,
+                        "derivation": "resolution"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "has_type",
+                    "symbol": "rift://symbol/rust/core/result#Result",
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#253-259",
+                        "line": 11,
+                        "derivation": "syntax"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  },
+                  {
+                    "kind": "has_type",
+                    "symbol": "rift://symbol/rust/std/path#Path",
+                    "at": [
+                      {
+                        "source": "rift://source?namespace=local&project=local&worktree=local&path=src/config.rs#244-248",
+                        "line": 11,
+                        "derivation": "syntax"
+                      }
+                    ],
+                    "providers": [
+                      "static"
+                    ]
+                  }
+                ]
+              }
+            },
+            "page": 1,
+            "pages": 1
+          }
+        ],
+        "warnings": [
+          {
+            "code": "global_access_disabled",
+            "targets": 3
+          }
+        ]
       }
     },
     "package-scope": {
@@ -2130,7 +2414,7 @@
       "path": "rift.toml",
       "language": "toml",
       "excerpt": false,
-      "code": "[dependencies]\nresolution = \"static\"\n\n[global]\nenabled = false\n"
+      "code": "[dependencies]\nresolution = \"static\"\n"
     },
     {
       "path": "rust-toolchain.toml",

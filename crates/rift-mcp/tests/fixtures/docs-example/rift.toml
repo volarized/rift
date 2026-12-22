@@ -1,5 +1,2 @@
 [dependencies]
 resolution = "static"
-
-[global]
-enabled = false
