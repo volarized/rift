@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use unicode_normalization::UnicodeNormalization;
@@ -10,6 +11,19 @@ use crate::constants::{
 };
 use rift_error::{RiftError, errors};
 use serde::Serialize;
+
+/// `path` without the `\\?\` prefix Windows writes before a canonical drive path, the form
+/// every output prints: `\\?\C:\work` and `C:\work` name one folder. Any other path is
+/// unchanged, a verbatim network path and a path that is not Unicode included.
+#[must_use]
+pub fn without_verbatim_prefix(path: &Path) -> &Path {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| {
+            matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        })
+        .map_or(path, Path::new)
+}
 
 /// Path vocabulary being validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -245,7 +259,24 @@ fn is_dot_segment(segment: &str) -> bool {
 mod tests {
     use std::hash::{Hash as _, Hasher as _};
 
-    use super::{ProjectPath, SourcePath};
+    use super::{ProjectPath, SourcePath, without_verbatim_prefix};
+
+    #[test]
+    fn a_verbatim_drive_path_has_its_ordinary_form_and_other_paths_stay() {
+        for (path, printed) in [
+            (r"\\?\C:\work\example-project", r"C:\work\example-project"),
+            (r"\\?\d:\", r"d:\"),
+            (r"C:\work", r"C:\work"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+            (r"\\?\C:", r"\\?\C:"),
+            ("/work/example-project", "/work/example-project"),
+        ] {
+            assert_eq!(
+                without_verbatim_prefix(std::path::Path::new(path)),
+                std::path::Path::new(printed)
+            );
+        }
+    }
 
     #[test]
     fn cloned_paths_share_text_and_keep_value_semantics() {

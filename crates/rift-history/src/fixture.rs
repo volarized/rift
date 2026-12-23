@@ -5,17 +5,22 @@
 //! across machines, never touch the developer's gpg configuration, and leave
 //! no background git process behind.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// One git invocation in `root`, with the fixture identity, clock, and
+/// One git invocation in `root` with `arguments`, and the fixture identity, clock, and
 /// signing-off configuration every fixture command shares.
-fn command(root: &Path) -> Command {
+///
+/// `root` and every argument that is a canonical Windows path lose their `\\?\` prefix:
+/// Git for Windows reads that prefix as `//?/` and `git worktree add` then refuses the path
+/// with "could not create leading directories".
+fn command(root: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
-        .current_dir(root)
+        .current_dir(rift_core::without_verbatim_prefix(root))
         .env("GIT_AUTHOR_NAME", "Rift Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@rift.invalid")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00 +0000")
@@ -35,8 +40,14 @@ fn command(root: &Path) -> Command {
             // lose the directory it just created.
             "-c",
             "maintenance.auto=false",
-        ]);
+        ])
+        .args(arguments.iter().copied().map(git_argument));
     command
+}
+
+/// `argument` as Git reads it: a canonical Windows path without its `\\?\` prefix.
+fn git_argument(argument: &str) -> &OsStr {
+    rift_core::without_verbatim_prefix(Path::new(argument)).as_os_str()
 }
 
 /// Runs one git command in `root`, panicking on failure.
@@ -46,10 +57,7 @@ fn command(root: &Path) -> Command {
 /// Panics when git cannot run or exits nonzero - a fixture that cannot be
 /// built fails the test that needs it.
 pub fn git(root: &Path, arguments: &[&str]) {
-    let status = command(root)
-        .args(arguments)
-        .status()
-        .expect("git must run");
+    let status = command(root, arguments).status().expect("git must run");
     assert!(status.success(), "git {arguments:?} must succeed");
 }
 
@@ -58,8 +66,7 @@ pub fn git(root: &Path, arguments: &[&str]) {
 /// # Panics
 /// Panics when git cannot run or fails without producing a conflict.
 pub fn merge_conflict(root: &Path, branch: &str) {
-    let output = command(root)
-        .args(["merge", branch])
+    let output = command(root, &["merge", branch])
         .output()
         .expect("git must run");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -76,8 +83,7 @@ pub fn merge_conflict(root: &Path, branch: &str) {
 ///
 /// Panics when git cannot run or exits nonzero.
 fn plumb(root: &Path, arguments: &[&str], stdin: &[u8]) -> String {
-    let mut child = command(root)
-        .args(arguments)
+    let mut child = command(root, arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -162,10 +168,9 @@ pub fn commit_settled(
 /// Panics when git cannot run or exits nonzero.
 pub fn commit_all_at(root: &Path, message: &str, date: &str) {
     git(root, &["add", "--all"]);
-    let status = command(root)
+    let status = command(root, &["commit", "-q", "-m", message])
         .env("GIT_AUTHOR_DATE", date)
         .env("GIT_COMMITTER_DATE", date)
-        .args(["commit", "-q", "-m", message])
         .status()
         .expect("git must run");
     assert!(status.success(), "git commit at {date} must succeed");
