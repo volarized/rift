@@ -217,44 +217,53 @@ pub(super) fn served_flow(
     Ok(())
 }
 
-/// Refuses a symbol address whose module is a package the dependency context records as not
-/// canonical or at a registry the global index does not serve. A bare address names no
-/// registry, so every recorded package whose name opens its module path is checked.
+/// Refuses a symbol address in a package the global index does not serve.
 fn served_symbol(
     symbol: &rift_protocol::identity::SymbolAddress,
     dependencies: &rift_dependency::DependencyContext,
     registries: &rift_protocol::configuration::RegistryConfiguration,
 ) -> Result<(), crate::server::ToolFailure> {
-    let address = symbol.as_str();
-    let module = address
+    unserved_package(symbol, dependencies, registries)
+        .map_or(Ok(()), |owner| Err(super::unserved_target(&owner)))
+}
+
+/// The package a symbol address names that the dependency context records as not canonical or
+/// at a registry the global index does not serve. A bare address names no registry, so every
+/// recorded package whose name opens its module path is checked.
+pub(in crate::server::candidates) fn unserved_package(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    dependencies: &rift_dependency::DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
+    dependencies
+        .entries()
+        .iter()
+        .filter(|entry| in_package(symbol, &entry.name))
+        .map(|entry| SymbolNamespace::Package {
+            manager: entry.manager.clone(),
+            registry: (),
+            name: entry.name.clone(),
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .find(|owner| crate::global::served_entries(dependencies, owner, None, registries).is_err())
+}
+
+/// Whether the module path of `symbol` opens with the package `name`.
+pub(in crate::server::candidates) fn in_package(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    name: &str,
+) -> bool {
+    let module = symbol
+        .as_str()
         .strip_prefix("rift://symbol/")
         .and_then(|rest| rest.split_once('/').map(|(_, path)| path))
         .map_or("", |path| path.split('#').next().unwrap_or(path));
-    let module = module_key(module);
-    let mut owners = std::collections::BTreeSet::new();
-    for entry in dependencies.entries() {
-        let name = module_key(&entry.name);
-        if name.is_empty() {
-            continue;
-        }
-        let opens = module == name
-            || module
-                .strip_prefix(&name)
-                .is_some_and(|rest| rest.starts_with(['/', '.']));
-        if opens {
-            owners.insert((entry.manager.clone(), entry.name.clone()));
-        }
-    }
-    for (manager, name) in owners {
-        let owner = SymbolNamespace::Package {
-            manager,
-            registry: (),
-            name,
-        };
-        crate::global::served_entries(dependencies, &owner, None, registries)
-            .map_err(|_| super::unserved_target(&owner))?;
-    }
-    Ok(())
+    let (module, name) = (module_key(module), module_key(name));
+    !name.is_empty()
+        && module
+            .strip_prefix(&name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '.']))
 }
 
 /// The spelling under which a package name and a module path compare: lower case, with `-`

@@ -1023,6 +1023,122 @@ async fn a_graph_walk_seeded_at_an_unserved_registry_package_reaches_no_global_r
     Ok(())
 }
 
+/// The packages a lockfile pins beside the project: `greeting` at the served registry, and
+/// the ones a search has to leave out.
+fn python_lock(left_out: &str) -> String {
+    format!(
+        "version = 1\n[[package]]\nname = 'app'\nversion = '0.1.0'\nsource = {{editable = '.'}}\n\
+         [[package]]\nname = 'greeting'\nversion = '1.0.0'\nsource = {{registry = 'https://pypi.org/simple'}}\n\
+         {left_out}"
+    )
+}
+
+#[tokio::test]
+async fn a_search_of_a_project_symbol_answers_beside_a_dependency_without_one_served_release()
+-> TestResult {
+    let package = |version: &str, registry: &str| {
+        format!(
+            "[[package]]\nname = 'internal-lib'\nversion = '{version}'\nsource = {{registry = '{registry}'}}\n"
+        )
+    };
+    let pypi = "https://pypi.org/simple";
+    for (case, left_out) in [
+        (
+            "a private registry",
+            package("0.6.1", "https://registry.private.example.test/simple"),
+        ),
+        (
+            "two releases",
+            package("0.6.1", pypi) + &package("0.7.0", pypi),
+        ),
+    ] {
+        let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+        let configuration = format!(
+            "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n",
+            fixture.endpoint
+        );
+        let lock = python_lock(&left_out);
+        let (_directory, client, task) = served_workspace(
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = 'app'\nversion = '0.1.0'\n\
+                     dependencies = ['greeting>=1', 'internal-lib>=0.6']\n",
+                ),
+                ("uv.lock", &lock),
+                (
+                    "app.py",
+                    "def hello():\n    return 1\n\n\ndef entry():\n    return hello()\n",
+                ),
+            ],
+            Some(configuration),
+        )
+        .await?;
+        let seed = captured_seed(&client, "hello", "app.py").await?;
+        let answered = answer(&client, &format!("SELECT ?name {{ <{seed}> :name ?name }}")).await?;
+        let rows = workspace_client::query::rows(&answered)?;
+        assert_eq!(rows.len(), 1, "{case}: {answered}");
+        assert_eq!(
+            workspace_client::query::literal(&rows[0], "name")?,
+            "hello",
+            "{case}: {answered}"
+        );
+        let asked = fixture
+            .requests()
+            .await
+            .into_iter()
+            .filter(|request| request.uri.contains("/symbols"))
+            .map(|request| request.body.unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            asked
+                .iter()
+                .any(|body| body.contains("pkg:pypi/greeting@1.0.0")),
+            "{case}: the served dependency is asked: {asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|body| !body.contains("pkg:pypi/internal-lib")),
+            "{case}: {asked:?}"
+        );
+        client.cancel().await?;
+        task.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_request_for_a_served_dependency_fails_the_search() -> TestResult {
+    let configuration =
+        "[global]\nenabled = true\nendpoint = \"http://127.0.0.1:1/rift\"\nattempts = 1\n"
+            .to_owned();
+    let lock = python_lock("");
+    let (_directory, client, task) = served_workspace(
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+            ),
+            ("uv.lock", &lock),
+            ("app.py", "def hello():\n    return 1\n"),
+        ],
+        Some(configuration),
+    )
+    .await?;
+    let query = "SELECT ?name { <rift://symbol/python/app#hello> :name ?name }";
+    let result = client
+        .call_tool(workspace_client::tool_request(
+            "search",
+            &json!({"query": query}),
+        ))
+        .await?;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 const STD_SOURCE: &str =
     "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#100-200";
 

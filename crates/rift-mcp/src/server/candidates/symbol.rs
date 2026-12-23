@@ -16,7 +16,7 @@ use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResu
 use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
-mod release;
+pub(super) mod release;
 
 impl RiftMcp {
     /// Reads selected candidates from one accepted workspace publication or released source.

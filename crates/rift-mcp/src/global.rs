@@ -1642,7 +1642,9 @@ pub(crate) fn served_target<R>(
 
 /// Checks every context entry of the package `owner`: it must be canonical and recorded at the
 /// registry the configuration names for its manager. With an explicit registry, the entries of
-/// other registries are set aside. Returns whether an entry was checked.
+/// other registries are set aside. A canonical manifest requirement names no registry, so
+/// the lockfile entries of the package decide for it where there are any. Returns whether an
+/// entry was checked.
 ///
 /// # Errors
 ///
@@ -1658,12 +1660,15 @@ pub(crate) fn served_entries(
         return Ok(false);
     };
     let configured = registries.for_manager(manager);
+    let entries = || {
+        context
+            .entries()
+            .iter()
+            .filter(|entry| &entry.manager == manager && &entry.name == name)
+    };
+    let locked = entries().any(|entry| entry.version.is_some());
     let mut recorded = false;
-    for entry in context
-        .entries()
-        .iter()
-        .filter(|entry| &entry.manager == manager && &entry.name == name)
-    {
+    for entry in entries() {
         let origin = entry
             .registry
             .as_deref()
@@ -1671,10 +1676,13 @@ pub(crate) fn served_entries(
         if origin.is_some() && explicit.is_some() && origin.as_ref() != explicit {
             continue;
         }
-        recorded = true;
-        let served = origin.is_some() && origin == configured;
         let canonical =
             entry.availability == rift_protocol::dependencies::PackageAvailability::Canonical;
+        if canonical && locked && entry.version.is_none() && entry.registry.is_none() {
+            continue;
+        }
+        recorded = true;
+        let served = origin.is_some() && origin == configured;
         if !served || !canonical {
             return Err(UnservedTarget);
         }
@@ -2395,6 +2403,82 @@ mod tests {
     fn read_context(context: &Arc<DependencyContext>) -> super::ReadContext {
         super::ReadContext {
             context: Arc::clone(context),
+        }
+    }
+
+    /// A lockfile entry states the registry its manifest requirement leaves open. A
+    /// requirement alone, beside a lockfile entry of another registry or on a Git
+    /// repository is not served.
+    #[test]
+    fn a_locked_registry_decides_for_the_requirement_that_names_none() {
+        let locked = |registry: &str| {
+            format!(
+                "version = 1\n[[package]]\nname = 'greeting'\nversion = '1.0.0'\n\
+                 source = {{registry = '{registry}'}}\n"
+            )
+        };
+        let git = "[tool.uv.sources]\ngreeting = {git = 'https://git.example/greeting'}\n";
+        let owner = rift_protocol::identity::SymbolNamespace::Package {
+            manager: "pypi".to_owned(),
+            registry: (),
+            name: "greeting".to_owned(),
+        };
+        let root = std::path::Path::new("/workspace");
+        for (case, sources, lockfile, served) in [
+            (
+                "locked at the served registry",
+                "",
+                Some(locked("https://pypi.org/simple")),
+                Ok(true),
+            ),
+            (
+                "locked at another registry",
+                "",
+                Some(locked("https://registry.example/simple")),
+                Err(super::UnservedTarget),
+            ),
+            (
+                "required from a Git repository",
+                git,
+                Some(locked("https://pypi.org/simple")),
+                Err(super::UnservedTarget),
+            ),
+            ("not locked", "", None, Err(super::UnservedTarget)),
+        ] {
+            let manifest = format!(
+                "[project]\nname = 'app'\nversion = '0.1.0'\n\
+                 dependencies = ['greeting>=1']\n{sources}"
+            );
+            let entries = 1 + usize::from(lockfile.is_some());
+            let files = [("pyproject.toml", Some(manifest)), ("uv.lock", lockfile)]
+                .into_iter()
+                .filter_map(|(name, text)| Some((root.join(name), text?)))
+                .collect();
+            let context = rift_dependency::resolve_context(
+                root,
+                &[rift_protocol::read::ProjectPath(
+                    "pyproject.toml".to_owned(),
+                )],
+                rift_dependency::resolvers(),
+                &mut RecordedFiles(files),
+                &[],
+            );
+            let recorded: Vec<_> = context
+                .entries()
+                .iter()
+                .filter(|entry| entry.name == "greeting")
+                .collect();
+            assert_eq!(recorded.len(), entries, "{case}: {recorded:?}");
+            assert_eq!(
+                super::served_entries(
+                    &context,
+                    &owner,
+                    None,
+                    &rift_protocol::configuration::RegistryConfiguration::default(),
+                ),
+                served,
+                "{case}: {recorded:?}"
+            );
         }
     }
 
