@@ -59,37 +59,26 @@ def syntax(page: int) -> dict:
 
 def source() -> dict:
     return {
-        "revision": REVISION,
         "symbols": [
             {
-                "fqdn": SYMBOL,
-                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1},
-                "candidates": [
+                "symbol": SYMBOL,
+                "name": MARKER,
+                "sources": [
                     {
-                        "symbol": {"fqdn": SYMBOL, "name": MARKER, "kind": "function"},
-                        "sources": [
-                            {
-                                "uri": f"rift://source?namespace=local&project=local&worktree=local&path={PATH}#{START}-{END}",
-                                "language": "python",
-                                "origin": {
-                                    "location": "project",
-                                    "source_kind": "authored",
-                                },
-                            }
-                        ],
+                        "source": f"rift://source?namespace=local&project=local&worktree=local&path={PATH}#{START}-{END}",
+                        "path": PATH,
+                        "kind": "function",
                     }
                 ],
+                "page": 1,
+                "pages": 1,
             }
         ],
     }
 
 
 def missing() -> dict:
-    answer = source()
-    answer["revision"] = BEFORE
-    answer["symbols"][0]["candidates"] = []
-    answer["symbols"][0]["pagination"].update(pages=0, total=0)
-    return answer
+    return {"symbols": [{"symbol": SYMBOL, "sources": [], "closest": []}]}
 
 
 class EditLexicalTests(unittest.TestCase):
@@ -476,27 +465,29 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                     )
 
     async def test_source_document_and_bytes_agree_before_syntax_read(self) -> None:
-        for name in ("document", "bytes", "scope", "revision", "warning", "pages"):
+        for name in ("document", "bytes", "scope", "marker", "warning", "pages"):
             with self.subTest(name=name):
                 answer = copy.deepcopy(source())
                 entry = answer["symbols"][0]
-                source_value = entry["candidates"][0]["sources"][0]
+                source_value = entry["sources"][0]
                 if name == "document":
-                    source_value["uri"] = source_value["uri"].replace(PATH, "other.py")
+                    source_value["source"] = source_value["source"].replace(
+                        PATH, "other.py"
+                    )
                 elif name == "bytes":
-                    source_value["uri"] = source_value["uri"].replace(
+                    source_value["source"] = source_value["source"].replace(
                         f"#{START}-{END}", f"#{START}-{END - 1}"
                     )
                 elif name == "scope":
-                    source_value["uri"] = source_value["uri"].replace(
+                    source_value["source"] = source_value["source"].replace(
                         f"#{START}-", "#0-"
                     )
-                elif name == "revision":
-                    answer["revision"] = None
+                elif name == "marker":
+                    entry["name"] = "other"
                 elif name == "warning":
                     entry["warnings"] = [{"code": "stale_index"}]
                 else:
-                    entry["pagination"]["pages"] = 2
+                    entry["pages"] = 2
                 client = SimpleNamespace(
                     source=AsyncMock(return_value=CONTENT[START:END]),
                     call=AsyncMock(return_value=answer),
@@ -515,7 +506,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EditPendingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_pre_write_absence_retries_same_symbol_before_complete_syntax(
+    async def test_absence_retries_same_symbol_before_complete_syntax(
         self,
     ) -> None:
         client = SimpleNamespace(
@@ -568,38 +559,23 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
     async def test_other_absence_and_unavailability_fail_without_retry(self) -> None:
         for name in (
             "identity",
-            "revision",
             "message",
-            "alternatives",
+            "pages",
             "malformed",
-            "coverage",
-            "preparing",
-            "stale_source",
-            "no_previous",
+            "library",
         ):
             answer = missing()
             entry = answer["symbols"][0]
             if name == "identity":
-                entry["fqdn"] += "_other"
-            elif name == "revision":
-                answer["revision"] = REVISION
+                entry["symbol"] += "_other"
             elif name == "message":
                 entry["message"] = "wrong"
-            elif name == "alternatives":
-                entry["pagination"]["total"] = 1
+            elif name == "pages":
+                entry["pages"] = 1
             elif name == "malformed":
-                del entry["fqdn"]
-            elif name == "stale_source":
-                answer = source()
-                answer["revision"] = BEFORE
-            elif name in ("coverage", "preparing"):
-                answer["symbols"] = [
-                    {
-                        "fqdn": SYMBOL,
-                        "outcome": "unavailable",
-                        "reason": "no_results_found",
-                    }
-                ]
+                del entry["symbol"]
+            else:
+                entry["library"] = {"name": "rust", "version": "1.98.0"}
             client = SimpleNamespace(
                 source=AsyncMock(return_value=CONTENT[START:END]),
                 call=AsyncMock(return_value=answer),
@@ -612,7 +588,7 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                     0,
                     path=PATH,
                     content=CONTENT,
-                    previous_revision=None if name == "no_previous" else BEFORE,
+                    previous_revision=BEFORE,
                 )
             self.assertEqual(client.call.await_count, 1)
 

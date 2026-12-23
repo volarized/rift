@@ -29,7 +29,6 @@ from rift_dev.rift_test_client import (
     Client,
     Server,
     array_value,
-    candidate_sources,
     collector_line,
     gate_deadline,
     object_value,
@@ -39,6 +38,7 @@ from rift_dev.rift_test_client import (
     source_range,
     string_value,
     symbol_address,
+    symbol_sources,
     verify_version,
 )
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
@@ -198,13 +198,13 @@ async def check_resources(client: Client) -> None:
 
 
 async def declaration_contribution(client: Client, name: str) -> str:
-    """Prove symbol and syntax reads answer the searched declaration at one revision."""
+    """Prove symbol and syntax reads answer the searched declaration in one context."""
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
     address = symbol_address(identity)
     answer = await client.call("symbols", {"symbol": address})
-    sources = candidate_sources(answer, address)
-    require(len(sources) == 1, f"expected one candidate source: {answer}")
+    sources = symbol_sources(answer, address)
+    require(len(sources) == 1, f"expected one source: {answer}")
     source = sources[0]
     path, start, end = source_range(source)
     require(project_source_unit(path) == iri(hit, "unit"), f"changed unit: {answer}")
@@ -217,11 +217,11 @@ async def declaration_contribution(client: Client, name: str) -> str:
         "range": {"start": start, "end": end},
     }
     require(
-        await client.source(string_value(source.get("uri"), "source URI"))
+        await client.source(string_value(source.get("source"), "source address"))
         == literal(hit, "source").encode(),
         f"symbol source disagrees with selected declaration: {answer}",
     )
-    revision = string_value(answer.get("revision"), "symbol revision")
+    context = object_value(answer.get("context"), "symbol context")
     listing = await client.call(
         "search",
         {
@@ -231,8 +231,8 @@ async def declaration_contribution(client: Client, name: str) -> str:
         },
     )
     require(
-        listing.get("revision") == revision,
-        f"syntax answered another revision: {listing}",
+        listing.get("context") == context,
+        f"syntax answered another context: {listing}",
     )
     elements = bindings(listing)
     require(bool(elements), f"source listed no syntax: {listing}")

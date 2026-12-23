@@ -126,34 +126,26 @@ def symbol_address(identity: str) -> str:
     return identity
 
 
-def candidate_sources(answer: JsonObject, address: str) -> list[JsonObject]:
-    """Validate the requested address and retain every candidate source without deduplication."""
+def symbol_sources(answer: JsonObject, address: str) -> list[JsonObject]:
+    """Validate the requested address and retain every source without deduplication."""
     entry = only_symbol(answer)
-    require(entry.get("fqdn") == address, "symbol response changed public address")
+    require(entry.get("symbol") == address, "symbol response changed public address")
     require(
         entry.get("outcome") is None
+        and entry.get("library") is None
         and not entry.get("warnings")
         and not answer.get("warnings"),
         "symbol selection is unavailable",
     )
-    candidates = array_value(entry.get("candidates"), "symbol candidates")
-    result = []
-    for value in candidates:
-        candidate = object_value(value, "symbol candidate")
-        require(
-            object_value(candidate.get("symbol"), "candidate symbol").get("fqdn")
-            == address,
-            "candidate changed public address",
-        )
-        sources = array_value(candidate.get("sources"), "candidate sources")
-        require(bool(sources), "candidate omitted sources")
-        result.extend(object_value(source, "candidate source") for source in sources)
-    return result
+    return [
+        object_value(source, "symbol source")
+        for source in array_value(entry.get("sources"), "symbol sources")
+    ]
 
 
 def source_range(source: JsonObject) -> tuple[str, int, int]:
     """Validate a local physical source address and its exact byte range."""
-    uri = urlsplit(string_value(source.get("uri"), "source URI"))
+    uri = urlsplit(string_value(source.get("source"), "source address"))
     selectors = parse_qsl(uri.query, strict_parsing=True)
     fields = dict(selectors)
     require(

@@ -81,7 +81,6 @@ from rift_dev.rift_test_client import (
     Server,
     ToolFailure,
     array_value,
-    candidate_sources,
     collector_counts,
     gate_deadline,
     object_value,
@@ -90,6 +89,7 @@ from rift_dev.rift_test_client import (
     source_range,
     string_value,
     symbol_address,
+    symbol_sources,
     utc_now,
 )
 from rift_dev.trace import (
@@ -782,7 +782,7 @@ class Corpus:
         )
         if anchor is not None:
             detail = await client.call("symbols", {"symbol": symbol_address(anchor)})
-            sources = candidate_sources(detail, symbol_address(anchor))
+            sources = symbol_sources(detail, symbol_address(anchor))
             require(bool(sources), "canonical sample anchor was not found")
             paths = {
                 path for language in languages for path in groups.get(language, [])
@@ -1240,7 +1240,7 @@ class Corpus:
         content: bytes,
         path: Path,
     ) -> None:
-        """Require candidate metadata, resource bytes and every syntax page for the sampled source."""
+        """Require the source address, resource bytes and every syntax page for the sampled source."""
         address = symbol_address(identity)
         uri = (
             "rift://source?namespace=local&project=local&worktree=local&path="
@@ -1249,26 +1249,27 @@ class Corpus:
         )
         exact = await client.call("symbols", {"symbol": address, "source": uri})
         warnings(exact)
-        sources = candidate_sources(exact, address)
+        sources = symbol_sources(exact, address)
         require(bool(sources), "symbols omitted sampled declaration")
         require(
             all(source_range(source) == (unit, start, end) for source in sources),
             "symbols changed sampled range",
         )
         for source in sources:
-            data = await client.source(string_value(source.get("uri"), "source URI"))
+            data = await client.source(
+                string_value(source.get("source"), "source address")
+            )
             require(
                 data == content[start:end],
                 f"symbol resource disagrees with captured bytes at {path}:{start}-{end}",
             )
-        selected_revision = string_value(exact.get("revision"), "symbol revision")
         arguments: JsonObject = {
             "query": f"SELECT ?index ?unit ?start ?end ?source {{ ?element a :SyntaxElement; "
             f":of <{identity}>; :index ?index; :source ?source; "
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index",
         }
         found = False
-        selected_pages = None
+        selected_revision = selected_pages = None
         for _ in range(CONTRIBUTION_PAGES_MAX):
             answer = await client.call("search", arguments)
             require(
@@ -1505,13 +1506,15 @@ class Corpus:
                     )
                     source_bytes = None
                     if name == "symbols":
-                        selected_sources = candidate_sources(
+                        selected_sources = symbol_sources(
                             answer,
                             symbol_address(string_value(identity, "probe owner")),
                         )
                         require(len(selected_sources) == 1, "symbols lost probe source")
                         source_bytes = await client.source(
-                            string_value(selected_sources[0].get("uri"), "source URI")
+                            string_value(
+                                selected_sources[0].get("source"), "source address"
+                            )
                         )
                 ended_at = datetime.now(UTC)
                 found, source = churn_answer(
@@ -1643,7 +1646,7 @@ class Corpus:
         if self.pin.name in anchors:
             anchor, path = anchors[self.pin.name]
             exact = await client.call("symbols", {"symbol": symbol_address(anchor)})
-            sources = candidate_sources(exact, symbol_address(anchor))
+            sources = symbol_sources(exact, symbol_address(anchor))
             declared = [
                 source_range(source)
                 for source in sources
