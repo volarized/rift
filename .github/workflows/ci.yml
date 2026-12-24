@@ -656,6 +656,19 @@ jobs:
       # Downloads and unpacks every dependency, so the build step's time is the build's.
       - name: Fetch dependencies
         run: cargo fetch --locked
+      # The first start of the runner's default toolchain takes up to 21 s for `rustup` and
+      # 15 s for `rustc`, every later one well under a second. The tests that read the
+      # installed version would pay it inside their own limit, so it is paid here. The
+      # folder holds no toolchain file, as in those tests.
+      - name: Start the toolchain programs once
+        working-directory: ${{ runner.temp }}
+        env:
+          RUSTUP_AUTO_INSTALL: 0
+        run: |
+          rustup --version
+          rustc --version
+          rustc --print sysroot
+          node --version
       - name: Build and run the group's unit tests
         id: unit
         timeout-minutes: 30

@@ -154,10 +154,19 @@ fn register_owner(
             io::Error::new(io::ErrorKind::InvalidData, "invalid owner registry origin").into(),
         );
     }
-    tx.execute("INSERT OR IGNORE INTO owners(owner) VALUES(?1)", [&owner])?;
-    let id: i64 = tx.query_row("SELECT id FROM owners WHERE owner=?1", [&owner], |row| {
-        row.get(0)
-    })?;
+    // An ignored insert still writes the table's sequence, and a changed file ends every
+    // cached selection, so only a new owner is inserted.
+    let known: Option<i64> = tx
+        .query_row("SELECT id FROM owners WHERE owner=?1", [&owner], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let id = if let Some(id) = known {
+        id
+    } else {
+        tx.execute("INSERT INTO owners(owner) VALUES(?1)", [&owner])?;
+        tx.last_insert_rowid()
+    };
     if id <= 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid owner registry ID").into());
     }
@@ -331,21 +340,38 @@ mod tests {
             name: "first".to_owned(),
         };
         let first = workspace_state_directory(root.path(), &owner).expect("first owner");
-        for number in 0..65 {
-            workspace_state_directory(
-                root.path(),
-                &SymbolNamespace::NamedLocal {
-                    name: format!("owner{number}"),
-                },
-            )
-            .expect("another owner");
+        let database = root.path().join(".rift/owners.db");
+        let mut db = rusqlite::Connection::open(&database).expect("registry");
+        // One transaction registers the owners that fill the cache: 65 commits would only
+        // measure the disk.
+        let others: Vec<_> = (0..65)
+            .map(|number| SymbolNamespace::NamedLocal {
+                name: format!("owner{number}"),
+            })
+            .collect();
+        let registration = db.transaction().expect("registration");
+        for other in &others {
+            registration
+                .execute(
+                    "INSERT INTO owners(owner) VALUES(?1)",
+                    [serde_json::to_string(other).expect("owner identity")],
+                )
+                .expect("registered owner");
+        }
+        registration.commit().expect("registered owners");
+        let registered = std::fs::read(&database).expect("registry bytes");
+        for other in &others {
+            workspace_state_directory(root.path(), other).expect("another owner");
         }
         assert_eq!(
             first,
             workspace_state_directory(root.path(), &owner).expect("owner after eviction")
         );
-        let database = root.path().join(".rift/owners.db");
-        let db = rusqlite::Connection::open(&database).expect("registry");
+        assert_eq!(
+            registered,
+            std::fs::read(&database).expect("registry bytes"),
+            "selecting registered owners leaves the registry as it is"
+        );
         db.execute("UPDATE registry SET origin='../outside'", [])
             .expect("invalid stored origin");
         let error =

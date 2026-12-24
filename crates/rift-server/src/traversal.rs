@@ -450,7 +450,7 @@ pub(crate) mod tests {
     use std::error::Error;
     use std::fs;
 
-    use rift_core::{LanguageFileSelections, SourceVisibility};
+    use rift_core::SourceVisibility;
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::read::{
@@ -576,14 +576,12 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         captured_cargo_root(&directory)?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let service = ReadService::build_with_languages(
+        let service = ReadService::build(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
             HistoryConfiguration::default(),
-            rift_protocol::dependencies::DependenciesConfiguration::default(),
         )?;
         Ok((directory, service))
     }

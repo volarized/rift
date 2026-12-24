@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::ReadContext;
 use crate::identity::{SourceAddress, SymbolAddress};
-use crate::mcp_edges::CandidateEdge;
-use crate::read::{ExactKind, ReadWarning};
+use crate::read::{ExactKind, ProjectPath, ReadWarning};
 use crate::revision::Revision;
 use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
@@ -179,9 +178,9 @@ pub struct FlowsToolParams {
     /// Selects the defining registry of a package pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::KnownRegistry>,
-    /// Where each flow starts: a symbol address, a source address, or an endpoint object.
+    /// Address of a symbol or a source.
     pub from: FlowEndpoint,
-    /// Where each flow ends. An exact source filters established paths.
+    /// Address of a symbol or a source.
     pub to: FlowEndpoint,
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +210,24 @@ pub struct CandidateFlowStep {
     /// Candidate binding of the step, when several candidates share the address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,
+    /// Repository-relative path of the step's declaration, when the project holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ProjectPath>,
+    /// One-based line where the step's declaration begins, with `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+}
+
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Public address of the calling symbol.
+    pub symbol: SymbolAddress,
+    /// Calls in the symbol that have several possible targets.
+    #[schemars(range(min = 1_u64))]
+    pub calls: u64,
 }
 
 /// One path of edges between two endpoints.
@@ -260,9 +277,10 @@ pub enum FlowsToolResult {
         /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
         /// selection or read failure.
         reason: SymbolUnavailableReason,
-        /// Competing claims where a branch stopped, one edge per claim.
+        /// Symbols with calls the walk did not follow because each has several possible
+        /// targets. Read their edges to see the targets.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unresolved: Vec<CandidateEdge>,
+        several_targets: Vec<SeveralTargets>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -288,10 +306,6 @@ pub enum FlowsToolResult {
         /// Whether a flow follows the last one of this page.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         more: bool,
-
-        /// Competing claims where a branch stopped, one edge per claim.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unresolved: Vec<CandidateEdge>,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -312,7 +326,7 @@ impl FlowsToolResult {
             to: request.to.clone(),
             revision,
             reason,
-            unresolved: Vec::new(),
+            several_targets: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -329,21 +343,6 @@ impl FlowsToolResult {
     pub const fn endpoints(&self) -> (&FlowEndpoint, &FlowEndpoint) {
         match self {
             Self::Unavailable { from, to, .. } | Self::Flows { from, to, .. } => (from, to),
-        }
-    }
-
-    /// Competing claims where a branch stopped, one edge per claim.
-    #[must_use]
-    pub fn unresolved(&self) -> &[CandidateEdge] {
-        match self {
-            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
-        }
-    }
-
-    /// Competing claims where a branch stopped, for rewriting their sources.
-    pub const fn unresolved_mut(&mut self) -> &mut Vec<CandidateEdge> {
-        match self {
-            Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
         }
     }
 

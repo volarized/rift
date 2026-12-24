@@ -466,9 +466,9 @@ async fn a_followed_read_prints_a_record_the_server_writes_later() -> TestResult
     Ok(())
 }
 
-/// Probes one repository foreground start waits for its election document, at
-/// [`PRESENCE_POLL_INTERVAL`]: ten seconds.
-const REPOSITORY_START_ATTEMPTS: u32 = 100;
+/// When a foreground start that neither serves nor exits is reported as hung, before the
+/// runner ends the test without its state. No measure of speed.
+const REPOSITORY_START_HUNG: Duration = Duration::from_secs(45);
 /// Longest a repository foreground stop may take, the `rift server stop` command and the
 /// process exit included: the server's own stop keeps four seconds of it.
 const REPOSITORY_STOP_MAX: Duration = Duration::from_secs(5);
@@ -497,7 +497,9 @@ fn fixture_git(root: &Path, arguments: &[&str]) -> TestResult {
 }
 
 /// Starts `rift server start --foreground` in `root` and waits until its
-/// election document names it; answers the child and its relayed stderr.
+/// election document names it; answers the child and its relayed stderr. The wait ends
+/// with the document or with the child's exit; a child that does neither within
+/// [`REPOSITORY_START_HUNG`] is reported with the state of its folder.
 async fn repository_foreground(
     root: &Path,
     state_directory: &Path,
@@ -514,7 +516,8 @@ async fn repository_foreground(
     );
     let stderr = harness::relayed_child_stderr(&mut child.0, "rift server start --foreground")?;
     let published = state_directory.join(SERVER_LOCK_FILE_NAME);
-    for _ in 0..REPOSITORY_START_ATTEMPTS {
+    let hung = tokio::time::Instant::now() + REPOSITORY_START_HUNG;
+    loop {
         if child.0.try_wait()?.is_some() {
             return Err(format!(
                 "the repository server exited before serving: {}",
@@ -530,14 +533,17 @@ async fn repository_foreground(
         {
             return Ok((child, stderr));
         }
+        if tokio::time::Instant::now() >= hung {
+            return Err(format!(
+                "the repository server neither served nor exited in {}: {:?}; stderr: {}",
+                state_directory.display(),
+                rift_mcp::probe_state_directory(state_directory),
+                stderr.snapshot()
+            )
+            .into());
+        }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     }
-    Err(format!(
-        "the repository server did not publish its election document in {}: {:?}",
-        state_directory.display(),
-        rift_mcp::probe_state_directory(state_directory),
-    )
-    .into())
 }
 
 /// Stops the repository server through `rift server stop` in `root` and

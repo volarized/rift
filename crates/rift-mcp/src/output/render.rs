@@ -252,12 +252,12 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         record_warnings(self.warnings_mut());
     }
 
-    /// Writes one numbered block per flow, a blank line between two flows: its title, the
-    /// context line and one empty line, the first step, then each further step led by the exact
-    /// kind of the edge that reaches it, or one no-flow line for an empty page. Then each stopped
-    /// branch and the revision the walk read.
+    /// Writes one block per flow, a blank line between two flows: the title, the context line,
+    /// an empty line, then the steps. Without a flow, names the requested pair and each symbol
+    /// whose calls have several possible targets.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_flows::FlowsToolResult;
+        use rift_protocol::symbol_read::SymbolUnavailableReason;
 
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
@@ -265,9 +265,16 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         let no_flow = format!("no flow from {from} to {to}");
         match self {
             FlowsToolResult::Unavailable {
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                reason: SymbolUnavailableReason::NoResultsFound,
+                several_targets,
                 ..
-            } => layout::element(out, &no_flow, &context)?,
+            } => {
+                flow::no_flow(out, &no_flow, &context)?;
+                if !several_targets.is_empty() {
+                    out.blank_line()?;
+                    flow::several_targets(out, several_targets)?;
+                }
+            }
             FlowsToolResult::Unavailable { reason, .. } => {
                 layout::element(out, &format!("flows from {from} to {to}"), &context)?;
                 out.raw_line(0, &unavailable::line(*reason))?;
@@ -276,30 +283,19 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 flows, page, more, ..
             } => {
                 if flows.is_empty() {
-                    layout::element(out, &no_flow, &context)?;
+                    flow::no_flow(out, &no_flow, &context)?;
                 }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
                         out.blank_line()?;
                     }
-                    flow::candidate(out, index.saturating_add(1), self.context(), candidate)?;
+                    flow::flow(out, index.saturating_add(1), self.context(), candidate)?;
                 }
                 if *more {
                     out.raw_line(0, &format!("next page {}", page.saturating_add(1)))?;
                 }
             }
         }
-        for edge in self.unresolved() {
-            let line = format!(
-                "unresolved: {} [{}] {}",
-                edge.from,
-                edge.kind.0,
-                edge.to.as_str()
-            );
-            out.raw_line(0, &line)?;
-        }
-        let (FlowsToolResult::Unavailable { revision, .. }
-        | FlowsToolResult::Flows { revision, .. }) = self;
-        layout::selected_revision(out, Some(revision))
+        Ok(())
     }
 }

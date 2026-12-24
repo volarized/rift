@@ -364,18 +364,29 @@ the same endpoints and `revision`. Path enumeration stops at the page end. This 
 <ReadExample name="flows" />
 
 The answer repeats `from` and `to`, names the `revision` it read, and lists each flow under
-`flows` with its `steps`, `from` first and `to` last. Each step after the first names the exact
-`kind` of the edge that reaches it. A step names its `source` when its address has several
-contributions or the walk entered a callable scope, and its `binding` when several candidates
-share the address. A call through a parameter, a closure, or a generator continues only into the
-target its analysis established. A closure or generator body runs only through the call or
-resume that enters it.
+`flows` with its `steps`, `from` first and `to` last. The `context` names the root read and
+its Git worktree name; branch and HEAD appear when that root is the checkout root.
+The text shows a context line below each flow title.
+
+For a declaration in the project, a step gives its `path` relative to `context.worktree`
+and a one-based `line`, shown as `path:line` in text. Each step after the first names the
+exact `kind` of the edge that reaches it.
+A step names its `source` when its address has several contributions or the walk entered
+a callable scope, and its `binding` when several candidates share the address.
+
+A call through a parameter, a closure, or a generator continues only into the target its
+analysis established. A closure or generator body runs only through the call or resume that
+enters it.
 
 When providers disagree on a target, or one symbol address has several targets, that branch
-stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
-that disagree fail with `invalid_request` naming the selector. An endpoint that does not exist
-fails with `resource_not_found` and lists the closest names, when any exist. A walk that finds no
-flow answers `unavailable` with `no_results_found`.
+stops. A branch also ends at the project boundary. Selectors that disagree fail with
+`invalid_request` naming the selector. An endpoint that does not exist fails with
+`resource_not_found` and lists the closest names, when any exist. A walk that finds no flow
+answers `unavailable` with `no_results_found`.
+
+When a no-flow answer includes `several_targets`, each entry names the calling `symbol` and
+the number of `calls` with several possible targets. The text says, for example,
+`1 call in rift://symbol/rust/example_project/config#load_config has several possible targets. Read its edges to see them.`
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer
