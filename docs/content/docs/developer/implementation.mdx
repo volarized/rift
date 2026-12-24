@@ -746,14 +746,15 @@ runs, and its close record carries `elapsed_ms` and the outcome.
 
 A close runs no checkpoint. SQLite's last connection checkpoints when it closes, unless
 `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` is set on it, and the index worker's connections live inside
-the Toasty driver, which takes no configuration. So `WorkspaceDatabase::shutdown` first opens one
-connection of its own on the file, on the `rift-db-close` thread, with that flag set, and reads
-the log's frames with `PRAGMA wal_checkpoint(NOOP)`, which syncs nothing. A WAL connection keeps
-a `SHARED` lock on the database file while it is open, so no worker connection gets the
-`EXCLUSIVE` lock its close checkpoint needs. The close's own connection closes last, without a
-checkpoint. The close then records `database closed; the write-ahead log stays for the next
-open` with the frames the log held as `log`, the frames an earlier checkpoint had moved as
-`checkpointed`, and `elapsed_ms`. A worker whose stop outlasts the deadline is a `warn` record
+the Toasty driver, which takes no configuration. So the worker opens one connection of its own
+as soon as the file is in WAL mode, with that flag set. A WAL connection keeps a `SHARED` lock on
+the database file while it is open, so no pooled connection gets the `EXCLUSIVE` lock its close
+checkpoint needs. The worker's own connection closes last, after it read the log's frames with
+`PRAGMA wal_checkpoint(NOOP)`, which syncs nothing, and without a checkpoint. A database dropped
+without a shutdown, and a worker that outlasts its shutdown deadline, leave the log the same way.
+A close that finds the worker stopped records `database closed; the write-ahead log stays for the
+next open` with the frames the log held as `log` and the frames an earlier checkpoint had moved
+as `checkpointed`. A worker whose stop outlasts the deadline is a `warn` record
 with operation `database.close` and fails nothing. The metrics writer thread sets the same flag on
 its connection and closes it after reading the frames, and the stop records the same message, or,
 past the deadline, `database close outlasted the shutdown deadline; the write-ahead log stays for

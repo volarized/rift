@@ -26,7 +26,6 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rift_core::constants::{INDEX_DATABASE_FILE_NAME, WRITE_AHEAD_LOG_SUFFIX};
@@ -336,8 +335,6 @@ pub struct WorkspaceDatabase {
     /// the history store and the repository content among them, so in-process writers
     /// never compete for `SQLite`'s file lock.
     writes: Arc<Mutex<()>>,
-    /// Whether a shutdown has already run the close checkpoint.
-    checkpointed: AtomicBool,
     /// Keeps file sizes, page counts, queue length, and open transactions reported while
     /// this database lives; absent where the process installed no meter.
     readings: Arc<DatabaseReadings>,
@@ -355,10 +352,10 @@ pub struct DatabaseReadings {
 /// The row one `PRAGMA wal_checkpoint` answers: whether it met another connection's lock,
 /// the frames the write-ahead log holds, and the frames already moved into the database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WalCheckpoint {
-    busy: bool,
-    log: i64,
-    checkpointed: i64,
+pub(crate) struct WalCheckpoint {
+    pub(crate) busy: bool,
+    pub(crate) log: i64,
+    pub(crate) checkpointed: i64,
 }
 
 /// What the close checkpoint did: whether it met a busy lock, the frames the write-ahead
@@ -509,6 +506,7 @@ impl WorkspaceDatabase {
                 Duration::from_millis(u64::from(pool.busy_timeout_ms())),
             )
             .await?;
+            keep_log(&thread, name, database_path, pool).await;
             configure_connection(
                 &mut connection,
                 name,
@@ -537,7 +535,6 @@ impl WorkspaceDatabase {
                 pool,
                 thread: Arc::clone(&thread),
                 writes: Arc::clone(&writes),
-                checkpointed: AtomicBool::new(false),
                 readings: Arc::new(DatabaseReadings {
                     _guards: [file_sizes, page_counts, queue_length, transactions_active],
                 }),
@@ -679,30 +676,22 @@ impl WorkspaceDatabase {
     ///
     /// A checkpoint syncs the database file, and on Windows a pending flush holds the
     /// process exit: "The terminated process cannot exit until all pending I/O has been
-    /// completed or canceled" (`TerminateProcess`). The close therefore starts no sync. The
-    /// last connection's close checkpoints unless `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` is set
-    /// on it (`sqlite3PagerClose`), and the worker's connections live inside the Toasty
-    /// driver, which takes no configuration. So before the worker stops, the close opens one
-    /// connection of its own on the file with that flag set and reads the log's frames with
-    /// `PRAGMA wal_checkpoint(NOOP)`, which syncs nothing. Its read leaves it a `SHARED` lock
-    /// on the database file, which a WAL connection keeps until it closes, so no worker
-    /// connection gets the `EXCLUSIVE` lock its close checkpoint needs (`sqlite3WalClose`).
-    /// It closes last, without a checkpoint either. Every committed transaction stays in the
-    /// log, which the next open recovers.
+    /// completed or canceled" (`TerminateProcess`). The close therefore starts no sync: the
+    /// worker holds a connection of its own from the open on, which keeps every other
+    /// connection's close from checkpointing, and closes it last, without a checkpoint
+    /// either. A database dropped without this call keeps its log the same way. Every
+    /// committed transaction stays in the log, which the next open recovers.
     ///
     /// The close records `database closed; the write-ahead log stays for the next open` with
-    /// the frames the log held as `log` and the frames already moved as `checkpointed`. The
-    /// `database.close` span close carries `elapsed_ms`. The connection's open is recorded at
-    /// `debug` as `the close keeps the write-ahead log`. A connection that cannot open by
-    /// `deadline` is recorded at `warn`, and the worker stops anyway; its last connection's
-    /// close then checkpoints.
+    /// the frames the log held as `log` and the frames already moved as `checkpointed`, as
+    /// the worker read them when it closed. The `database.close` span close carries
+    /// `elapsed_ms`.
     ///
     /// A worker whose stop outlasts `deadline` does not fail the close, whatever it was
     /// running: the stop is recorded as a `warn` event, the worker keeps running until it
     /// finishes or the process exits, and every transaction committed before the close is in
-    /// the log the next open recovers; one still open is rolled back there.
-    ///
-    /// Only the first call opens the connection; a later one awaits the worker's stop alone.
+    /// the log the next open recovers; one still open is rolled back there. The frames are
+    /// then recorded by the call that finds the worker stopped.
     ///
     /// Each call is the operation `database.close`, component `storage`, naming its
     /// `database`: it records `operation opened` when it starts, sits in the table of
@@ -715,8 +704,7 @@ impl WorkspaceDatabase {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future closes the connection it opened; a worker stop already queued
-    /// still completes.
+    /// Dropping the future leaves a worker stop already queued to complete.
     pub async fn shutdown(&self, deadline: tokio::time::Instant) -> Result<(), RiftError> {
         let database = self.name.label();
         rift_tracing::traced!(
@@ -725,11 +713,6 @@ impl WorkspaceDatabase {
             open = true,
             database = database,
             async {
-                let keeper = if self.checkpointed.swap(true, Ordering::AcqRel) {
-                    None
-                } else {
-                    self.log_keeper(deadline).await
-                };
                 let stopped = match self.thread.stop(deadline).await {
                     Ok(()) => Ok(()),
                     Err(ShutdownFailure::Deadline(error)) => {
@@ -745,9 +728,7 @@ impl WorkspaceDatabase {
                     }
                     Err(failure) => Err(self.failed(failure.into_error())),
                 };
-                if let Some(keeper) = keeper {
-                    let frames = keeper.frames;
-                    drop(keeper);
+                if let Some(frames) = self.thread.take_left_log() {
                     rift_tracing::info!(
                         component = "storage",
                         operation = "database.close",
@@ -761,48 +742,6 @@ impl WorkspaceDatabase {
             }
         )
         .await
-    }
-
-    /// The connection [`Self::shutdown`] holds while the worker stops, opened by `deadline`
-    /// on a blocking thread; `None`, recorded at `warn`, when it cannot open.
-    async fn log_keeper(&self, deadline: tokio::time::Instant) -> Option<LogKeeper> {
-        let database = self.name.label();
-        let path = self.path.clone();
-        let busy_timeout = Duration::from_millis(u64::from(self.pool.busy_timeout_ms()));
-        // A thread of its own, not the blocking pool: the open is bounded by `deadline`
-        // here, and a thread it leaves behind holds no runtime shutdown.
-        let (opened, opening) = tokio::sync::oneshot::channel();
-        let spawned = std::thread::Builder::new()
-            .name(LOG_KEEPER_THREAD_NAME.to_owned())
-            .spawn(move || {
-                let _ = opened.send(LogKeeper::open(&path, busy_timeout));
-            });
-        let error = match spawned {
-            Err(error) => error.to_string(),
-            Ok(_thread) => match tokio::time::timeout_at(deadline, opening).await {
-                Ok(Ok(Ok(keeper))) => {
-                    rift_tracing::debug!(
-                        component = "storage",
-                        operation = "database.close",
-                        database,
-                        "the close keeps the write-ahead log"
-                    );
-                    return Some(keeper);
-                }
-                Ok(Ok(Err(error))) => error.to_string(),
-                Ok(Err(_)) => "the connection's thread ended without an answer".to_owned(),
-                Err(_elapsed) => "the connection did not open by the shutdown deadline".to_owned(),
-            },
-        };
-        rift_tracing::warn!(
-            component = "storage",
-            operation = "database.close",
-            database,
-            error,
-            "the close could not keep the write-ahead log; the last connection's close \
-             checkpoints it"
-        );
-        None
     }
 
     /// Exclusive write access to the file: the file's write turn, and a
@@ -980,46 +919,22 @@ async fn checkpoint_at_open(database: &Db, name: DatabaseName, path: &Path, pool
     }
 }
 
-/// The name of the thread that opens a close's own connection, [`LogKeeper`].
-const LOG_KEEPER_THREAD_NAME: &str = "rift-db-close";
-
-/// A connection of the close's own on the database file, which keeps the write-ahead log
-/// past the worker's stop: it holds a `SHARED` lock, so no worker connection's close
-/// checkpoints, and it closes without a checkpoint itself.
-struct LogKeeper {
-    _connection: rusqlite::Connection,
-    /// What the log held when the close read it.
-    frames: WalCheckpoint,
-}
-
-impl LogKeeper {
-    /// Opens an existing database file, sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, and reads
-    /// the log's frames, which opens the log and takes the `SHARED` lock.
-    fn open(path: &Path, busy_timeout: Duration) -> rusqlite::Result<Self> {
-        let connection = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )?;
-        connection.busy_timeout(busy_timeout)?;
-        // The read opens the log and leaves the connection its `SHARED` lock.
-        connection.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
-        let frames = connection.query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
-            Ok(WalCheckpoint {
-                busy: row.get::<_, i64>(0)? != 0,
-                log: row.get(1)?,
-                checkpointed: row.get(2)?,
-            })
-        })?;
-        Ok(Self {
-            _connection: connection,
-            frames,
-        })
+/// Has the worker open the connection that keeps the write-ahead log past its end. It runs
+/// once the file is in WAL mode, so every later end of the worker finds it: a shutdown, one
+/// past its deadline, a refused open, or a drop of the database. A refusal is recorded at
+/// `warn` and fails nothing: the last connection's close then checkpoints.
+async fn keep_log(thread: &DatabaseThread, name: DatabaseName, path: &Path, pool: DatabasePool) {
+    let busy_timeout = Duration::from_millis(u64::from(pool.busy_timeout_ms()));
+    if let Err(error) = thread.keep_log(path, busy_timeout).await {
+        rift_tracing::warn!(
+            component = "storage",
+            operation = "database.open",
+            database = name.label(),
+            path = %path.display(),
+            %error,
+            "the database could not keep its write-ahead log; the last connection's close \
+             checkpoints it"
+        );
     }
 }
 
@@ -3283,6 +3198,67 @@ mod tests {
         Ok(())
     }
 
+    /// Opens the index database at `path` with an owner the worker thread holds, writes past
+    /// the log's limit, and answers the receiver that ends once the thread has ended.
+    async fn written_database_with_its_end(
+        path: &Path,
+    ) -> Result<
+        (Arc<WorkspaceDatabase>, tokio::sync::oneshot::Receiver<()>),
+        Box<dyn std::error::Error>,
+    > {
+        let (owner, ended) = tokio::sync::oneshot::channel::<()>();
+        let pool = DatabasePool::new(4, 1_000).journal_size_limited(WAL_TEST_LIMIT_BYTES);
+        let database = WorkspaceDatabase::open_with_owner(
+            path,
+            DatabaseName::Index,
+            pool,
+            Some(Arc::new(owner)),
+        )
+        .await?;
+        write_past_the_limit(&database).await?;
+        Ok((database, ended))
+    }
+
+    /// A database dropped without a shutdown runs no checkpoint either: its worker ends with
+    /// the log in place, so an open that follows meets no `EXCLUSIVE` lock on the file.
+    #[tokio::test]
+    async fn a_dropped_database_keeps_its_write_ahead_log() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = DatabaseName::Index.path(directory.path());
+        let (database, ended) = written_database_with_its_end(&path).await?;
+
+        drop(database);
+
+        assert!(ended.await.is_err(), "the worker drops its owner unsent");
+        assert!(
+            wal_bytes(&path)?.is_some_and(|bytes| bytes > 0),
+            "the dropped database leaves its log"
+        );
+        Ok(())
+    }
+
+    /// A worker that ends after its shutdown gave up on it keeps the log as well.
+    #[tokio::test]
+    async fn a_worker_past_its_shutdown_deadline_keeps_the_log() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = DatabaseName::Index.path(directory.path());
+        let (database, ended) = written_database_with_its_end(&path).await?;
+        let (holding, release) = database.thread.hold_for_test().await?;
+        holding.await?;
+
+        database
+            .shutdown(tokio::time::Instant::now() + Duration::from_millis(200))
+            .await?;
+        release.send(()).map_err(|()| "the held worker resumes")?;
+
+        assert!(ended.await.is_err(), "the worker drops its owner unsent");
+        assert!(
+            wal_bytes(&path)?.is_some_and(|bytes| bytes > 0),
+            "the worker leaves the log once released"
+        );
+        Ok(())
+    }
+
     /// With another connection open on the file, the close leaves the log to it, and it
     /// still reads every committed row.
     #[tokio::test]
@@ -3393,10 +3369,7 @@ mod tests {
             .collect();
         assert_eq!(
             messages,
-            [
-                "the close keeps the write-ahead log",
-                "database closed; the write-ahead log stays for the next open"
-            ],
+            ["database closed; the write-ahead log stays for the next open"],
             "{closes:?}"
         );
         Ok(())
@@ -3442,13 +3415,9 @@ mod tests {
         drop(recorder);
 
         let closes = close_records(&drain.queued_records())?;
-        let [(kept_level, kept, _), (level, message, fields)] = &closes[..] else {
-            return Err(format!("the kept log and one close record: {closes:?}").into());
+        let [(level, message, fields)] = &closes[..] else {
+            return Err(format!("one close record: {closes:?}").into());
         };
-        assert_eq!(
-            (kept_level.as_str(), kept.as_str()),
-            ("debug", "the close keeps the write-ahead log")
-        );
         assert_eq!(level, "info");
         assert_eq!(
             message,
@@ -3568,16 +3537,15 @@ mod tests {
     }
 
     /// A close behind a held worker does not fail: the worker's stop is recorded at `warn`,
-    /// the close's record follows, and the files the running worker leaves recover every
-    /// committed row from the log at the next open. After release, the test joins the
-    /// worker before the second close, so that close reads the completed join.
+    /// and the files the running worker leaves recover every committed row from the log at
+    /// the next open. After release, the test joins the worker before the second close, so
+    /// that close reads the completed join and records the log the worker left.
     #[tokio::test]
     async fn a_close_behind_a_held_worker_closes_and_the_next_open_recovers_the_log() -> TestResult
     {
         #[derive(Debug, PartialEq, Eq)]
         enum CloseEvent {
             Opened,
-            LogKept,
             WorkerOutlasted,
             LogLeft,
             Completed,
@@ -3615,7 +3583,6 @@ mod tests {
             .map(|record| {
                 Ok(match (record.level(), record.message()) {
                     ("info", "operation opened") => CloseEvent::Opened,
-                    ("debug", "the close keeps the write-ahead log") => CloseEvent::LogKept,
                     (
                         "warn",
                         "SQLite worker outlasted the shutdown deadline; the write-ahead log \
@@ -3637,21 +3604,20 @@ mod tests {
             events,
             [
                 CloseEvent::Opened,
-                CloseEvent::LogKept,
                 CloseEvent::WorkerOutlasted,
-                CloseEvent::LogLeft,
                 CloseEvent::Completed,
                 CloseEvent::Opened,
+                CloseEvent::LogLeft,
                 CloseEvent::Completed,
             ]
         );
         let closes = close_records(&records)?;
         assert!(
-            closes[1].2["error"]
+            closes[0].2["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("exceeded deadline")),
             "{:?}",
-            closes[1].2
+            closes[0].2
         );
         let main_alone = copies.path().join("main-alone");
         std::fs::copy(&left, &main_alone)?;

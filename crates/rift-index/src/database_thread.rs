@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use toasty_driver_sqlite::Sqlite;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{Instant, interval, timeout_at};
 
-use crate::database::DatabaseName;
+use crate::database::{DatabaseName, WalCheckpoint};
 
 /// The instrumentation scope of every instrument this crate declares: its Cargo package
 /// name and version.
@@ -187,7 +188,12 @@ pub(crate) struct DatabaseThread {
     queue_refused: AtomicBool,
     /// Transactions begun on the database's connections and not yet ended.
     transactions_active: AtomicU64,
+    /// What the write-ahead log held when the worker closed, until one close records it.
+    left_log: LeftLog,
 }
+
+/// The frames the worker's [`LogKeeper`] read last, shared with the worker thread.
+type LeftLog = Arc<std::sync::Mutex<Option<WalCheckpoint>>>;
 
 enum JoinState {
     Thread(Option<JoinHandle<()>>),
@@ -237,6 +243,8 @@ impl DatabaseThread {
         let (sender, receiver) = mpsc::channel(capacity);
         let (ready_tx, ready_rx) = oneshot::channel();
         let startup_deadline = Instant::now() + queue_timeout;
+        let left_log = LeftLog::default();
+        let worker = DatabaseWorker::new(name, driver, capacity, Arc::clone(&left_log));
         let join = thread::Builder::new()
             .name(name.thread_name().to_owned())
             .spawn(move || {
@@ -247,7 +255,7 @@ impl DatabaseThread {
                 match runtime {
                     Ok(runtime) => {
                         if ready_tx.send(Ok(())).is_ok() {
-                            runtime.block_on(run_database_thread(name, driver, receiver, capacity));
+                            runtime.block_on(worker.run(receiver));
                         }
                     }
                     Err(error) => {
@@ -292,7 +300,33 @@ impl DatabaseThread {
             queue_timeout,
             queue_refused: AtomicBool::new(false),
             transactions_active: AtomicU64::new(0),
+            left_log,
         }))
+    }
+
+    /// Has the worker open its [`LogKeeper`] on the database file at `path`, whose WAL mode
+    /// is on.
+    pub(crate) async fn keep_log(
+        &self,
+        path: &Path,
+        busy_timeout: Duration,
+    ) -> Result<(), toasty_core::Error> {
+        let path = path.to_owned();
+        self.request(|reply| Command::KeepLog {
+            path,
+            busy_timeout,
+            reply,
+        })
+        .await
+    }
+
+    /// What the write-ahead log held when the worker closed: once, and only after the worker
+    /// closed with a [`LogKeeper`].
+    pub(crate) fn take_left_log(&self) -> Option<WalCheckpoint> {
+        self.left_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Holds the worker inside one command until the returned sender fires or drops; the
@@ -868,6 +902,11 @@ enum Command {
     Close {
         id: u64,
     },
+    KeepLog {
+        path: PathBuf,
+        busy_timeout: Duration,
+        reply: oneshot::Sender<Result<(), toasty_core::Error>>,
+    },
     Shutdown {
         reply: oneshot::Sender<Result<(), toasty_core::Error>>,
     },
@@ -895,21 +934,58 @@ struct OwnedConnection {
     lease: Weak<()>,
 }
 
-async fn run_database_thread(
-    name: DatabaseName,
-    driver: Arc<Sqlite>,
-    receiver: mpsc::Receiver<Command>,
-    connections_max: usize,
-) {
-    DatabaseWorker::new(name, driver, connections_max)
-        .run(receiver)
-        .await;
+/// A connection of the worker's own on the database file, which keeps the write-ahead log
+/// past the worker's end.
+///
+/// The last connection's close checkpoints under an `EXCLUSIVE` lock on the database file
+/// unless `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` is set on it (`sqlite3PagerClose`), and the
+/// worker's pooled connections live inside the Toasty driver, which takes no configuration.
+/// This connection reads the file once, which leaves it a `SHARED` lock that a WAL
+/// connection keeps until it closes, so no pooled connection's close gets the `EXCLUSIVE`
+/// lock its checkpoint needs (`sqlite3WalClose`). With the flag set, its own close asks for
+/// no lock and runs no checkpoint. It holds no transaction, so the open's checkpoint and
+/// the automatic ones move every frame and restart the log beside it.
+struct LogKeeper(rusqlite::Connection);
+
+impl LogKeeper {
+    /// Opens an existing database file, sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, and reads
+    /// the file, which opens the log and takes the `SHARED` lock.
+    fn open(path: &Path, busy_timeout: Duration) -> rusqlite::Result<Self> {
+        let connection = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        connection.busy_timeout(busy_timeout)?;
+        connection.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        Ok(Self(connection))
+    }
+
+    /// Reads the log's frames with `PRAGMA wal_checkpoint(NOOP)`, which syncs nothing.
+    fn frames(&self) -> rusqlite::Result<WalCheckpoint> {
+        self.0.query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
+            Ok(WalCheckpoint {
+                busy: row.get::<_, i64>(0)? != 0,
+                log: row.get(1)?,
+                checkpointed: row.get(2)?,
+            })
+        })
+    }
 }
 
 struct DatabaseWorker {
     name: DatabaseName,
     driver: Arc<Sqlite>,
     connections: HashMap<u64, OwnedConnection>,
+    /// Declared after `connections`: a worker that unwinds drops its fields in this order,
+    /// and the keeper must outlast every pooled connection.
+    keeper: Option<LogKeeper>,
+    left_log: LeftLog,
     next_id: u64,
     connections_max: usize,
     #[cfg(test)]
@@ -917,11 +993,18 @@ struct DatabaseWorker {
 }
 
 impl DatabaseWorker {
-    fn new(name: DatabaseName, driver: Arc<Sqlite>, connections_max: usize) -> Self {
+    fn new(
+        name: DatabaseName,
+        driver: Arc<Sqlite>,
+        connections_max: usize,
+        left_log: LeftLog,
+    ) -> Self {
         Self {
             name,
             driver,
             connections: HashMap::new(),
+            keeper: None,
+            left_log,
             next_id: 0,
             connections_max,
             #[cfg(test)]
@@ -943,6 +1026,7 @@ impl DatabaseWorker {
                 }
             }
         }
+        self.close();
     }
 
     async fn handle(&mut self, command: Command) -> bool {
@@ -984,8 +1068,18 @@ impl DatabaseWorker {
                     self.connections.remove(&id);
                 }
             }
+            Command::KeepLog {
+                path,
+                busy_timeout,
+                reply,
+            } => {
+                let kept = LogKeeper::open(&path, busy_timeout)
+                    .map(|keeper| self.keeper = Some(keeper))
+                    .map_err(toasty_core::Error::driver_operation_failed);
+                let _ = reply.send(kept);
+            }
             Command::Shutdown { reply } => {
-                self.close_connections();
+                self.close();
                 let _ = reply.send(Ok(()));
                 return false;
             }
@@ -1019,6 +1113,28 @@ impl DatabaseWorker {
             }
         }
         true
+    }
+
+    /// Closes every pooled connection, then the keeper, and leaves what the log held to the
+    /// close that records it. A second call finds nothing to close.
+    fn close(&mut self) {
+        self.close_connections();
+        let Some(keeper) = self.keeper.take() else {
+            return;
+        };
+        match keeper.frames() {
+            Ok(frames) => {
+                *self.left_log.lock().unwrap_or_else(PoisonError::into_inner) = Some(frames);
+            }
+            Err(error) => rift_tracing::warn!(
+                component = "storage",
+                operation = "database.close",
+                database = self.name.label(),
+                %error,
+                "the frames of the write-ahead log could not be read; the log stays for the \
+                 next open"
+            ),
+        }
     }
 
     /// Closes every connection the worker holds, recording each close as one
