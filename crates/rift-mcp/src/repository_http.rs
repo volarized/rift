@@ -2004,6 +2004,183 @@ mod tests {
         Ok(read_text)
     }
 
+    /// Counts the tool-list changes a client gets outside a `subscriptions/listen` stream.
+    #[derive(Clone, Default)]
+    struct ToolListChanges(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl rmcp::ClientHandler for ToolListChanges {
+        async fn on_tool_list_changed(
+            &self,
+            _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+        ) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Asserts that `stream` carries one tool-list change with its own subscription id, and
+    /// no second one for longer than a look at the checkouts takes to come round.
+    async fn assert_hears_one_change(
+        stream: &mut rmcp::service::Subscription,
+        what: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rmcp::model::{GetMeta as _, ServerNotification};
+        let heard = tokio::time::timeout(Duration::from_secs(30), stream.next())
+            .await
+            .map_err(|_| format!("{what}: no notification"))??
+            .ok_or_else(|| format!("{what}: the stream ended: {:?}", stream.end()))?;
+        assert!(
+            matches!(heard, ServerNotification::ToolListChangedNotification(_)),
+            "{what}: {heard:?}"
+        );
+        assert_eq!(
+            heard.get_meta().subscription_id().as_ref(),
+            Some(stream.id()),
+            "{what}"
+        );
+        let second = tokio::time::timeout(Duration::from_secs(3), stream.next()).await;
+        assert!(
+            second.is_err(),
+            "{what}: one crossing is one change: {second:?}"
+        );
+        Ok(())
+    }
+
+    /// Asserts that a client which leaves its open streams gives back the task each holds
+    /// in this process.
+    async fn assert_left_streams_end(
+        peer: &rmcp::service::Peer<rmcp::RoleClient>,
+        filter: &rmcp::model::SubscriptionFilter,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const STREAMS: usize = 8;
+        let alive = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let mut streams = Vec::with_capacity(STREAMS);
+        for _ in 0..STREAMS {
+            streams.push(peer.listen(filter.clone()).await?);
+        }
+        let open = alive();
+        drop(streams);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while alive() + STREAMS > open {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("{open} tasks with {STREAMS} streams, {} after", alive()))?;
+        Ok(())
+    }
+
+    /// A client on the 2026-07-28 protocol hears of the tool list on its
+    /// `subscriptions/listen` stream, over HTTP and through the proxy: the acknowledgement
+    /// first, then one change when a second checkout appears and one when it goes. A stream
+    /// that asks for something else stays silent, and a client that opened with
+    /// `initialize` gets the same changes on its connection. A client that leaves its
+    /// streams, and a server that stops, end them.
+    #[tokio::test]
+    async fn a_listening_client_hears_each_crossing_of_the_checkout_count()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rmcp::ClientServiceExt as _;
+        use rmcp::model::SubscriptionFilter;
+        use std::sync::atomic::Ordering::SeqCst;
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path()).map_err(|error| error.to_string())?;
+        let server = repository_server(&main)
+            .await
+            .map_err(|error| error.to_string())?;
+        let lock = recorded_lock(&server);
+        let connected =
+            || crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(60), &main);
+        let direct = connected().await?;
+        let (half, connection) = crate::proxy::proxied_connection(
+            &main,
+            server.product_identity().clone(),
+            connected().await?,
+            vec![],
+        )
+        .await?;
+        let on_connection = ToolListChanges::default();
+        let proxied = Box::pin(on_connection.clone().serve_with_lifecycle(
+            half,
+            rmcp::ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        ))
+        .await?;
+        let (half, earlier_connection) = crate::proxy::proxied_connection(
+            &main,
+            server.product_identity().clone(),
+            connected().await?,
+            vec![],
+        )
+        .await?;
+        let earlier_changes = ToolListChanges::default();
+        let earlier = Box::pin(earlier_changes.clone().serve(half)).await?;
+
+        let tools = SubscriptionFilter::builder().tools_list_changed().build();
+        let prompts = SubscriptionFilter::builder().prompts_list_changed().build();
+        let mut over_http = direct.peer().listen(tools.clone()).await?;
+        let mut through_proxy = proxied.peer().listen(tools.clone()).await?;
+        let mut silent_http = direct.peer().listen(prompts.clone()).await?;
+        let mut silent_proxy = proxied.peer().listen(prompts).await?;
+        assert_eq!(over_http.acknowledged(), &tools);
+        assert_eq!(through_proxy.acknowledged(), &tools);
+        assert_eq!(silent_http.acknowledged(), &SubscriptionFilter::default());
+        assert_eq!(silent_proxy.acknowledged(), &SubscriptionFilter::default());
+
+        let agent = main.join(".claude/worktrees/agent-a");
+        let agent_path = agent.to_str().ok_or("temporary path is UTF-8")?;
+        for (crossing, arguments) in [
+            (
+                "added",
+                vec!["worktree", "add", "-q", "--detach", agent_path],
+            ),
+            ("removed", vec!["worktree", "remove", "--force", agent_path]),
+        ] {
+            let before = earlier_changes.0.load(SeqCst);
+            rift_history::fixture::git(&main, &arguments);
+            tokio::try_join!(
+                assert_hears_one_change(&mut over_http, crossing),
+                assert_hears_one_change(&mut through_proxy, crossing),
+            )?;
+            assert_eq!(
+                earlier_changes.0.load(SeqCst),
+                before + 1,
+                "{crossing}: an `initialize` client gets one change on its connection"
+            );
+        }
+        assert_eq!(
+            on_connection.0.load(SeqCst),
+            0,
+            "a client on the 2026-07-28 protocol gets no change outside its stream"
+        );
+        for silent in [&mut silent_http, &mut silent_proxy] {
+            let heard = tokio::time::timeout(Duration::from_millis(100), silent.next()).await;
+            assert!(heard.is_err(), "a prompts stream stays silent: {heard:?}");
+        }
+
+        for peer in [direct.peer(), proxied.peer()] {
+            assert_left_streams_end(peer, &tools).await?;
+        }
+
+        proxied.cancel().await?;
+        earlier.cancel().await?;
+        connection.await??;
+        earlier_connection.await??;
+        server.stop.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(30), over_http.next()).await?;
+        assert!(
+            !matches!(ended, Ok(Some(_))),
+            "a stopped server ends the stream: {ended:?}"
+        );
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Two calls on one proxy connection, one with the context `worktree=.` and one with
     /// `worktree=agent-a`, are served at once, and each answer holds the files of the
     /// worktree its context names.

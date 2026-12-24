@@ -4699,6 +4699,21 @@ impl RiftMcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RiftMcp {
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(crate::proxy::served_subscription())
+    }
+
+    async fn listen(
+        &self,
+        subscription: rmcp::service::SubscriptionContext,
+    ) -> Result<(), ErrorData> {
+        crate::proxy::listen_to_checkouts(Arc::from(self.root.as_path()), subscription).await;
+        Ok(())
+    }
+
     fn list_skills(
         &self,
         request: Option<PaginatedRequestParams>,

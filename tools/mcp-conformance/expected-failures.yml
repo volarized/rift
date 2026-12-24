@@ -52,6 +52,11 @@ server:
   - server-stateless:sep-2575-missing-capability-http-400
   - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
   - server-stateless:sep-2575-server-no-log-without-loglevel
+  # The scenario calls the fixture server's `test_trigger_tool_change` to make
+  # the tool list change while it listens. Rift publishes no such tool: its
+  # list changes when a worktree is added or removed, which the test
+  # `a_listening_client_hears_each_crossing_of_the_checkout_count` proves.
+  - server-stateless:sep-2575-server-sends-tools-list-changed-on-subscription
 
   # The scenario reads a resource the fixture server publishes at a
   # `test://` address. Rift publishes `rift://` resources over the served

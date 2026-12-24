@@ -32,10 +32,11 @@ use rmcp::model::{
     ListResourceTemplatesResult, ListResourcesRequest, ListResourcesRequestMethod,
     ListResourcesResult, ListToolsRequest, ListToolsRequestMethod, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult,
+    ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult, SubscriptionFilter,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RequestContext, RoleClient, RoleServer, RunningService,
+    SubscriptionContext,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -298,11 +299,15 @@ where
                 .source(error)
                 .error()
         })?;
+    // A client that opened with `initialize` gets the notification on its connection. One
+    // on the 2026-07-28 protocol gets it on the `subscriptions/listen` stream it opens.
     let peer = service.peer().clone();
-    let watcher = tokio::spawn(watch_checkouts(root, CHECKOUT_POLL_INTERVAL, move || {
-        let peer = peer.clone();
-        async move { peer.notify_tool_list_changed().await.is_ok() }
-    }));
+    let watcher = peer.peer_info().is_some().then(|| {
+        tokio::spawn(watch_checkouts(root, CHECKOUT_POLL_INTERVAL, move || {
+            let peer = peer.clone();
+            async move { peer.notify_tool_list_changed().await.is_ok() }
+        }))
+    });
     rift_tracing::info!(
         component = "mcp",
         transport = "stdio",
@@ -310,7 +315,9 @@ where
         "MCP proxy ready"
     );
     let reason = service.waiting().await;
-    watcher.abort();
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
     let outcome = reason
         .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())
         .and_then(quit_reason_result);
@@ -357,6 +364,32 @@ where
                 return;
             }
         }
+    }
+}
+
+/// What a `subscriptions/listen` request gets of what it asks for: changes of the tool
+/// list, the one list that changes while a server runs.
+pub(crate) fn served_subscription() -> SubscriptionFilter {
+    SubscriptionFilter::builder().tools_list_changed().build()
+}
+
+/// Serves one acknowledged `subscriptions/listen` stream of the repository that holds
+/// `root`: it carries `notifications/tools/list_changed` each time [`watch_checkouts`]
+/// reports a crossing, when the client asked for it. Ends when the client leaves the
+/// stream or the server stops.
+pub(crate) async fn listen_to_checkouts(root: Arc<Path>, subscription: SubscriptionContext) {
+    if subscription.accepted().tools_list_changed != Some(true) {
+        subscription.cancelled().await;
+        return;
+    }
+    let sink = subscription.sink().clone();
+    let watched = watch_checkouts(root, CHECKOUT_POLL_INTERVAL, move || {
+        let sink = sink.clone();
+        async move { sink.notify_tool_list_changed().await.is_ok() }
+    });
+    tokio::select! {
+        () = subscription.cancelled() => {}
+        () = watched => {}
     }
 }
 
@@ -1758,8 +1791,25 @@ pub(crate) async fn proxied_client(
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    use rmcp::ServiceExt as _;
+    let (client_half, connection) = proxied_connection(root, product, upstream, profiles).await?;
+    Ok((Box::pin(().serve(client_half)).await?, connection))
+}
 
+/// The client half of the connection [`proxied_client`] opens, for a client that picks its
+/// own lifecycle.
+#[cfg(test)]
+pub(crate) async fn proxied_connection(
+    root: &Path,
+    product: ProductIdentity,
+    upstream: RunningService<RoleClient, ()>,
+    profiles: Vec<(&str, RunningService<RoleClient, ()>)>,
+) -> Result<
+    (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<(), RiftError>>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     async fn connected(proxy: &RiftProxy, running: RunningService<RoleClient, ()>) {
         let mut slot = proxy.upstream.lock().await;
         slot.connected = Some(Upstream {
@@ -1786,8 +1836,10 @@ pub(crate) async fn proxied_client(
         connected(backend, running).await;
     }
     let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
-    let connection = tokio::spawn(serve_connection(proxy, proxy_half));
-    Ok((Box::pin(().serve(client_half)).await?, connection))
+    Ok((
+        client_half,
+        tokio::spawn(serve_connection(proxy, proxy_half)),
+    ))
 }
 
 async fn connect_recorded_with_root(
@@ -1910,6 +1962,20 @@ fn mirrored_info(peer_info: &ServerPeerInfo, instructions: &str) -> ServerConfig
 }
 
 impl ServerHandler for RiftProxy {
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(served_subscription())
+    }
+
+    /// Serves the stream here: the proxy looks at the checkouts itself, so the stream
+    /// outlives a workspace server that stops while idle.
+    async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        listen_to_checkouts(Arc::clone(&self.root), subscription).await;
+        Ok(())
+    }
+
     /// Answers with this proxy's advertisement, whose instructions it built at start, so
     /// the first answer carries them before any upstream connect.
     fn discover(
