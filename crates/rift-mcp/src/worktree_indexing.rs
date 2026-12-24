@@ -1,15 +1,23 @@
 //! Which worktrees the server indexes in the background: the main worktree and the newest
 //! others, up to the `[server] workspaces` limit, and what each one's stored state says
-//! about its build.
+//! about its build. It also stores the index a request built for a worktree.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_history::Repository;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::index_management::{
     WorktreeEntry, WorktreeState, set_worktree_state, unix_millis, worktree_states,
 };
+use crate::server::RiftMcp;
+
+/// Orders the state of a served index and the state of a worktree that leaves the index: a
+/// stopped workspace stores nothing after its leaving is stored.
+static SERVED: Mutex<()> = Mutex::new(());
 
 /// One worktree the server keeps indexed.
 #[derive(Clone, Debug)]
@@ -84,6 +92,161 @@ impl Wanted {
             },
         )
     }
+}
+
+/// The worktree at `root` with the working tree it holds now, unless its stored state
+/// already matches it. `None` also for a root that is no worktree of the repository.
+fn unrecorded(repository: &Path, root: &Path) -> Result<Option<Wanted>, RiftError> {
+    let Some(worktree) = wanted(repository, usize::MAX)?
+        .into_iter()
+        .find(|worktree| worktree.root() == root)
+    else {
+        return Ok(None);
+    };
+    if worktree.is_current()? {
+        return Ok(None);
+    }
+    worktree.measured().map(Some)
+}
+
+/// Stores `worktree` as indexed with the `totals` its served index holds, unless `stop`
+/// ended the workspace.
+fn store_served(
+    repository: &Path,
+    worktree: &Wanted,
+    totals: (u64, u64),
+    stop: &CancellationToken,
+) -> Result<(), RiftError> {
+    let _order = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    if stop.is_cancelled() {
+        return Ok(());
+    }
+    worktree.store_indexed(repository, totals)
+}
+
+/// Stores the worktree at `root` as not indexed: it left the index for a newer one, and its
+/// workspace is stopped.
+///
+/// # Errors
+/// Reports unreadable worktrees or stored state.
+pub(crate) fn store_left(repository: &Path, root: &Path) -> Result<(), RiftError> {
+    let _order = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(entry) = worktree_states(repository)?
+        .into_iter()
+        .find(|entry| entry.root == root)
+    else {
+        return Ok(());
+    };
+    set_worktree_state(
+        repository,
+        (entry.name.as_deref(), entry.created),
+        WorktreeState::NotIndexed,
+    )
+}
+
+/// Stores the worktree at `root`, which a request had the server build, as indexed once its
+/// index answers the current tree, and again after its own `HEAD` moved. `changed` signals a
+/// move in any worktree of the repository. A request itself reads and writes no state. Ends
+/// with `stop`.
+pub(crate) async fn record_served_index(
+    (repository, root): (PathBuf, PathBuf),
+    server: RiftMcp,
+    (stop, changed): (CancellationToken, Arc<Notify>),
+) {
+    let mut recorded = None;
+    loop {
+        // Enabled before the state is read: a `HEAD` move during the look wakes the next one.
+        let moved = changed.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        let outcome = tokio::select! {
+            () = stop.cancelled() => return,
+            outcome = record_moved((&repository, &root), &server, &stop, recorded.as_ref()) => {
+                outcome
+            }
+        };
+        match outcome {
+            Ok(head) => recorded = Some(head),
+            Err(error) => rift_tracing::warn!(
+                component = "mcp",
+                operation = "worktree.indexing",
+                root = %root.display(),
+                %error,
+                "the served index could not be stored as the worktree's state"
+            ),
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = moved => {}
+        }
+    }
+}
+
+/// Stores the index of the worktree at `root` unless its `HEAD` still names the commit of
+/// the `recorded` look, and answers the commit it names. A move in another worktree reads no
+/// working tree here.
+async fn record_moved(
+    (repository, root): (&Path, &Path),
+    server: &RiftMcp,
+    stop: &CancellationToken,
+    recorded: Option<&Option<String>>,
+) -> Result<Option<String>, RiftError> {
+    let place = root.to_path_buf();
+    let head = blocking(move || head_commit(&place)).await?;
+    if recorded != Some(&head) {
+        record_index(repository, root, server, stop).await?;
+    }
+    Ok(head)
+}
+
+/// The commit `HEAD` of the worktree at `root` names, `None` before its first commit.
+fn head_commit(root: &Path) -> Result<Option<String>, RiftError> {
+    let head = Repository::open(root)?.resolve("HEAD").ok();
+    Ok(head.map(|head| head.commit_id()))
+}
+
+/// How often the files are compared with the index before its counts are stored as they are:
+/// files edited without pause leave no moment at which both are the same.
+pub(crate) const LOOKS_MAX: usize = 4;
+
+/// Waits for the index of the worktree at `root` and stores it once, when the stored state
+/// differs. The counts are those of an index that holds the files of the stored commit, or
+/// after [`LOOKS_MAX`] comparisons those of the index served then.
+async fn record_index(
+    repository: &Path,
+    root: &Path,
+    server: &RiftMcp,
+    stop: &CancellationToken,
+) -> Result<(), RiftError> {
+    let mut looks = 0;
+    loop {
+        looks += 1;
+        let (before, held) = server.indexed().await;
+        let places = (repository.to_path_buf(), root.to_path_buf());
+        let Some(worktree) = blocking(move || unrecorded(&places.0, &places.1)).await? else {
+            return Ok(());
+        };
+        let counts = match server.live_index().await {
+            Some((after, counts)) if after == before => counts,
+            // An edit between the two may be in the tree read above and not in the index.
+            _ if looks < LOOKS_MAX => continue,
+            _ => held,
+        };
+        let (repository, stop) = (repository.to_path_buf(), stop.clone());
+        let totals = (counts.symbols, counts.edges);
+        return blocking(move || store_served(&repository, &worktree, totals, &stop)).await;
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RiftError> + Send + 'static,
+) -> Result<T, RiftError> {
+    tokio::task::spawn_blocking(work).await.map_err(|error| {
+        errors::server::read_unavailable()
+            .operation("worktree state")
+            .detail(error.to_string())
+            .error()
+    })?
 }
 
 /// The worktrees of the repository that holds `repository` the server keeps indexed: the
@@ -210,6 +373,53 @@ mod tests {
             !main_worktree(&main)?.is_current()?,
             "reset to clean at the same commit"
         );
+        Ok(())
+    }
+
+    /// A stored state that matches the worktree is not written again; a changed tree and a
+    /// new commit are.
+    #[test]
+    fn a_served_index_is_stored_only_when_the_state_differs() -> TestResult {
+        let (_directory, main) = repository()?;
+        let stop = CancellationToken::new();
+        let first = unrecorded(&main, &main)?.ok_or("no state is stored yet")?;
+        store_served(&main, &first, (4, 2), &stop)?;
+        assert!(unrecorded(&main, &main)?.is_none());
+
+        std::fs::write(main.join("lib.rs"), "pub fn cedar() {}\n")?;
+        let edited = unrecorded(&main, &main)?.ok_or("an edit changes the tree")?;
+        store_served(&main, &edited, (4, 2), &stop)?;
+        assert!(unrecorded(&main, &main)?.is_none());
+        rift_history::fixture::commit_all(&main, "rename amber");
+        assert!(unrecorded(&main, &main)?.is_some(), "a new commit");
+        Ok(())
+    }
+
+    /// The commit a look compares follows the worktree's own `HEAD`: a commit moves it, an
+    /// edit does not.
+    #[test]
+    fn a_look_follows_the_head_of_its_worktree() -> TestResult {
+        let (_directory, main) = repository()?;
+        let first = head_commit(&main)?;
+        assert!(first.is_some());
+        std::fs::write(main.join("lib.rs"), "pub fn cedar() {}\n")?;
+        assert_eq!(head_commit(&main)?, first, "an edit");
+        rift_history::fixture::commit_all(&main, "rename amber");
+        assert_ne!(head_commit(&main)?, first, "a commit");
+        Ok(())
+    }
+
+    /// The leaving of a stopped workspace stands: its index is not stored after it.
+    #[test]
+    fn a_stopped_workspace_stores_nothing_after_it_left() -> TestResult {
+        let (_directory, main) = repository()?;
+        let stop = CancellationToken::new();
+        let served = unrecorded(&main, &main)?.ok_or("no state is stored yet")?;
+        store_served(&main, &served, (4, 2), &stop)?;
+        stop.cancel();
+        store_left(&main, &main)?;
+        store_served(&main, &served, (4, 2), &stop)?;
+        assert_eq!(*main_worktree(&main)?.state(), WorktreeState::NotIndexed);
         Ok(())
     }
 

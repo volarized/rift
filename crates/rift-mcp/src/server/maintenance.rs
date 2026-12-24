@@ -273,7 +273,8 @@ fn start_writing(
 pub(crate) enum BackgroundProgress {
     /// The preparation runs; `percent` of its files are prepared, at most 99.
     Preparing { percent: u8 },
-    /// The publication answers the current tree.
+    /// The publication answers everything observed; [`RiftMcp::live_index`] says whether it
+    /// holds the files on disk.
     Ready(IndexCounts),
     /// The build failed.
     Failed,
@@ -353,6 +354,72 @@ impl RiftMcp {
             pages: pages.pages().unwrap_or_default(),
             warnings,
         })
+    }
+
+    /// The epoch and the counts of the publication once it answers the current tree, waiting
+    /// for it without starting a build.
+    pub(crate) async fn indexed(&self) -> (u64, IndexCounts) {
+        loop {
+            let changed = self.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (published, _) = self.published.read().await.snapshot();
+            if published.preparation.is_none()
+                && published.epoch == self.validation.observed_epoch()
+            {
+                return (published.epoch, IndexCounts::capture(&published.reads));
+            }
+            drop(published);
+            changed.await;
+        }
+    }
+
+    /// The epoch and the counts of the publication when it holds the files on disk now.
+    ///
+    /// The observed epoch alone does not say so: after a checkout the watch may report the
+    /// changed files later than the `HEAD` move. This compares the files with the
+    /// publication as a read does. When they differ, it asks for the rebuild a read asks for,
+    /// which names the changed files, and answers nothing.
+    pub(crate) async fn live_index(&self) -> Option<(u64, IndexCounts)> {
+        let (published, _) = self.published.read().await.snapshot();
+        if published.preparation.is_some() || published.epoch != self.validation.observed_epoch() {
+            return None;
+        }
+        let (tree, configuration) = match self.capture_tree(&published).await {
+            Ok(captured) => captured,
+            Err(error) => {
+                rift_tracing::debug!(
+                    component = "index",
+                    operation = "worktree.indexing",
+                    %error,
+                    "the files could not be compared with the publication"
+                );
+                return None;
+            }
+        };
+        let configuration_matches = configuration == published.configuration.fingerprint;
+        if tree.is_current() && configuration_matches {
+            return Some((published.epoch, IndexCounts::capture(&published.reads)));
+        }
+        if published.epoch == self.validation.observed_epoch() {
+            let asked = self
+                .request_rebuild(
+                    &published,
+                    tree.changes(),
+                    configuration_matches,
+                    rift_protocol::error::ErrorPhase::Read,
+                    1,
+                )
+                .await;
+            if asked.is_err() {
+                rift_tracing::debug!(
+                    component = "index",
+                    operation = "worktree.indexing",
+                    "the rebuild of the changed files could not be asked for"
+                );
+            }
+        }
+        None
     }
 
     /// How far the build of the publication stands, for the background indexing of a

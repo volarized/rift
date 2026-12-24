@@ -9165,6 +9165,44 @@ done
         Ok(())
     }
 
+    /// A checkout the watch has not reported leaves the observed epoch as it was: the
+    /// publication is not taken for the index of the new commit, and its rebuild is asked for.
+    #[tokio::test]
+    async fn an_unreported_checkout_is_not_the_served_index() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        super::hermetic_workspace(root, "")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(root);
+        rift_history::fixture::commit_all(root, "one function");
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon() {}\npub fn lantern() {}\n",
+        )?;
+        rift_history::fixture::commit_all(root, "two functions");
+        rift_history::fixture::git(root, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let assembled = unsupervised_server(root).await?;
+        let server = &assembled.server;
+        let (epoch, _) = server.live_index().await.ok_or("the index is live")?;
+
+        rift_history::fixture::git(root, &["checkout", "-q", "--detach", "HEAD@{1}"]);
+        assert_eq!(server.indexed().await.0, epoch, "nothing reported the move");
+        assert!(server.live_index().await.is_none());
+        assert!(
+            server.validation.observed_epoch() > epoch,
+            "a rebuild is asked"
+        );
+        assert!(
+            !server
+                .validation
+                .take_pending()
+                .work
+                .covers_whole_workspace(),
+            "the rebuild names the changed file"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_capture_movement_names_the_recorded_files_and_the_configuration_file() -> TestResult
     {

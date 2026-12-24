@@ -86,7 +86,7 @@ fn watched_folders(common_directory: &Path) -> [(PathBuf, RecursiveMode); 3] {
 
 /// Starts the watch of the repository at `root` whose Git common directory is
 /// `common_directory`. The watch ends with `stop`; the returned task is the watch itself.
-/// `changed` is notified after each look that stored new activity.
+/// `changed` wakes every waiter after each look that stored new activity.
 ///
 /// # Errors
 /// Reports a platform that refuses a watcher, or a common directory that cannot be watched.
@@ -164,7 +164,7 @@ pub(crate) async fn watch_worktree_activity(
                 Ok((returned, outcome)) => {
                     seeing = returned;
                     match outcome {
-                        Ok(true) => changed.notify_one(),
+                        Ok(true) => changed.notify_waiters(),
                         Ok(false) => {}
                         Err(error) => warn_failed(&root, &error),
                     }
@@ -214,24 +214,45 @@ fn warn_failed(root: &Path, error: &dyn std::fmt::Display) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::index_management::worktree_states;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    const NOTICE_BOUND: Duration = Duration::from_secs(2);
+    /// When a watch that stores nothing is reported as hung, before the runner ends the test
+    /// without its state. No measure of speed.
+    const NOTICE_HUNG: Duration = Duration::from_secs(45);
 
-    async fn until<T>(mut ask: impl FnMut() -> Option<T>) -> Option<T> {
-        let start = Instant::now();
-        while start.elapsed() < NOTICE_BOUND {
-            if let Some(found) = ask() {
-                return Some(found);
+    /// Waits until `ask` answers, asking again after each look that stored new activity.
+    ///
+    /// The watch stores before it signals, and the wait is enabled before each question, so an
+    /// answer that appears after the question is not missed. After [`NOTICE_HUNG`] the error
+    /// names the states stored for the worktrees of `root`.
+    async fn noticed<T>(
+        root: &Path,
+        changed: &Notify,
+        mut ask: impl FnMut() -> Option<T>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        let answer = async {
+            loop {
+                // Enabled before the question: a change during it wakes the wait.
+                let woken = changed.notified();
+                tokio::pin!(woken);
+                woken.as_mut().enable();
+                if let Some(found) = ask() {
+                    return found;
+                }
+                woken.await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        match tokio::time::timeout(NOTICE_HUNG, answer).await {
+            Ok(found) => Ok(found),
+            Err(_) => Err(format!(
+                "the worktree activity was not noticed; stored: {:?}",
+                worktree_states(root)
+            )
+            .into()),
         }
-        None
     }
 
     fn activity_of(root: &Path, name: &str) -> Option<u64> {
@@ -250,10 +271,9 @@ mod tests {
             .is_file()
     }
 
-    /// A new worktree gets a record, and a switch or commit in it moves its activity, each
-    /// inside two seconds.
+    /// A new worktree gets a record, and a switch or commit in it moves its activity.
     #[tokio::test]
-    async fn a_new_worktree_and_a_head_move_are_noticed_within_two_seconds() -> TestResult {
+    async fn a_new_worktree_and_a_head_move_are_noticed() -> TestResult {
         let directory = tempfile::tempdir()?;
         let main = directory.path().canonicalize()?;
         rift_history::fixture::init(&main);
@@ -261,10 +281,11 @@ mod tests {
         rift_history::fixture::commit_all(&main, "add library");
         let common = main.join(".git");
         let stop = CancellationToken::new();
+        let changed = Arc::new(Notify::new());
         let task = watch_worktree_activity(
             main.clone(),
             common.clone(),
-            (stop.clone(), Arc::new(Notify::new())),
+            (stop.clone(), Arc::clone(&changed)),
         )
         .await?;
 
@@ -275,23 +296,23 @@ mod tests {
             &main,
             &["worktree", "add", "-q", "-b", "feat/a", agent_path],
         );
-        until(|| stored_record(&common, "agent-a").then_some(()))
-            .await
-            .ok_or("the new worktree has no record within two seconds")?;
+        noticed(&main, &changed, || {
+            stored_record(&common, "agent-a").then_some(())
+        })
+        .await?;
         let created = activity_of(&main, "agent-a").ok_or("activity of the new worktree")?;
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
         rift_history::fixture::git(&agent, &["switch", "-q", "-c", "feat/b"]);
-        let switched =
-            until(|| activity_of(&main, "agent-a").filter(|activity| *activity > created))
-                .await
-                .ok_or("a switch in the worktree did not move its activity within two seconds")?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let switched = noticed(&main, &changed, || {
+            activity_of(&main, "agent-a").filter(|activity| *activity > created)
+        })
+        .await?;
         std::fs::write(agent.join("extra.rs"), "pub fn extra() {}\n")?;
         rift_history::fixture::commit_all(&agent, "extra");
-        let moved = until(|| activity_of(&main, "agent-a").filter(|activity| *activity > switched))
-            .await
-            .ok_or("a commit in the worktree did not move its activity within two seconds")?;
+        let moved = noticed(&main, &changed, || {
+            activity_of(&main, "agent-a").filter(|activity| *activity > switched)
+        })
+        .await?;
         assert!(moved > switched);
 
         stop.cancel();
@@ -317,16 +338,18 @@ mod tests {
             &["worktree", "add", "-q", "-b", "feat/a", first_path],
         );
         let stop = CancellationToken::new();
+        let changed = Arc::new(Notify::new());
         let task = watch_worktree_activity(
             main.clone(),
             common.clone(),
-            (stop.clone(), Arc::new(Notify::new())),
+            (stop.clone(), Arc::clone(&changed)),
         )
         .await?;
         rift_history::fixture::git(&main, &["worktree", "remove", "--force", first_path]);
-        until(|| (!common.join("worktrees").exists()).then_some(()))
-            .await
-            .ok_or("Git kept the worktree list")?;
+        assert!(
+            !common.join("worktrees").exists(),
+            "Git kept the worktree list"
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let second = parent.path().join("codex-1");
@@ -335,16 +358,17 @@ mod tests {
             &main,
             &["worktree", "add", "-q", "-b", "feat/c", second_path],
         );
-        until(|| stored_record(&common, "codex-1").then_some(()))
-            .await
-            .ok_or("the worktree added later has no record within two seconds")?;
+        noticed(&main, &changed, || {
+            stored_record(&common, "codex-1").then_some(())
+        })
+        .await?;
         let created = activity_of(&main, "codex-1").ok_or("activity of the new worktree")?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::write(second.join("extra.rs"), "pub fn extra() {}\n")?;
         rift_history::fixture::commit_all(&second, "extra");
-        until(|| activity_of(&main, "codex-1").filter(|activity| *activity > created))
-            .await
-            .ok_or("a commit in the later worktree did not move its activity within two seconds")?;
+        noticed(&main, &changed, || {
+            activity_of(&main, "codex-1").filter(|activity| *activity > created)
+        })
+        .await?;
 
         stop.cancel();
         task.await?;

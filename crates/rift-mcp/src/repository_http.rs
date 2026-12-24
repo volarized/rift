@@ -171,6 +171,7 @@ async fn serve_repository(
         checkout,
         lanes,
         stop: stop.clone(),
+        worktree_changes: Arc::default(),
         idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
         workspaces_max: usize::try_from(server_configuration.workspaces).unwrap_or(1),
         build_gate: AsyncMutex::new(()),
@@ -180,8 +181,8 @@ async fn serve_repository(
         restart: ServerRestart::default(),
     });
     registry.route_server_records();
-    let worktree_changes = start_worktree_activity(&registry, &stop).await;
-    start_background_indexing(&registry, indexing, worktree_changes);
+    start_worktree_activity(&registry, &stop).await;
+    start_background_indexing(&registry, indexing);
     let router =
         authenticated_repository_router(Arc::clone(&registry), &token, check, &stop, &idle);
     let serving = tokio::spawn(
@@ -226,35 +227,29 @@ async fn serve_repository(
     })
 }
 
-/// Starts the worktree activity watch. A repository whose control folders cannot be watched
-/// serves without worktree activity; the watch ends with `stop` and nothing joins it.
 /// Starts the indexing of the newest worktrees; the task ends with the stop it waits on and
 /// nothing joins it.
 fn start_background_indexing(
     registry: &Arc<RepositoryWorkspaceRegistry>,
     indexing: BackgroundIndexing,
-    changed: Arc<tokio::sync::Notify>,
 ) {
     #[cfg(not(windows))]
     if indexing == BackgroundIndexing::On {
-        drop(tokio::spawn(
-            Arc::clone(registry).index_newest_worktrees(changed),
-        ));
+        drop(tokio::spawn(Arc::clone(registry).index_newest_worktrees()));
     }
     #[cfg(windows)]
-    let _ = (registry, indexing, changed);
+    let _ = (registry, indexing);
 }
 
-/// The returned signal fires when a new worktree or a `HEAD` move stored new activity.
-async fn start_worktree_activity(
-    registry: &RepositoryWorkspaceRegistry,
-    stop: &CancellationToken,
-) -> Arc<tokio::sync::Notify> {
-    let changed = Arc::new(tokio::sync::Notify::new());
+/// Starts the worktree activity watch, which wakes the waiters of
+/// [`RepositoryWorkspaceRegistry::worktree_changes`]. A repository whose control folders
+/// cannot be watched serves without worktree activity; the watch ends with `stop` and nothing
+/// joins it.
+async fn start_worktree_activity(registry: &RepositoryWorkspaceRegistry, stop: &CancellationToken) {
     match crate::worktree_activity::watch_worktree_activity(
         registry.authority_root.clone(),
         registry.common_directory.clone(),
-        (stop.clone(), Arc::clone(&changed)),
+        (stop.clone(), Arc::clone(&registry.worktree_changes)),
     )
     .await
     {
@@ -266,7 +261,6 @@ async fn start_worktree_activity(
             "worktree activity is not watched"
         ),
     }
-    changed
 }
 
 /// One workspace's service and exclusive workspace-election lease.
@@ -308,6 +302,8 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     checkout: BuildCheckout,
     lanes: WorkerLanes,
     stop: CancellationToken,
+    /// Wakes its waiters when a new worktree or a `HEAD` move stored new activity.
+    worktree_changes: Arc<tokio::sync::Notify>,
     idle_timeout: Duration,
     workspaces_max: usize,
     /// The index states the served worktrees publish, which a worktree admitted later
@@ -588,7 +584,7 @@ impl RepositoryWorkspaceRegistry {
                 operation = "repository.workspace",
                 workspace = named,
                 async {
-                    cell.get_or_try_init(|| self.build_workspace(root.clone()))
+                    cell.get_or_try_init(|| self.build_read_workspace(root.clone()))
                         .await
                 }
             )
@@ -868,8 +864,9 @@ impl RepositoryWorkspaceRegistry {
             );
             return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping"));
         }
-        self.workspaces.lock().await.remove(root);
+        // Stored before the place frees: a later build of this worktree stores its state after.
         self.store_left(root).await;
+        self.workspaces.lock().await.remove(root);
         rift_tracing::info!(
             component = "mcp",
             root = %root.display(),
@@ -898,6 +895,21 @@ impl RepositoryWorkspaceRegistry {
                  rift.toml of the main worktree only"
             );
         }
+    }
+
+    /// Builds the workspace a request asked for and stores its index as the worktree's state
+    /// once it is ready. The task ends with the workspace's stop; nothing joins it.
+    async fn build_read_workspace(
+        &self,
+        root: PathBuf,
+    ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
+        let workspace = self.build_workspace(root.clone()).await?;
+        drop(tokio::spawn(crate::worktree_indexing::record_served_index(
+            (self.authority_root.clone(), root),
+            workspace.server.clone(),
+            (workspace.stop.clone(), Arc::clone(&self.worktree_changes)),
+        )));
+        Ok(workspace)
     }
 
     async fn build_workspace(
@@ -1132,19 +1144,23 @@ impl RepositoryWorkspaceRegistry {
     /// no request behind them: one build at a time through the collection gate at its
     /// background priority, the newest activity first. A worktree whose stored state
     /// matches its `HEAD` and working tree is not built. A worktree is tried again only
-    /// when its activity moves: a new worktree or a `HEAD` move, which `changed` signals,
-    /// goes before the ones waiting. Ends with the server's stop.
+    /// when its activity moves: a new worktree or a `HEAD` move, which `worktree_changes`
+    /// signals, goes before the ones waiting. Ends with the server's stop.
     #[cfg(not(windows))]
-    async fn index_newest_worktrees(self: Arc<Self>, changed: Arc<tokio::sync::Notify>) {
+    async fn index_newest_worktrees(self: Arc<Self>) {
         let mut tried = std::collections::BTreeMap::new();
         loop {
+            // Enabled before the plan reads the worktrees: a change during it wakes the wait.
+            let changed = self.worktree_changes.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let next = self.next_unindexed(&tried).await;
             let wanted = match next {
                 Ok(Some(wanted)) => wanted,
                 Ok(None) => {
                     tokio::select! {
                         () = self.stop.cancelled() => return,
-                        () = changed.notified() => continue,
+                        () = changed.as_mut() => continue,
                     }
                 }
                 Err(error) => {
@@ -1156,7 +1172,7 @@ impl RepositoryWorkspaceRegistry {
                     );
                     tokio::select! {
                         () = self.stop.cancelled() => return,
-                        () = changed.notified() => continue,
+                        () = changed.as_mut() => continue,
                     }
                 }
             };
@@ -1168,7 +1184,7 @@ impl RepositoryWorkspaceRegistry {
                 Err(refusal) if refusal != WORKSPACE_NOT_OLDER => {
                     tokio::select! {
                         () = self.stop.cancelled() => return,
-                        () = changed.notified() => {}
+                        () = changed.as_mut() => {}
                         () = tokio::time::sleep(Duration::from_secs(1)) => {}
                     }
                 }
@@ -1258,6 +1274,7 @@ impl RepositoryWorkspaceRegistry {
         let _active = workspace.activity.begin_background();
         workspace.server.supervise_unasked().await;
         let mut stored = None;
+        let mut looks = 0;
         loop {
             let progress = workspace.server.background_progress().await;
             let state = match progress {
@@ -1265,10 +1282,16 @@ impl RepositoryWorkspaceRegistry {
                     self.store_state(wanted, WorktreeState::NotIndexed).await;
                     return Ok(());
                 }
-                BackgroundProgress::Ready(counts) => {
-                    let totals = (counts.symbols, counts.edges);
-                    self.store_indexed(wanted, totals).await;
-                    return Ok(());
+                BackgroundProgress::Ready(served) => {
+                    looks += 1;
+                    let live = workspace.server.live_index().await;
+                    if live.is_some() || looks == crate::worktree_indexing::LOOKS_MAX {
+                        let counts = live.map_or(served, |(_, counts)| counts);
+                        let totals = (counts.symbols, counts.edges);
+                        self.store_indexed(wanted, totals).await;
+                        return Ok(());
+                    }
+                    WorktreeState::Indexing { percent: 99 }
                 }
                 BackgroundProgress::Preparing { percent } => WorktreeState::Indexing { percent },
             };
@@ -1307,20 +1330,8 @@ impl RepositoryWorkspaceRegistry {
     async fn store_left(&self, root: &Path) {
         let repository = self.authority_root.clone();
         let root = root.to_path_buf();
-        self.store_record(move || {
-            let Some(entry) = crate::index_management::worktree_states(&repository)?
-                .into_iter()
-                .find(|entry| entry.root == root)
-            else {
-                return Ok(());
-            };
-            crate::index_management::set_worktree_state(
-                &repository,
-                (entry.name.as_deref(), entry.created),
-                crate::index_management::WorktreeState::NotIndexed,
-            )
-        })
-        .await;
+        self.store_record(move || crate::worktree_indexing::store_left(&repository, &root))
+            .await;
     }
 
     async fn store_record(&self, write: impl FnOnce() -> Result<(), RiftError> + Send + 'static) {
@@ -3950,6 +3961,127 @@ mod tests {
         stop_server(server).await
     }
 
+    /// A read that has a worktree indexed stores it as indexed at its commit, with background
+    /// indexing off, and a commit in it is stored too; a worktree no request names stays not
+    /// indexed.
+    #[tokio::test]
+    async fn a_read_stores_its_worktree_as_indexed() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let state = |root: &Path| -> Result<WorktreeState, Box<dyn std::error::Error>> {
+            worktree_states(&main)?
+                .into_iter()
+                .find(|entry| entry.root == root)
+                .map(|entry| entry.state)
+                .ok_or_else(|| "the worktree is listed".into())
+        };
+        let head = || -> Result<String, Box<dyn std::error::Error>> {
+            Ok(rift_history::Repository::open(&linked)?
+                .resolve("HEAD")?
+                .commit_id())
+        };
+        let answer = repository_symbol(&server, &linked, "cedar").await?;
+        assert_repository_symbol(&answer, "cedar")?;
+        for commit in [false, true] {
+            if commit {
+                rift_history::fixture::commit_all(&linked, "rename amber");
+            }
+            let head = head()?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let stored = state(&linked)?;
+                if let WorktreeState::Indexed {
+                    head: indexed,
+                    symbols,
+                    ..
+                } = &stored
+                    && *indexed == head
+                {
+                    assert!(*symbols > 0, "{stored:?}");
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the read worktree is not stored as indexed at {head}: {stored:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert_eq!(state(&main)?, WorktreeState::NotIndexed);
+        stop_server(server).await
+    }
+
+    /// After a checkout the stored counts are those of the index of the new commit, not of
+    /// the index served before it.
+    #[tokio::test]
+    async fn a_checkout_stores_the_counts_of_its_own_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let head = || -> Result<String, Box<dyn std::error::Error>> {
+            Ok(rift_history::Repository::open(&linked)?
+                .resolve("HEAD")?
+                .commit_id())
+        };
+        rift_history::fixture::commit_all(&linked, "one function");
+        let few = head()?;
+        std::fs::write(
+            linked.join("lib.rs"),
+            "pub fn cedar() {}\npub fn birch() {}\npub fn maple() {}\npub fn rowan() {}\n",
+        )?;
+        rift_history::fixture::commit_all(&linked, "four functions");
+        let many = head()?;
+        rift_history::fixture::git(&linked, &["checkout", "-q", "--detach", &few]);
+
+        let server = repository_server(&main).await?;
+        let answer = repository_symbol(&server, &linked, "cedar").await?;
+        assert_repository_symbol(&answer, "cedar")?;
+        let mut stored = Vec::new();
+        for commit in [&few, &many] {
+            if commit == &many {
+                rift_history::fixture::git(&linked, &["checkout", "-q", "--detach", &many]);
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let state = worktree_states(&main)?
+                    .into_iter()
+                    .find(|entry| entry.root == linked)
+                    .ok_or("the worktree is listed")?
+                    .state;
+                if let WorktreeState::Indexed { head, symbols, .. } = &state
+                    && head == commit
+                {
+                    stored.push(*symbols);
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the worktree is not stored as indexed at {commit}: {state:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("a repository server")?;
+        let cell = Arc::clone(
+            registry
+                .workspaces
+                .lock()
+                .await
+                .get(&linked)
+                .ok_or("the linked worktree is served")?,
+        );
+        let (_, counts) = cell.get().ok_or("built")?.server.indexed().await;
+        assert_eq!(stored[1], counts.symbols);
+        assert!(stored[1] > stored[0], "{stored:?}");
+        stop_server(server).await
+    }
+
     /// A read naming a worktree whose background build waits raises that build to asked
     /// priority, and answers within the readiness timeout once the hold drops.
     #[tokio::test]
@@ -4372,6 +4504,7 @@ mod tests {
             checkout: BuildCheckout::Unversioned,
             stop: CancellationToken::new(),
             build_gate: tokio::sync::Mutex::new(()),
+            worktree_changes: Arc::default(),
             release_gate: tokio::sync::Mutex::new(()),
             workspaces: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped_readings: std::sync::Mutex::default(),
