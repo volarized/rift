@@ -3,7 +3,8 @@
 //! one leaves, a worktree with a read in progress stays, and a read of a worktree beyond the
 //! limit is served. The order of leaving is the latest activity (D13): a read, a sync and a
 //! `HEAD` move each make a worktree newest, and an old worktree an agent reads stays while a
-//! newer idle one leaves. The files are one line each, so every build is short.
+//! newer idle one leaves. The order cases run nine worktrees under a limit of six: the rule
+//! does not depend on the size. The files are one line each, so every build is short.
 
 use crate::global_api;
 use crate::hermetic_search;
@@ -33,6 +34,13 @@ const WAIT_MAX: Duration = Duration::from_secs(40);
 /// Linked worktrees at the start: with the main worktree, nineteen.
 const LINKED: usize = 18;
 
+/// The `[server] workspaces` of the order cases: the main worktree and five linked ones, so
+/// a worktree made newest stays beside the three that arrive after it.
+const ORDER_LIMIT: usize = 6;
+
+/// Linked worktrees at the start of an order case.
+const ORDER_LINKED: usize = 8;
+
 fn name(number: usize) -> String {
     format!("w{number:02}")
 }
@@ -55,14 +63,16 @@ fn add_worktree(main: &Path, parent: &Path, number: usize) -> TestResult<PathBuf
     Ok(std::fs::canonicalize(path)?)
 }
 
-fn configure_repository(main: &Path) -> TestResult {
+/// Configures the repository at `main`; `workspaces` of `None` keeps the default limit.
+fn configure_repository(main: &Path, workspaces: Option<usize>) -> TestResult {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     drop(listener);
+    let limit = workspaces.map_or_else(String::new, |count| format!("workspaces = {count}\n"));
     std::fs::write(
         main.join("rift.toml"),
         format!(
-            "{}[server]\nport = {port}\n",
+            "{}[server]\nport = {port}\n{limit}",
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
@@ -192,7 +202,7 @@ async fn await_running(port: u16, count: u64) -> TestResult {
     }
 }
 
-/// A served repository of nineteen worktrees, the main one and eighteen linked.
+/// A served repository: the main worktree and its linked ones.
 struct Served {
     _directory: tempfile::TempDir,
     main: PathBuf,
@@ -205,19 +215,31 @@ struct Served {
 }
 
 impl Served {
+    /// Eighteen linked worktrees under the default limit.
     async fn start() -> TestResult<Self> {
+        Self::start_with(LINKED, None).await
+    }
+
+    /// The repository of an order case, once its newest worktrees are held.
+    async fn start_order() -> TestResult<Self> {
+        let served = Self::start_with(ORDER_LINKED, Some(ORDER_LIMIT)).await?;
+        await_held(&served.client, &expected(OLDEST..=ORDER_LINKED)).await?;
+        Ok(served)
+    }
+
+    async fn start_with(linked: usize, workspaces: Option<usize>) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let main = directory.path().join("example-project");
         std::fs::create_dir(&main)?;
         init(&main);
         std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
-        configure_repository(&main)?;
+        configure_repository(&main, workspaces)?;
         commit_all(&main, "add source");
         let main = std::fs::canonicalize(main)?;
         let parent = directory.path().join("trees");
         std::fs::create_dir(&parent)?;
         let mut roots = Vec::new();
-        for number in 1..=LINKED {
+        for number in 1..=linked {
             roots.push(add_worktree(&main, &parent, number)?);
         }
         let serving =
@@ -356,8 +378,8 @@ async fn the_newest_worktrees_stay_indexed_as_worktrees_come_and_reads_arrive() 
     served.stop().await
 }
 
-/// The oldest worktree the start holds, and the one an activity makes newest.
-const OLDEST: usize = LINKED - (LIMIT - 1) + 1;
+/// The oldest worktree an order case holds at its start, and the one an activity makes newest.
+const OLDEST: usize = ORDER_LINKED - (ORDER_LIMIT - 1) + 1;
 
 /// After the activity on `OLDEST`, a new worktree is admitted: the oldest idle worktree
 /// leaves, which is the next one, and `OLDEST` stays.
@@ -371,8 +393,7 @@ async fn assert_oldest_stays(served: &mut Served) -> TestResult {
 
 #[tokio::test]
 async fn a_read_makes_a_worktree_newest() -> TestResult {
-    let mut served = Served::start().await?;
-    await_held(&served.client, &initial()).await?;
+    let mut served = Served::start_order().await?;
     served.read(OLDEST).await?;
     assert_oldest_stays(&mut served).await?;
     served.stop().await
@@ -380,8 +401,7 @@ async fn a_read_makes_a_worktree_newest() -> TestResult {
 
 #[tokio::test]
 async fn a_sync_makes_a_worktree_newest() -> TestResult {
-    let mut served = Served::start().await?;
-    await_held(&served.client, &initial()).await?;
+    let mut served = Served::start_order().await?;
     served.sync(OLDEST).await?;
     assert_oldest_stays(&mut served).await?;
     served.stop().await
@@ -389,8 +409,7 @@ async fn a_sync_makes_a_worktree_newest() -> TestResult {
 
 #[tokio::test]
 async fn a_head_move_makes_a_worktree_newest() -> TestResult {
-    let mut served = Served::start().await?;
-    await_held(&served.client, &initial()).await?;
+    let mut served = Served::start_order().await?;
     git(
         served.root(OLDEST),
         &["commit", "--allow-empty", "-q", "-m", "move head"],
@@ -401,8 +420,7 @@ async fn a_head_move_makes_a_worktree_newest() -> TestResult {
 
 #[tokio::test]
 async fn an_old_worktree_that_an_agent_reads_stays_while_a_newer_idle_one_leaves() -> TestResult {
-    let mut served = Served::start().await?;
-    await_held(&served.client, &initial()).await?;
+    let mut served = Served::start_order().await?;
     // The oldest worktree of all is beyond the limit; its read brings it back and the oldest
     // held one leaves.
     served.read(1).await?;
