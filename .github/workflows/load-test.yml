@@ -264,6 +264,8 @@ jobs:
           rustup target add "${{ matrix.target }}"
           rustup component add rust-src
           rustc --print host-tuple | grep -Fx "${{ matrix.target }}"
+      - name: Install Rust sources for MCP tests
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # The R2 secrets reach this step alone, and the sccache server it starts
       # holds them for every later compile. The Actions scope holds the write
       # pair and the Dependabot scope the read pair; a fork receives neither.
