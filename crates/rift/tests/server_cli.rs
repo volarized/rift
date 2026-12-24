@@ -1026,15 +1026,15 @@ fn server_table(port: u16) -> String {
     format!("{PROBES_DISABLED}[server]\nidle_timeout = \"60s\"\nport = {port}\n")
 }
 
-/// A repository whose first index build outlasts the stops below: the large fixture,
-/// committed, so its server serves through the repository's election and builds each
-/// workspace on its first request.
-fn slow_first_build_repository() -> TestResult<tempfile::TempDir> {
-    let directory = workspace()?;
-    write_large_fixture(directory.path())?;
-    rift_history::fixture::init(directory.path());
-    rift_history::fixture::commit_all(directory.path(), "add the workspace");
-    Ok(directory)
+/// Makes the workspace at `root` a repository whose first index build outlasts the stops
+/// below. The commit holds the small workspace alone, so its server serves through the
+/// repository's election and builds each workspace on its first request. The large fixture
+/// comes after it and stays untracked: the index reads the files of the worktree, and
+/// Git has no thousands of files to store.
+fn slow_first_build_repository(root: &Path) -> TestResult {
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    write_large_fixture(root)
 }
 
 /// Longest wait for one request that builds a workspace before it answers.
@@ -1104,10 +1104,11 @@ fn require_first_build_running(serving: &ServerLock) -> TestResult {
 /// A stop ends the first index build and releases the serving process within the stop wait.
 #[test]
 fn stop_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
-    let directory = slow_first_build_repository()?;
+    let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
+    slow_first_build_repository(root)?;
     require_success(&rift(root, &["server", "start"])?, "start")?;
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
@@ -1130,10 +1131,11 @@ fn stop_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestR
 /// A restart ends the first index build within the stop wait and applies the new port.
 #[test]
 fn restart_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
-    let directory = slow_first_build_repository()?;
+    let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
+    slow_first_build_repository(root)?;
     require_success(&rift(root, &["server", "start"])?, "start")?;
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
@@ -1164,10 +1166,11 @@ fn restart_during_the_first_index_build_finishes_within_the_stop_timeout() -> Te
 /// and starts a new server with the written value.
 #[test]
 fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
-    let directory = slow_first_build_repository()?;
+    let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
+    slow_first_build_repository(root)?;
     require_success(&rift(root, &["server", "start"])?, "start")?;
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
