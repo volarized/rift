@@ -287,56 +287,64 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
     } else {
         (root, repository.path().to_path_buf())
     };
-    let (client, task) = workspace_client::served_root(&root).await?;
-    let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
-    let middle = captured_seed(&client, "middle", JAVASCRIPT_PATH).await?;
-    let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
-    let (answer, _warnings) = populated_answer(
-        &client,
-        "flows",
-        &serde_json::json!({ "from": entry, "to": finish }),
-    )
-    .await?;
-    let expected_flows = ["calls", "reads"]
-        .into_iter()
-        .flat_map(|middle_kind| {
-            let (entry, middle, finish) = (&entry, &middle, &finish);
-            ["calls", "reads"].map(|finish_kind| {
-                serde_json::json!({"steps": [
-                    {"symbol": entry, "path": JAVASCRIPT_PATH, "line": 2},
-                    {"symbol": middle, "kind": middle_kind, "path": JAVASCRIPT_PATH, "line": 3},
-                    {"symbol": finish, "kind": finish_kind, "path": JAVASCRIPT_PATH, "line": 4}
-                ]})
+    let reads = async {
+        let (client, task) = workspace_client::served_root(&root).await?;
+        let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
+        let middle = captured_seed(&client, "middle", JAVASCRIPT_PATH).await?;
+        let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
+        let (answer, _warnings) = populated_answer(
+            &client,
+            "flows",
+            &serde_json::json!({ "from": entry, "to": finish }),
+        )
+        .await?;
+        let expected_flows = ["calls", "reads"]
+            .into_iter()
+            .flat_map(|middle_kind| {
+                let (entry, middle, finish) = (&entry, &middle, &finish);
+                ["calls", "reads"].map(|finish_kind| {
+                    serde_json::json!({"steps": [
+                        {"symbol": entry, "path": JAVASCRIPT_PATH, "line": 2},
+                        {"symbol": middle, "kind": middle_kind, "path": JAVASCRIPT_PATH, "line": 3},
+                        {"symbol": finish, "kind": finish_kind, "path": JAVASCRIPT_PATH, "line": 4}
+                    ]})
+                })
             })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        answer,
-        serde_json::json!({
-            "from": entry,
-            "to": finish,
-            "revision": answer["revision"],
-            "context": answer_context(
-                &answer,
-                if linked { "worktree=agent-a" } else { "worktree=." },
-                &checkout
-            )?,
-            "flows": expected_flows,
-            "page": 1
-        })
-    );
-    for step in answer["flows"]
-        .as_array()
-        .ok_or("the answer lists flows")?
-        .iter()
-        .flat_map(|flow| flow["steps"].as_array().into_iter().flatten())
-    {
-        let path = step["path"].as_str().ok_or("a step names its path")?;
-        assert_eq!(std::fs::read_to_string(root.join(path))?, JAVASCRIPT_SOURCE);
+            .collect::<Vec<_>>();
+        assert_eq!(
+            answer,
+            serde_json::json!({
+                "from": entry,
+                "to": finish,
+                "revision": answer["revision"],
+                "context": answer_context(
+                    &answer,
+                    if linked { "worktree=agent-a" } else { "worktree=." },
+                    &checkout
+                )?,
+                "flows": expected_flows,
+                "page": 1
+            })
+        );
+        for step in answer["flows"]
+            .as_array()
+            .ok_or("the answer lists flows")?
+            .iter()
+            .flat_map(|flow| flow["steps"].as_array().into_iter().flatten())
+        {
+            let path = step["path"].as_str().ok_or("a step names its path")?;
+            assert_eq!(std::fs::read_to_string(root.join(path))?, JAVASCRIPT_SOURCE);
+        }
+        client.cancel().await?;
+        task.await?;
+        TestResult::Ok(())
+    };
+    if linked {
+        let folder = std::fs::canonicalize(&checkout)?.display().to_string();
+        workspace_client::READ_WORKTREE.scope(folder, reads).await
+    } else {
+        reads.await
     }
-    client.cancel().await?;
-    task.await?;
-    Ok(())
 }
 
 #[tokio::test]

@@ -59,25 +59,23 @@ pub enum Worktree {
     Main,
     /// A Git worktree by its name, such as `agent-a`.
     Name(String),
-    /// An absolute path to a folder inside a worktree.
+    /// A file or folder path. Resolution requires an absolute path inside a worktree.
     Path(String),
 }
 
 impl Worktree {
-    fn parse(value: &str) -> Result<Self, RiftError> {
+    fn parse(value: &str) -> Self {
         if value == MAIN_WORKTREE {
-            return Ok(Self::Main);
+            return Self::Main;
         }
-        if value.starts_with('/') || std::path::Path::new(value).is_absolute() {
-            return Ok(Self::Path(value.to_owned()));
+        if std::path::Path::new(value).is_absolute() || value.contains(['/', '\\']) || value == ".."
+        {
+            return Self::Path(value.to_owned());
         }
-        if value.contains(['/', '\\']) || value == ".." {
-            return Err(invalid(WORKTREE_KEY, "relative_path"));
-        }
-        Ok(Self::Name(value.to_owned()))
+        Self::Name(value.to_owned())
     }
 
-    /// The worktree as a context writes it: `.`, a Git worktree name, or a folder.
+    /// The worktree as a context writes it: `.`, a Git worktree name, or a path.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
@@ -229,7 +227,7 @@ impl ReadContext {
             return Err(invalid(key, "control"));
         }
         match key {
-            WORKTREE_KEY => self.worktree = Worktree::parse(value)?,
+            WORKTREE_KEY => self.worktree = Worktree::parse(value),
             REVISION_KEY => {
                 accept_revision(value)?;
                 self.revision = Some(value.to_owned());

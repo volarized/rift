@@ -102,11 +102,8 @@ fn a_worktree_resolves_by_name_and_by_a_folder_inside_it() {
     let folder = fixture.agent().join("src");
 
     let by_name = fixture.resolve("worktree=agent-a");
-    let by_folder = resolve_context(
-        &fixture.root,
-        &ReadContext::default().with_worktree(Worktree::Path(folder.display().to_string())),
-    )
-    .expect("folder context");
+    let by_folder = fixture.resolve(&format!("worktree={}", folder.display()));
+    let by_file = fixture.resolve(&format!("worktree={}", folder.join("lib.rs").display()));
     let main_folder = resolve_context(
         &fixture.agent(),
         &ReadContext::default().with_worktree(Worktree::Path(fixture.root.display().to_string())),
@@ -114,12 +111,112 @@ fn a_worktree_resolves_by_name_and_by_a_folder_inside_it() {
     .expect("main folder context");
 
     assert_eq!(by_name, by_folder);
+    assert_eq!(by_name, by_file);
     assert_eq!(by_folder.worktree().root(), fixture.agent());
     assert_eq!(by_folder.worktree().branch(), Some("feat/toml-errors"));
     assert_eq!(by_folder.context().value(), "worktree=agent-a");
     assert_eq!(main_folder.worktree().worktree(), &Worktree::Main);
     let codex = fixture.resolve("worktree=codex-1");
     assert_eq!(codex.worktree().branch(), None);
+}
+
+#[test]
+fn relative_and_outside_worktree_paths_list_every_worktree() {
+    let fixture = Fixture::new();
+    let outside = tempfile::tempdir().expect("outside folder");
+    let listed = worktree_rows(
+        &rift_history::Repository::open(&fixture.root)
+            .expect("repository")
+            .worktrees()
+            .expect("worktrees")
+            .iter()
+            .map(super::ContextWorktree::from_git)
+            .collect::<Vec<_>>(),
+    );
+
+    for path in [
+        "./lib.rs".to_owned(),
+        "../agent-a".to_owned(),
+        ".claude/worktrees/agent-a/src/lib.rs".to_owned(),
+        outside.path().display().to_string(),
+        fixture.root.join("missing.rs").display().to_string(),
+    ] {
+        let context = ReadContext::parse(&format!("worktree={path}")).expect("path context");
+        let error = resolve_context(&fixture.root, &context).expect_err("path refused");
+        assert_eq!(
+            error.slug().as_str(),
+            "rift.server.context_worktree_unknown"
+        );
+        assert_eq!(
+            error.message(),
+            format!(
+                "There is no worktree {path} in this repository. Available worktrees are:\n\n{listed}"
+            )
+        );
+    }
+}
+
+#[test]
+fn worktrees_with_the_same_folder_name_resolve_by_their_git_names() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".rift/worktrees/agent-a",
+        ],
+    );
+    let other = fixture.root.join(".rift/worktrees/agent-a");
+
+    assert_eq!(
+        fixture.resolve("worktree=agent-a").worktree().root(),
+        fixture.agent()
+    );
+    let named = fixture.resolve("worktree=agent-a1");
+    assert_eq!(named.worktree().root(), other);
+    assert_eq!(named.context().value(), "worktree=agent-a1");
+    assert_eq!(
+        fixture.resolve(&format!("worktree={}", other.join("lib.rs").display())),
+        named
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_worktree_paths_and_roots_resolve_to_the_same_checkout() {
+    let fixture = Fixture::new();
+    let directory = tempfile::tempdir().expect("symlink folder");
+    let alias = directory.path().join("example-project");
+    std::os::unix::fs::symlink(&fixture.root, &alias).expect("symlink");
+    git(
+        &fixture.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            alias
+                .join(".rift/worktrees/agent-a")
+                .to_str()
+                .expect("UTF-8 path"),
+        ],
+    );
+
+    let named = fixture.resolve("worktree=agent-a1");
+    for root in [&fixture.root, &alias] {
+        let path = root.join(".rift/worktrees/agent-a/lib.rs");
+        assert_eq!(
+            fixture.resolve(&format!("worktree={}", path.display())),
+            named
+        );
+    }
+    assert_eq!(
+        fixture.resolve(&format!("worktree={}", alias.join("lib.rs").display())),
+        fixture.resolve("worktree=.")
+    );
 }
 
 #[test]
@@ -249,18 +346,21 @@ fn worktree_rows_match_the_mock_layout() {
             root: PathBuf::from("/work/example-project"),
             branch: Some("main".to_owned()),
             head: None,
+            created: None,
         },
         super::ContextWorktree {
             worktree: Worktree::Name("agent-a".to_owned()),
             root: PathBuf::from("/work/example-project/.claude/worktrees/agent-a"),
             branch: Some("feat/toml-errors".to_owned()),
             head: None,
+            created: None,
         },
         super::ContextWorktree {
             worktree: Worktree::Name("codex-1".to_owned()),
             root: PathBuf::from("/work/example-project/.codex/worktrees/codex-1"),
             branch: None,
             head: None,
+            created: None,
         },
     ]);
 
@@ -269,6 +369,53 @@ fn worktree_rows_match_the_mock_layout() {
         "context: worktree=.        | /work/example-project                            | main\n\
          context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | feat/toml-errors\n\
          context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached"
+    );
+}
+
+#[test]
+fn a_call_without_context_lists_the_main_worktree_then_the_newest_first() {
+    let made = |seconds| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+    let worktrees = super::AddressWorktrees {
+        served: Worktree::Main,
+        worktrees: vec![
+            super::ContextWorktree {
+                worktree: Worktree::Main,
+                root: PathBuf::from("/work/example-project"),
+                branch: Some("main".to_owned()),
+                head: None,
+                created: None,
+            },
+            super::ContextWorktree {
+                worktree: Worktree::Name("agent-a".to_owned()),
+                root: PathBuf::from("/work/example-project/.claude/worktrees/agent-a"),
+                branch: Some("feat/toml-errors".to_owned()),
+                head: None,
+                created: made(10),
+            },
+            super::ContextWorktree {
+                worktree: Worktree::Name("codex-1".to_owned()),
+                root: PathBuf::from("/work/example-project/.codex/worktrees/codex-1"),
+                branch: None,
+                head: None,
+                created: made(20),
+            },
+        ],
+    };
+
+    let error = worktrees.context_required();
+
+    assert_eq!(error.slug().as_str(), "rift.server.context_required");
+    assert_eq!(
+        error.message(),
+        "context is required: this repository has several worktrees. Pass the context of the \
+         worktree whose folder holds your working directory:\n\n\
+         context: worktree=.        | /work/example-project                            | main\n\
+         context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached\n\
+         context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | feat/toml-errors"
+    );
+    assert_eq!(
+        crate::failure::wire_code_for_error(&error).as_deref(),
+        Some("invalid_request")
     );
 }
 

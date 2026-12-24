@@ -37,6 +37,14 @@ error_namespace! {
         },
     }
 
+    context_required {
+        message = "context is required: this repository has several worktrees. Pass the context of the worktree whose folder holds your working directory:\n\n{worktrees}",
+        action = "pass one of the listed context values and resend the request",
+        fields = {
+            worktrees: required(string),
+        },
+    }
+
     context_revision_range {
         message = "context revision {revision} is a range, not one commit",
         action = "pass one commit in revision; the change tool compares two contexts",

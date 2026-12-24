@@ -308,6 +308,47 @@ async fn live_addresses_name_their_worktree_in_every_read_answer() -> TestResult
     workspace.stop().await
 }
 
+#[tokio::test]
+async fn a_source_from_an_answer_reads_back_in_the_worktree_it_names() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    for worktree in [".", "agent-a"] {
+        let context = format!("worktree={worktree}");
+        let first = workspace
+            .call("symbols", json!({"symbol": SELECTED, "context": context}))
+            .await?;
+        let source = live_addresses(&first)?
+            .into_iter()
+            .next()
+            .ok_or("source of the first answer")?;
+        assert_eq!(source.selector("worktree"), Some(worktree), "{source}");
+        let again = workspace
+            .call(
+                "symbols",
+                json!({"symbol": SELECTED, "context": context, "source": source.to_string()}),
+            )
+            .await?;
+        for address in live_addresses(&again)? {
+            assert_eq!(address.selector("worktree"), Some(worktree), "{address}");
+        }
+        let other = if worktree == "." { "agent-a" } else { "." };
+        let refused = workspace
+            .call(
+                "symbols",
+                json!({"symbol": SELECTED, "context": format!("worktree={other}"), "source": source.to_string()}),
+            )
+            .await;
+        let failure = refused
+            .err()
+            .ok_or("a source of another worktree")?
+            .to_string();
+        assert!(
+            failure.contains(&format!("worktree={other}")),
+            "the failure names the worktree the call used: {failure}"
+        );
+    }
+    workspace.stop().await
+}
+
 #[test]
 fn every_tool_context_description_matches_tools_list_mock() {
     let tools = crate::schema::tool_listing();

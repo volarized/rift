@@ -1489,8 +1489,10 @@ fn foreground_refused(root: &Path, error: RiftError) -> RiftError {
 /// reports a stop first waits for the original process to exit or release its
 /// election, so a reported stop means the process is leaving: the port closes where the stop begins and
 /// the election releases where it ends, so a server that stopped answering
-/// its port is one step of that wait, never its answer. A server that refuses the stop
-/// request or outlives the wait is ended through its process ([`end_process`]), so a
+/// its port is one step of that wait, never its answer. A stop cuts the requests still open,
+/// so a request that fails while the port closes gets the same wait: ending the process
+/// there would cut short the stop it runs. A server that refuses the stop request and keeps
+/// serving, or outlives the wait, is ended through its process ([`end_process`]), so a
 /// connected client or a stuck server cannot fail the stop. `attempt_count`
 /// bounds the wait; the commands pass [`STOP_POLL_ATTEMPT_COUNT`], which
 /// derives from [`STOP_WAIT_MAX`] over the poll interval.
@@ -1537,7 +1539,11 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
     let stopped = match request_stop(&lock).await {
         Ok(()) => await_stopped(root, &lock, &mut process, attempt_count).await,
         Err(StopUnanswered::NotOurServer(refusal)) => return Err(refusal),
-        Err(StopUnanswered::Unanswered(failure)) => Err(failure),
+        Err(StopUnanswered::Unanswered(failure)) if still_serving(root, &lock) => Err(failure),
+        // The request met a server that another stop already ends.
+        Err(StopUnanswered::Unanswered(_)) => {
+            await_stopped(root, &lock, &mut process, attempt_count).await
+        }
     };
     if let Err(unfinished) = stopped {
         end_process(
@@ -1550,6 +1556,15 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
         .await?;
     }
     Ok(ServerOutcome::Stopped)
+}
+
+/// Whether the server `lock` records still holds its election and accepts connections.
+fn still_serving(root: &Path, lock: &ServerLock) -> bool {
+    matches!(
+        probe(root),
+        ServerPresence::Serving(current)
+            if current.pid == lock.pid && current.port == lock.port && current.token == lock.token
+    )
 }
 
 /// Ends a server that holds the election and has published no document yet.
@@ -4017,6 +4032,44 @@ mod tests {
         assert!(
             recorded.try_wait()?.is_some(),
             "the recorded process was ended"
+        );
+        Ok(())
+    }
+
+    /// A server that is leaving on another stop closes its port and cuts the request: this
+    /// stop waits for the election and leaves the process to its own stop.
+    #[tokio::test]
+    async fn stop_waits_for_a_server_that_leaves_while_it_is_asked() -> TestResult {
+        use tokio::io::AsyncReadExt as _;
+        let directory = tempfile::tempdir()?;
+        let guard = rift_mcp::claim(directory.path())?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut recorded = stopped_process_child()?;
+        guard.publish(&ServerLock {
+            pid: recorded.id().ok_or("the child has a process id")?,
+            ..holder_on(listener.local_addr()?.port())
+        })?;
+        let leaving = tokio::spawn(async move {
+            let mut received = [0; 1024];
+            // A probe connects and sends nothing; the stop request is the first to write.
+            let request = loop {
+                let (mut connection, _) = listener.accept().await?;
+                if matches!(connection.read(&mut received).await, Ok(count) if count > 0) {
+                    break connection;
+                }
+            };
+            drop(listener);
+            drop(request);
+            tokio::time::sleep(PRESENCE_POLL_INTERVAL * 3).await;
+            drop(guard);
+            std::io::Result::Ok(())
+        });
+        let outcome = stop(directory.path(), STOP_POLL_ATTEMPT_COUNT).await;
+        leaving.await??;
+        assert_eq!(outcome?, ServerOutcome::Stopped);
+        assert!(
+            recorded.try_wait()?.is_none(),
+            "the leaving process was not ended"
         );
         Ok(())
     }

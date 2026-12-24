@@ -65,6 +65,10 @@ fn mcp_json_entry() -> Value {
     json!({"type": "stdio", "command": "rift", "args": ["mcp"]})
 }
 
+fn rift_hook_group() -> Value {
+    json!({"matcher": "mcp__rift__.*", "hooks": [{"type": "command", "command": "rift mcp hook"}]})
+}
+
 #[test]
 fn configure_skill_defaults_to_agents_skills_and_touches_nothing_else() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -254,13 +258,18 @@ fn configure_mcp_writes_each_agents_configuration() -> TestResult {
     assert_eq!(
         document["files"],
         json!([
-            {"path": ".mcp.json", "action": "created"},
-            {"path": ".codex/config.toml", "action": "created"},
-            {"path": ".zed/settings.json", "action": "created"},
-            {"path": "tools/mcp/rift.yaml", "action": "created"},
-            {"path": "opencode.json", "action": "updated"},
+            {"path": ".mcp.json", "entry": "server", "action": "created"},
+            {"path": ".claude/settings.json", "entry": "hook", "action": "created"},
+            {"path": ".codex/config.toml", "entry": "server", "action": "created"},
+            {"path": ".zed/settings.json", "entry": "server", "action": "created"},
+            {"path": "tools/mcp/rift.yaml", "entry": "server", "action": "created"},
+            {"path": "opencode.json", "entry": "server", "action": "updated"},
         ]),
         "claude and copilot share .mcp.json: {document}"
+    );
+    assert_eq!(
+        read_json(&root.join(".claude/settings.json"))?,
+        json!({"hooks": {"PreToolUse": [rift_hook_group()]}})
     );
     assert_eq!(
         fs::read_to_string(root.join("tools/mcp/rift.yaml"))?,
@@ -287,6 +296,100 @@ fn configure_mcp_writes_each_agents_configuration() -> TestResult {
         codex.ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
         "{codex}"
     );
+    Ok(())
+}
+
+#[test]
+fn configure_mcp_claude_writes_the_hook_once_and_remove_deletes_only_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join(".claude"))?;
+    let lint = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]});
+    let audit = json!({"type": "command", "command": "audit"});
+    let settings = json!({
+        "permissions": {"allow": ["Bash(just:*)"]},
+        "hooks": {
+            "PreToolUse": [lint, {"matcher": "mcp__rift__.*", "hooks": [audit]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "notify"}]}],
+        },
+    });
+    let path = root.join(".claude/settings.json");
+    fs::write(&path, format!("{settings:#}\n"))?;
+
+    let output = rift(root, &["configure", "mcp", "--agent", "claude"])?;
+    require_success(&output, "configure mcp --agent claude")?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("wrote the rift hook to"), "{stdout}");
+    let mut written = settings.clone();
+    written["hooks"]["PreToolUse"] = json!([
+        lint,
+        {"matcher": "mcp__rift__.*", "hooks": [audit]},
+        rift_hook_group(),
+    ]);
+    assert_eq!(read_json(&path)?, written);
+    assert_eq!(
+        read_json(&root.join(".mcp.json"))?,
+        json!({"mcpServers": {"rift": mcp_json_entry()}})
+    );
+
+    let first = fs::read(&path)?;
+    let rerun = rift(root, &["--json", "configure", "mcp", "--agent", "claude"])?;
+    require_success(&rerun, "a second configure mcp --agent claude")?;
+    let document: Value = serde_json::from_slice(&rerun.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([
+            {"path": ".mcp.json", "entry": "server", "action": "unchanged"},
+            {"path": ".claude/settings.json", "entry": "hook", "action": "unchanged"},
+        ])
+    );
+    assert_eq!(fs::read(&path)?, first, "a second run changes nothing");
+
+    let removed = rift(
+        root,
+        &[
+            "--json",
+            "configure",
+            "mcp",
+            "--agent",
+            "claude",
+            "--remove",
+        ],
+    )?;
+    require_success(&removed, "configure mcp --agent claude --remove")?;
+    let document: Value = serde_json::from_slice(&removed.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([
+            {"path": ".mcp.json", "entry": "server", "action": "removed"},
+            {"path": ".claude/settings.json", "entry": "hook", "action": "removed"},
+        ])
+    );
+    assert_eq!(read_json(&path)?, settings, "only the Rift hook goes");
+    Ok(())
+}
+
+#[test]
+fn configure_mcp_claude_replaces_a_stale_rift_hook() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join(".claude"))?;
+    let stale = json!({"hooks": {"PreToolUse": [{"matcher": "mcp__rift", "hooks": [
+        {"type": "command", "command": "rift mcp hook", "timeout": 5},
+    ]}]}});
+    let path = root.join(".claude/settings.json");
+    fs::write(&path, stale.to_string())?;
+    let output = rift(root, &["--json", "configure", "mcp", "--agent", "claude"])?;
+    require_success(&output, "configure mcp --agent claude")?;
+    let document: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(document["files"][1]["action"], "updated");
+    assert_eq!(
+        read_json(&path)?,
+        json!({"hooks": {"PreToolUse": [rift_hook_group()]}})
+    );
+    let removed = rift(root, &["configure", "mcp", "--agent", "claude", "--remove"])?;
+    require_success(&removed, "configure mcp --agent claude --remove")?;
+    assert_eq!(read_json(&path)?, json!({}));
     Ok(())
 }
 
@@ -341,7 +444,7 @@ fn configure_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult 
     let document: Value = serde_json::from_slice(&updated.stdout)?;
     assert_eq!(
         document["files"],
-        json!([{"path": "tools/mcp/rift.yaml", "action": "updated"}])
+        json!([{"path": "tools/mcp/rift.yaml", "entry": "server", "action": "updated"}])
     );
     let removed = rift(
         root,
@@ -358,7 +461,7 @@ fn configure_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult 
     let document: Value = serde_json::from_slice(&removed.stdout)?;
     assert_eq!(
         document["files"],
-        json!([{"path": "tools/mcp/rift.yaml", "action": "removed"}])
+        json!([{"path": "tools/mcp/rift.yaml", "entry": "server", "action": "removed"}])
     );
     assert!(!servers.join("rift.yaml").exists());
     assert_eq!(
@@ -380,7 +483,7 @@ fn configure_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult 
     let document: Value = serde_json::from_slice(&absent.stdout)?;
     assert_eq!(
         document["files"],
-        json!([{"path": "tools/mcp/rift.yaml", "action": "absent"}])
+        json!([{"path": "tools/mcp/rift.yaml", "entry": "server", "action": "absent"}])
     );
     Ok(())
 }

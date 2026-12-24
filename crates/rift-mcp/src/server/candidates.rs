@@ -577,7 +577,7 @@ impl RiftMcp {
     /// What `context` reads, resolved against the repository of this server: the commit its
     /// `revision` names, resolved inside the worktree the context names as Git resolves it so
     /// `HEAD` is that worktree's own, and the context the answer names. No context reads the
-    /// live files of the worktree that holds this server's root.
+    /// live files of the only checkout; a repository with several refuses such a call first.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::context::resolve_context`], such as a history refusal
@@ -593,9 +593,7 @@ impl RiftMcp {
         RiftError,
     > {
         let root = self.root.clone();
-        let context = context
-            .cloned()
-            .unwrap_or_else(|| crate::context::served_context(&root));
+        let context = context.cloned().unwrap_or_default();
         let resolved =
             tokio::task::spawn_blocking(move || crate::context::resolve_context(&root, &context))
                 .await
@@ -615,6 +613,36 @@ impl RiftMcp {
         };
         Ok((commit, resolved.answer()))
     }
+}
+
+/// `failure` with a refused source selection naming the worktree and revision the call read:
+/// the source is the one the caller sent, and the context is what the call selected.
+pub(in crate::server) fn naming_context(
+    failure: ToolFailure,
+    operation: &str,
+    symbols: &rift_protocol::symbol_read::SymbolFqdns,
+    source: Option<&rift_protocol::identity::SourceAddress>,
+    context: &rift_protocol::context::AnswerContext,
+) -> ToolFailure {
+    let (ToolFailure::Registered(refused, _), Some(source)) = (&failure, source) else {
+        return failure;
+    };
+    if refused.registered().slug() != errors::server::read_selection::SLUG {
+        return failure;
+    }
+    read_failure(
+        errors::server::read_selection()
+            .operation(operation)
+            .detail(format!(
+                "source {source} is not a source of {} in context {context}",
+                symbols
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .error(),
+    )
 }
 
 pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {

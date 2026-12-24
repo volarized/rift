@@ -12,7 +12,8 @@ use std::time::Duration;
 use rift_history::fixture::{commit_all, git, init};
 use serde_json::{Value, json};
 use workspace_client::{
-    TestResult, call_retrying_acceptance, search_after_population, served_root, tool_request,
+    TestResult, call_retrying_acceptance, search_after_population, served_root,
+    served_root_unsettled, tool_request,
 };
 
 /// How long a test waits for the background fill of a few fixture commits.
@@ -70,10 +71,15 @@ fn paired_workspace(root: &Path) -> TestResult {
     Ok(())
 }
 
+/// The context of the main worktree, which every call names so one written for a single
+/// checkout keeps reading once a linked worktree exists.
+const MAIN: &str = "worktree=.";
+
 /// The identity of the Rust declaration `name` observed in `path`, after `symbols` answers
 /// it the same at the revision its first answer pinned.
 async fn identity(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    context: &str,
     name: &str,
     path: &str,
 ) -> TestResult<String> {
@@ -99,7 +105,8 @@ async fn identity(
         .ok_or("travelled has an established identity")?;
     let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.as_str(), id);
-    let request = workspace_client::symbol_request(id)?;
+    let mut request = workspace_client::symbol_request(id)?;
+    request["context"] = json!(context);
     let candidates = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
     let source = candidates["symbols"][0]["candidates"][0]["sources"][0]["uri"]
         .as_str()
@@ -134,11 +141,15 @@ fn revisions(rows: &[Value]) -> BTreeSet<&str> {
 /// background fill holds the served commits.
 async fn settled_bindings(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    context: &str,
     text: &str,
     settled: impl Fn(&[Value]) -> bool,
 ) -> TestResult<Vec<Value>> {
     let deadline = tokio::time::Instant::now() + FILL_WAIT_MAX;
-    let request = tool_request("search", &json!({"query": text, "max_results": 100}));
+    let request = tool_request(
+        "search",
+        &json!({"query": text, "max_results": 100, "context": context}),
+    );
     loop {
         let answer = call_retrying_acceptance(client, request.clone()).await?;
         if let Some(bindings) = answer["answer"]["bindings"].as_array()
@@ -156,8 +167,12 @@ async fn settled_bindings(
 /// The `travelled` commit rows once the store holds the fixture's three commits.
 async fn travelled_commits(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    context: &str,
 ) -> TestResult<Vec<Value>> {
-    settled_bindings(client, TRAVELLED_COMMITS, |rows| revisions(rows).len() == 3).await
+    settled_bindings(client, context, TRAVELLED_COMMITS, |rows| {
+        revisions(rows).len() == 3
+    })
+    .await
 }
 
 /// The SQLite databases one state folder holds. The history tables live in the
@@ -183,6 +198,7 @@ fn store_files(folder: &Path) -> Vec<String> {
 /// in `before.rs`, then moved to `after.rs` without a change, so the move adds no version.
 async fn assert_history_queries(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    context: &str,
     id: &str,
     commits: &[Value],
 ) -> TestResult {
@@ -201,7 +217,7 @@ async fn assert_history_queries(
             let text = format!(
                 "SELECT ?revision {{ {selection} :{predicate} ?revision . ?revision a :Revision }}"
             );
-            let bindings = settled_bindings(client, &text, |rows| {
+            let bindings = settled_bindings(client, context, &text, |rows| {
                 let actual = revisions(rows);
                 expected
                     .iter()
@@ -226,9 +242,9 @@ async fn a_symbol_history_answers_from_the_store_with_authors_across_a_move() ->
     moved_workspace(directory.path())?;
     let (client, _server_task) = served_root(directory.path()).await?;
 
-    let id = identity(&client, "travelled", "after.rs").await?;
-    let commits = travelled_commits(&client).await?;
-    assert_history_queries(&client, &id, &commits).await?;
+    let id = identity(&client, MAIN, "travelled", "after.rs").await?;
+    let commits = travelled_commits(&client, MAIN).await?;
+    assert_history_queries(&client, MAIN, &id, &commits).await?;
 
     let paths = commits
         .iter()
@@ -267,9 +283,9 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     let root = directory.path();
     moved_workspace(root)?;
     let (first, _first_task) = served_root(root).await?;
-    let id = identity(&first, "travelled", "after.rs").await?;
-    let commits = travelled_commits(&first).await?;
-    assert_history_queries(&first, &id, &commits).await?;
+    let id = identity(&first, MAIN, "travelled", "after.rs").await?;
+    let commits = travelled_commits(&first, MAIN).await?;
+    assert_history_queries(&first, MAIN, &id, &commits).await?;
     let others = tempfile::tempdir()?;
     let linked = others.path().join("linked");
     git(
@@ -285,15 +301,16 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
         ],
     );
 
-    let (second, _second_task) = served_root(&linked).await?;
-    let id = identity(&second, "travelled", "after.rs").await?;
-    let shared = settled_bindings(&second, TRAVELLED_COMMITS, |_| true).await?;
+    let (second, _second_task) = served_root_unsettled(&linked).await?;
+    workspace_client::await_worktree_ready(&second, "worktree=linked").await?;
+    let id = identity(&second, "worktree=linked", "travelled", "after.rs").await?;
+    let shared = settled_bindings(&second, "worktree=linked", TRAVELLED_COMMITS, |_| true).await?;
     assert_eq!(
         revisions(&shared).len(),
         3,
         "the shared store retains all fixture commits: {shared:?}"
     );
-    assert_history_queries(&second, &id, &commits).await?;
+    assert_history_queries(&second, "worktree=linked", &id, &commits).await?;
     assert_eq!(
         store_files(&root.join(".git/.rift")).len(),
         1,
@@ -311,13 +328,13 @@ async fn co_changed_symbols_answer_with_their_shared_commit_count() -> TestResul
     paired_workspace(directory.path())?;
     let (client, _server_task) = served_root(directory.path()).await?;
 
-    let paired = identity(&client, "paired", "src/lib.rs").await?;
-    let partner = identity(&client, "partner", "src/lib.rs").await?;
+    let paired = identity(&client, MAIN, "paired", "src/lib.rs").await?;
+    let partner = identity(&client, MAIN, "partner", "src/lib.rs").await?;
     let text = format!(
         "SELECT ?other ?count {{ <{paired}> :coChanges ?other {{| :commitCount ?count |}} }}"
     );
     let partnered = |row: &&serde_json::Value| row["other"]["value"] == partner.as_str();
-    let counts = settled_bindings(&client, &text, |rows| {
+    let counts = settled_bindings(&client, MAIN, &text, |rows| {
         rows.iter().any(|row| partnered(&row))
     })
     .await?

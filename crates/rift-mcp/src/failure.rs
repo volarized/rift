@@ -124,9 +124,13 @@ impl WireFailure for McpFailure {
         ));
         wire::ErrorData {
             code,
+            // A message of several lines ends in the rows a caller picks from, such as the
+            // worktrees a context may name: the rows are the guidance, and an action appended
+            // to the last row would read as part of it.
             message: self.message.clone().unwrap_or_else(|| {
-                if self.error.action().is_empty() {
-                    self.error.detail()
+                let detail = self.error.detail();
+                if self.error.action().is_empty() || detail.contains('\n') {
+                    detail
                 } else {
                     self.error.to_string()
                 }
@@ -321,6 +325,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.configure_skill_remove_failed",
                 "rift.cli.configure_skill_template_missing_tool",
                 "rift.cli.configure_write_failed",
+                "rift.cli.mcp_hook_io_failed",
                 "rift.cli.server_already_serving",
                 "rift.cli.server_election_unreleased",
                 "rift.cli.server_holder_unknown",
@@ -449,6 +454,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.server.context_key_unknown",
                 "rift.server.context_profile_unknown",
                 "rift.server.context_project_unknown",
+                "rift.server.context_required",
                 "rift.server.context_revision_range",
                 "rift.server.context_staged_with_revision",
                 "rift.server.context_worktree_unknown",

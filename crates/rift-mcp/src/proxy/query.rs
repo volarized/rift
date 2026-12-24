@@ -373,8 +373,7 @@ impl RiftProxy {
     }
 
     /// The context a combined query names: the worktree its `context` string names, which
-    /// the call is routed to, or with none the worktree that holds this proxy's root, read
-    /// live.
+    /// the call is routed to, or with none the live files of the only checkout.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::context::resolve_context`].
@@ -390,7 +389,7 @@ impl RiftProxy {
             Some(serde_json::Value::String(value)) => {
                 rift_protocol::context::ReadContext::parse(value)?
             }
-            _ => crate::context::served_context(&self.root),
+            _ => rift_protocol::context::ReadContext::default(),
         };
         let root = self.context_start(&context)?;
         let project = context.project().map(str::to_owned);
@@ -422,7 +421,9 @@ impl RiftProxy {
                     "context".into(),
                     serde_json::to_value(context).map_err(encoding_failure)?,
                 );
-                let route = self.call_route(&routed).await?;
+                let route = self
+                    .call_route(&mut routed, &serde_json::Map::new())
+                    .await?;
                 let context = self.combined_context(&routed).await?;
                 // A release names no tree of the project, so a search under a package
                 // context reads the served files.

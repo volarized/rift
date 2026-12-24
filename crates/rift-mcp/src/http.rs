@@ -980,7 +980,8 @@ fn authenticated_router(
 /// metadata as stdio at the HTTP response boundary.
 /// A notification or request before the result makes rmcp fall back to
 /// `text/event-stream`, which this middleware passes through without adding metadata.
-/// Rift's handlers currently emit no such messages.
+/// Only the `subscriptions/listen` stream sends such messages, and rmcp names the server
+/// in its final result.
 pub(crate) async fn server_result_metadata(response: Response) -> Response {
     if response.headers().get(header::CONTENT_TYPE)
         != Some(&HeaderValue::from_static("application/json"))

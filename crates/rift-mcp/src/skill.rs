@@ -229,6 +229,7 @@ fn skill_markdown(form: SkillForm) -> String {
          `local@name` selects a project registered under `[projects]`, and \
          `local@name:profile` selects a profile defined in that project's own `rift.toml`.\n\n",
     );
+    rendered.push_str(&worktree_guidance_markdown());
     rendered.push_str("## Which tool\n\n");
     rendered.push_str("| Situation | Tool |\n");
     rendered.push_str("| --- | --- |\n");
@@ -309,6 +310,16 @@ fn decision_row_markdown(row: &DecisionRow) -> String {
     format!("| {} | {cell} |\n", row.situation)
 }
 
+/// The one worktree rule, shared by `SKILL.md` and `references/tools.md`.
+fn worktree_guidance_markdown() -> String {
+    "## Name the worktree\n\n\
+     When the repository has more than one checkout, every call that reads code passes \
+     `context`, starting with `worktree=` and the worktree name or the folder you work in, \
+     for example `worktree=agent-a`. A call without it is refused, and the refusal lists \
+     the worktrees. Each answer repeats the context it read.\n\n"
+        .to_owned()
+}
+
 /// Renders `references/tools.md`: one section per served tool, name-sorted
 /// the same way `schema_document` sorts the exported document. The
 /// regeneration note names the path that owns the reader's copy: the
@@ -326,6 +337,7 @@ fn tools_markdown(tools: &[Tool], form: SkillForm) -> String {
         }
         SkillForm::Plugin => "Generated from the served tool surface.\n\n",
     });
+    rendered.push_str(&worktree_guidance_markdown());
     for tool in sorted {
         rendered.push_str(&tool_section_markdown(tool));
     }

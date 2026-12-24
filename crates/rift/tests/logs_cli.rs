@@ -711,8 +711,11 @@ async fn a_repository_served_workspace_answers_its_own_records() -> TestResult {
     let mut clients = Vec::new();
     for root in &roots {
         let client = proxy_client(root).await?;
-        await_workspace_ready(&client).await?;
-        repository_beacon(&client).await?;
+        harness::in_worktree(root, async {
+            await_workspace_ready(&client).await?;
+            repository_beacon(&client).await
+        })
+        .await?;
         clients.push(client);
     }
     for (index, root) in roots.iter().enumerate() {

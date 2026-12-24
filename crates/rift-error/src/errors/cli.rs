@@ -143,6 +143,14 @@ error_namespace! {
         },
     }
 
+    mcp_hook_io_failed {
+        message = "`rift mcp hook` could not read the Claude Code hook input or write its answer",
+        action = "check that Claude Code runs the hook with its input on stdin, then retry the call",
+        fields = {
+            source: required(source),
+        },
+    }
+
     server_already_serving {
         message = "another rift server already serves this workspace",
         action = "connect to the listed server, or run `rift server stop` before serving again",

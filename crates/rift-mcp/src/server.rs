@@ -2326,14 +2326,21 @@ impl RiftMcp {
         };
         let result =
             match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => {
-                    Box::pin(self.read_symbols(request))
-                        .await
-                        .map(|Json(mut answer)| {
-                            answer.context = Some(context);
-                            Json(answer)
-                        })
-                }
+                Ok((request, context)) => Box::pin(self.read_symbols(request))
+                    .await
+                    .map(|Json(mut answer)| {
+                        answer.context = Some(context.clone());
+                        Json(answer)
+                    })
+                    .map_err(|failure| {
+                        candidates::naming_context(
+                            failure,
+                            "symbols",
+                            &params.symbol,
+                            params.source.as_ref(),
+                            &context,
+                        )
+                    }),
                 Err(error) => Err(candidates::read_failure(error)),
             };
         if let Err(ToolFailure::Registered(failure, _)) = &result
@@ -2358,7 +2365,17 @@ impl RiftMcp {
             .await
             .map_err(candidates::read_failure)?;
         let request = params.request(commit).map_err(candidates::read_failure)?;
-        let Json(mut answer) = Box::pin(self.read_edges(request)).await?;
+        let Json(mut answer) = Box::pin(self.read_edges(request))
+            .await
+            .map_err(|failure| {
+                candidates::naming_context(
+                    failure,
+                    "edges",
+                    &params.symbol,
+                    params.source.as_ref(),
+                    &context,
+                )
+            })?;
         answer.context = Some(context);
         Ok(Json(answer))
     }
@@ -4682,6 +4699,21 @@ impl RiftMcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RiftMcp {
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(crate::proxy::served_subscription())
+    }
+
+    async fn listen(
+        &self,
+        subscription: rmcp::service::SubscriptionContext,
+    ) -> Result<(), ErrorData> {
+        crate::proxy::listen_to_checkouts(Arc::from(self.root.as_path()), subscription).await;
+        Ok(())
+    }
+
     fn list_skills(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -4743,6 +4775,9 @@ impl ServerHandler for RiftMcp {
             tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let worktrees_listed = worktrees
+            .as_ref()
+            .map(crate::context::AddressWorktrees::context_required);
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -4767,6 +4802,13 @@ impl ServerHandler for RiftMcp {
             answered = span
                 .instrument(crate::output::naming_worktrees(worktrees, async {
                     rift_tracing::debug!("tool request started");
+                    if let Some(error) = context_missing(&request, worktrees_listed) {
+                        operation.record("error.type", error.slug().as_str());
+                        return error
+                            .mcp()
+                            .tool_failure(wire::ErrorPhase::Read)
+                            .into_call_tool_result();
+                    }
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
                         let limit = 2;
@@ -4824,7 +4866,8 @@ impl ServerHandler for RiftMcp {
     }
 
     /// Lists the served tools. A workspace whose `[search] default_scope` is `global` lists
-    /// examples that read a package release in place of the project examples.
+    /// examples that read a package release in place of the project examples. A repository
+    /// with several checkouts lists `context` as required on every tool that reads code.
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -4842,10 +4885,16 @@ impl ServerHandler for RiftMcp {
                     published.configuration.search_configuration().default_scope
                         == SearchScope::Global
                 };
+                let root = self.root.clone();
+                let checkouts =
+                    tokio::task::spawn_blocking(move || crate::context::checkout_count(&root))
+                        .await
+                        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
                 let mut tools = self.tool_router.list_all();
                 if reads_global {
                     crate::schema::serve_global_examples(&mut tools);
                 }
+                crate::schema::require_context(&mut tools, checkouts);
                 let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
                 result.ttl_ms = supports_cache_hints.then_some(crate::output::LISTING_TTL_MS);
                 result.cache_scope =
@@ -5044,6 +5093,7 @@ impl ServerHandler for RiftMcp {
         let mut info = ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .enable_resources()
                 .enable_skills()
                 .build(),
@@ -5067,11 +5117,26 @@ pub(crate) fn instructions(root: &Path) -> String {
          Use `search` to find symbols, `symbols` to read a symbol's outline (useful while \
          planning), and `sources` to read the code of a symbol. Use `change` to compare two \
          worktrees or two branches, and `edges` and `flows` to follow the code paths between \
-         symbols. Rift works with worktrees: when the project has several, every call must pass \
-         `context`, for example `worktree=.` for the main worktree or `worktree=agent-a` for a \
-         linked one. Each answer repeats the context it read.",
+         symbols. When the repository has more than one checkout, every call that reads code \
+         passes `context`, starting with `worktree=` and the worktree name or the folder you \
+         work in, for example `worktree=agent-a`. A call without it is refused, and the \
+         refusal lists the worktrees. Each answer repeats the context it read.",
         root = root.display()
     )
+}
+
+/// The refusal of `request` when it reads code and names no context in a repository with
+/// several checkouts, whose `refusal` lists them; `None` for any other call.
+fn context_missing(
+    request: &CallToolRequestParams,
+    refusal: Option<RiftError>,
+) -> Option<RiftError> {
+    let named = request
+        .arguments
+        .as_ref()
+        .and_then(|arguments| arguments.get("context"))
+        .is_some_and(|context| !context.is_null());
+    refusal.filter(|_| !named && crate::schema::tool_takes_context(&request.name))
 }
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.
@@ -5258,7 +5323,7 @@ mod tests {
             "edges",
             "flows",
             "context",
-            "worktree=.",
+            "worktree=",
             "worktree=agent-a",
         ] {
             assert!(text.contains(&format!("`{named}`")), "{named}: {text}");
@@ -12972,7 +13037,7 @@ done
 
         let output = server
             .search_query(Parameters(QueryToolParams {
-                context: None,
+                context: Some(ReadContext::parse("context: worktree=agent-a")?),
                 include: rift_protocol::query::QueryInclude::default(),
                 page: 1,
                 max_results: 10,
@@ -12993,6 +13058,45 @@ done
         )?;
         assert_eq!(replayed.worktree().root(), agent.as_path());
         assert_eq!(replayed.answer(), context);
+
+        // A call through tools/call that names no context is refused: two checkouts exist.
+        let wired = server.clone();
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = wired
+                .serve(server_transport)
+                .await
+                .expect("server initializes");
+            service.waiting().await.expect("server stops")
+        });
+        let client = ().serve(client_transport).await?;
+        let refused = client
+            .call_tool(
+                CallToolRequestParams::new("search")
+                    .with_arguments(arguments(&json!({"query": "amber"}))?),
+            )
+            .await?;
+        assert_eq!(refused.is_error, Some(true));
+        let text = refused
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+            .collect::<String>();
+        let main_folder = main.display().to_string();
+        let agent_folder = agent.display().to_string();
+        let width = main_folder.len().max(agent_folder.len());
+        assert_eq!(
+            text,
+            format!(
+                "error - invalid request\n\
+                 context is required: this repository has several worktrees. Pass the context \
+                 of the worktree whose folder holds your working directory:\n\n\
+                 context: worktree=.        | {main_folder:<width$}  | main\n\
+                 context: worktree=agent-a  | {agent_folder:<width$}  | feat/agent\n"
+            )
+        );
+        client.cancel().await?;
+        serving.await?;
         Ok(())
     }
 
