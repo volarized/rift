@@ -1,65 +1,84 @@
-# The scenarios the served surface fails today, at the 2025-11-25 revision.
+# The checks the served surface fails today, at the 2026-07-28 revision.
 #
-# The runner fails the gate on any other failure, and it also fails on a
-# scenario listed here that passed: a listed scenario that starts passing is
-# reported as a stale entry, so entries leave this file as the served
-# surface grows. Nothing listed here is a defect in what Rift serves. Each
-# scenario drives a fixture the specification's own test server publishes,
-# and Rift publishes one workspace's declarations instead.
+# The runner fails the gate on any other failure or warning, and it also
+# fails on a check listed here that passed: a listed check that starts
+# passing is reported as a stale entry, so entries leave this file as the
+# served surface grows. Each entry names one check as `<scenario>:<check>`,
+# so the other checks of the same scenario stay enforced.
 #
-# Scenarios the revision does not score are never listed: json-schema-2020-12
-# fails and is reported separately as unscored.
+# Scenarios the revision does not score are never listed: the `tasks-*`
+# extension scenarios and the pending `json-schema-2020-12`,
+# `http-header-validation` and `http-custom-header-server-validation` run
+# and are reported, but they never fail the gate.
 
 server:
   # The scenario calls a tool the fixture server publishes by name. Rift
-  # publishes its own tools, so the call answers `tool not found`.
-  - tools-call-simple-text
-  - tools-call-image
-  - tools-call-audio
-  - tools-call-embedded-resource
-  - tools-call-mixed-content
-  - tools-call-error
-  - tools-call-with-progress
+  # publishes its own six tools, so the call answers `tool not found`.
+  - tools-call-simple-text:tools-call-simple-text
+  - tools-call-image:tools-call-image
+  - tools-call-audio:tools-call-audio
+  - tools-call-embedded-resource:tools-call-embedded-resource
+  - tools-call-mixed-content:tools-call-mixed-content
+  - tools-call-error:tools-call-error
+  - tools-call-with-progress:tools-call-with-progress
 
-  # The same missing fixture tool, called to make the server ask the client
-  # for a completion or for input. Rift's tools ask for neither, so the
-  # sampling and elicitation exchanges have nothing to start them.
-  - tools-call-sampling
-  - tools-call-elicitation
-  - elicitation-sep1034-defaults
-  - elicitation-sep1330-enums
+  # The same missing fixture tool, called to make the server answer with an
+  # `InputRequiredResult` that asks the client for input. Rift's tools ask
+  # for none, so the call answers `tool not found` and the input exchange
+  # never starts.
+  - input-required-result-basic-elicitation:sep-2322-elicitation-incomplete
+  - input-required-result-basic-sampling:sep-2322-sampling-incomplete
+  - input-required-result-basic-list-roots:sep-2322-list-roots-incomplete
+  - input-required-result-request-state:sep-2322-request-state-incomplete
+  - input-required-result-multiple-input-requests:sep-2322-multiple-inputs-incomplete
+  - input-required-result-multi-round:sep-2322-multi-round-r1
+  - input-required-result-result-type:sep-2322-result-type-included
+  - input-required-result-capability-check:sep-2322-respect-client-capabilities
+  # The scenario needs the fixture's first `InputRequiredResult` and its
+  # `requestState` before it can tamper with them; that first call answers
+  # `tool not found`.
+  - input-required-result-tampered-state:sep-2322-reject-tampered-state
+  # Warnings: the fixture tool is called with extra parameters, and without
+  # the input it asked for. Rift answers `tool not found` for both, and the
+  # runner reads that error as the server refusing the call.
+  - input-required-result-ignore-extra-params:sep-2322-ignore-unexpected-params
+  - input-required-result-missing-input-response:sep-2322-missing-response-rerequests
+
+  # The scenario lists the fixture server's diagnostic tools
+  # (`test_missing_capability`, `test_streaming_elicitation`,
+  # `test_logging_tool`) and reports the check as not testable when the
+  # tool is absent. Rift publishes none of them.
+  - server-stateless:sep-2575-server-rejects-undeclared-capability
+  - server-stateless:sep-2575-missing-capability-http-400
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
+  - server-stateless:sep-2575-server-no-log-without-loglevel
 
   # The scenario reads a resource the fixture server publishes at a
   # `test://` address. Rift publishes `rift://` resources over the served
   # workspace, so the read answers that no resource is published there.
-  - resources-read-text
-  - resources-read-binary
-  - resources-templates-read
+  - resources-read-text:resources-read-text
+  - resources-read-binary:resources-read-binary
+  - resources-templates-read:resources-templates-read
+
+  # Warning: the error for an address with no resource SHOULD carry the
+  # address as `data.uri`. Rift's error carries the address in its message
+  # and sets no `data`.
+  - sep-2164-resource-not-found:sep-2164-data-uri
 
   # The served surface declares `resources` and `tools` alone. These
-  # scenarios need a capability it does not carry, so the request answers
-  # method not found.
+  # checks call a method of a capability it does not carry, so the request
+  # answers method not found.
   #
-  # `logging`: the server publishes no log level to set.
-  - logging-set-level
-  - tools-call-with-logging
-  # `resources.subscribe`: the server publishes no per-resource subscription.
-  - resources-subscribe
-  - resources-unsubscribe
-  # `prompts`: the server publishes no prompt to get.
-  - prompts-get-simple
-  - prompts-get-with-args
-  - prompts-get-embedded-resource
-  - prompts-get-with-image
-
-  # rmcp 3.11 answers "method not found" for a list method whose capability
-  # the server does not declare. Rift declares only `resources` and `tools`;
-  # completion requests follow the same capability check.
-  - prompts-list
-  - completion-complete
-
-  # The transport serves each request on its own and creates no session, so
-  # it issues no `Mcp-Session-Id` and this scenario cannot open a second
-  # stream against one. Its check warns rather than failing, and a warning
-  # counts here the same way a failure does.
-  - server-sse-multiple-streams:server-sse-multiple-streams-session
+  # `prompts`: the server publishes no prompt to list or get, and the
+  # caching scenario reads the caching hints of `prompts/list` as well.
+  - prompts-list:prompts-list
+  - prompts-get-simple:prompts-get-simple
+  - prompts-get-with-args:prompts-get-with-args
+  - prompts-get-embedded-resource:prompts-get-embedded-resource
+  - prompts-get-with-image:prompts-get-with-image
+  - caching:sep-2549-prompts-list-caching-hints
+  # The same `prompts/get` call, sent to make the server ask for input on a
+  # request that is not a tool call.
+  - input-required-result-non-tool-request:sep-2322-non-tool-incomplete
+  # `completions`: the server completes no argument.
+  - completion-complete:completion-complete

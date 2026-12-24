@@ -277,9 +277,9 @@ async fn a_skipped_token_check_serves_a_request_the_default_refuses() -> TestRes
     stopped_within_deadline(checked).await
 }
 
-/// A transport refusal, such as a missing `Accept`, a missing `Content-Type`, or a body that
-/// is not JSON, answers `application/problem+json` carrying its status and the refusal's text
-/// as `detail`; a JSON-RPC answer keeps its own media type.
+/// A transport refusal, such as a missing `Accept` or a missing `Content-Type`, answers
+/// `application/problem+json` carrying its status and the refusal's text as `detail`; a body
+/// that is not JSON answers `400` with a JSON-RPC parse error, which keeps its own media type.
 #[tokio::test]
 async fn transport_refusals_answer_problem_details() -> TestResult {
     let directory = workspace_with(None)?;
@@ -301,13 +301,6 @@ async fn transport_refusals_answer_problem_details() -> TestResult {
             ping,
             reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Content-Type",
-        ),
-        (
-            Some("application/json"),
-            Some(both),
-            "{bad",
-            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "deserialize",
         ),
     ] {
         let mut request = http.post(mcp_url(&server)).body(body);
@@ -332,6 +325,25 @@ async fn transport_refusals_answer_problem_details() -> TestResult {
         let text = problem["detail"].as_str().unwrap_or_default();
         assert!(text.contains(detail), "{problem}");
     }
+
+    let malformed = http
+        .post(mcp_url(&server))
+        .header("Content-Type", "application/json")
+        .header("Accept", both)
+        .body("{bad")
+        .send()
+        .await?;
+    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        malformed
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let parse_error: serde_json::Value = malformed.json().await?;
+    assert_eq!(parse_error["error"]["code"], json!(-32700), "{parse_error}");
+    assert_eq!(parse_error["id"], json!(null), "{parse_error}");
 
     let answered = http
         .post(mcp_url(&server))
@@ -487,6 +499,118 @@ async fn foreign_host_and_origin_are_refused_at_the_boundary() -> TestResult {
         .send()
         .await?;
     assert_eq!(loopback_origin.status(), reqwest::StatusCode::ACCEPTED);
+    shutdown.cancel();
+    stopped_within_deadline(server).await
+}
+
+/// A `tools/list` request at revision 2026-07-28, its `_meta` naming the revision.
+const MODERN_TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"agent-a","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+
+/// A POST of `MODERN_TOOLS_LIST` to the MCP route with the token and the media types set;
+/// each case adds the request headers it checks.
+fn modern_tools_list(
+    http: &reqwest::Client,
+    server: &HttpServer,
+    headers: &[(&'static str, &'static str)],
+) -> reqwest::RequestBuilder {
+    let mut request = http
+        .post(mcp_url(server))
+        .bearer_auth(server.token())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(MODERN_TOOLS_LIST);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
+}
+
+/// The request headers rmcp checks at revision 2026-07-28: a request whose `_meta` names
+/// the revision needs `MCP-Protocol-Version`, and a request that carries the header needs an
+/// `Mcp-Method` matching its body. Each refusal answers `400` with the JSON-RPC `-32020`
+/// error for the same request id; the request with both headers is served.
+#[tokio::test]
+async fn modern_request_headers_are_checked_on_the_wire() -> TestResult {
+    let directory = workspace_with(None)?;
+    let (shutdown, server) = served(directory.path()).await?;
+    let http = reqwest::Client::new();
+    for (headers, detail) in [
+        (&[][..], "MCP-Protocol-Version"),
+        (&[("MCP-Protocol-Version", "2026-07-28")][..], "Mcp-Method"),
+        (
+            &[
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+            ][..],
+            "Mcp-Method",
+        ),
+    ] {
+        let refused = modern_tools_list(&http, &server, headers).send().await?;
+        assert_eq!(
+            refused.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{headers:?}"
+        );
+        let answer: serde_json::Value = refused.json().await?;
+        assert_eq!(answer["id"], json!(7), "{answer}");
+        assert_eq!(answer["error"]["code"], json!(-32020), "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(detail), "{answer}");
+    }
+
+    let served_list = modern_tools_list(
+        &http,
+        &server,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/list"),
+        ],
+    )
+    .send()
+    .await?;
+    assert_eq!(served_list.status(), reqwest::StatusCode::OK);
+    let answer: serde_json::Value = served_list.json().await?;
+    assert_eq!(
+        answer["result"]["resultType"],
+        json!("complete"),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({"name": "rift", "version": env!("CARGO_PKG_VERSION")}),
+        "{answer}"
+    );
+    assert_eq!(answer["result"]["ttlMs"], json!(3_600_000), "{answer}");
+    assert_eq!(answer["result"]["cacheScope"], json!("public"), "{answer}");
+    shutdown.cancel();
+    stopped_within_deadline(server).await
+}
+
+/// A foreign `Origin` on the MCP route is refused before rmcp reads the request, even when
+/// every MCP header is right; a loopback `Origin` on the same request is served.
+#[tokio::test]
+async fn foreign_origin_is_refused_on_the_mcp_route() -> TestResult {
+    let directory = workspace_with(None)?;
+    let (shutdown, server) = served(directory.path()).await?;
+    let http = reqwest::Client::new();
+    let headers = [
+        ("MCP-Protocol-Version", "2026-07-28"),
+        ("Mcp-Method", "tools/list"),
+    ];
+
+    let forged_origin = modern_tools_list(&http, &server, &headers)
+        .header(reqwest::header::ORIGIN, "http://rift.example")
+        .send()
+        .await?;
+    assert_eq!(forged_origin.status(), reqwest::StatusCode::BAD_REQUEST);
+    let detail = forged_origin.text().await?;
+    assert!(detail.contains("Origin"), "{detail}");
+
+    let loopback_origin = modern_tools_list(&http, &server, &headers)
+        .header(reqwest::header::ORIGIN, "http://localhost:5500")
+        .send()
+        .await?;
+    assert_eq!(loopback_origin.status(), reqwest::StatusCode::OK);
     shutdown.cancel();
     stopped_within_deadline(server).await
 }
