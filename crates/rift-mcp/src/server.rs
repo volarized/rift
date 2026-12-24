@@ -4497,7 +4497,9 @@ fn map_worktree_rows(
                             }),
                     )
                     .value(),
-                folder: worktree.root().display().to_string(),
+                folder: rift_core::without_verbatim_prefix(worktree.root())
+                    .display()
+                    .to_string(),
                 branch: worktree.branch().map(str::to_owned),
                 head: worktree
                     .head()

@@ -11,7 +11,7 @@ use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
 use rift_history::Repository;
 
-use super::state::{disk, ensure_directory};
+use super::state::{disk, ensure_directory, replace_file};
 
 /// The folder below the shared state folder that holds one record file per worktree.
 const RECORDS_FOLDER: &str = "worktree-state";
@@ -206,9 +206,7 @@ fn write_record(root: &Path, record: &WorktreeRecord) -> Result<(), RiftError> {
     serde_json::to_writer(&mut file, record)
         .map_err(|error| disk(&path, io::Error::other(error)))?;
     file.flush().map_err(|error| disk(&path, error))?;
-    file.persist(&path)
-        .map_err(|error| disk(&path, error.error))?;
-    Ok(())
+    replace_file(file, &path)
 }
 
 fn read_record(path: &Path) -> Result<Option<WorktreeRecord>, RiftError> {

@@ -345,9 +345,24 @@ pub(crate) fn write_counts(directory: &Path, counts: &IndexCounts) -> Result<(),
     serde_json::to_writer(&mut file, counts)
         .map_err(|error| disk(&path, io::Error::other(error)))?;
     file.flush().map_err(|error| disk(&path, error))?;
-    file.persist(&path)
-        .map_err(|error| disk(&path, error.error))?;
-    Ok(())
+    replace_file(file, &path)
+}
+
+/// Renames the staged `file` over `path`, also while another process reads `path`.
+///
+/// The rename is `std::fs::rename`, not `NamedTempFile::persist`: on Windows `persist`
+/// refuses with `Access is denied` to replace a file a reader holds open, while
+/// `std::fs::rename` retries that refusal as a POSIX-semantics rename, which replaces it.
+/// A staged file the rename leaves behind is removed best effort.
+pub(super) fn replace_file(file: tempfile::NamedTempFile, path: &Path) -> Result<(), RiftError> {
+    let staged = file
+        .into_temp_path()
+        .keep()
+        .map_err(|error| disk(path, error.error))?;
+    std::fs::rename(&staged, path).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        disk(path, error)
+    })
 }
 
 pub(crate) struct SyncLock {

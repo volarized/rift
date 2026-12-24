@@ -313,6 +313,7 @@ fn assert_worktree_rows(
     assert_eq!(rows.len(), 3, "{body}");
     let mut previous = 0;
     for (row, (name, folder, branch)) in rows.iter().zip(expected) {
+        let folder = rift_core::without_verbatim_prefix(folder);
         assert_eq!(row["context"], format!("worktree={name}"), "{row}");
         assert_eq!(row["folder"], folder.display().to_string(), "{row}");
         assert_eq!(row["branch"].as_str(), branch, "{row}");

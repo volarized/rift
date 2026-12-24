@@ -1097,6 +1097,37 @@ fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
     Ok(())
 }
 
+/// A state stored while a reader holds the record open replaces it, and the reader keeps the
+/// bytes it opened.
+#[test]
+fn worktree_record_is_replaced_while_a_reader_holds_it_open() -> TestResult {
+    use std::io::Read as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fixture(root)?;
+    super::set_worktree_state(root, (None, None), super::WorktreeState::Queued)?;
+    let path = root.join(".git/.rift/worktree-state/main.json");
+    let before = fs::read_to_string(&path)?;
+    let mut reader = fs::File::open(&path)?;
+
+    super::set_worktree_state(
+        root,
+        (None, None),
+        super::WorktreeState::Indexing { percent: 40 },
+    )?;
+
+    let entries = super::worktree_states(root)?;
+    assert_eq!(
+        entries[0].state,
+        super::WorktreeState::Indexing { percent: 40 }
+    );
+    let mut held = String::new();
+    reader.read_to_string(&mut held)?;
+    assert_eq!(held, before);
+    Ok(())
+}
+
 #[test]
 fn worktree_state_outside_git_lists_nothing() -> TestResult {
     let directory = tempfile::tempdir()?;
