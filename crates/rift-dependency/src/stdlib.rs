@@ -9,8 +9,10 @@
 //! a degradation naming the entry. A Rust version the probe read also records the
 //! standard library's install folder below `rustc --print sysroot`, and one folder for
 //! each registry package the standard library source vendors.
+//! Java and Kotlin versions come from Gradle, Maven, and pin files read as text.
 
 use rift_protocol::language::ShippedLanguage;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rift_core::line::{lines_inclusive, without_ending};
@@ -21,6 +23,12 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::ProjectPath;
 
 use crate::context::{InstallFolder, InstallLocation, is_whole_version};
+use crate::jvm::{VERSION_FILES as JVM_VERSION_FILES, declared_versions};
+use crate::manifest::{WorkspacePaths, read_static_file};
+use crate::node::{
+    NPM_MANAGER, PACKAGE_MANIFEST_FILE_NAME, npm_selector, parse_package_manifest,
+    version_availability,
+};
 use crate::resolver::{
     CommandOutput, ContextInputs, FileObservation, ResolverName, StaticInputs, ToolchainCommand,
 };
@@ -44,9 +52,9 @@ const MISE_AUTO_INSTALL_OFF: (&str, &str) = ("MISE_AUTO_INSTALL", "0");
 /// toolchain file, so a server started under `cargo` would report its own toolchain.
 const RUSTUP_TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 /// The npm package whose `lib.*.d.ts` files declare the ECMAScript built-ins.
-const TYPESCRIPT_PACKAGE: &str = "typescript";
-/// The npm package manager name.
-const NPM_MANAGER: &str = "npm";
+pub(crate) const TYPESCRIPT_PACKAGE: &str = "typescript";
+/// The npm package whose major version names the Node.js release it declares.
+const NODE_TYPES_PACKAGE: &str = "@types/node";
 
 /// The Rust toolchain files rustup reads, in the order it prefers them.
 const RUST_TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
@@ -71,6 +79,7 @@ pub(crate) fn is_pin_file(path: &ProjectPath) -> bool {
     RUST_TOOLCHAIN_FILES
         .iter()
         .chain(NODE_PIN_FILES.iter())
+        .chain(JVM_VERSION_FILES.iter())
         .chain([PYTHON_VERSION_FILE, PYPROJECT_FILE, pyvenv_file.as_str()].iter())
         .any(|file| path.0 == *file)
 }
@@ -87,6 +96,10 @@ pub enum StandardLibrary {
     Node,
     /// `stdlib/python`, for Python.
     Python,
+    /// `stdlib/java`, for the JDK.
+    Java,
+    /// `stdlib/kotlin`, for Kotlin.
+    Kotlin,
 }
 
 impl StandardLibrary {
@@ -98,6 +111,8 @@ impl StandardLibrary {
             Some(ShippedLanguage::Rust) => Some(Self::Rust),
             Some(language) if language.is_ecmascript() => Some(Self::Node),
             Some(ShippedLanguage::Python) => Some(Self::Python),
+            Some(ShippedLanguage::Java) => Some(Self::Java),
+            Some(ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript) => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -109,6 +124,8 @@ impl StandardLibrary {
             Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node => "node",
             Self::Python => ShippedLanguage::Python.name(),
+            Self::Java => ShippedLanguage::Java.name(),
+            Self::Kotlin => ShippedLanguage::Kotlin.name(),
         }
     }
 
@@ -119,6 +136,8 @@ impl StandardLibrary {
             (Some(ShippedLanguage::Rust), _) => Some(Self::Rust),
             (_, "node") => Some(Self::Node),
             (Some(ShippedLanguage::Python), _) => Some(Self::Python),
+            (Some(ShippedLanguage::Java), _) => Some(Self::Java),
+            (Some(ShippedLanguage::Kotlin), _) => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -130,23 +149,37 @@ impl StandardLibrary {
             Self::Rust => "rustc",
             Self::Node => "node",
             Self::Python => "cpython",
+            Self::Java => "java",
+            Self::Kotlin => "kotlin",
         }
     }
 
     /// Recognizes the runtime owner of an exact published release, such as `rustc`.
     #[must_use]
     pub fn from_runtime(runtime: &str) -> Option<Self> {
-        [Self::Rust, Self::Node, Self::Python]
-            .into_iter()
-            .find(|library| library.runtime() == runtime)
+        [
+            Self::Rust,
+            Self::Node,
+            Self::Python,
+            Self::Java,
+            Self::Kotlin,
+        ]
+        .into_iter()
+        .find(|library| library.runtime() == runtime)
     }
 
     /// Recognizes the runtime that owns symbol identities, such as `rust`.
     #[must_use]
     pub fn from_symbol_runtime(runtime: &str) -> Option<Self> {
-        [Self::Rust, Self::Node, Self::Python]
-            .into_iter()
-            .find(|library| library.symbol_runtime() == runtime)
+        [
+            Self::Rust,
+            Self::Node,
+            Self::Python,
+            Self::Java,
+            Self::Kotlin,
+        ]
+        .into_iter()
+        .find(|library| library.symbol_runtime() == runtime)
     }
 
     /// The runtime symbol identities name as this library's owner.
@@ -157,7 +190,7 @@ impl StandardLibrary {
     pub const fn symbol_runtime(self) -> &'static str {
         match self {
             Self::Rust => ShippedLanguage::Rust.name(),
-            Self::Node | Self::Python => self.runtime(),
+            Self::Node | Self::Python | Self::Java | Self::Kotlin => self.runtime(),
         }
     }
 
@@ -176,6 +209,8 @@ impl StandardLibrary {
             Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node => ShippedLanguage::JavaScript.name(),
             Self::Python => ShippedLanguage::Python.name(),
+            Self::Java => ShippedLanguage::Java.name(),
+            Self::Kotlin => ShippedLanguage::Kotlin.name(),
         }
     }
 
@@ -185,6 +220,8 @@ impl StandardLibrary {
             Self::Rust => ResolverName::StdlibRust,
             Self::Node => ResolverName::StdlibNode,
             Self::Python => ResolverName::StdlibPython,
+            Self::Java => ResolverName::StdlibJava,
+            Self::Kotlin => ResolverName::StdlibKotlin,
         }
     }
 }
@@ -201,6 +238,51 @@ pub struct StandardLibraryRequest<'a> {
     pub execution: bool,
 }
 
+/// What a language version read establishes about the standard library.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LanguageVersionKind {
+    /// A release version.
+    Version,
+    /// A range of releases.
+    Requirement,
+    /// The oldest supported release.
+    Minimum,
+    /// A named toolchain channel, such as `stable`.
+    Channel,
+}
+
+/// A language version and the file that declares it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LanguageVersion {
+    /// Whether the value names a release, a range, a minimum, or a channel.
+    pub kind: LanguageVersionKind,
+    /// The version value, with requirement operators only for a requirement.
+    pub value: String,
+    /// The declaring path relative to the workspace root. Absent for a version probe.
+    pub file: Option<ProjectPath>,
+}
+
+impl LanguageVersion {
+    /// The selector the context entry carries for this version: a whole release exact,
+    /// a partial release or range as a requirement, a minimum as `>=` that release,
+    /// and a channel as the requirement every release admits.
+    #[must_use]
+    pub fn selector(&self) -> PackageSelector {
+        match self.kind {
+            LanguageVersionKind::Version if is_whole_version(&self.value) => {
+                PackageSelector::Version(self.value.clone())
+            }
+            LanguageVersionKind::Minimum => {
+                PackageSelector::Requirement(format!(">={}", self.value))
+            }
+            LanguageVersionKind::Version | LanguageVersionKind::Requirement => {
+                PackageSelector::Requirement(self.value.clone())
+            }
+            LanguageVersionKind::Channel => any(),
+        }
+    }
+}
+
 /// One library's entries, the pin files it read, and why its version fell back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StandardLibraryAnswer {
@@ -215,8 +297,12 @@ pub struct StandardLibraryAnswer {
     pub inputs: Vec<ProjectPath>,
     /// Each fallback, by the entry it names.
     pub degradations: Vec<(ResolverName, String)>,
-    /// The libraries the request named, each once.
+    /// The libraries named by the entries, including the JDK for Kotlin.
     pub libraries: Vec<StandardLibrary>,
+    /// The language versions read, with their kind and origin file.
+    pub versions: BTreeMap<StandardLibrary, LanguageVersion>,
+    /// The TypeScript library version and the file that declares it.
+    pub typescript_version: Option<LanguageVersion>,
 }
 
 /// Names every requested library's entries.
@@ -228,12 +314,49 @@ pub fn standard_library_answer(
         libraries: request.libraries.to_vec(),
         ..StandardLibraryAnswer::default()
     };
-    for library in request.libraries {
+    let jvm = request
+        .libraries
+        .iter()
+        .any(|library| matches!(library, StandardLibrary::Java | StandardLibrary::Kotlin))
+        .then(|| declared_versions(request.root, inputs, &mut answer.inputs));
+    // Kotlin uses the JDK as well as its own library.
+    if request.libraries.contains(&StandardLibrary::Kotlin)
+        && !answer.libraries.contains(&StandardLibrary::Java)
+    {
+        answer.libraries.push(StandardLibrary::Java);
+    }
+    let libraries = answer.libraries.clone();
+    for library in &libraries {
+        let node_packages = if *library == StandardLibrary::Node {
+            locked_node_packages(request.root, inputs, &mut answer.inputs)
+        } else {
+            BTreeMap::new()
+        };
         let outcome = match library {
             StandardLibrary::Rust => rust_version(request, inputs, &mut answer.inputs),
-            StandardLibrary::Node => node_version(request, inputs, &mut answer.inputs),
+            StandardLibrary::Node => node_version(
+                request,
+                inputs,
+                &mut answer.inputs,
+                node_packages.get(NODE_TYPES_PACKAGE),
+            ),
             StandardLibrary::Python => python_version(request.root, inputs, &mut answer.inputs),
+            StandardLibrary::Java => {
+                VersionOutcome::from_version(jvm.as_ref().and_then(|versions| {
+                    if request.libraries.contains(&StandardLibrary::Kotlin) {
+                        versions.kotlin_jdk.clone()
+                    } else {
+                        versions.java.clone()
+                    }
+                }))
+            }
+            StandardLibrary::Kotlin => VersionOutcome::from_version(
+                jvm.as_ref().and_then(|versions| versions.kotlin.clone()),
+            ),
         };
+        if let Some(version) = outcome.version {
+            answer.versions.insert(*library, version);
+        }
         answer.degradations.extend(
             outcome
                 .degradations
@@ -261,10 +384,17 @@ pub fn standard_library_answer(
             PackageAvailability::Canonical,
         ));
         if *library == StandardLibrary::Node {
+            let typescript = typescript_version(
+                request.root,
+                inputs,
+                &mut answer.inputs,
+                node_packages.get(TYPESCRIPT_PACKAGE),
+            );
+            answer.typescript_version = typescript.version;
             answer.entries.push(PackageContextEntry::new(
                 NPM_MANAGER,
                 TYPESCRIPT_PACKAGE,
-                PackageSelector::Requirement(REQUIREMENT_ANY.to_owned()),
+                typescript.selector,
                 PackageAvailability::Canonical,
             ));
         }
@@ -276,27 +406,44 @@ pub fn standard_library_answer(
 /// it vendors, and why the probe fell short when it did.
 struct VersionOutcome {
     selector: PackageSelector,
+    version: Option<LanguageVersion>,
     install_folder: Option<PathBuf>,
     vendored_folders: Vec<InstallFolder>,
     degradations: Vec<String>,
 }
 
 impl VersionOutcome {
-    const fn read(selector: PackageSelector) -> Self {
+    fn from_version(version: Option<LanguageVersion>) -> Self {
+        let selector = version.as_ref().map_or_else(any, LanguageVersion::selector);
         Self {
-            selector,
-            install_folder: None,
-            vendored_folders: Vec::new(),
-            degradations: Vec::new(),
+            version,
+            ..Self::read(selector)
         }
     }
 
-    fn degraded(selector: PackageSelector, reason: String) -> Self {
+    fn declared(pin: Pin, file: &str) -> Self {
+        let (kind, value) = match &pin {
+            Pin::Exact(value) => (LanguageVersionKind::Version, value),
+            Pin::Requirement(value) => (LanguageVersionKind::Requirement, value),
+            Pin::Named(value) => (LanguageVersionKind::Channel, value),
+        };
+        let version = LanguageVersion {
+            kind,
+            value: value.clone(),
+            file: Some(ProjectPath(file.to_owned())),
+        };
+        let mut outcome = Self::read(pin.selector());
+        outcome.version = Some(version);
+        outcome
+    }
+
+    const fn read(selector: PackageSelector) -> Self {
         Self {
             selector,
+            version: None,
             install_folder: None,
             vendored_folders: Vec::new(),
-            degradations: vec![reason],
+            degradations: Vec::new(),
         }
     }
 
@@ -342,7 +489,8 @@ fn any() -> PackageSelector {
 
 // Rust
 
-/// The Rust version: `rustc --version` under the rustup gate, else the toolchain file.
+/// The Rust version: `rustc --version` under the rustup gate, else the toolchain file,
+/// then the manifest's minimum.
 fn rust_version(
     request: &StandardLibraryRequest<'_>,
     inputs: &mut dyn ContextInputs,
@@ -351,17 +499,44 @@ fn rust_version(
     let pinned = RUST_TOOLCHAIN_FILES.iter().find_map(|file| {
         read.push(ProjectPath((*file).to_owned()));
         let text = pin_text(inputs, &request.root.join(file))?;
-        rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])
+        let pin = rust_toolchain_pin(&text, *file == RUST_TOOLCHAIN_FILES[1])?;
+        Some(VersionOutcome::declared(pin, file))
     });
-    let static_selector = pinned.clone().map_or_else(any, Pin::selector);
+    let toolchain_file = pinned
+        .as_ref()
+        .and_then(|outcome| outcome.version.as_ref())
+        .and_then(|version| version.file.clone());
+    let pinned = pinned.or_else(|| {
+        let file = crate::cargo::CARGO_MANIFEST_FILE_NAME;
+        read.push(ProjectPath(file.to_owned()));
+        let maximum = inputs.collection().project_size.bytes();
+        let text = file_text(inputs, &request.root.join(file), maximum)?;
+        let value = crate::cargo::rust_version_minimum(&text)?;
+        let mut outcome = VersionOutcome::read(PackageSelector::Requirement(format!(">={value}")));
+        outcome.version = Some(LanguageVersion {
+            kind: LanguageVersionKind::Minimum,
+            value,
+            file: Some(ProjectPath(file.to_owned())),
+        });
+        Some(outcome)
+    });
+    let mut fallback = pinned.unwrap_or_else(|| VersionOutcome::read(any()));
     if !request.execution {
-        return VersionOutcome::read(static_selector);
+        return fallback;
     }
     let version = match probe_rustc(request.root, inputs) {
         Ok(version) => version,
-        Err(reason) => return VersionOutcome::degraded(static_selector, reason),
+        Err(reason) => {
+            fallback.degradations.push(reason);
+            return fallback;
+        }
     };
-    let mut outcome = VersionOutcome::read(PackageSelector::Version(version));
+    let mut outcome = VersionOutcome::read(PackageSelector::Version(version.clone()));
+    outcome.version = Some(LanguageVersion {
+        kind: LanguageVersionKind::Version,
+        value: version,
+        file: toolchain_file,
+    });
     match probe_sysroot(request.root, inputs) {
         Ok(sysroot) => outcome.locate_rust_library(
             SYSROOT_LIBRARY_SEGMENTS
@@ -444,7 +619,9 @@ pub(crate) fn rustc_version(stdout: &str) -> Option<String> {
 /// the TOML form or one bare channel line.
 #[must_use]
 pub(crate) fn rust_toolchain_pin(text: &str, legacy: bool) -> Option<Pin> {
-    rust_toolchain_channel(text, legacy).map(|channel| rust_channel_pin(&channel))
+    rust_toolchain_channel(text, legacy)
+        .filter(|channel| !channel.is_empty())
+        .map(|channel| rust_channel_pin(&channel))
 }
 
 /// The unmodified channel selected by a TOML or legacy Rust toolchain file.
@@ -478,12 +655,93 @@ fn rust_channel_pin(channel: &str) -> Pin {
 
 // Node.js
 
+/// Exact TypeScript and Node.js type package versions, in resolver order.
+fn locked_node_packages(
+    root: &Path,
+    inputs: &mut dyn StaticInputs,
+    read: &mut Vec<ProjectPath>,
+) -> BTreeMap<&'static str, LanguageVersion> {
+    let names = [TYPESCRIPT_PACKAGE, NODE_TYPES_PACKAGE];
+    let mut packages = BTreeMap::new();
+    for file in [
+        crate::npm::PACKAGE_LOCK_FILE_NAME,
+        crate::bun::BUN_LOCK_FILE_NAME,
+    ] {
+        read.push(ProjectPath(file.to_owned()));
+        let Ok(bytes) = read_static_file(root, file, inputs) else {
+            continue;
+        };
+        let versions = if file == crate::npm::PACKAGE_LOCK_FILE_NAME {
+            crate::npm::parse_lockfile(&bytes)
+                .map(|lockfile| names.map(|name| lockfile.version(name).map(str::to_owned)))
+        } else {
+            crate::bun::parse_lockfile(&bytes)
+                .map(|lockfile| names.map(|name| lockfile.version(name).map(str::to_owned)))
+        };
+        let Ok(versions) = versions else {
+            continue;
+        };
+        for (name, value) in names.into_iter().zip(versions) {
+            if let Some(value) = value {
+                packages.entry(name).or_insert_with(|| LanguageVersion {
+                    kind: LanguageVersionKind::Version,
+                    value,
+                    file: Some(ProjectPath(file.to_owned())),
+                });
+            }
+        }
+    }
+    packages
+}
+
+/// The TypeScript version: the lockfile, then the manifest's dependency range.
+fn typescript_version(
+    root: &Path,
+    inputs: &mut dyn StaticInputs,
+    read: &mut Vec<ProjectPath>,
+    locked: Option<&LanguageVersion>,
+) -> VersionOutcome {
+    if let Some(locked) = locked {
+        let mut outcome = VersionOutcome::read(PackageSelector::Version(locked.value.clone()));
+        outcome.version = Some(locked.clone());
+        return outcome;
+    }
+    read.push(ProjectPath(PACKAGE_MANIFEST_FILE_NAME.to_owned()));
+    let maximum = inputs.collection().project_size.bytes();
+    let declared = file_text(inputs, &root.join(PACKAGE_MANIFEST_FILE_NAME), maximum)
+        .and_then(|text| parse_package_manifest(text.as_bytes()).ok())
+        .and_then(|manifest| {
+            let value = manifest.dependency_version(TYPESCRIPT_PACKAGE)?.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        });
+    match declared {
+        Some(value) => {
+            let workspace = WorkspacePaths::new(root, inputs);
+            if version_availability(&value, root, &workspace, inputs)
+                != Some(PackageAvailability::Canonical)
+            {
+                return VersionOutcome::read(any());
+            }
+            let pin = match npm_selector(&value) {
+                PackageSelector::Version(version) => Pin::Exact(version),
+                PackageSelector::Requirement(requirement) if requirement == value => {
+                    Pin::Requirement(requirement)
+                }
+                PackageSelector::Requirement(_) => return VersionOutcome::read(any()),
+            };
+            VersionOutcome::declared(pin, PACKAGE_MANIFEST_FILE_NAME)
+        }
+        None => VersionOutcome::read(any()),
+    }
+}
+
 /// The Node.js version: the first pin, then `node --version` under `auto`, then
-/// `engines.node`.
+/// `engines.node`, then the major version of the locked `@types/node` package.
 fn node_version(
     request: &StandardLibraryRequest<'_>,
     inputs: &mut dyn ContextInputs,
     read: &mut Vec<ProjectPath>,
+    types: Option<&LanguageVersion>,
 ) -> VersionOutcome {
     let mut engines = None;
     for file in NODE_PIN_FILES {
@@ -506,12 +764,30 @@ fn node_version(
             _ => mise_toml_node(&text),
         };
         if let Some(pin) = pin {
-            return VersionOutcome::read(pin.selector());
+            return VersionOutcome::declared(pin, file);
         }
     }
-    let fallback = engines.map_or_else(any, PackageSelector::Requirement);
+    let mut fallback = match engines {
+        Some(range) => {
+            VersionOutcome::declared(Pin::Requirement(range), PACKAGE_MANIFEST_FILE_NAME)
+        }
+        None => types.map_or_else(
+            || VersionOutcome::read(any()),
+            |types| {
+                let major = types.value.split('.').next().unwrap_or(&types.value);
+                let mut outcome =
+                    VersionOutcome::read(PackageSelector::Requirement(major.to_owned()));
+                outcome.version = Some(LanguageVersion {
+                    kind: LanguageVersionKind::Requirement,
+                    value: major.to_owned(),
+                    file: types.file.clone(),
+                });
+                outcome
+            },
+        ),
+    };
     if !request.execution {
-        return VersionOutcome::read(fallback);
+        return fallback;
     }
     let node = probe_command("node", &VERSION_ARGUMENTS, request.root.to_path_buf());
     let probed = inputs
@@ -519,8 +795,19 @@ fn node_version(
         .map_err(|failure| failure.to_string())
         .and_then(|output| node_probe_version(&output));
     match probed {
-        Ok(version) => VersionOutcome::read(PackageSelector::Version(version)),
-        Err(reason) => VersionOutcome::degraded(fallback, reason),
+        Ok(version) => {
+            let mut outcome = VersionOutcome::read(PackageSelector::Version(version.clone()));
+            outcome.version = Some(LanguageVersion {
+                kind: LanguageVersionKind::Version,
+                value: version,
+                file: None,
+            });
+            outcome
+        }
+        Err(reason) => {
+            fallback.degradations.push(reason);
+            fallback
+        }
     }
 }
 
@@ -624,18 +911,24 @@ fn python_version(
         [pyvenv_file.as_str(), PYTHON_VERSION_FILE, PYPROJECT_FILE]
             .map(|file| ProjectPath(file.to_owned())),
     );
-    let pin = pin_text(inputs, &root.join(&pyvenv_file))
+    let declared = pin_text(inputs, &root.join(&pyvenv_file))
         .and_then(|text| pyvenv_version(&text))
+        .map(|pin| (pin, pyvenv_file.as_str()))
         .or_else(|| {
             pin_text(inputs, &root.join(PYTHON_VERSION_FILE))
                 .and_then(|text| python_pin_line(&text))
+                .map(|pin| (pin, PYTHON_VERSION_FILE))
         })
         .or_else(|| {
             let maximum = inputs.collection().project_size.bytes();
             file_text(inputs, &root.join(PYPROJECT_FILE), maximum)
                 .and_then(|text| requires_python(&text))
+                .map(|pin| (pin, PYPROJECT_FILE))
         });
-    VersionOutcome::read(pin.map_or_else(any, Pin::selector))
+    declared.map_or_else(
+        || VersionOutcome::read(any()),
+        |(pin, file)| VersionOutcome::declared(pin, file),
+    )
 }
 
 /// The interpreter version `pyvenv.cfg` names: `version_info`, which uv writes, else
@@ -753,7 +1046,11 @@ fn pin_text(inputs: &mut dyn StaticInputs, path: &Path) -> Option<String> {
     file_text(inputs, path, maximum)
 }
 
-fn file_text(inputs: &mut dyn StaticInputs, path: &Path, bytes_max: u64) -> Option<String> {
+pub(crate) fn file_text(
+    inputs: &mut dyn StaticInputs,
+    path: &Path,
+    bytes_max: u64,
+) -> Option<String> {
     match inputs.read_file(path, bytes_max) {
         FileObservation::Bytes { bytes, .. } => String::from_utf8(bytes).ok(),
         FileObservation::Absent | FileObservation::OverBound { .. } => None,
@@ -841,6 +1138,216 @@ mod tests {
 
     fn range(text: &str) -> (Option<String>, Option<String>) {
         (None, Some(text.to_owned()))
+    }
+
+    #[test]
+    fn test_rust_toolchain_files_record_kind_and_origin() {
+        for (file, text, kind, value, selector) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = '1.98.1'\n",
+                LanguageVersionKind::Version,
+                "1.98.1",
+                version("1.98.1"),
+            ),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = '1.98'\n",
+                LanguageVersionKind::Requirement,
+                "~1.98",
+                range("~1.98"),
+            ),
+            (
+                "rust-toolchain",
+                "1.98.1\n",
+                LanguageVersionKind::Version,
+                "1.98.1",
+                version("1.98.1"),
+            ),
+            (
+                "rust-toolchain",
+                "[toolchain]\nchannel = '1.98'\n",
+                LanguageVersionKind::Requirement,
+                "~1.98",
+                range("~1.98"),
+            ),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = 'stable'\n",
+                LanguageVersionKind::Channel,
+                "stable",
+                range(REQUIREMENT_ANY),
+            ),
+            (
+                "rust-toolchain",
+                "nightly-2026-09-01\n",
+                LanguageVersionKind::Channel,
+                "nightly-2026-09-01",
+                range(REQUIREMENT_ANY),
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_file(
+                    format!("{ROOT}/Cargo.toml"),
+                    "[package]\nrust-version = '1.90'\n",
+                );
+            let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), selector, "{file}: {text}");
+            assert_eq!(
+                answer.versions.get(&StandardLibrary::Rust),
+                Some(&LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath(file.to_owned())),
+                }),
+                "{file}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_toolchain_toml_precedes_the_bare_file() {
+        let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/rust-toolchain.toml"),
+                "[toolchain]\nchannel = 'stable'\n",
+            )
+            .with_file(format!("{ROOT}/rust-toolchain"), "1.98.1\n");
+        let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+        assert_eq!(
+            answer.versions[&StandardLibrary::Rust],
+            LanguageVersion {
+                kind: LanguageVersionKind::Channel,
+                value: "stable".to_owned(),
+                file: Some(ProjectPath("rust-toolchain.toml".to_owned())),
+            }
+        );
+    }
+
+    #[test]
+    fn test_rust_manifest_minimum_records_kind_origin_and_input() {
+        for text in [
+            "[package]\nrust-version = '1.90'\n",
+            "[workspace.package]\nrust-version = '1.90'\n",
+            "[package]\nrust-version.workspace = true\n[workspace.package]\nrust-version = '1.90'\n",
+        ] {
+            let mut inputs =
+                RecordedInspector::default().with_file(format!("{ROOT}/Cargo.toml"), text);
+            let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), range(">=1.90"));
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind: LanguageVersionKind::Minimum,
+                    value: "1.90".to_owned(),
+                    file: Some(ProjectPath("Cargo.toml".to_owned())),
+                }
+            );
+            assert!(
+                answer
+                    .inputs
+                    .contains(&ProjectPath("Cargo.toml".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_empty_rust_toolchain_channel_falls_through_to_manifest_minimum() {
+        for (file, text) in [
+            ("rust-toolchain.toml", "[toolchain]\nchannel = ''\n"),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = '  '\n"),
+            ("rust-toolchain", "[toolchain]\nchannel = ''\n"),
+            ("rust-toolchain", "  \n"),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_file(
+                    format!("{ROOT}/Cargo.toml"),
+                    "[package]\nrust-version = '1.90'\n",
+                );
+            let answer = answer(&[StandardLibrary::Rust], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), range(">=1.90"));
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind: LanguageVersionKind::Minimum,
+                    value: "1.90".to_owned(),
+                    file: Some(ProjectPath("Cargo.toml".to_owned())),
+                },
+                "{file}: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_probe_keeps_toolchain_origin() {
+        for (file, text, origin) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = 'stable'\n",
+                Some("rust-toolchain.toml"),
+            ),
+            ("rust-toolchain", "1.98.1\n", Some("rust-toolchain")),
+            ("Cargo.toml", "[package]\nrust-version = '1.90'\n", None),
+        ] {
+            let mut inputs =
+                rust_probed(RecordedInspector::default().with_file(format!("{ROOT}/{file}"), text));
+            let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+            assert_eq!(selector_of(&answer, "rust"), version("1.98.1"));
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind: LanguageVersionKind::Version,
+                    value: "1.98.1".to_owned(),
+                    file: origin.map(|file| ProjectPath(file.to_owned())),
+                },
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_toolchain_channel_keeps_empty_channel() {
+        assert_eq!(
+            rust_toolchain_channel("[toolchain]\nchannel = '  '\n", false),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn test_rust_probe_failure_keeps_the_declared_version() {
+        for (file, text, kind, value) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = 'stable'\n",
+                LanguageVersionKind::Channel,
+                "stable",
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nrust-version = '1.90'\n",
+                LanguageVersionKind::Minimum,
+                "1.90",
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_command(
+                    "rustc --version",
+                    RecordedInspector::failed("toolchain not installed\n"),
+                );
+            let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+            assert_eq!(
+                answer.versions[&StandardLibrary::Rust],
+                LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath(file.to_owned()))
+                }
+            );
+            assert_eq!(answer.degradations.len(), 1);
+        }
     }
 
     // Spellings from real toolchain files under ~/projects and ~/sources, and from
@@ -953,6 +1460,10 @@ mod tests {
     #[test]
     fn test_rust_probe_carries_both_install_guards_and_reads_rustc() {
         let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/rust-toolchain.toml"),
+                "[toolchain]\nchannel = 'stable'\n",
+            )
             .with_command(
                 "rustup --version",
                 RecordedInspector::succeeded("rustup 1.29.1 (d95a37b6a 2026-08-13)\n"),
@@ -969,6 +1480,14 @@ mod tests {
         let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
 
         assert_eq!(selector_of(&answer, "rust"), version("1.98.1"));
+        assert_eq!(
+            answer.versions[&StandardLibrary::Rust],
+            LanguageVersion {
+                kind: LanguageVersionKind::Version,
+                value: "1.98.1".to_owned(),
+                file: Some(ProjectPath("rust-toolchain.toml".to_owned())),
+            }
+        );
         assert!(answer.degradations.is_empty());
         for probe in ["rustc --version", "rustc --print sysroot"] {
             assert!(inputs.asked.contains(&format!(
@@ -1378,6 +1897,307 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
     }
 
     #[test]
+    fn test_typescript_lockfile_version_keeps_its_file_before_the_manifest_range() {
+        for (file, lockfile) in [
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/typescript":{"version":"5.9.3"}}}"#,
+            ),
+            (
+                "bun.lock",
+                r#"{
+                    // Bun writes JSONC.
+                    "overrides": {"typescript": "5.9.3",},
+                    "packages": {"typescript": ["typescript@5.9.3", "", {}, "",],},
+                }"#,
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), lockfile)
+                .with_file(
+                    format!("{ROOT}/package.json"),
+                    r#"{"devDependencies":{"typescript":"^5.8.0"}}"#,
+                );
+
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+            assert_eq!(
+                selector_of(&answer, "typescript"),
+                version("5.9.3"),
+                "{file}"
+            );
+            assert_eq!(
+                answer.typescript_version,
+                Some(LanguageVersion {
+                    kind: LanguageVersionKind::Version,
+                    value: "5.9.3".to_owned(),
+                    file: Some(ProjectPath(file.to_owned())),
+                }),
+                "{file}"
+            );
+            assert!(answer.inputs.contains(&ProjectPath(file.to_owned())));
+        }
+    }
+
+    #[test]
+    fn test_typescript_manifest_range_keeps_its_file() {
+        for manifest in [
+            r#"{"dependencies":{"typescript":"^5.9.0"}}"#,
+            r#"{"devDependencies":{"typescript":"^5.9.0"}}"#,
+            r#"{"optionalDependencies":{"typescript":"^5.9.0"}}"#,
+            r#"{"devDependencies":{"ts":"npm:typescript@^5.9.0"}}"#,
+        ] {
+            let mut inputs =
+                RecordedInspector::default().with_file(format!("{ROOT}/package.json"), manifest);
+
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+            assert_eq!(selector_of(&answer, "typescript"), range("^5.9.0"));
+            assert_eq!(
+                answer.typescript_version,
+                Some(LanguageVersion {
+                    kind: LanguageVersionKind::Requirement,
+                    value: "^5.9.0".to_owned(),
+                    file: Some(ProjectPath("package.json".to_owned())),
+                })
+            );
+            for file in ["package.json", "package-lock.json", "bun.lock"] {
+                assert!(answer.inputs.contains(&ProjectPath(file.to_owned())));
+            }
+        }
+    }
+
+    #[test]
+    fn test_typescript_manifest_version_uses_npm_classification() {
+        for (value, selector, kind) in [
+            (
+                "5.9.3",
+                version("5.9.3"),
+                Some(LanguageVersionKind::Version),
+            ),
+            (
+                "latest",
+                range("latest"),
+                Some(LanguageVersionKind::Requirement),
+            ),
+            ("catalog:", range(">=0"), None),
+            ("catalog:tools", range(">=0"), None),
+            ("workspace:*", range(">=0"), None),
+            ("file:./typescript", range(">=0"), None),
+            ("link:./typescript", range(">=0"), None),
+            ("https://example.test/typescript.tgz", range(">=0"), None),
+            ("git+https://example.test/typescript", range(">=0"), None),
+        ] {
+            let manifest = serde_json::json!({"devDependencies": {"typescript": value}});
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/package.json"), manifest.to_string());
+
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+            assert_eq!(selector_of(&answer, "typescript"), selector, "{value}");
+            assert_eq!(
+                answer.typescript_version,
+                kind.map(|kind| LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath("package.json".to_owned())),
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_typescript_unreadable_or_unpinned_lockfile_uses_the_manifest_range() {
+        for (file, lockfile) in [
+            ("package-lock.json", "{"),
+            ("bun.lock", "{"),
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/typescript":{"version":"5.9.3","link":true}}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/typescript":{"version":"^5.9"}}}"#,
+            ),
+            (
+                "bun.lock",
+                r#"{"packages":{"typescript":["typescript@workspace:."]}}"#,
+            ),
+            (
+                "bun.lock",
+                r#"{"packages":{"typescript":["typescript@git+https://example.test/typescript"]}}"#,
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), lockfile)
+                .with_file(
+                    format!("{ROOT}/package.json"),
+                    r#"{"devDependencies":{"typescript":"~5.9.0"}}"#,
+                );
+
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+            assert_eq!(selector_of(&answer, "typescript"), range("~5.9.0"));
+            assert_eq!(
+                answer
+                    .typescript_version
+                    .as_ref()
+                    .and_then(|version| version.file.as_ref()),
+                Some(&ProjectPath("package.json".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_types_lockfile_fallback_reports_only_the_major_requirement() {
+        for (file, lockfile) in [
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/@types/node":{"version":"22.10.2"}}}"#,
+            ),
+            (
+                "bun.lock",
+                r#"{"packages":{"@types/node":["@types/node@22.10.2", ""]}}"#,
+            ),
+        ] {
+            for execution in [false, true] {
+                let mut inputs = RecordedInspector::default()
+                    .with_file(format!("{ROOT}/{file}"), lockfile)
+                    .with_command("node --version", RecordedInspector::unavailable("node"));
+
+                let answer = answer(&[StandardLibrary::Node], execution, &mut inputs);
+
+                assert_eq!(selector_of(&answer, "node"), range("22"));
+                assert_eq!(
+                    answer.versions[&StandardLibrary::Node],
+                    LanguageVersion {
+                        kind: LanguageVersionKind::Requirement,
+                        value: "22".to_owned(),
+                        file: Some(ProjectPath(file.to_owned())),
+                    }
+                );
+                assert_eq!(answer.degradations.len(), usize::from(execution));
+            }
+        }
+    }
+
+    #[test]
+    fn test_node_types_lockfile_fallback_follows_every_existing_version_source() {
+        for (file, text, expected, kind, value) in [
+            (
+                ".nvmrc",
+                "v20.11.0",
+                version("20.11.0"),
+                LanguageVersionKind::Version,
+                "20.11.0",
+            ),
+            (
+                ".node-version",
+                "v20",
+                range("20"),
+                LanguageVersionKind::Requirement,
+                "20",
+            ),
+            (
+                "package.json",
+                r#"{"volta":{"node":"20.11.0"}}"#,
+                version("20.11.0"),
+                LanguageVersionKind::Version,
+                "20.11.0",
+            ),
+            (
+                ".tool-versions",
+                "nodejs 20.11.0",
+                version("20.11.0"),
+                LanguageVersionKind::Version,
+                "20.11.0",
+            ),
+            (
+                "mise.toml",
+                "[tools]\nnode='20.11.0'",
+                version("20.11.0"),
+                LanguageVersionKind::Version,
+                "20.11.0",
+            ),
+            (
+                "package.json",
+                r#"{"engines":{"node":">=20"}}"#,
+                range(">=20"),
+                LanguageVersionKind::Requirement,
+                ">=20",
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), text)
+                .with_file(
+                    format!("{ROOT}/bun.lock"),
+                    r#"{"packages":{"@types/node":["@types/node@22.10.2", ""]}}"#,
+                );
+
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+            assert_eq!(selector_of(&answer, "node"), expected, "{file}");
+            assert_eq!(
+                answer.versions[&StandardLibrary::Node],
+                LanguageVersion {
+                    kind,
+                    value: value.to_owned(),
+                    file: Some(ProjectPath(file.to_owned())),
+                }
+            );
+        }
+
+        let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/package.json"),
+                r#"{"engines":{"node":">=20"}}"#,
+            )
+            .with_file(
+                format!("{ROOT}/bun.lock"),
+                r#"{"packages":{"@types/node":["@types/node@22.10.2", ""]}}"#,
+            )
+            .with_command("node --version", RecordedInspector::succeeded("v24.5.0\n"));
+
+        let answer = answer(&[StandardLibrary::Node], true, &mut inputs);
+
+        assert_eq!(selector_of(&answer, "node"), version("24.5.0"));
+        assert_eq!(
+            answer.versions[&StandardLibrary::Node],
+            LanguageVersion {
+                kind: LanguageVersionKind::Version,
+                value: "24.5.0".to_owned(),
+                file: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_node_lockfile_versions_prefer_hoisted_packages_then_resolver_order() {
+        let mut inputs = RecordedInspector::default()
+            .with_file(
+                format!("{ROOT}/package-lock.json"),
+                r#"{"packages":{
+                "node_modules/typescript":{"version":"5.9.3"},
+                "node_modules/agent-a/node_modules/typescript":{"version":"5.8.3"}
+            }}"#,
+            )
+            .with_file(
+                format!("{ROOT}/bun.lock"),
+                r#"{"packages":{
+                "typescript":["typescript@5.7.3", ""],
+                "agent-a/@types/node":["@types/node@20.10.0", ""],
+                "@types/node":["@types/node@22.10.2", ""]
+            }}"#,
+            );
+
+        let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+
+        assert_eq!(selector_of(&answer, "typescript"), version("5.9.3"));
+        assert_eq!(selector_of(&answer, "node"), range("22"));
+    }
+
+    #[test]
     fn test_node_probe_runs_without_a_pin_and_degrades_to_engines() {
         let mut probed = RecordedInspector::default()
             .with_command("node --version", RecordedInspector::succeeded("v24.5.0\n"));
@@ -1497,6 +2317,155 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             Some(StandardLibrary::Node)
         );
         assert_eq!(StandardLibrary::for_language("markdown"), None);
+        assert_eq!(
+            StandardLibrary::for_language("java"),
+            Some(StandardLibrary::Java)
+        );
+        assert_eq!(
+            StandardLibrary::for_language("kotlin"),
+            Some(StandardLibrary::Kotlin)
+        );
+        assert_eq!(
+            StandardLibrary::for_language("kotlin:kts"),
+            Some(StandardLibrary::Kotlin)
+        );
+    }
+
+    #[test]
+    fn test_java_context_keeps_declared_version_and_minimum() {
+        for (text, expected, kind) in [
+            (
+                "java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }",
+                range("21"),
+                LanguageVersionKind::Version,
+            ),
+            (
+                "sourceCompatibility = JavaVersion.VERSION_17",
+                range(">=17"),
+                LanguageVersionKind::Minimum,
+            ),
+        ] {
+            let mut inputs =
+                RecordedInspector::default().with_file(format!("{ROOT}/build.gradle.kts"), text);
+            let answer = answer(&[StandardLibrary::Java], true, &mut inputs);
+            assert_eq!(selector_of(&answer, "java"), expected);
+            assert_eq!(answer.versions[&StandardLibrary::Java].kind, kind);
+            assert_eq!(
+                answer.versions[&StandardLibrary::Java].file,
+                Some(ProjectPath("build.gradle.kts".to_owned()))
+            );
+            for file in JVM_VERSION_FILES {
+                assert!(answer.inputs.contains(&ProjectPath(file.to_owned())));
+                assert!(is_pin_file(&ProjectPath(file.to_owned())));
+            }
+        }
+    }
+
+    #[test]
+    fn test_partial_jvm_versions_use_requirement_selectors() {
+        for (library, file, text, name, value) in [
+            (StandardLibrary::Java, ".java-version", "21", "java", "21"),
+            (
+                StandardLibrary::Java,
+                "pom.xml",
+                "<project><properties><maven.compiler.release>17</maven.compiler.release></properties></project>",
+                "java",
+                "17",
+            ),
+            (
+                StandardLibrary::Kotlin,
+                "build.gradle.kts",
+                "plugins { kotlin(\"jvm\") version \"2.1\" }",
+                "kotlin",
+                "2.1",
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default().with_file(format!("{ROOT}/{file}"), text);
+            let answer = answer(&[library], false, &mut inputs);
+            assert_eq!(selector_of(&answer, name), range(value));
+            assert_eq!(answer.versions[&library].kind, LanguageVersionKind::Version);
+            assert_eq!(answer.versions[&library].value, value);
+            let declared = answer.versions[&library].clone();
+            let mut context = crate::context::DependencyContext::default();
+            context.add_standard_libraries(answer);
+            let entry = context
+                .entries()
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("standard library entry");
+            assert_eq!(context.declared_version(entry), Some(&declared));
+        }
+    }
+
+    #[test]
+    fn test_nested_node_packages_fall_through_to_manifest_ranges() {
+        for (file, lockfile) in [
+            (
+                "package-lock.json",
+                r#"{"packages":{"node_modules/agent-a/node_modules/typescript":{"version":"3.9.10"},"node_modules/agent-a/node_modules/@types/node":{"version":"16.0.0"}}}"#,
+            ),
+            (
+                "bun.lock",
+                r#"{"packages":{"agent-a/typescript":["typescript@3.9.10", ""],"agent-a/@types/node":["@types/node@16.0.0", ""]}}"#,
+            ),
+        ] {
+            let mut inputs = RecordedInspector::default()
+                .with_file(format!("{ROOT}/{file}"), lockfile)
+                .with_file(
+                    format!("{ROOT}/package.json"),
+                    r#"{"devDependencies":{"typescript":"~5.9.0"}}"#,
+                );
+            let answer = answer(&[StandardLibrary::Node], false, &mut inputs);
+            assert_eq!(selector_of(&answer, "typescript"), range("~5.9.0"));
+            assert_eq!(selector_of(&answer, "node"), range(">=0"));
+        }
+    }
+
+    #[test]
+    fn test_java_context_uses_sdkman_release() {
+        let mut inputs =
+            RecordedInspector::default().with_file(format!("{ROOT}/.sdkmanrc"), "java=21.0.2-tem");
+        let answer = answer(&[StandardLibrary::Java], false, &mut inputs);
+        assert_eq!(selector_of(&answer, "java"), version("21.0.2"));
+        assert_eq!(
+            answer.versions[&StandardLibrary::Java].file,
+            Some(ProjectPath(".sdkmanrc".to_owned()))
+        );
+    }
+
+    #[test]
+    fn test_kotlin_context_records_library_and_jdk() {
+        let mut inputs = RecordedInspector::default().with_file(
+            format!("{ROOT}/build.gradle.kts"),
+            "plugins { kotlin(\"jvm\") version \"2.1.0\" }; kotlin { jvmToolchain(21) }",
+        );
+        let answer = answer(
+            &[StandardLibrary::Kotlin, StandardLibrary::Java],
+            true,
+            &mut inputs,
+        );
+        assert_eq!(selector_of(&answer, "kotlin"), version("2.1.0"));
+        assert_eq!(selector_of(&answer, "java"), range("21"));
+        for library in [StandardLibrary::Java, StandardLibrary::Kotlin] {
+            assert_eq!(
+                answer.versions[&library].file,
+                Some(ProjectPath("build.gradle.kts".to_owned()))
+            );
+        }
+        assert_eq!(answer.entries.len(), 2);
+    }
+
+    #[test]
+    fn test_kotlin_alone_adds_jdk_to_context() {
+        let mut inputs =
+            RecordedInspector::default().with_file(format!("{ROOT}/.java-version"), "21");
+        let answer = answer(&[StandardLibrary::Kotlin], false, &mut inputs);
+        assert_eq!(selector_of(&answer, "java"), range("21"));
+        assert_eq!(selector_of(&answer, "kotlin"), range(">=0"));
+        assert_eq!(
+            answer.libraries,
+            [StandardLibrary::Kotlin, StandardLibrary::Java]
+        );
     }
 
     /// Each library's degradations carry `stdlib/<name>`, the entry name its entries go
@@ -1507,6 +2476,8 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
             StandardLibrary::Rust,
             StandardLibrary::Node,
             StandardLibrary::Python,
+            StandardLibrary::Java,
+            StandardLibrary::Kotlin,
         ] {
             assert_eq!(
                 library.resolver().as_str(),

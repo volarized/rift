@@ -1026,15 +1026,15 @@ fn server_table(port: u16) -> String {
     format!("{PROBES_DISABLED}[server]\nidle_timeout = \"60s\"\nport = {port}\n")
 }
 
-/// A repository whose first index build outlasts the stops below: the large fixture,
-/// committed, so its server serves through the repository's election and builds each
-/// workspace on its first request.
-fn slow_first_build_repository() -> TestResult<tempfile::TempDir> {
-    let directory = workspace()?;
-    write_large_fixture(directory.path())?;
-    rift_history::fixture::init(directory.path());
-    rift_history::fixture::commit_all(directory.path(), "add the workspace");
-    Ok(directory)
+/// Makes the workspace at `root` a repository whose first index build outlasts the stops
+/// below. The commit holds the small workspace alone, so its server serves through the
+/// repository's election and builds each workspace on its first request. The large fixture
+/// comes after it and stays untracked: the index reads the files of the worktree, and
+/// Git has no thousands of files to store.
+fn slow_first_build_repository(root: &Path) -> TestResult {
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    write_large_fixture(root)
 }
 
 /// Longest wait for one request that builds a workspace before it answers.
@@ -1104,10 +1104,11 @@ fn require_first_build_running(serving: &ServerLock) -> TestResult {
 /// A stop ends the first index build and releases the serving process within the stop wait.
 #[test]
 fn stop_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
-    let directory = slow_first_build_repository()?;
+    let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
+    slow_first_build_repository(root)?;
     require_success(&rift(root, &["server", "start"])?, "start")?;
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
@@ -1130,10 +1131,11 @@ fn stop_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestR
 /// A restart ends the first index build within the stop wait and applies the new port.
 #[test]
 fn restart_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
-    let directory = slow_first_build_repository()?;
+    let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
+    slow_first_build_repository(root)?;
     require_success(&rift(root, &["server", "start"])?, "start")?;
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
@@ -1164,10 +1166,11 @@ fn restart_during_the_first_index_build_finishes_within_the_stop_timeout() -> Te
 /// and starts a new server with the written value.
 #[test]
 fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() -> TestResult {
-    let directory = slow_first_build_repository()?;
+    let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
+    slow_first_build_repository(root)?;
     require_success(&rift(root, &["server", "start"])?, "start")?;
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
@@ -2851,8 +2854,9 @@ fn fixture_window_files(reports: &Path) -> harness::WindowFiles {
 }
 
 /// A window that fails in its test's own process keeps its start and appends `ended_at`,
-/// writes what it printed beside it, and prints each registered process's label, the exit
-/// the test observed or that it observed none, and the tail of its stderr copy.
+/// writes what it printed beside it, and prints each phase the test reached and each
+/// registered process's label, the exit the test observed or that it observed none, and the
+/// tail of its stderr copy.
 #[test]
 fn a_failing_window_keeps_its_files_and_prints_each_registered_process() -> TestResult {
     let reports = tempfile::tempdir()?;
@@ -2872,11 +2876,16 @@ fn a_failing_window_keeps_its_files_and_prints_each_registered_process() -> Test
     files.record_exit(4242, status)?;
     files.record_exit(4242, status)?;
     files.record_exit(5555, status)?;
+    files.record_phase("proxies stopped")?;
 
     drop(window);
 
     let start = harness::WindowStart::read(&files.start())?;
     assert!(start.ended_at.is_some(), "{start:?}");
+    let [phase] = start.phases.as_slice() else {
+        return Err(format!("one phase: {start:?}").into());
+    };
+    assert!(phase.ends_with(" proxies stopped"), "{phase}");
     assert_eq!(start.attempt.as_deref(), Some(FIXTURE_ATTEMPT));
     assert_eq!(
         start.processes,
@@ -2895,6 +2904,7 @@ fn a_failing_window_keeps_its_files_and_prints_each_registered_process() -> Test
     );
     let text = fs::read_to_string(files.text())?;
     for expected in [
+        format!("\nphase: {phase}\n"),
         format!("---- process 4242: {FOREGROUND_LABEL} ----\nexit: {status:?}\n"),
         format!(
             "---- {} ----\nMCP server stopping\nMCP server stopped\n",

@@ -423,13 +423,15 @@ async fn the_map_lists_context_packages_and_follows_the_lockfile() -> TestResult
                 "manager": "cargo",
                 "name": "serde",
                 "registry": "crates.io",
+                "kind": "version",
                 "version": "1.0.228",
+                "file": "Cargo.lock",
                 "availability": "canonical"
             },
             {
                 "manager": "stdlib",
                 "name": "rust",
-                "requirement": ">=0",
+                "kind": "not_declared",
                 "availability": "canonical"
             }
         ]),
@@ -466,6 +468,375 @@ async fn the_map_lists_context_packages_and_follows_the_lockfile() -> TestResult
 
     client.cancel().await?;
     server_task.abort();
+    Ok(())
+}
+
+/// The packages of one served workspace and the `packages:` block of its map text.
+async fn map_packages(files: &[(&str, &str)]) -> TestResult<(Value, String)> {
+    let (_directory, client, server_task) = served_workspace(files, None).await?;
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new("rift://map".to_owned()))
+        .await?;
+    let body = resource_json(&answer, "rift://map")?;
+    let text = resource_text(&answer, "rift://map")?;
+    client.cancel().await?;
+    server_task.await?;
+    let block = text
+        .split("packages:\n")
+        .nth(1)
+        .ok_or("the map text lists packages")?
+        .lines()
+        .take_while(|line| line.starts_with('\t'))
+        .fold(String::new(), |mut block, line| {
+            block.push_str(line);
+            block.push('\n');
+            block
+        });
+    Ok((body["packages"].clone(), block))
+}
+
+/// Rust row: reads the exact version from `rust-toolchain.toml`.
+#[tokio::test]
+async fn the_map_reads_the_rust_version_project() -> TestResult {
+    let (packages, text) = map_packages(&[
+        (
+            "Cargo.toml",
+            include_str!("fixtures/versions/rust/Cargo.toml"),
+        ),
+        (
+            "rust-toolchain.toml",
+            include_str!("fixtures/versions/rust/rust-toolchain.toml"),
+        ),
+        (
+            "src/lib.rs",
+            include_str!("fixtures/versions/rust/src/lib.rs"),
+        ),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([{
+            "manager": "stdlib", "name": "rust", "kind": "version",
+            "version": "1.98.0", "file": "rust-toolchain.toml", "availability": "canonical"
+        }]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\trust (stdlib) | Version: 1.98.0 | rust-toolchain.toml\n"
+    );
+    Ok(())
+}
+
+/// Python row: reads the exact version from `.python-version`.
+#[tokio::test]
+async fn the_map_reads_the_python_version_project() -> TestResult {
+    let (packages, text) = map_packages(&[
+        (
+            ".python-version",
+            include_str!("fixtures/versions/python/.python-version"),
+        ),
+        ("main.py", include_str!("fixtures/versions/python/main.py")),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([{
+            "manager": "stdlib", "name": "python", "kind": "version",
+            "version": "3.12.3", "file": ".python-version", "availability": "canonical"
+        }]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Version: 3.12.3 | .python-version\n"
+    );
+    Ok(())
+}
+
+/// Node row: reads the exact version from `.nvmrc`.
+#[tokio::test]
+async fn the_map_reads_the_node_version_project() -> TestResult {
+    let (packages, text) = map_packages(&[
+        (".nvmrc", include_str!("fixtures/versions/node/.nvmrc")),
+        ("main.js", include_str!("fixtures/versions/node/main.js")),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([
+            {"manager": "npm", "name": "typescript", "kind": "not_declared", "availability": "canonical"},
+            {"manager": "stdlib", "name": "node", "kind": "version", "version": "22.16.0", "file": ".nvmrc", "availability": "canonical"}
+        ]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\ttypescript (npm) | Version: not declared\n\
+        \tnode (stdlib) | Version: 22.16.0 | .nvmrc\n"
+    );
+    Ok(())
+}
+
+/// TypeScript row: lockfile version `5.9.3` takes precedence over manifest range `~5.9.0`.
+#[tokio::test]
+async fn the_map_reads_the_typescript_version_project() -> TestResult {
+    let (packages, text) = map_packages(&[
+        // The explicit registry keeps the npm row canonical for the version assertion.
+        (
+            ".npmrc",
+            include_str!("fixtures/versions/typescript/.npmrc"),
+        ),
+        (
+            "package.json",
+            include_str!("fixtures/versions/typescript/package.json"),
+        ),
+        (
+            "package-lock.json",
+            include_str!("fixtures/versions/typescript/package-lock.json"),
+        ),
+        (
+            "main.ts",
+            include_str!("fixtures/versions/typescript/main.ts"),
+        ),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([
+            {"manager": "npm", "name": "typescript", "registry": "npmjs.org", "kind": "version", "version": "5.9.3", "file": "package-lock.json", "availability": "canonical"},
+            {"manager": "stdlib", "name": "node", "kind": "not_declared", "availability": "canonical"}
+        ]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\ttypescript (npm) | Version: 5.9.3 | package-lock.json\n\
+        \tnode (stdlib) | Version: not declared\n"
+    );
+    Ok(())
+}
+
+/// Java row: reads the Maven release from `pom.xml`.
+#[tokio::test]
+async fn the_map_reads_the_java_version_project() -> TestResult {
+    let (packages, text) = map_packages(&[
+        ("pom.xml", include_str!("fixtures/versions/java/pom.xml")),
+        (
+            "src/main/java/Beacon.java",
+            include_str!("fixtures/versions/java/src/main/java/Beacon.java"),
+        ),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([{
+            "manager": "stdlib", "name": "java", "kind": "version",
+            "version": "17", "file": "pom.xml", "availability": "canonical"
+        }]),
+        "{text}"
+    );
+    assert_eq!(text, "\tjava (stdlib) | Version: 17 | pom.xml\n");
+    Ok(())
+}
+
+/// Kotlin row: stdlib `2.0.21` takes precedence over plugin `2.1.0`; `jvmToolchain` sets Java.
+#[tokio::test]
+async fn the_map_reads_the_kotlin_version_project() -> TestResult {
+    let (packages, text) = map_packages(&[
+        (
+            "build.gradle.kts",
+            include_str!("fixtures/versions/kotlin/build.gradle.kts"),
+        ),
+        (
+            "src/main/kotlin/Beacon.kt",
+            include_str!("fixtures/versions/kotlin/src/main/kotlin/Beacon.kt"),
+        ),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([
+            {"manager": "stdlib", "name": "java", "kind": "version", "version": "21", "file": "build.gradle.kts", "availability": "canonical"},
+            {"manager": "stdlib", "name": "kotlin", "kind": "version", "version": "2.0.21", "file": "build.gradle.kts", "availability": "canonical"}
+        ]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\tjava (stdlib) | Version: 21 | build.gradle.kts\n\
+        \tkotlin (stdlib) | Version: 2.0.21 | build.gradle.kts\n"
+    );
+    Ok(())
+}
+
+/// A language version names its kind and the file that states it; a library no file
+/// declares lists as not declared.
+#[tokio::test]
+async fn the_map_names_each_language_version_kind_and_its_file() -> TestResult {
+    let (packages, text) = map_packages(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             rust-version = \"1.90\"\n\n[dependencies]\nserde = \"^1.0.228\"\n",
+        ),
+        ("src/lib.rs", "pub fn beacon() {}\n"),
+        (
+            "package.json",
+            "{\"name\": \"probe\", \"devDependencies\": {\"typescript\": \"~5.9\"}}\n",
+        ),
+        ("web/main.ts", "export function beacon(): void {}\n"),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([
+            {
+                "manager": "cargo",
+                "name": "serde",
+                "registry": "crates.io",
+                "kind": "requirement",
+                "version": "^1.0.228",
+                "file": "Cargo.toml",
+                "availability": "canonical"
+            },
+            {
+                "manager": "npm",
+                "name": "typescript",
+                "kind": "requirement",
+                "version": "~5.9",
+                "file": "package.json",
+                "availability": "registry_unresolved"
+            },
+            {
+                "manager": "stdlib",
+                "name": "node",
+                "kind": "not_declared",
+                "availability": "canonical"
+            },
+            {
+                "manager": "stdlib",
+                "name": "rust",
+                "kind": "minimum",
+                "version": "1.90",
+                "file": "Cargo.toml",
+                "availability": "canonical"
+            }
+        ]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\tserde (cargo) | Version requirement: ^1.0.228 | Cargo.toml\n\
+         \ttypescript (npm | registry_unresolved) | Version requirement: ~5.9 | package.json\n\
+         \tnode (stdlib) | Version: not declared\n\
+         \trust (stdlib) | Minimum version: 1.90 | Cargo.toml\n"
+    );
+
+    let (packages, text) = map_packages(&[
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n"),
+        ("src/lib.rs", "pub fn beacon() {}\n"),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([{
+            "manager": "stdlib",
+            "name": "rust",
+            "kind": "channel",
+            "version": "stable",
+            "file": "rust-toolchain.toml",
+            "availability": "canonical"
+        }]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\trust (stdlib) | Channel: stable | rust-toolchain.toml\n"
+    );
+
+    let (packages, text) = map_packages(&[
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.98.1\"\n"),
+        ("src/lib.rs", "pub fn beacon() {}\n"),
+    ])
+    .await?;
+    assert_eq!(packages[0]["kind"], "version", "{packages}");
+    assert_eq!(
+        text,
+        "\trust (stdlib) | Version: 1.98.1 | rust-toolchain.toml\n"
+    );
+    Ok(())
+}
+
+/// A Python version names the pin file or manifest that states it, and a range every
+/// release admits lists as not declared.
+#[tokio::test]
+async fn the_map_names_python_pins_and_lists_the_range_every_release_admits_as_not_declared()
+-> TestResult {
+    let (_, text) = map_packages(&[
+        (".python-version", "3.12.3\n"),
+        ("probe.py", "def beacon():\n    pass\n"),
+    ])
+    .await?;
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Version: 3.12.3 | .python-version\n"
+    );
+
+    let (_, text) = map_packages(&[
+        (".python-version", "pypy@3.10\n"),
+        ("probe.py", "def beacon():\n    pass\n"),
+    ])
+    .await?;
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Channel: pypy@3.10 | .python-version\n"
+    );
+
+    let (_, text) = map_packages(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"probe\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n",
+        ),
+        ("probe.py", "def beacon():\n    pass\n"),
+    ])
+    .await?;
+    assert_eq!(
+        text,
+        "\tpython (stdlib) | Version requirement: >=3.11 | pyproject.toml\n"
+    );
+
+    let (packages, text) = map_packages(&[
+        (
+            "package.json",
+            "{\"name\": \"probe\", \"engines\": {\"node\": \">=0\"}}\n",
+        ),
+        ("web/main.js", "export function beacon() {}\n"),
+    ])
+    .await?;
+    assert_eq!(
+        packages,
+        json!([
+            {
+                "manager": "npm",
+                "name": "typescript",
+                "kind": "not_declared",
+                "availability": "canonical"
+            },
+            {
+                "manager": "stdlib",
+                "name": "node",
+                "kind": "not_declared",
+                "availability": "canonical"
+            }
+        ]),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "\ttypescript (npm) | Version: not declared\n\
+         \tnode (stdlib) | Version: not declared\n"
+    );
     Ok(())
 }
 

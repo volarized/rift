@@ -63,8 +63,8 @@ use harness::{
     FIXTURE_READINESS_TIMEOUT, FIXTURE_WORKER_QUEUE_TIMEOUT, FailureWindow, LIBRARY,
     PROXIED_CALL_MAX, PROXIED_ENGINE_CALL_MAX, StopOnDrop, TestResult, arguments,
     await_workspace_ready, laid_out_workspace, proxied_call, proxied_engine_call, proxied_result,
-    proxy_client, proxy_client_with, relayed_proxy_client, require_success, resource_json,
-    run_rift, rust_engine_workspace, tool_failure, within, workspace,
+    proxy_client, proxy_client_with, record_phase, relayed_proxy_client, require_success,
+    resource_json, run_rift, rust_engine_workspace, tool_failure, within, workspace,
 };
 use rift_mcp::{
     BuildCheckout, ElectionGuard, PRESENCE_POLL_INTERVAL, START_WAIT_MAX, ServerPresence, claim,
@@ -1009,17 +1009,51 @@ fn assert_proxy_result_forms(
     );
 }
 
+/// How many parts the `search` requests of the surface corpus are compared in.
+const SEARCH_PARTS: usize = 3;
+
+/// The requests of the surface corpus one test compares; the parts together hold each
+/// request once.
+#[derive(Clone, Copy, Debug)]
+enum CorpusPart {
+    /// Every `search` request whose position among them leaves this remainder by
+    /// [`SEARCH_PARTS`].
+    Search(usize),
+    /// The requests of the other tools.
+    OtherTools,
+}
+
+impl CorpusPart {
+    fn of(
+        self,
+        corpus: Vec<(&'static str, serde_json::Value)>,
+    ) -> Vec<(&'static str, serde_json::Value)> {
+        let (searches, others): (Vec<_>, Vec<_>) =
+            corpus.into_iter().partition(|(tool, _)| *tool == "search");
+        match self {
+            Self::Search(part) => searches
+                .into_iter()
+                .skip(part)
+                .step_by(SEARCH_PARTS)
+                .collect(),
+            Self::OtherTools => others,
+        }
+    }
+}
+
 /// The `all` and `text` proxies write the same compact answer. Each continuation from
 /// an independently evaluated query can be replayed through the proxy that returned it.
 ///
 /// The text-against-structured checks of `rift-mcp` (`crates/rift-mcp/tests/text_complete`) live
 /// in that crate's test binary and are not shared here: they run over the whole surface corpus
 /// there.
-#[tokio::test]
-async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestResult {
+///
+/// One test compares one part of the corpus against a server of its own, so no test sends
+/// every request.
+async fn assert_both_proxies_write_the_same_text(part: CorpusPart) -> TestResult {
     let fixture = SurfaceFixture::start_with_configuration(Ok).await?;
     let root = fixture.root();
-    let _cleanup = StopOnDrop::new(root);
+    let cleanup = StopOnDrop::new(root);
     let failure_window = FailureWindow::begin(root);
 
     let (all, text) = tokio::join!(
@@ -1029,7 +1063,9 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
     let (all, text) = (all?, text?);
     await_surface_population(&all).await?;
 
-    'cases: for (name, initial_request) in surface_corpus::prepared_corpus(&all).await? {
+    let requests = part.of(surface_corpus::prepared_corpus(&all).await?);
+    assert!(!requests.is_empty(), "{part:?} holds requests");
+    'cases: for (name, initial_request) in requests {
         let mut request = initial_request;
         loop {
             if name == "search"
@@ -1101,8 +1137,44 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
 
     all.cancel().await?;
     text.cancel().await?;
+    record_phase("proxies stopped");
+    // The window stays open over the server's stop, so a kill during it leaves the phases.
+    drop(cleanup);
+    record_phase("server stopped");
     failure_window.passed();
     Ok(())
+}
+
+#[tokio::test]
+async fn both_proxies_write_the_same_text_for_the_first_part_of_searches() -> TestResult {
+    Box::pin(assert_both_proxies_write_the_same_text(CorpusPart::Search(
+        0,
+    )))
+    .await
+}
+
+#[tokio::test]
+async fn both_proxies_write_the_same_text_for_the_second_part_of_searches() -> TestResult {
+    Box::pin(assert_both_proxies_write_the_same_text(CorpusPart::Search(
+        1,
+    )))
+    .await
+}
+
+#[tokio::test]
+async fn both_proxies_write_the_same_text_for_the_third_part_of_searches() -> TestResult {
+    Box::pin(assert_both_proxies_write_the_same_text(CorpusPart::Search(
+        2,
+    )))
+    .await
+}
+
+#[tokio::test]
+async fn both_proxies_write_the_same_text_for_every_tool_but_search() -> TestResult {
+    Box::pin(assert_both_proxies_write_the_same_text(
+        CorpusPart::OtherTools,
+    ))
+    .await
 }
 
 async fn await_surface_population(

@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::context::ContextAnswer;
+use crate::context::{ContextAnswer, is_whole_version};
 use crate::manifest::StaticFileFailure;
 use crate::node::PACKAGE_MANIFEST_FILE_NAME;
 use crate::resolver::{ContextRequest, DependencyResolver, ResolverName, StaticInputs};
 
 /// The lockfile npm keeps beside the manifest it resolved.
-const PACKAGE_LOCK_FILE_NAME: &str = "package-lock.json";
+pub(crate) const PACKAGE_LOCK_FILE_NAME: &str = "package-lock.json";
 /// The `packages` key of the workspace's own root package.
 const ROOT_PACKAGE_KEY: &str = "";
 /// The directory segment every installed package key carries, with its separator.
@@ -57,9 +57,21 @@ impl DependencyResolver for NpmResolver {
 /// The `package-lock.json` document, the field this resolver reads. A `lockfileVersion`
 /// 1 document carries no `packages` map, so it pins nothing.
 #[derive(Deserialize)]
-struct Lockfile {
+pub(crate) struct Lockfile {
     #[serde(default)]
     packages: BTreeMap<String, LockedPackage>,
+}
+
+impl Lockfile {
+    /// The exact version installed at the root for `name`.
+    pub(crate) fn version(&self, name: &str) -> Option<&str> {
+        let (key, package) = self
+            .packages
+            .get_key_value(&format!("{NODE_MODULES_SEGMENT}{name}"))?;
+        let installed = installed_package(key, package)?;
+        let installed_name = package.name.as_deref().unwrap_or(installed.name);
+        (installed_name == name && is_whole_version(installed.version)).then_some(installed.version)
+    }
 }
 
 /// One entry of the `packages` map, keyed by its install path below the manifest.
@@ -69,6 +81,7 @@ struct Lockfile {
 /// workspace's own packages and pins no version of its own.
 #[derive(Deserialize)]
 struct LockedPackage {
+    name: Option<String>,
     version: Option<String>,
     link: Option<bool>,
     /// The locator the package was fetched from. Absent for one the default registry
@@ -83,7 +96,7 @@ struct LockedPackage {
 }
 
 /// Parses one lockfile document, naming the parser's message when it is not npm's.
-fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
+pub(crate) fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
     serde_json::from_slice(bytes)
         .map_err(|error| StaticFileFailure::unparsable(PACKAGE_LOCK_FILE_NAME, error.to_string()))
 }
@@ -128,6 +141,7 @@ mod tests {
     #[test]
     fn test_installed_package_names_the_text_after_the_last_node_modules_segment() {
         let pinned = LockedPackage {
+            name: None,
             version: Some("1.0.0".to_owned()),
             link: None,
             resolved: None,

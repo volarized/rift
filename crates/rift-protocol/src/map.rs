@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::configuration::CONFIGURATION_PATTERNS_MAX;
-use crate::dependencies::PackageContextEntry;
+use crate::dependencies::PackageAvailability;
 use crate::read::{ExactKind, Language, ProjectPath, ReadWarning, SymbolAddress, TreeRevision};
 use crate::schema;
 use crate::search::PathPattern;
@@ -56,12 +56,12 @@ pub struct WorkspaceMap {
     /// not an edge. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub module_edges: Vec<MapModuleEdge>,
-    /// Packages the workspace depends on, as its manifests and lockfiles state them, in
-    /// `manager`, `name`, then selector order. Each entry carries the exact version a
-    /// lockfile pins or the requirement a manifest declares, so a manifest-only project
-    /// lists no resolved version. Absent when empty.
+    /// Packages the workspace depends on, as its manifests, lockfiles, and language
+    /// version files state them, in `manager`, `name`, then version order. Each entry
+    /// carries what kind of version is stated and, when known, the file that states it.
+    /// Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub packages: Vec<PackageContextEntry>,
+    pub packages: Vec<MapPackage>,
     /// Language servers not selected by this project's configuration, with exact commands that
     /// select them, and an install step for the user to confirm when the server is missing.
     /// Sorted by project folder and language. Absent when empty.
@@ -88,6 +88,61 @@ pub struct MapWorktree {
     pub head: Option<String>,
     /// Whether the serving process holds a complete index for this worktree.
     pub indexed: bool,
+}
+
+/// One package the workspace depends on, with the kind of version stated for it and the
+/// file that states it.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapPackage {
+    /// Package manager or ecosystem name, such as `cargo`, or `stdlib` for a standard
+    /// library.
+    #[schemars(length(max = 128))]
+    pub manager: String,
+    /// Package name in that ecosystem.
+    #[schemars(length(max = 4096))]
+    pub name: String,
+    /// Accepted registry endpoint. Absent for a path, Git repository, direct URL source, or
+    /// standard library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub registry: Option<String>,
+    /// What `version` states: one release, a range of releases, the oldest supported
+    /// release, a toolchain channel, or `not_declared` when no file states a version.
+    pub kind: MapVersionKind,
+    /// The stated value: a release such as `1.98.1`, a range with its operators such as
+    /// `^1.53.1`, the oldest release such as `1.90`, or a channel such as `stable`. Absent
+    /// when `kind` is `not_declared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub version: Option<String>,
+    /// The project file that states the version: a manifest such as `Cargo.toml` for a
+    /// range, a lockfile such as `Cargo.lock` for a pinned release, or a language version
+    /// file such as `rust-toolchain.toml`. Absent when a toolchain command reports the
+    /// version, when no file states one, and for a package the configuration names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<ProjectPath>,
+    /// Whether a global package index can answer for this entry.
+    pub availability: PackageAvailability,
+}
+
+/// The kind of version a map package states.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MapVersionKind {
+    /// One exact release, as a lockfile, a toolchain file, or a toolchain command states it.
+    Version,
+    /// A range of releases, as a manifest states it.
+    Requirement,
+    /// The oldest supported release, such as `rust-version` in `Cargo.toml`.
+    Minimum,
+    /// A named toolchain channel, such as `stable`.
+    Channel,
+    /// No file states a version and no toolchain command ran, or the stated range admits
+    /// every release.
+    NotDeclared,
 }
 
 /// Indexed totals and effective settings for one exact language.
@@ -252,7 +307,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::dependencies::PackageAvailability;
 
     fn map() -> WorkspaceMap {
         WorkspaceMap {
@@ -290,14 +344,35 @@ mod tests {
                 to: ProjectPath("crates/rift-protocol".to_owned()),
                 references: 87,
             }],
-            packages: vec![PackageContextEntry {
-                manager: "cargo".to_owned(),
-                registry: None,
-                name: "tokio".to_owned(),
-                version: Some("1.53.1".to_owned()),
-                requirement: None,
-                availability: PackageAvailability::Canonical,
-            }],
+            packages: vec![
+                MapPackage {
+                    manager: "cargo".to_owned(),
+                    name: "tokio".to_owned(),
+                    registry: None,
+                    kind: MapVersionKind::Version,
+                    version: Some("1.53.1".to_owned()),
+                    file: None,
+                    availability: PackageAvailability::Canonical,
+                },
+                MapPackage {
+                    manager: "stdlib".to_owned(),
+                    name: "rust".to_owned(),
+                    registry: None,
+                    kind: MapVersionKind::Minimum,
+                    version: Some("1.90".to_owned()),
+                    file: Some(ProjectPath("Cargo.toml".to_owned())),
+                    availability: PackageAvailability::Canonical,
+                },
+                MapPackage {
+                    manager: "stdlib".to_owned(),
+                    name: "node".to_owned(),
+                    registry: None,
+                    kind: MapVersionKind::NotDeclared,
+                    version: None,
+                    file: None,
+                    availability: PackageAvailability::Canonical,
+                },
+            ],
             recommendations: Vec::new(),
             warnings: Vec::new(),
         }
@@ -375,10 +450,35 @@ mod tests {
             json!({
                 "manager": "cargo",
                 "name": "tokio",
+                "kind": "version",
                 "version": "1.53.1",
                 "availability": "canonical"
             }),
-            "a pinned entry omits the requirement it does not state"
+            "a pinned entry with no stating file omits the file"
+        );
+        assert_eq!(
+            value["packages"][1],
+            json!({
+                "manager": "stdlib",
+                "name": "rust",
+                "kind": "minimum",
+                "version": "1.90",
+                "file": "Cargo.toml",
+                "availability": "canonical"
+            })
+        );
+        assert_eq!(
+            value["packages"][2],
+            json!({
+                "manager": "stdlib",
+                "name": "node",
+                "kind": "not_declared",
+                "availability": "canonical"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<WorkspaceMap>(value.clone()).expect("map deserializes"),
+            map()
         );
         assert!(value.get("pagination").is_none());
     }

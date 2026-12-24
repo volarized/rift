@@ -27,8 +27,8 @@ mod fixture;
 pub use bun::BunResolver;
 pub use cargo::CargoResolver;
 pub use context::{
-    ContextAnswer, Degradation, Degraded, DependencyContext, EnvironmentObservation, InstallFolder,
-    InstallLocation, resolve_context,
+    ContextAnswer, Degradation, Degraded, DependencyContext, EntryKey, EnvironmentObservation,
+    InstallFolder, InstallLocation, resolve_context,
 };
 pub use jvm::{JvmBuildFile, JvmBuildSystem};
 pub use node::node_workspace_globs;
@@ -40,8 +40,9 @@ pub use resolver::{
 };
 pub use resolvers::{is_claimed_manifest, is_context_input, resolvers};
 pub use stdlib::{
-    STANDARD_LIBRARY_MANAGER, StandardLibrary, StandardLibraryAnswer, StandardLibraryRequest,
-    python_environment_runtime, rust_toolchain_channel, standard_library_answer,
+    LanguageVersion, LanguageVersionKind, STANDARD_LIBRARY_MANAGER, StandardLibrary,
+    StandardLibraryAnswer, StandardLibraryRequest, python_environment_runtime,
+    rust_toolchain_channel, standard_library_answer,
 };
 pub use uv::{
     PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER, SitePackages, UvResolver,
