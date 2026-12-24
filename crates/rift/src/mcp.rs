@@ -118,7 +118,12 @@ mod tests {
 
     use super::{OutputMode, hook_answer, run_hook};
 
-    const LINKED: &str = "/work/example-project/.claude/worktrees/agent-a";
+    /// An absolute folder of a linked worktree, as the platform spells one.
+    const LINKED: &str = if cfg!(windows) {
+        r"C:\work\example-project\.claude\worktrees\agent-a"
+    } else {
+        "/work/example-project/.claude/worktrees/agent-a"
+    };
 
     #[allow(
         clippy::needless_pass_by_value,
