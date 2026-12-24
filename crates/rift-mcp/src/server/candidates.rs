@@ -302,7 +302,8 @@ impl RiftMcp {
         let mut warnings = Vec::new();
         warnings.extend(resolved.stale.clone());
         warnings.extend(resolved.context_pending.clone());
-        self.blocking
+        self.lanes
+            .read
             .run("current workspace read", move || {
                 operation(&reads, warnings)
             })

@@ -38,7 +38,8 @@ pub(super) async fn start(
         .server_configuration();
     let root = context.root.clone();
     let lock = context
-        .blocking
+        .lanes
+        .collection
         .run_with_cancellation(
             "Git index lock discovery",
             context.validation.cancellation.clone(),
@@ -63,6 +64,9 @@ pub(super) async fn start(
 /// the validation is one interval late. See [`Self::rebuild_runs_first`].
 pub(super) struct BackgroundValidation {
     interval: Duration,
+    /// How long without a read leaves a workspace unread, which is the server's idle
+    /// timeout.
+    unread_after: Duration,
     deadline: Instant,
     last: Arc<Mutex<LastCapture>>,
     observed_input: Option<ValidatedInput>,
@@ -83,6 +87,7 @@ impl BackgroundValidation {
         let interval = Duration::from_millis(configuration.validation_interval.milliseconds());
         Self {
             interval,
+            unread_after: Duration::from_millis(configuration.idle_timeout.milliseconds()),
             deadline: Instant::now() + interval,
             last: Arc::new(Mutex::new(LastCapture::default())),
             observed_input: None,
@@ -140,6 +145,18 @@ impl BackgroundValidation {
         deferred
     }
 
+    /// The tick's turn: a workspace held but unread waits at background priority.
+    async fn turn(
+        &self,
+        context: &IndexSupervisorContext,
+    ) -> Option<crate::collection_gate::CollectionTurn> {
+        if context.validation.unread_for(self.unread_after) {
+            context.background_collection_turn().await
+        } else {
+            context.collection_turn().await
+        }
+    }
+
     /// Captures using the same inclusion and racy-stat rules as current-tree reads.
     /// An unchanged capture queues no observation and derives no syntax or documentation.
     pub(super) async fn validate(
@@ -154,12 +171,20 @@ impl BackgroundValidation {
         let root = context.root.clone();
         let limits = context.limits;
         let last = Arc::clone(&self.last);
+        // One turn covers the tick's capture.
+        let Some(turn) = self.turn(context).await else {
+            return Ok(());
+        };
         let observation = context
-            .blocking
+            .lanes
+            .collection
             .run_with_cancellation(
                 "background workspace validation",
                 context.validation.cancellation.clone(),
                 move |cancellation| {
+                    // The turn ends with the capture, not with a caller that stops
+                    // waiting on it.
+                    let _turn = turn;
                     if configuration_fingerprint(&root) != current.configuration.fingerprint {
                         return Ok((std::collections::BTreeSet::new(), true, None));
                     }
@@ -320,7 +345,7 @@ impl VersionControlHold {
         loop {
             let wait_deadline = self.deadline.filter(|deadline| *deadline > Instant::now());
             let path = lock.clone();
-            let present = context.blocking.run_with_cancellation(
+            let present = context.lanes.collection.run_with_cancellation(
                 "Git index lock validation",
                 context.validation.cancellation.clone(),
                 move |_| {
@@ -546,7 +571,7 @@ mod tests {
                     failure: None,
                 })),
                 validation,
-                blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
                 population: None,
                 lexical: None,
             },
@@ -910,7 +935,7 @@ mod tests {
             limits,
             published,
             validation,
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };
@@ -990,7 +1015,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };
@@ -1044,7 +1069,7 @@ mod tests {
                 failure: None,
             })),
             validation,
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };
@@ -1342,7 +1367,7 @@ mod tests {
             limits,
             published: Arc::clone(&published),
             validation: Arc::clone(&validation),
-            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
             population: None,
             lexical: None,
         };

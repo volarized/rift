@@ -112,11 +112,13 @@ runtime. MCP clients use its `/api/mcp` route, which serves Streamable HTTP thro
 [rmcp](https://github.com/modelcontextprotocol/rust-sdk)'s service layer. `/api/stop` serves
 `rift server stop`. `/api/index/sync` serves `rift index sync` while the server holds the
 workspace: a `POST` starts a sync over the publication the server serves and answers its id,
-and `GET /api/index/sync/{id}` reads the steps that sync passed, the files its running
+at once also while another worktree builds: the sync is then `queued` with its `position`
+in the line for the collection lane until its worktree's build takes its first turn. `GET
+/api/index/sync/{id}` reads the place of a queued sync, the steps that sync passed, the files its running
 source step finished of the files that step covers, and how it ended, with the files the
 published index left out, held unparsed, or split into chunks. A request
-beside a running sync follows that sync, except a full one beside an initial one, which the
-server refuses until the running sync ends. The server's history lane keeps the Git
+beside a queued or running sync follows that sync, except a full one beside an initial one,
+which the server refuses until that sync ends. The server's history lane keeps the Git
 revisions, so a sync in the server analyzes none itself.
 `/api/index/compact` serves `rift index compact` the same way: a `POST` starts a compaction,
 or answers the running one, and `GET /api/index/compact/{id}` reads the step it reached and
@@ -188,14 +190,16 @@ unchecked. The server still mints its token and writes it into `.rift/server.jso
 
 <VersionBadge version="v0.0.47" />
 
-Filesystem and parser work runs through one named Rayon pool. Admission bounds concurrent
-operations before a Tokio blocking task enters that pool, and cancellation is checked
-between files. This behavior is configurable via the
+Filesystem and parser work runs on two lanes, each with its own named Rayon pool: reads and
+the control steps of a request on the read lane (`rift-read-N` threads), index collection and
+publication on the collection lane (`rift-index-N` threads). Each lane admits `num_workers`
+operations before a Tokio blocking task enters its pool, so collection that holds every
+collection worker leaves every read worker free. Cancellation is checked between files. This behavior is configurable via the
 `num_workers` and `worker_queue_timeout` keys in the
 [`[server]` section](/docs/developer/configuration#server).
 
 Freeing a large index can take longer than closing the listener. After the index supervisor
-stops, the blocking pool releases its retained index while the foreground process finishes
+stops, Tokio's blocking pool releases the retained index while the foreground process finishes
 the log drain and releases the election.
 
 <VersionBadge version="v0.0.62" />
@@ -472,7 +476,12 @@ an equal identity and replaces an older version.
 Each request names its workspace root in the `x-rift-workspace-root` header: MCP requests, the
 status request, and the index job requests. The process admits a root whose common Git directory
 is its own, builds that workspace on its first request, and refuses any other root with `409`.
-A status request admits no workspace.
+A status request admits no workspace. Building a workspace opens its stores and collects no file:
+`initialize`, `tools/list`, `resources/list`, and the other listings answer without starting the
+index supervisor or the history fill. The first tool call or resource read that reads the index,
+or the first sync or compaction, starts both, and the first build of the worktree goes before the
+builds of worktrees no request waits on. A read that needs
+the index waits up to `[server] readiness_timeout` and then answers with the build's progress.
 
 Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own
 metrics database, `local` scope, and tree revision. A command that works on the workspace's
@@ -965,7 +974,7 @@ to the end of its `traced!` operation, the reading the duration histogram record
 
 ```json
 {
-  "code.function.name": "rift_mcp::server::BlockingExecutor::admitted",
+  "code.function.name": "rift_mcp::blocking::Lane<_>::admitted",
   "work": "workspace capture",
   "queue_timeout_ms": "30000",
   "root_span": {
@@ -976,7 +985,8 @@ to the end of its `traced!` operation, the reading the duration histogram record
   },
   "nearest_span": {
     "name": "worker.queue",
-    "fields": {"component": "worker", "operation": "worker.queue", "work": "workspace capture"}
+    "fields": {"component": "worker", "operation": "worker.queue", "work": "workspace capture",
+               "lane": "read"}
   }
 }
 ```
@@ -1221,9 +1231,10 @@ the file header, which change at a checkpoint. The index database also reports
 `sqlite.transaction.active`, the transactions begun on the worker's connections and not ended,
 and count `sqlite.connection.refusals`, the connection requests refused at the connection bound,
 and `sqlite.connection.reaped`, the connections removed after their driver connection dropped. The
-blocking pool reports `worker_pool.permit.count` by `worker_pool.permit.state`, `available` or
-`used`. One instrument runs at most `OBSERVATIONS_MAX` live reads, two databases for each of
-the 64 workspaces a repository process admits. A read past that is refused, and the first refusal
+worker lanes report `worker_pool.permit.count` by `worker_pool.lane`, `read` or `collection`,
+and `worker_pool.permit.state`, `available` or `used`. One instrument runs at most
+`OBSERVATIONS_MAX` live reads, two databases for each of the 64 workspaces a repository process
+admits. A read past that is refused, and the first refusal
 per instrument is a `WARN` record naming it.
 
 <VersionBadge version="v0.0.62" />

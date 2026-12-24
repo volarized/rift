@@ -1175,6 +1175,11 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     let first = serving_document(root).ok_or("the started server serves")?;
     require_first_build_running(&first)?;
 
+    // Collection starts with the first read of the index, so a search begins the build. Its
+    // answer is not read: the restart below ends it.
+    let (port, token) = (first.port, first.token.clone());
+    let _search = std::thread::spawn(move || symbol_request(port, &token, "entry").ok());
+
     // Discovery supplies the total used by the percentage line. Do not wait for a
     // particular percentage: preparation advances between status and config set.
     let deadline = std::time::Instant::now() + STOP_WAIT_MAX;

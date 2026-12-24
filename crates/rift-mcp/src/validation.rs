@@ -50,9 +50,11 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::blocking::{CollectionLane, WorkerLanes};
+use crate::collection_gate::{CollectionBuild, CollectionTurn};
 use crate::failure::{McpErrorExt as _, McpErrorFailExt as _};
 use crate::metrics::SCOPE;
-use crate::server::{BlockingExecutor, EngineHold};
+use crate::server::EngineHold;
 
 /// Filesystem events coalesced while one rebuild is pending.
 pub(crate) const INDEX_INVALIDATIONS_MAX: usize = 1;
@@ -881,6 +883,8 @@ pub(crate) struct IndexValidation {
     superseded_epoch: AtomicU64,
     /// The pending rebuild a read already waited out before it answered stale.
     stale_fallback: SyncMutex<Option<StaleFallback>>,
+    /// When the last read passed the index gate; none before the first one.
+    last_read: SyncMutex<Option<Instant>>,
     /// The publication linearization point, holding the work the next rebuild owes.
     /// Observation and publication both take it, so a path observed between a rebuild's
     /// capture and its publication cannot be lost.
@@ -938,7 +942,7 @@ pub(crate) struct IndexSupervisorContext {
     pub(crate) limits: WorkspaceIndexLimits,
     pub(crate) published: Arc<RwLock<IndexState>>,
     pub(crate) validation: Arc<IndexValidation>,
-    pub(crate) blocking: BlockingExecutor,
+    pub(crate) lanes: WorkerLanes,
     /// The workspace's population lane. A served workspace always has one; a supervisor
     /// that runs no population passes none.
     pub(crate) population: Option<PopulationLane>,
@@ -952,6 +956,40 @@ pub(crate) struct IndexSupervisorContext {
     /// The other checkouts of the same repository this process serves. A process that
     /// serves one workspace passes none.
     pub(crate) peers: Option<crate::peers::PeerIndexes>,
+}
+
+impl IndexSupervisorContext {
+    /// Registers the whole build of this workspace with the process's collection gate, at
+    /// the priority its root collects at, or asked when a read or a sync waits on it.
+    pub(crate) fn collection_build(&self) -> CollectionBuild {
+        let gate = &self.lanes.gate;
+        gate.build(&self.root, gate.whole_build_priority(&self.root))
+    }
+
+    /// Waits for one turn of a single-batch build of this workspace, or answers none once
+    /// the supervisor is cancelled.
+    pub(crate) async fn collection_turn(&self) -> Option<CollectionTurn> {
+        let gate = &self.lanes.gate;
+        gate.turn(
+            &self.root,
+            gate.priority(&self.root),
+            &self.validation.cancellation,
+        )
+        .await
+    }
+
+    /// As [`Self::collection_turn`], at background priority: the tick of a workspace no
+    /// read reached keeps no place ahead of a worktree that is read.
+    pub(crate) async fn background_collection_turn(&self) -> Option<CollectionTurn> {
+        self.lanes
+            .gate
+            .turn(
+                &self.root,
+                crate::collection_gate::CollectionPriority::Background,
+                &self.validation.cancellation,
+            )
+            .await
+    }
 }
 
 /// Reads one workspace's dependency context under a compiled source policy and the
@@ -1249,6 +1287,7 @@ impl IndexValidation {
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
                 stale_fallback: SyncMutex::new(None),
+                last_read: SyncMutex::new(None),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 paths_max,
                 serves_reads,
@@ -1263,6 +1302,22 @@ impl IndexValidation {
             }),
             receiver,
         )
+    }
+
+    /// Records that a read reached the index now.
+    pub(crate) fn mark_read(&self) {
+        *self
+            .last_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Whether no read reached the index within the last `window`.
+    pub(crate) fn unread_for(&self, window: Duration) -> bool {
+        self.last_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none_or(|read| read.elapsed() >= window)
     }
 
     /// Gives the supervisor the one preparation created for this workspace.
@@ -3712,27 +3767,27 @@ impl LexicalLane {
     /// no later search reads the store it would have written.
     pub(crate) fn spawn(
         index: Arc<SearchIndex>,
-        blocking: BlockingExecutor,
+        collection: CollectionLane,
         cancellation: CancellationToken,
         analyzer_revision: Arc<str>,
     ) -> Self {
         let bounds = LexicalLaneBounds::of(index.lexical_limits());
-        Self::spawn_over(index, bounds, blocking, cancellation, analyzer_revision)
+        Self::spawn_over(index, bounds, collection, cancellation, analyzer_revision)
     }
 
     /// Spawns the lane's task over any [`LexicalStore`], writing under `bounds`. Units the
-    /// lane derives itself are derived on `blocking`.
+    /// lane derives itself are derived on `collection`.
     pub(crate) fn spawn_over<Store: LexicalStore>(
         store: Arc<Store>,
         bounds: LexicalLaneBounds,
-        blocking: BlockingExecutor,
+        collection: CollectionLane,
         cancellation: CancellationToken,
         analyzer_revision: Arc<str>,
     ) -> Self {
         let queue = Arc::new(LexicalQueue::default());
         let task = LexicalTask {
             store,
-            blocking,
+            collection,
             queue: Arc::clone(&queue),
             bounds,
             cancellation,
@@ -3904,7 +3959,7 @@ impl LexicalHandoff {
 /// The lane's task: takes each held write in order and runs it.
 struct LexicalTask<Store> {
     store: Arc<Store>,
-    blocking: BlockingExecutor,
+    collection: CollectionLane,
     queue: Arc<LexicalQueue>,
     bounds: LexicalLaneBounds,
     cancellation: CancellationToken,
@@ -4152,7 +4207,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let commits_max = published.configuration.revisions_max();
             let counted = Arc::clone(&files);
             let shared = self
-                .blocking
+                .collection
                 .run_on_blocking_thread(
                     "repository index publication",
                     self.cancellation.clone(),
@@ -4182,7 +4237,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             .inspect_err(|error| record_commit_failure(&tree_revision, form, error))?;
         let bounds = self.bounds;
         let (parts, left_out) = self
-            .blocking
+            .collection
             .run_with_cancellation(
                 "lexical unit derivation",
                 self.cancellation.clone(),
@@ -4265,7 +4320,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 Ok(change)
             }
             LexicalWrite::Paths(paths) => {
-                self.blocking
+                self.collection
                     .run("lexical unit derivation", move || {
                         Ok(published.reads.lexical_change_for(&paths))
                     })
@@ -4274,7 +4329,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             LexicalWrite::Whole | LexicalWrite::Refresh => {
                 let refresh = matches!(write, LexicalWrite::Refresh);
                 let recorded = self.recorded_or_cleared(derivation_revision).await?;
-                self.blocking
+                self.collection
                     .run("lexical unit derivation", move || {
                         let current = published.reads.file_keys();
                         if refresh {
@@ -4543,7 +4598,7 @@ pub(crate) async fn run_index_supervisor(
     invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
 ) {
-    let capture = workspace_capture_with_cache(context.blocking.content_cache());
+    let capture = workspace_capture_with_cache(context.lanes.content_cache());
     run_index_supervisor_with(watcher, invalidations, context, capture).await;
 }
 
@@ -4586,50 +4641,6 @@ async fn prepare_initial_workspace_with_epoch(
     result
 }
 
-/// A test's hold on the source batches of one workspace's preparation: a preparation of a
-/// held root publishes its documentation pages and waits before its first source batch
-/// until the hold drops.
-#[cfg(test)]
-pub(crate) mod source_hold {
-    use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
-    use std::sync::{LazyLock, Mutex, PoisonError};
-
-    use tokio::sync::watch;
-
-    static HELD: LazyLock<watch::Sender<BTreeSet<PathBuf>>> =
-        LazyLock::new(|| watch::Sender::new(BTreeSet::new()));
-    static HOLDS: Mutex<()> = Mutex::new(());
-
-    /// Holds the source batches of `root` until the answer drops.
-    pub(crate) fn hold(root: &Path) -> Held {
-        let _turn = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
-        HELD.send_modify(|held| {
-            held.insert(root.to_path_buf());
-        });
-        Held(root.to_path_buf())
-    }
-
-    /// One hold; dropping it releases the preparation.
-    pub(crate) struct Held(PathBuf);
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            HELD.send_modify(|held| {
-                held.remove(&self.0);
-            });
-        }
-    }
-
-    /// Waits while a test holds `root`.
-    pub(super) async fn passed(root: &Path) {
-        let mut held = HELD.subscribe();
-        let _released = held
-            .wait_for(|held| !held.iter().any(|path| root.starts_with(path)))
-            .await;
-    }
-}
-
 /// Retained owner and immutable discovery result for one startup preparation.
 pub(crate) struct InitialWorkspacePreparation {
     preparation: WorkspaceIndexPreparation,
@@ -4670,7 +4681,8 @@ pub(crate) async fn discover_initial_workspace(
     };
     let seeded_root = context.root.clone();
     let (preparation, source_policy, total, discovered_paths, empty_index) = context
-        .blocking
+        .lanes
+        .collection
         .run_with_cancellation(
             "initial index discovery",
             cancellation.clone(),
@@ -4750,7 +4762,8 @@ async fn publish_initial_empty(
     let lexical = context.lexical.clone();
     let cancellation = validation.cancellation.clone();
     let empty = context
-        .blocking
+        .lanes
+        .collection
         .run_with_cancellation(
             "initial index empty publication",
             cancellation,
@@ -4856,6 +4869,10 @@ async fn prepare_initial_workspace_steps(
     let validation = Arc::clone(&context.validation);
     let cancellation = validation.cancellation.clone();
     let total = initial.total;
+    // Registered before the wait for the peers' index, so the line for the collection lane
+    // counts this build while it waits; it keeps the lane between its batches and pauses
+    // before a batch while a read or a build of higher priority waits.
+    let build = context.collection_build();
     // Held until this preparation ends: while it derives its whole index, the other
     // checkouts of the repository wait for that index instead of deriving their own.
     let (_whole, seeded) = match &context.peers {
@@ -4875,17 +4892,19 @@ async fn prepare_initial_workspace_steps(
         phase = "start",
         "index preparation started"
     );
-    #[cfg(test)]
-    source_hold::passed(&context.root).await;
     while let Some(target) = initial.preparation.next_checkpoint() {
+        let Some(turn) = build.turn(&cancellation).await else {
+            return Ok(());
+        };
         let (next_initial, outcome) =
-            prepare_initial_workspace_batch(context, initial, target, cancellation.clone()).await?;
+            prepare_initial_workspace_batch(context, initial, target, cancellation.clone(), turn)
+                .await?;
         initial = next_initial;
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
         }
         if outcome == RebuildOutcome::Published && validation.serves_reads {
-            context.blocking.content_cache().schedule_repository_flush();
+            context.lanes.content_cache().schedule_repository_flush();
         }
         rift_tracing::info!(
             component = "index",
@@ -4895,6 +4914,7 @@ async fn prepare_initial_workspace_steps(
             "index preparation progressed"
         );
     }
+    drop(build);
     if seeded {
         rift_tracing::info!(
             component = "index",
@@ -4958,6 +4978,7 @@ async fn prepare_initial_workspace_batch(
     mut initial: InitialWorkspacePreparation,
     target: usize,
     cancellation: CancellationToken,
+    turn: CollectionTurn,
 ) -> Result<(InitialWorkspacePreparation, RebuildOutcome), RiftError> {
     let root = context.root.clone();
     let state = Arc::clone(&context.published);
@@ -4983,8 +5004,11 @@ async fn prepare_initial_workspace_batch(
         lexical,
     };
     let (preparation, last, outcome) = context
-        .blocking
+        .lanes
+        .collection
         .run_with_cancellation("initial index preparation", cancellation, move |token| {
+            // The turn ends with the batch, not with a caller that stops waiting on it.
+            let _turn = turn;
             prepare_initial_batch(token, batch)
         })
         .await?;
@@ -5334,7 +5358,7 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// Reads the dependency context the complete publication `pending` awaits and publishes it
 /// as a second publication over the same index.
 ///
-/// The read runs on the runtime's blocking pool and holds no [`BlockingExecutor`] permit:
+/// The read runs on the runtime's blocking pool and holds no worker lane permit:
 /// that executor's permits bound requests and rebuilds together, so a version probe that
 /// hangs there would keep one of them from every rebuild. Here it holds one pool thread
 /// and nothing a rebuild waits for. No rebuild reads the context, so this task is the one
@@ -5812,7 +5836,8 @@ async fn publish_rebuild_failure(context: &IndexSupervisorContext, epoch: u64, e
     let failed_state = Arc::clone(&context.published);
     let failed_validation = Arc::clone(&context.validation);
     let recorded = context
-        .blocking
+        .lanes
+        .collection
         .run("index failure publication", move || {
             Ok(record_rebuild_failure(
                 &failed_state,
@@ -5865,7 +5890,7 @@ async fn publish_rebuild_failure(context: &IndexSupervisorContext, epoch: u64, e
 /// # Cancel safety
 ///
 /// Dropping this future, or losing the race to the token, stops neither the capture nor
-/// the publication once its closure runs. [`BlockingExecutor::run`] moves its permit into
+/// the publication once its closure runs. [`Lane::run`](crate::blocking::Lane::run) moves its permit into
 /// the `spawn_blocking` closure and drops it only when that closure returns, and tokio
 /// documents the closure's thread as beyond reach: "tasks spawned using `spawn_blocking`
 /// cannot be aborted because they are not async", and "If a `JoinHandle` is dropped, then
@@ -5902,9 +5927,18 @@ async fn rebuild_captured(
     let limits = context.limits;
     let captured_state = Arc::clone(&context.published);
     let captured_validation = Arc::clone(&context.validation);
+    // One turn covers the capture and its publication. Each blocking closure keeps its
+    // own share, so a cancelled caller that stops waiting leaves the turn with the
+    // closure that still runs.
+    let Some(turn) = context.collection_turn().await else {
+        return Ok(RebuildOutcome::Cancelled);
+    };
+    let turn = Arc::new(turn);
+    let capture_turn = Arc::clone(&turn);
     let captured = tokio::select! {
         () = context.validation.cancellation.cancelled() => return Ok(RebuildOutcome::Cancelled),
-        captured = context.blocking.run("filesystem index rebuild", move || {
+        captured = context.lanes.collection.run("filesystem index rebuild", move || {
+            let _turn = capture_turn;
             capture_rebuild_with(
                 &root,
                 limits,
@@ -5926,17 +5960,18 @@ async fn rebuild_captured(
                 .lexical
                 .clone()
                 .map(|lane| LexicalHandoff::new(lane, write));
-            let outcome = publish_captured(context, published, change_set, work, lexical).await?;
+            let outcome =
+                publish_captured(context, published, change_set, work, lexical, turn).await?;
             if outcome == RebuildOutcome::Published {
                 ensure_dependency_context_read(context).await;
-                context.blocking.content_cache().schedule_repository_flush();
+                context.lanes.content_cache().schedule_repository_flush();
                 trace_publication(epoch, trigger);
             }
             Ok(outcome)
         }
         CapturedRebuild::Unchanged { published, work } => {
             let unchanged = ChangeSet::Incremental(PathChanges::default());
-            let outcome = publish_captured(context, published, unchanged, work, None).await?;
+            let outcome = publish_captured(context, published, unchanged, work, None, turn).await?;
             if outcome == RebuildOutcome::Published {
                 ensure_dependency_context_read(context).await;
             }
@@ -5966,13 +6001,16 @@ async fn publish_captured(
     change_set: ChangeSet,
     work: PendingWork,
     lexical: Option<LexicalHandoff>,
+    turn: Arc<CollectionTurn>,
 ) -> Result<RebuildOutcome, RiftError> {
     let root = context.root.clone();
     let published = Arc::clone(&context.published);
     let validation = Arc::clone(&context.validation);
     let publication = context
-        .blocking
+        .lanes
+        .collection
         .run("filesystem index publication", move || {
+            let _turn = turn;
             Ok(finish_rebuild(
                 &root,
                 &published,
@@ -6956,12 +6994,12 @@ pub(crate) mod tests {
 
     use super::lexical_double::{LANE_ATTEMPTS_MAX, LANE_POLL, LANE_WAIT_MAX, StoreDouble};
     use super::{
-        BlockingExecutor, ChangeSet, ConfigurationFingerprint, IndexState, IndexValidation,
-        LEXICAL_COMMIT_TIMEOUT, LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX,
-        LEXICAL_HELD_REVISIONS_MAX, LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane,
-        LexicalWrite, PathChanges, PublishedWorkspace, RebuildOutcome, RebuildRequest,
-        WorkspaceCandidate, build_workspace_candidate, commit_deadline, publish_rebuild,
-        publish_rebuild_after, record_rebuild_failure, unwatched,
+        ChangeSet, ConfigurationFingerprint, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
+        LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
+        LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane, LexicalWrite, PathChanges,
+        PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate,
+        build_workspace_candidate, commit_deadline, publish_rebuild, publish_rebuild_after,
+        record_rebuild_failure, unwatched,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -7066,7 +7104,7 @@ pub(crate) mod tests {
                 limits,
                 published,
                 validation,
-                blocking: BlockingExecutor::isolated(2, 60_000),
+                lanes: WorkerLanes::isolated(2, 60_000),
                 population: None,
                 lexical: None,
             },
@@ -10315,8 +10353,8 @@ pub(crate) mod tests {
     async fn a_capture_holding_the_observed_bytes_still_publishes() -> TestResult {
         let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
         let published = Arc::new(state);
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(directory.path(), &validation, &published, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let request = validation.take_pending();
         let observing = Arc::clone(&validation);
         let later = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -10354,8 +10392,8 @@ pub(crate) mod tests {
             validation.observe_whole_workspace()?;
             let request = validation.take_pending();
             let state = Arc::new(state);
-            let blocking = BlockingExecutor::isolated(1, 60_000);
-            let context = cancellation_context(root, &validation, &state, &blocking);
+            let lanes = WorkerLanes::isolated(1, 60_000);
+            let context = cancellation_context(root, &validation, &state, &lanes);
             let observing = Arc::clone(&validation);
             let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
                 let candidate = build_workspace_candidate(root, limits, request)?;
@@ -10390,8 +10428,8 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let captured_epoch = validation.observed_epoch();
         let state = Arc::new(state);
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(root, &validation, &state, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
             let candidate = build_workspace_candidate(root, limits, request)?;
@@ -10450,8 +10488,8 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let state = Arc::new(state);
         let before = state.read().await.snapshot().0.epoch;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(root, &validation, &state, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
             let candidate = build_workspace_candidate(root, limits, request)?;
@@ -10480,8 +10518,8 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let state = Arc::new(state);
         let before = state.read().await.snapshot().0.epoch;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(root, &validation, &state, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
             let candidate = build_workspace_candidate(root, limits, request)?;
@@ -10541,7 +10579,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1, 60_000);
         let observing = Arc::clone(&validation);
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -10560,7 +10598,7 @@ pub(crate) mod tests {
         let supervisor = tokio::spawn(super::run_index_supervisor_with(
             watcher,
             invalidations,
-            cancellation_context(directory.path(), &validation, &published, &blocking),
+            cancellation_context(directory.path(), &validation, &published, &lanes),
             capture,
         ));
         fs::write(directory.path().join("lib.rs"), "pub fn first() {}\n")?;
@@ -10671,7 +10709,7 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let lanes = WorkerLanes::isolated(1, 60_000);
         let observing = Arc::clone(&validation);
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -10690,7 +10728,7 @@ pub(crate) mod tests {
         let supervisor = tokio::spawn(super::run_index_supervisor_with(
             watcher,
             invalidations,
-            cancellation_context(directory.path(), &validation, &published, &blocking),
+            cancellation_context(directory.path(), &validation, &published, &lanes),
             capture,
         ));
         fs::write(directory.path().join("lib.rs"), "pub fn first() {}\n")?;
@@ -10746,8 +10784,8 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let blocking = crate::server::BlockingExecutor::isolated(1, 60_000);
-        blocking.operations.close();
+        let lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+        lanes.collection.operations.close();
         let supervisor = tokio::spawn(super::run_index_supervisor(
             watcher,
             invalidations,
@@ -10759,7 +10797,7 @@ pub(crate) mod tests {
                 published: Arc::clone(&published),
 
                 validation: Arc::clone(&validation),
-                blocking,
+                lanes,
                 population: None,
                 lexical: None,
             },
@@ -10773,7 +10811,7 @@ pub(crate) mod tests {
         notified.as_mut().await;
         assert!(
             validation.watch_failed.load(Ordering::Acquire),
-            "a supervisor that cannot run blocking work must mark the watch unhealthy"
+            "a supervisor that cannot run collection work must mark the watch unhealthy"
         );
         validation.cancellation.cancel();
         supervisor.await?;
@@ -10873,7 +10911,7 @@ pub(crate) mod tests {
                 limits: WorkspaceIndexLimits::default(),
                 published,
                 validation: Arc::clone(&validation),
-                blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(1, 60_000),
                 population: None,
                 lexical: None,
             },
@@ -10940,7 +10978,7 @@ pub(crate) mod tests {
                 published: Arc::clone(&published),
 
                 validation: Arc::clone(&validation),
-                blocking: crate::server::BlockingExecutor::isolated(2, 60_000),
+                lanes: crate::blocking::WorkerLanes::isolated(2, 60_000),
                 population: None,
                 lexical: None,
             },
@@ -12427,7 +12465,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12456,7 +12494,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// One rebuild driven the way the supervisor drives it, over its own blocking executor.
+    /// One rebuild driven the way the supervisor drives it, over its own worker lanes.
     async fn rebuilt_through(
         root: &std::path::Path,
         state: &Arc<RwLock<IndexState>>,
@@ -12472,7 +12510,7 @@ pub(crate) mod tests {
             published: Arc::clone(state),
 
             validation: Arc::clone(validation),
-            blocking: BlockingExecutor::for_configuration(&ServerConfiguration::default())
+            lanes: WorkerLanes::for_configuration(&ServerConfiguration::default(), None)
                 .expect("the default server configuration builds a worker pool"),
             population: None,
             lexical,
@@ -12491,7 +12529,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12530,7 +12568,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12585,7 +12623,7 @@ pub(crate) mod tests {
             let lane = LexicalLane::spawn_over(
                 Arc::clone(&double),
                 super::lexical_double::UNBOUNDED,
-                BlockingExecutor::isolated(2, 60_000),
+                WorkerLanes::isolated(2, 60_000).collection,
                 cancellation.clone(),
                 Arc::from(super::lexical_double::PRODUCT_VERSION),
             );
@@ -12624,14 +12662,14 @@ pub(crate) mod tests {
         let published = candidate_declaring(directory.path(), 0, "beacon")?;
         let revision = published.reads.tree_revision().to_owned();
         let double = StoreDouble::new();
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        blocking.operations.close();
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        lanes.collection.operations.close();
         let cancellation = CancellationToken::new();
         let _cancel = cancellation.clone().drop_guard();
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            blocking,
+            lanes.collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12697,7 +12735,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12721,7 +12759,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             resumed.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12752,7 +12790,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12809,7 +12847,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -12859,7 +12897,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13041,7 +13079,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13100,7 +13138,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13428,7 +13466,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13495,7 +13533,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13552,7 +13590,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13634,7 +13672,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13693,7 +13731,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13745,7 +13783,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13822,7 +13860,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             ONE_FILE_PER_PART,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13882,7 +13920,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&stopped),
             ONE_FILE_PER_PART,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13913,7 +13951,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&restarted),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -13966,7 +14004,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&store),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(analyzer_revision),
         );
@@ -14085,7 +14123,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14148,7 +14186,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14187,7 +14225,7 @@ pub(crate) mod tests {
         let lane = LexicalLane::spawn_over(
             Arc::clone(&double),
             super::lexical_double::UNBOUNDED,
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14225,7 +14263,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14270,7 +14308,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14315,7 +14353,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14350,7 +14388,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14453,7 +14491,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let lane = LexicalLane::spawn(
             Arc::clone(&index),
-            BlockingExecutor::isolated(2, 60_000),
+            WorkerLanes::isolated(2, 60_000).collection,
             cancellation.clone(),
             Arc::from(super::lexical_double::PRODUCT_VERSION),
         );
@@ -14507,11 +14545,11 @@ pub(crate) mod tests {
         }));
         let watcher = unwatched(directory.path(), &validation)?;
 
-        let blocking = crate::server::BlockingExecutor::isolated(1, 60_000);
+        let lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
         let supervisor = tokio::spawn(super::run_index_supervisor(
             watcher,
             invalidations,
-            cancellation_context(directory.path(), &validation, &published, &blocking),
+            cancellation_context(directory.path(), &validation, &published, &lanes),
         ));
         let startup_epoch = supervisor_started_within_bound(&validation, &published).await?;
 
@@ -14521,7 +14559,7 @@ pub(crate) mod tests {
         // second observation used to refuse the rebuild.
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel::<()>(0);
-        let held_blocking = blocking.clone();
+        let held_blocking = lanes.collection.clone();
         let held = tokio::spawn(async move {
             held_blocking
                 .run("held placeholder", move || {
@@ -14535,7 +14573,7 @@ pub(crate) mod tests {
         });
         started_receiver
             .await
-            .expect("held placeholder must occupy the one blocking slot");
+            .expect("held placeholder must occupy the one collection slot");
 
         let first_epoch = validation
             .observe_whole_workspace()
@@ -14579,7 +14617,7 @@ pub(crate) mod tests {
         root: &std::path::Path,
         validation: &Arc<IndexValidation>,
         published: &Arc<RwLock<IndexState>>,
-        blocking: &BlockingExecutor,
+        lanes: &WorkerLanes,
     ) -> super::IndexSupervisorContext {
         super::IndexSupervisorContext {
             context_reader: super::workspace_context_reader(),
@@ -14589,7 +14627,7 @@ pub(crate) mod tests {
             published: Arc::clone(published),
 
             validation: Arc::clone(validation),
-            blocking: blocking.clone(),
+            lanes: lanes.clone(),
             population: None,
             lexical: None,
         }
@@ -14633,8 +14671,8 @@ pub(crate) mod tests {
             current: stable_candidate(directory.path(), 0)?,
             failure: None,
         }));
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(directory.path(), &validation, &published, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (capture, mut started, release) = held_capture();
         validation.observe_whole_workspace()?;
         let request = validation.take_pending();
@@ -14657,7 +14695,8 @@ pub(crate) mod tests {
             .map_err(|_| "the capture must still block when the rebuild answers")?;
 
         // The one slot is free again only once the detached capture thread has ended.
-        blocking
+        lanes
+            .collection
             .run("sentinel", || Ok::<(), rift_server::RiftError>(()))
             .await?;
         let state = published.read().await;
@@ -14676,6 +14715,56 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A cancelled rebuild answers at once, yet its capture keeps the collection turn
+    /// until it ends: with a free collection permit a second build still waits.
+    #[tokio::test]
+    async fn a_cancelled_rebuild_keeps_its_turn_until_its_capture_ends() -> TestResult {
+        let directory = pinned_workspace()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (validation, _invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(directory.path(), 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(2, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
+        let (capture, mut started, release) = held_capture();
+        validation.observe_whole_workspace()?;
+        let request = validation.take_pending();
+
+        let cancel_once_started = async {
+            started.recv().await;
+            validation.cancellation.cancel();
+        };
+        let rebuild = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::rebuild_workspace(&context, request, capture),
+        );
+        let (outcome, ()) = tokio::join!(rebuild, cancel_once_started);
+        assert_eq!(outcome??, RebuildOutcome::Cancelled);
+
+        let other = CancellationToken::new();
+        let waiting = lanes.gate.turn(
+            std::path::Path::new("/work/agent-a"),
+            crate::collection_gate::CollectionPriority::Asked,
+            &other,
+        );
+        tokio::pin!(waiting);
+        let still_waiting = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(still_waiting, "the running capture keeps the turn");
+        release
+            .send(())
+            .map_err(|_| "the capture must still block when the rebuild answers")?;
+        let _turn = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await?
+            .ok_or("the turn passes on once the capture ends")?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn supervisor_ends_when_cancelled_while_its_capture_still_blocks() -> TestResult {
         let directory = pinned_workspace()?;
@@ -14687,8 +14776,8 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(directory.path(), &validation, &published, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let (capture, mut started, release) = held_capture();
         let supervisor = tokio::spawn(super::run_index_supervisor_with(
             watcher,
@@ -14709,7 +14798,8 @@ pub(crate) mod tests {
             .send(())
             .map_err(|_| "the capture must still block when the supervisor ends")?;
 
-        blocking
+        lanes
+            .collection
             .run("sentinel", || Ok::<(), rift_server::RiftError>(()))
             .await?;
         let state = published.read().await;
@@ -14743,8 +14833,8 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(directory.path(), &validation, &published, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let marker = PanicsOnClone;
         let capture = move |_: &std::path::Path, _: WorkspaceIndexLimits, _: &RebuildRequest| {
             // The closure holds the marker, so cloning the closure clones it.
@@ -14786,8 +14876,8 @@ pub(crate) mod tests {
             failure: None,
         }));
         let watcher = unwatched(directory.path(), &validation)?;
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(directory.path(), &validation, &published, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
         let runtime = tokio::runtime::Handle::current();
         let (started, mut waiting) = tokio::sync::mpsc::channel(1);
         let (ended, mut finished) = tokio::sync::mpsc::channel(1);
@@ -14819,7 +14909,8 @@ pub(crate) mod tests {
             tokio::time::timeout(WAIT_MAX, finished.recv()).await?,
             Some(())
         );
-        blocking
+        lanes
+            .collection
             .run("sentinel", || Ok::<(), rift_server::RiftError>(()))
             .await?;
         assert!(!validation.supervisor_running.load(Ordering::Acquire));
@@ -15349,8 +15440,8 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let captured_epoch = validation.observed_epoch();
         let state = Arc::new(state);
-        let blocking = BlockingExecutor::isolated(1, 60_000);
-        let context = cancellation_context(root, &validation, &state, &blocking);
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &lanes);
         let observing = Arc::clone(&validation);
         let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
             let candidate = build_workspace_candidate(root, limits, request)?;

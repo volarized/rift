@@ -198,7 +198,7 @@ impl TokenCheck {
 /// # Cancel safety
 ///
 /// Dropping this future discards construction; an accepted initial index
-/// scan still finishes in the bounded blocking executor. A returned
+/// scan still finishes on the bounded collection lane. A returned
 /// [`HttpServer`] owns the serving tasks and is driven through
 /// [`HttpServer::stopped`].
 ///
@@ -1121,8 +1121,8 @@ async fn stop_server(State(stop): State<CancellationToken>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
-/// The server's work and memory, from its request tracker and its own instruments: the
-/// blocking pool's `worker_pool.permit.count` and the process's `process.memory.usage`,
+/// The server's work and memory, from its request tracker and its own instruments: both
+/// worker lanes' `worker_pool.permit.count` and the process's `process.memory.usage`,
 /// collected through the in-process readings the server installed. A status request is
 /// never tracked, so it neither counts itself nor delays the idle deadline.
 pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerStatus {
@@ -1333,10 +1333,13 @@ fn unauthorized() -> Response {
 /// Authorized-request state used by the idle watcher.
 #[derive(Debug)]
 struct IdleState {
-    /// Instant when server started or last authorized request completed.
+    /// Instant when server started or last authorized request completed. Background work
+    /// that ends never moves it.
     last_activity: Instant,
     /// Authorized requests that started but have not completed.
     active_requests: usize,
+    /// Background jobs (syncs, compactions) that started but have not ended.
+    active_background: usize,
 }
 
 /// Tracks active authorized requests and the last completed activity.
@@ -1352,6 +1355,7 @@ impl IdleTracker {
             state: Mutex::new(IdleState {
                 last_activity: Instant::now(),
                 active_requests: 0,
+                active_background: 0,
             }),
             changed: Notify::new(),
         }
@@ -1361,6 +1365,19 @@ impl IdleTracker {
     pub(crate) fn begin(&self) -> ActiveRequest<'_> {
         self.start();
         ActiveRequest { idle: self }
+    }
+
+    /// Starts one background job: a sync or a compaction. It keeps the server from going
+    /// idle while it runs, and its end is no read, so it moves no idle deadline.
+    pub(crate) fn begin_background(&self) -> ActiveBackground<'_> {
+        let mut state = self.lock_state();
+        state.active_background = state
+            .active_background
+            .checked_add(1)
+            .expect("active background job count must fit usize");
+        drop(state);
+        self.changed.notify_waiters();
+        ActiveBackground { idle: self }
     }
 
     pub(crate) fn start(&self) {
@@ -1380,25 +1397,44 @@ impl IdleTracker {
             .active_requests
             .checked_sub(1)
             .expect("an active authorized request must complete once");
-        if state.active_requests == 0 {
-            state.last_activity = Instant::now();
-        }
+        state.last_activity = Instant::now();
         drop(state);
         self.changed.notify_waiters();
     }
 
-    /// Authorized requests that started but have not completed.
-    pub(crate) fn active_requests(&self) -> usize {
-        self.lock_state().active_requests
+    /// Records one background job's end: the job leaves no mark on the idle deadline.
+    fn finish_background(&self) {
+        let mut state = self.lock_state();
+        state.active_background = state
+            .active_background
+            .checked_sub(1)
+            .expect("an active background job must complete once");
+        drop(state);
+        self.changed.notify_waiters();
     }
 
-    /// The instant the server becomes idle, absent while an authorized request remains active.
+    /// Authorized requests and background jobs that started but have not completed.
+    pub(crate) fn active_requests(&self) -> usize {
+        let state = self.lock_state();
+        state.active_requests + state.active_background
+    }
+
+    /// The instant the server becomes idle, absent while an authorized request or a
+    /// background job remains active.
     pub(crate) fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
+        let state = self.lock_state();
+        (state.active_requests == 0 && state.active_background == 0)
+            .then_some(state.last_activity + idle_timeout)
+    }
+
+    /// The instant a worktree counts as unread, absent while a request remains active.
+    /// Background jobs do not hold it: they are no read.
+    pub(crate) fn unread_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
         let state = self.lock_state();
         (state.active_requests == 0).then_some(state.last_activity + idle_timeout)
     }
 
-    /// Waits until no authorized request is active, at most `bound`. Answers
+    /// Waits until no authorized request or background job is active, at most `bound`. Answers
     /// whether the server settled; `false` means the bound passed first.
     ///
     /// # Cancel safety
@@ -1410,7 +1446,11 @@ impl IdleTracker {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.lock_state().active_requests == 0 {
+            let quiet = {
+                let state = self.lock_state();
+                state.active_requests == 0 && state.active_background == 0
+            };
+            if quiet {
                 return true;
             }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
@@ -1432,6 +1472,17 @@ impl IdleTracker {
 /// One active authorized request. Completion is cancellation-safe.
 pub(crate) struct ActiveRequest<'a> {
     idle: &'a IdleTracker,
+}
+
+/// One background job counted active until it drops, without a mark on the idle deadline.
+pub(crate) struct ActiveBackground<'a> {
+    idle: &'a IdleTracker,
+}
+
+impl Drop for ActiveBackground<'_> {
+    fn drop(&mut self) {
+        self.idle.finish_background();
+    }
 }
 
 impl Drop for ActiveRequest<'_> {
@@ -2329,6 +2380,29 @@ mod tests {
             stop.is_cancelled(),
             "the deferred deadline must still stop the server"
         );
+    }
+
+    /// A background job holds the server from going idle but not a worktree from going
+    /// unread: its running and its end leave the unread deadline to the requests.
+    #[tokio::test(start_paused = true)]
+    async fn a_background_job_holds_the_server_but_not_the_unread_deadline() {
+        let idle = IdleTracker::new();
+        let timeout = Duration::from_secs(5);
+        let unread = idle.unread_deadline(timeout);
+        let job = idle.begin_background();
+        assert_eq!(idle.idle_deadline(timeout), None);
+        assert_eq!(idle.unread_deadline(timeout), unread);
+        assert!(!idle.settled(Duration::from_millis(10)).await);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            idle.unread_deadline(timeout)
+                .is_some_and(|d| d <= Instant::now())
+        );
+        drop(job);
+        assert_eq!(idle.idle_deadline(timeout), unread);
+        let request = idle.begin();
+        assert_eq!(idle.unread_deadline(timeout), None);
+        drop(request);
     }
 
     #[tokio::test(start_paused = true)]
