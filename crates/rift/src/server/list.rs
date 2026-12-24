@@ -301,6 +301,7 @@ fn worktrees(folder: &Path) -> bool {
 
 /// `path` with the home folder spelled `~`.
 fn shown(path: &Path, home: Option<&Path>) -> String {
+    let path = rift_core::without_verbatim_prefix(path);
     match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
         Some(relative) => format!("~/{}", relative.display()),

@@ -1021,6 +1021,24 @@ impl ConfigurationState {
             .unwrap_or_default()
     }
 
+    /// The values of the [`SERVER_START_PROPERTIES`](crate::repository::SERVER_START_PROPERTIES)
+    /// in the last acceptance, in that order, or `None` while `rift.toml` is invalid. A
+    /// property the configuration leaves out reads as `null`.
+    pub(crate) fn server_start_settings(&self) -> Option<Vec<serde_json::Value>> {
+        let configuration = serde_json::to_value(self.accepted.as_ref().ok()?).ok()?;
+        Some(
+            crate::repository::SERVER_START_PROPERTIES
+                .iter()
+                .map(|keys| {
+                    keys.iter()
+                        .try_fold(&configuration, |value, key| value.get(key))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null)
+                })
+                .collect(),
+        )
+    }
+
     /// The `[global]` table from the last acceptance, or the default table while
     /// `rift.toml` is invalid or absent.
     pub(crate) fn global_configuration(&self) -> GlobalConfiguration {

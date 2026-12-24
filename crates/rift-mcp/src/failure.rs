@@ -310,7 +310,9 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::InternalError,
             Retry::SameRequest,
             &[
+                "rift.cli.config_hold_failed",
                 "rift.cli.config_home_unresolved",
+                "rift.cli.config_restart_failed",
                 "rift.cli.config_write_failed",
                 "rift.cli.configure_link_outside",
                 "rift.cli.configure_mcp_agent_folder_missing",
@@ -321,6 +323,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.configure_write_failed",
                 "rift.cli.server_already_serving",
                 "rift.cli.server_election_unreleased",
+                "rift.cli.server_holder_unknown",
                 "rift.cli.server_logs_unavailable",
                 "rift.cli.server_spawn_failed",
                 "rift.cli.server_start_exited",

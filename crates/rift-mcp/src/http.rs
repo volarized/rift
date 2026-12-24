@@ -575,6 +575,16 @@ impl HttpServer {
         &self.identity
     }
 
+    /// The mark a repository server sets when it stops to restart on a change of the main
+    /// worktree's `rift.toml`; a workspace server never sets it.
+    #[must_use]
+    pub fn restart(&self) -> crate::ServerRestart {
+        self.repository_workspaces
+            .as_ref()
+            .map(|registry| registry.restart())
+            .unwrap_or_default()
+    }
+
     /// Accepted server settings this process keeps until restart.
     #[must_use]
     pub(crate) fn server_configuration(&self) -> &ServerConfiguration {

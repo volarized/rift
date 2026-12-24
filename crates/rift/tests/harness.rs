@@ -35,6 +35,67 @@ pub(crate) fn rift_binary() -> PathBuf {
         .into()
 }
 
+/// The emoji a status line of these tests starts with, and the name its plain form holds.
+const GLYPHS: [(&str, &str); 15] = [
+    ("⏳", "wait"),
+    ("🔍", "info"),
+    ("📦", "data"),
+    ("📥", "get"),
+    ("🔐", "check"),
+    ("✨", "write"),
+    ("🧹", "clean"),
+    ("🚀", "start"),
+    ("🛑", "stop"),
+    ("✋", "halt"),
+    ("💤", "idle"),
+    ("✅", "ok"),
+    ("🚨", "warn"),
+    ("❌", "error"),
+    ("💡", "hint"),
+];
+
+/// `text`, its status lines starting with emoji, as a `rift` child that inherits this
+/// process's environment writes it: emoji on macOS, in Windows Terminal (`WT_SESSION`) and
+/// with a UTF-8 `LANG` elsewhere, and `[name]` in place of each emoji otherwise.
+pub(crate) fn status_text(text: &str) -> String {
+    let emoji = if cfg!(target_os = "macos") {
+        true
+    } else if cfg!(windows) {
+        std::env::var_os("WT_SESSION").is_some()
+    } else {
+        std::env::var_os("LANG").is_some_and(|lang| {
+            lang.to_string_lossy()
+                .to_ascii_uppercase()
+                .ends_with("UTF-8")
+        })
+    };
+    if emoji {
+        return text.to_owned();
+    }
+    GLYPHS.iter().fold(text.to_owned(), |text, (glyph, name)| {
+        text.replace(glyph, &format!("[{name}]"))
+    })
+}
+
+/// `path` as `rift` prints it: canonical, without the `\\?\` prefix Windows gives a canonical
+/// path.
+pub(crate) fn printed_path(path: &Path) -> TestResult<String> {
+    let canonical = fs::canonicalize(path)?;
+    Ok(rift_core::without_verbatim_prefix(&canonical)
+        .display()
+        .to_string())
+}
+
+/// `folder` as a printed command names it: [`printed_path`] with `/` between the folders.
+pub(crate) fn command_path(folder: &Path) -> TestResult<String> {
+    let folder = printed_path(folder)?;
+    Ok(if cfg!(windows) {
+        folder.replace('\\', "/")
+    } else {
+        folder
+    })
+}
+
 /// Bound on one proxied round trip that may include a server election.
 ///
 /// The bounds nest, each inside the next, so the innermost one that trips is

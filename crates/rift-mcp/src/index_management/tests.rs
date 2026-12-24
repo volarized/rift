@@ -27,6 +27,25 @@ fn info_observes_only_the_held_sync_lock_and_never_creates_state() -> TestResult
     Ok(())
 }
 
+/// A state file that leaves the folder between its listing and the read of its size, as
+/// SQLite's `index-journal` does when a transaction ends, is no failure. Windows keeps the
+/// size with the listing, so its answer there is the listed file.
+#[test]
+fn a_state_file_deleted_after_its_listing_is_no_failure() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let journal = directory.path().join("index-journal");
+    fs::write(&journal, "journal")?;
+    let listed = fs::read_dir(directory.path())?
+        .next()
+        .ok_or("one entry")??;
+    let held = state::listed_metadata(&listed)?.ok_or("the file is there")?;
+    assert_eq!(held.len(), 7);
+    fs::remove_file(&journal)?;
+    let deleted = state::listed_metadata(&listed)?;
+    assert_eq!(deleted.is_some(), cfg!(windows));
+    Ok(())
+}
+
 /// The summed length of the regular files below `directory`.
 fn files_bytes(directory: &Path) -> Result<u64, std::io::Error> {
     fs::read_dir(directory)?.try_fold(0, |total, entry| {
