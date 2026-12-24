@@ -573,7 +573,51 @@ impl RiftMcp {
     }
 }
 
-fn read_failure(error: RiftError) -> ToolFailure {
+impl RiftMcp {
+    /// What `context` reads, resolved against the repository of this server: the commit its
+    /// `revision` names, resolved inside the worktree the context names as Git resolves it so
+    /// `HEAD` is that worktree's own, and the context the answer names. No context reads the
+    /// live files of the worktree that holds this server's root.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::context::resolve_context`], such as a history refusal
+    /// for a revision that names no commit.
+    pub(in crate::server) async fn call_context(
+        &self,
+        context: Option<&rift_protocol::context::ReadContext>,
+    ) -> Result<
+        (
+            Option<rift_protocol::revision::Revision>,
+            rift_protocol::context::AnswerContext,
+        ),
+        RiftError,
+    > {
+        let root = self.root.clone();
+        let context = context
+            .cloned()
+            .unwrap_or_else(|| crate::context::served_context(&root));
+        let resolved =
+            tokio::task::spawn_blocking(move || crate::context::resolve_context(&root, &context))
+                .await
+                .map_err(|error| {
+                    errors::server::read_task()
+                        .operation("context resolution")
+                        .detail(error.to_string())
+                        .error()
+                })??;
+        let commit = match resolved.reads() {
+            crate::context::ContextReads::Commit(named) => Some(
+                rift_protocol::revision::Revision::commit(&named.revision().commit_id())?,
+            ),
+            crate::context::ContextReads::Live | crate::context::ContextReads::Staged { .. } => {
+                None
+            }
+        };
+        Ok((commit, resolved.answer()))
+    }
+}
+
+pub(in crate::server) fn read_failure(error: RiftError) -> ToolFailure {
     error.mcp().tool_failure(wire::ErrorPhase::Read)
 }
 

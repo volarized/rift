@@ -123,6 +123,14 @@ impl From<QueryReadResult> for QueryOutput {
 }
 
 impl Render for QueryOutput {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        // The blank node label width is no part of the structured content.
+        Some(
+            serde::Deserialize::deserialize(structured)
+                .map(|result| Self::new(result, self.display.clone())),
+        )
+    }
+
     fn metadata(&self) -> Result<Option<MetaObject>, serde_json::Error> {
         if self.display == QueryDisplay::default() {
             return Ok(None);
@@ -171,10 +179,12 @@ fn render_result(
         .map_or((rows as u64, 1, 1, 0), |page| {
             (page.total, page.page, page.pages, page.offset())
         });
+    let context = super::layout::context_label(result.context.as_ref());
     if total == 0 {
-        return out.raw_line(
-            0,
+        return super::layout::element(
+            out,
             "No results were found. Please check the query examples to build it correctly.",
+            &context,
         );
     }
 
@@ -188,8 +198,10 @@ fn render_result(
             format!("rows {first}-{last} of {total}")
         }
     };
-    out.raw_line(0, &format!("{range} | page {page}/{pages}"))?;
-    out.blank_line()?;
+    super::layout::element(out, &format!("{range} | page {page}/{pages}"), &context)?;
+    if context.is_empty() {
+        out.blank_line()?;
+    }
 
     let terms = Terms {
         blank_prefix: display.blank_prefix.max(BLANK_PREFIX_MIN),
@@ -506,7 +518,7 @@ mod tests {
         let sha1 = format!("12345678{}", "a".repeat(32));
         let sha256 = format!("abcdef01{}", "b".repeat(56));
         let literal = |value: &str| serde_json::json!({ "type": "literal", "value": value, "datatype": XSD_STRING });
-        let release = "rift://revision/cargo/demo@1.0.0";
+        let release = "pkg:cargo/demo@1.0.0";
         let structured = serde_json::json!({
             "answer": {
                 "result": "bindings",
@@ -639,6 +651,7 @@ mod tests {
         let page = |page, value| {
             QueryOutput::new(
                 QueryReadResult::Results(Box::new(QueryResult {
+                    context: None,
                     answer: QueryAnswer::Bindings {
                         variables: variables.clone(),
                         bindings: vec![row(value)],

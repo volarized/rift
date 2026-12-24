@@ -79,7 +79,7 @@ def symbol_fqdn(hit: JsonObject) -> str:
 async def symbol_read(client: Client, hit: JsonObject) -> None:
     """Read the observed identity and retain its original declaration location."""
     identity = symbol_fqdn(hit)
-    answer = await client.call("symbols", {"fqdn": identity})
+    answer = await client.call("symbols", {"symbol": identity})
     sources = candidate_sources(answer, identity)
     require(len(sources) == 1, f"expected one candidate source: {answer}")
     source = sources[0]

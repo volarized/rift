@@ -125,27 +125,16 @@ fn flow_page(
     limit: usize,
     page: u64,
 ) -> Result<QueryFlows, RiftError> {
-    let failure = flow_failure;
-    let mut cursor = None;
-    for current in 1..=page {
-        let mut flows = traversal
-            .page(FlowWalkLimits {
-                flows_max: limit,
-                cursor: cursor.as_deref(),
-            })
-            .map_err(failure)?;
-        if current == page {
-            return Ok(flows);
-        }
-        if flows.next_cursor.is_none() {
-            flows.paths.clear();
-            return Ok(flows);
-        }
-        cursor = flows.next_cursor;
-    }
-    Err(failure(
-        rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
-    ))
+    rift_protocol::mcp_flows::accept_flows_page(page, u64::try_from(limit).unwrap_or(u64::MAX))?;
+    let skip = usize::try_from(page.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(limit);
+    traversal
+        .page(FlowWalkLimits {
+            flows_max: limit,
+            skip,
+        })
+        .map_err(flow_failure)
 }
 
 impl AcquiredFlows {

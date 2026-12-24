@@ -13,6 +13,58 @@ use crate::read::{Pagination, ReadWarning, SearchInclude};
 use crate::search_read::SearchUnavailable;
 use crate::symbol_read::CapturedView;
 
+/// A SPARQL query and the context every service reads by default.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.73"))]
+#[schemars(extend("examples" = [{"query": "SELECT ?symbol ?name { ?symbol a :Symbol; :name ?name } ORDER BY ?name ?symbol LIMIT 5"}]))]
+pub struct QueryToolParams {
+    /// The worktree, commit or package release to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("description" = crate::context::CONTEXT_DESCRIPTION))]
+    pub context: Option<crate::context::ReadContext>,
+    /// The SPARQL query.
+    pub query: String,
+    /// `providers` adds the tools that found the edges.
+    #[serde(
+        default,
+        deserialize_with = "crate::mcp_projection::deserialize_set",
+        skip_serializing_if = "QueryInclude::is_empty"
+    )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<QuerySection>")]
+    pub include: QueryInclude,
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Entries per page.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = QUERY_MAX_RESULTS))]
+    pub max_results: u64,
+}
+
+impl QueryToolParams {
+    /// Selects the owner and the resolved commit of this query's context.
+    ///
+    /// # Errors
+    /// Returns the refusal of `candidate_context` for a context this read cannot take.
+    pub fn request(
+        &self,
+        commit: Option<crate::revision::Revision>,
+    ) -> Result<QueryParams, rift_error::RiftError> {
+        let (context, release) = crate::identity::candidate_context(self.context.as_ref())?;
+        Ok(QueryParams {
+            context,
+            revision: release.or(commit),
+            query: self.query.clone(),
+            include: self.include.clone(),
+            page: self.page,
+            max_results: self.max_results,
+            ..QueryParams::default()
+        })
+    }
+}
+
 /// The query language the server evaluates.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +211,9 @@ impl Default for QueryParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryResult {
+    /// What the answer read, as its context line names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::context::AnswerContext>,
     /// The result form selected by the query.
     pub answer: QueryAnswer,
     /// The captured read and its expiry.

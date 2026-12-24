@@ -460,7 +460,7 @@ fn source_projection_rows(
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     dataset.insert_contribution_syntax(
         id,
-        &RevisionIri::parse(&revision.to_string())?,
+        &RevisionIri::of(revision)?,
         SyntaxLocation {
             unit: &span.unit,
             range: &span.range,

@@ -206,6 +206,37 @@ impl Registrations {
         })
     }
 
+    /// One row per registered project, as an error that lists them writes it:
+    /// `context: project=docs-site  | /work/docs-site`. A profile has no row.
+    pub(super) fn project_rows(&self) -> String {
+        let cells: Vec<(String, String)> = self
+            .roots
+            .iter()
+            .filter(|(_, registered)| matches!(registered.scope, IndexScope::Project(_)))
+            .map(|(name, registered)| {
+                (
+                    format!("context: project={name}"),
+                    registered.root.display().to_string(),
+                )
+            })
+            .collect();
+        let width = cells.iter().map(|cell| cell.0.len()).max().unwrap_or(0);
+        cells
+            .iter()
+            .map(|(context, root)| format!("{context:<width$}  | {root}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The canonical root of the registered project `name`; `None` for a profile or a name
+    /// no registration has.
+    pub(super) fn project_root(&self, name: &str) -> Option<&Path> {
+        self.roots
+            .get(name)
+            .filter(|registered| matches!(registered.scope, IndexScope::Project(_)))
+            .map(|registered| registered.root.as_path())
+    }
+
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.roots.keys().map(String::as_str)
     }

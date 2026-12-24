@@ -98,7 +98,7 @@ fn search() -> TestResult<Value> {
             "urn:rift:vocabulary:search",
         )
     };
-    Ok(serde_json::to_value(QueryParams {
+    Ok(serde_json::to_value(query::tool_params(&QueryParams {
         context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
@@ -109,7 +109,7 @@ fn search() -> TestResult<Value> {
         ),
         language: QueryLanguage::Sparql,
         ..Default::default()
-    })?)
+    })?)?)
 }
 
 #[derive(Debug)]
@@ -135,11 +135,20 @@ fn hit(answer: &Value) -> TestResult<ProfileSymbol> {
     })
 }
 
+/// A `symbols` request for `id` in the profile `context` names.
+fn profile_request(id: &str, context: &SymbolNamespace) -> Value {
+    let mut request = json!({"symbol": id});
+    if let SymbolNamespace::ProfileLocal { name } = context {
+        request["context"] = json!(format!("profile={name}"));
+    }
+    request
+}
+
 async fn symbol_read(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     hit: &ProfileSymbol,
 ) -> TestResult<Value> {
-    let request = json!({"fqdn": hit.id, "context": hit.context});
+    let request = profile_request(hit.id.as_str(), &hit.context);
     let answer = proxied_call(client, "symbols", &request).await?;
     let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
     let SymbolCandidatesResult {
@@ -147,7 +156,7 @@ async fn symbol_read(
     } = result;
     assert_eq!(
         fqdn.as_str(),
-        request["fqdn"].as_str().ok_or("public address")?,
+        request["symbol"].as_str().ok_or("public address")?,
         "{answer}"
     );
     assert_eq!(candidates.len(), 1, "{answer}");
@@ -169,10 +178,18 @@ async fn syntax_root(
     id: &str,
     context: &SymbolNamespace,
 ) -> TestResult<Value> {
-    let answer = proxied_call(client, "search", &json!({
-        "context": context,
-        "query": format!("SELECT ?index ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :source ?source }}")
-    }))
+    let request = QueryParams {
+        context: context.clone(),
+        query: format!(
+            "SELECT ?index ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :source ?source }}"
+        ),
+        ..Default::default()
+    };
+    let answer = proxied_call(
+        client,
+        "search",
+        &serde_json::to_value(query::tool_params(&request)?)?,
+    )
     .await?;
     query::rows(&answer)?
         .iter()
@@ -194,7 +211,7 @@ async fn named_missing_read(
         &identity.path().with_declarations(declarations),
     )?;
     for _ in 0..2 {
-        let arguments = json!({"fqdn": missing, "context": hit.context});
+        let arguments = profile_request(missing.as_str(), &hit.context);
         let response = within(
             "named missing symbol",
             client.call_tool(
@@ -221,9 +238,13 @@ async fn caller_read(
 ) -> TestResult {
     let seed = oxrdf::NamedNodeRef::new(hit.id.as_str())?;
     // Module imports also reference the symbol; select the calling function.
-    let arguments = json!({"context":hit.context,"query":format!(
-        "SELECT DISTINCT ?symbol {{ ?symbol :references {seed}; :kind 'function' }}"
-    )});
+    let arguments = serde_json::to_value(query::tool_params(&QueryParams {
+        context: hit.context.clone(),
+        query: format!(
+            "SELECT DISTINCT ?symbol {{ ?symbol :references {seed}; :kind 'function' }}"
+        ),
+        ..Default::default()
+    })?)?;
     let answer = match proxied_call(client, "search", &arguments).await {
         Ok(answer) => answer,
         Err(error) => {
@@ -235,12 +256,8 @@ async fn caller_read(
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let caller = query::iri(&rows[0], "symbol")?;
-    let candidates = proxied_call(
-        client,
-        "symbols",
-        &json!({"fqdn": caller, "context": hit.context}),
-    )
-    .await?;
+    let candidates =
+        proxied_call(client, "symbols", &profile_request(caller, &hit.context)).await?;
     assert_eq!(
         candidates["candidates"]
             .as_array()
@@ -276,7 +293,7 @@ async fn require_engine_root(logs: &Path, name: &str, root: &Path) -> TestResult
 async fn require_profile_source_scope(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let arguments = serde_json::to_value(QueryParams {
+    let arguments = serde_json::to_value(query::tool_params(&QueryParams {
         context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query:
@@ -284,7 +301,7 @@ async fn require_profile_source_scope(
                 .to_owned(),
         language: QueryLanguage::Sparql,
         ..Default::default()
-    })?;
+    })?)?;
     let answer = proxied_call(client, "search", &arguments).await?;
     assert!(
         query::rows(&answer)?.is_empty(),
@@ -300,7 +317,12 @@ async fn require_profile_scope(
         "query":"beacon", "target":"symbol", "scope":"local:docs",
         "paths":{"include":["lib.rs"]}, "include":{"source": true},
     }))?)?;
-    let scoped = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
+    let scoped = proxied_call(
+        client,
+        "search",
+        &serde_json::to_value(query::tool_params(&arguments)?)?,
+    )
+    .await?;
     assert!(
         hit(&scoped)?.id.as_str().starts_with("rift://symbol/"),
         "profile identities retain their owner: {scoped}"
@@ -313,7 +335,9 @@ async fn require_profile_scope(
         "unregistered project scope",
         client.call_tool(
             rmcp::model::CallToolRequestParams::new("search").with_arguments(
-                serde_json::from_value(serde_json::to_value(extra_arguments)?)?,
+                serde_json::from_value(serde_json::to_value(query::tool_params(
+                    &extra_arguments,
+                )?)?)?,
             ),
         ),
     )
@@ -334,7 +358,12 @@ async fn require_profile_pattern(
         "pattern":"pub fn beacon", "target":"symbol", "scope":"local:docs",
         "paths":{"include":["lib.rs"]}, "include":{"source": true},
     }))?)?;
-    let patterned = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
+    let patterned = proxied_call(
+        client,
+        "search",
+        &serde_json::to_value(query::tool_params(&arguments)?)?,
+    )
+    .await?;
     let symbol = hit(&patterned)?;
     assert_eq!(
         symbol.context,

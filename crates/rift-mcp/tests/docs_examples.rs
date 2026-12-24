@@ -218,6 +218,11 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     let table = selected["text"].as_str().ok_or("search text")?;
     let mut lines = table.lines();
     assert_eq!(lines.next(), Some("rows 1-5 of 5 | page 1/1"), "{table}");
+    assert_eq!(
+        lines.next(),
+        Some("context: worktree=. (main worktree)"),
+        "{table}"
+    );
     assert_eq!(lines.next(), Some(""), "{table}");
     let header = lines.next().ok_or("search table header")?;
     assert_eq!(
@@ -263,7 +268,7 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     let commits = &examples["commits"];
     let commit_rows = workspace_client::query::rows(&commits["json"])?;
     let commit_text = commits["text"].as_str().ok_or("commit search text")?;
-    let text_rows: Vec<_> = commit_text.lines().skip(4).collect();
+    let text_rows: Vec<_> = commit_text.lines().skip(5).collect();
     assert!(!commit_rows.is_empty(), "{commits}");
     assert_eq!(commit_rows.len(), text_rows.len(), "{commits}");
     for (binding, row) in commit_rows.iter().zip(text_rows) {
@@ -388,7 +393,7 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         SymbolFixture::Valid,
         "beacon",
     ))?;
-    let collected = collected["fqdn"]
+    let collected = collected["symbol"]
         .as_str()
         .ok_or("collected symbol address")?;
     let local = captured_seed(&client, "beacon", "lib.rs").await?;
@@ -425,20 +430,20 @@ async fn capture_paged_examples(
 ) -> TestResult<()> {
     let id = captured_seed(client, "data_dir", "lib.rs").await?;
     let request = symbol_request(&id)?;
-    let address = request["fqdn"].as_str().ok_or("public symbol address")?;
+    let address = request["symbol"].as_str().ok_or("public symbol address")?;
     let all = capture_tool(client, "symbols", request.clone(), false).await?;
     assert_eq!(all["json"]["symbols"][0]["pagination"]["total"], 2, "{all}");
     let first = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": address, "page": 1, "max_results": 1}),
+        json!({"symbol": address, "page": 1, "max_results": 1}),
         false,
     )
     .await?;
     let next = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": address, "page": 2, "max_results": 1}),
+        json!({"symbol": address, "page": 2, "max_results": 1}),
         false,
     )
     .await?;
@@ -448,6 +453,12 @@ async fn capture_paged_examples(
     );
     let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
     assert_eq!(lines.next(), Some(address), "{next}");
+    assert_eq!(
+        lines.next(),
+        Some("context: worktree=. (main worktree)"),
+        "{next}"
+    );
+    assert_eq!(lines.next(), Some(""), "{next}");
     assert_eq!(lines.next().map(str::trim), Some("sources 2/2:"), "{next}");
     assert!(lines.any(|line| line == "candidate:"), "{next}");
     for (name, example) in [
@@ -485,7 +496,7 @@ async fn capture_missing_examples(
     let mut unavailable = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": symbol_request(anchor)?["fqdn"], "revision": "rift://revision/git/main"}),
+        json!({"symbol": symbol_request(anchor)?["symbol"], "context": "revision=main"}),
         true,
     )
     .await?;
@@ -544,7 +555,7 @@ async fn capture_local_symbol_examples(
         (
             "local-symbol",
             "symbols",
-            json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include":["signatures","documentation"]}),
+            json!({"symbol": symbol_request(&symbol)?["symbol"], "include":["signatures","documentation"]}),
             false,
         ),
         ("local-edges", "edges", local_edges_request(&symbol)?, false),
@@ -557,7 +568,7 @@ async fn capture_local_symbol_examples(
         (
             "malformed-symbol",
             "symbols",
-            json!({"fqdn": "load_config"}),
+            json!({"symbol": "load_config"}),
             true,
         ),
     ] {
@@ -597,7 +608,7 @@ async fn capture_flows_example(
         .strip_suffix("#load_config")
         .ok_or("load_config identity")?;
     let address = |name: &str| -> TestResult<Value> {
-        Ok(crate::workspace_client::symbol_request(&format!("{config}#{name}"))?["fqdn"].clone())
+        Ok(crate::workspace_client::symbol_request(&format!("{config}#{name}"))?["symbol"].clone())
     };
     let (from, through, to) = (
         address("load_default_config")?,
@@ -622,7 +633,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let local = &queries["local-symbol"];
     let local_text = local["text"].as_str().ok_or("local symbol text")?;
     let local_json = &local["json"]["symbols"][0];
-    let address = symbol_request(symbol)?["fqdn"]
+    let address = symbol_request(symbol)?["symbol"]
         .as_str()
         .ok_or("public address")?
         .to_owned();
@@ -689,7 +700,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
 
 /// The edges request of the docs example: both directions of `symbol`, with their providers.
 fn local_edges_request(symbol: &str) -> TestResult<Value> {
-    Ok(json!({"fqdn": symbol_request(symbol)?["fqdn"], "include": {"providers": true}}))
+    Ok(json!({"symbol": symbol_request(symbol)?["symbol"], "include": ["providers"]}))
 }
 
 /// Checks the edges of `load_config`: two incoming edges named by their source symbol and six
@@ -767,6 +778,41 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
     Ok(())
 }
 
+/// Writes map worktree folders as the example project in both resource contents.
+fn normalize_map_worktrees(map: &mut Value) -> TestResult<()> {
+    let mut text = map["text"].as_str().ok_or("map text")?.to_owned();
+    for worktree in map["json"]["worktrees"]
+        .as_array_mut()
+        .ok_or("map worktrees")?
+    {
+        let folder = worktree["folder"].as_str().ok_or("map worktree folder")?;
+        text = text.replace(&format!(" | {folder} | "), " | /work/example-project | ");
+        worktree["folder"] = json!("/work/example-project");
+    }
+    map["text"] = json!(text);
+    Ok(())
+}
+
+/// Writes the folder of every answer context as the example project, since each capture
+/// serves a temporary folder.
+fn normalize_context_worktrees(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            let answer_context = object
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|context| context.starts_with("worktree="))
+                && object.get("worktree").is_some_and(Value::is_string);
+            if answer_context {
+                object.insert("worktree".to_owned(), json!("/work/example-project"));
+            }
+            object.values_mut().for_each(normalize_context_worktrees);
+        }
+        Value::Array(values) => values.iter_mut().for_each(normalize_context_worktrees),
+        _ => {}
+    }
+}
+
 /// The protocol's `is_tree_revision` grammar is exactly `<origin>.<serial>`:
 /// a 16-character hex store identity and a decimal publication counter, with no
 /// content digest. Normalize these transient fields while keeping stores distinct,
@@ -795,22 +841,14 @@ fn normalize_tree_revisions(value: &mut Value) {
                 .find(|(_, (known, _))| known == origin)
                 .expect("collected store");
             let rank = serials.binary_search(&serial).expect("collected serial");
-            let prefix = if revision.starts_with("rift://revision/tree/") {
-                "rift://revision/tree/"
-            } else {
-                ""
-            };
-            *revision = format!("{prefix}{:016x}.{rank}", store + 1);
+            *revision = format!("{:016x}.{rank}", store + 1);
         }
     });
 }
 
 fn tree_revision_parts(revision: &str) -> Option<(&str, u64)> {
-    let tree = revision
-        .strip_prefix("rift://revision/tree/")
-        .unwrap_or(revision);
-    Revision::tree(tree).ok()?;
-    let (origin, serial) = tree.split_once('.')?;
+    Revision::tree(revision).ok()?;
+    let (origin, serial) = revision.split_once('.')?;
     Some((origin, serial.parse().ok()?))
 }
 
@@ -852,11 +890,11 @@ fn tree_revision_normalization_preserves_content() {
         let mut value = json!({
             "map": {"revision": first},
             "queries": [
-                {"revision": format!("rift://revision/tree/{first}"), "source": "pub fn example() {}"},
-                {"arguments": {"revision": format!("rift://revision/tree/{second}")},
-                 "json": {"revision": format!("rift://revision/tree/{second}")}},
-                {"revision": "rift://revision/git/HEAD"},
-                {"revision": "rift://revision/cargo/demo@1.0.0"},
+                {"revision": first, "source": "pub fn example() {}"},
+                {"arguments": {"revision": second},
+                 "json": {"revision": second}},
+                {"revision": "HEAD"},
+                {"revision": "pkg:cargo/demo@1.0.0"},
                 {"revision": "invalid"},
                 {"revision": {"type": "literal", "value": first}}
             ]
@@ -871,23 +909,17 @@ fn tree_revision_normalization_preserves_content() {
     second["queries"][5] = first["queries"][5].clone();
     assert_eq!(first, second);
     assert_eq!(first["map"]["revision"], "0000000000000001.0");
-    assert_eq!(
-        first["queries"][0]["revision"],
-        "rift://revision/tree/0000000000000001.0"
-    );
+    assert_eq!(first["queries"][0]["revision"], "0000000000000001.0");
     assert_eq!(
         first["queries"][1]["arguments"]["revision"],
-        "rift://revision/tree/0000000000000002.0"
+        "0000000000000002.0"
     );
     assert_eq!(
         first["queries"][1]["arguments"],
         first["queries"][1]["json"]
     );
-    assert_eq!(first["queries"][2]["revision"], "rift://revision/git/HEAD");
-    assert_eq!(
-        first["queries"][3]["revision"],
-        "rift://revision/cargo/demo@1.0.0"
-    );
+    assert_eq!(first["queries"][2]["revision"], "HEAD");
+    assert_eq!(first["queries"][3]["revision"], "pkg:cargo/demo@1.0.0");
     assert_eq!(first["queries"][4]["revision"], "invalid");
     second["queries"][0]["source"] = json!("pub fn changed() {}");
     assert_ne!(first, second);
@@ -898,9 +930,9 @@ fn tree_revision_normalization_preserves_commit_and_release_revisions() {
     for revision in [
         "0123456789abcdef0123456789abcdef01234567",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "rift://revision/git/0123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef01234567",
         "cargo/demo@1.0.0",
-        "rift://revision/cargo/demo@1.0.0",
+        "pkg:cargo/demo@1.0.0",
     ] {
         assert!(Revision::tree(revision).is_err());
         let mut value = json!({"revision": revision});
@@ -913,8 +945,8 @@ fn tree_revision_normalization_preserves_commit_and_release_revisions() {
 fn capture_check_rejects_swapped_tree_publication_order() -> TestResult {
     let capture = |newer: u64, older: u64| {
         let mut value = json!([
-            {"revision": format!("rift://revision/tree/0123456789abcdef.{newer}")},
-            {"revision": format!("rift://revision/tree/0123456789abcdef.{older}")},
+            {"revision": format!("0123456789abcdef.{newer}")},
+            {"revision": format!("0123456789abcdef.{older}")},
         ]);
         normalize_tree_revisions(&mut value);
         serde_json::to_string_pretty(&value).expect("serialize revisions")
@@ -946,6 +978,38 @@ fn capture_check_requires_the_generated_file_and_exact_content() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn docs_map_example_uses_the_example_project_folder() -> TestResult {
+    let (_directory, client, server) =
+        served_prepared_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None, |workspace| {
+            init(workspace);
+            commit_all_at(workspace, "Add source", "2024-01-01T00:00:00Z");
+        })
+        .await?;
+    let mut map = capture_resource(&client, MAP_URI).await?;
+    normalize_map_worktrees(&mut map)?;
+    let text = map["text"].as_str().ok_or("map text")?;
+    assert!(text.contains("worktrees (1/1 indexed):\n"), "{text}");
+    let head = map["json"]["worktrees"][0]["head"]
+        .as_str()
+        .ok_or("worktree HEAD")?;
+    assert!(
+        text.contains(&format!(
+            "\tcontext: worktree=. | /work/example-project | main | HEAD {} | indexed\n",
+            &head[..8],
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        map["json"]["worktrees"][0]["folder"],
+        "/work/example-project"
+    );
+    assert_eq!(map["json"]["worktrees"][0]["indexed"], true);
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
 /// Serves the docs fixture and checks the edges example outside the ignored capture, so the
 /// fast test tier fails when the edges answer of the docs example changes.
 #[tokio::test]
@@ -962,7 +1026,7 @@ async fn docs_edges_example_answers_both_directions() -> TestResult {
     })
     .await?;
     let symbol = captured_seed(&client, "load_config", "src/config.rs").await?;
-    let address = symbol_request(&symbol)?["fqdn"]
+    let address = symbol_request(&symbol)?["symbol"]
         .as_str()
         .ok_or("public address")?
         .to_owned();
@@ -1014,7 +1078,8 @@ async fn capture_docs_examples() -> TestResult {
     capture_local_search_examples(&client, &mut queries).await?;
     capture_local_symbol_examples(&client, &mut queries).await?;
 
-    let map = capture_resource(&client, MAP_URI).await?;
+    let mut map = capture_resource(&client, MAP_URI).await?;
+    normalize_map_worktrees(&mut map)?;
 
     client.cancel().await?;
     server.await?;
@@ -1029,6 +1094,7 @@ async fn capture_docs_examples() -> TestResult {
         .collect();
     let mut capture = json!({ "map": map, "queries": queries, "files": files });
     normalize_tree_revisions(&mut capture);
+    normalize_context_worktrees(&mut capture);
     let generated = serde_json::to_string_pretty(&capture)? + "\n";
     assert!(
         !generated

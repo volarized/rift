@@ -515,7 +515,7 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
                 .ok_or("symbol result")?
                 .remove("corpus_revision");
             let result = serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsResult>(value)?;
-            let request: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(
+            let request: rift_protocol::mcp_symbol::SymbolsRequest = serde_json::from_value(
                 json!({"fqdn":"rift://symbol/rust/itoa#Buffer","max_results":5}),
             )?;
             assert!(result.is_valid_for_request(&request));
@@ -530,7 +530,7 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
                 .ok_or("edge result")?
                 .remove("corpus_revision");
             let result: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(value)?;
-            let request: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(
+            let request: rift_protocol::mcp_edges::EdgesRequest = serde_json::from_value(
                 json!({"fqdn":"rift://symbol/rust/demo#entry","direction":"out"}),
             )?;
             assert!(result.is_valid_for_request(&request));
@@ -546,7 +546,7 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
                 to: to.clone(),
                 revision: None,
                 max_results: rift_protocol::mcp_flows::FLOWS_MAX_RESULTS,
-                cursor: None,
+                page: 1,
             };
             assert!(result.is_valid_for_request(&request));
         }

@@ -279,7 +279,7 @@ mod tests {
             context.select_namespace(&rift_protocol::identity::SymbolNamespace::Local, None)?,
             context
         );
-        let other = rift_protocol::revision::Revision::parse("rift://revision/cargo/other@1.0.0")?;
+        let other = rift_protocol::revision::Revision::parse("pkg:cargo/other@1.0.0")?;
         assert!(context.select_namespace(&owner, Some(&other)).is_err());
         Ok(())
     }

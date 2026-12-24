@@ -113,9 +113,7 @@ async fn identity(
         candidates["symbols"][0]["candidates"][0]["symbol"]["name"],
         name
     );
-    let mut pinned = request;
-    pinned["revision"] = candidates["revision"].clone();
-    let repeated = call_retrying_acceptance(client, tool_request("symbols", &pinned)).await?;
+    let repeated = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
     assert_eq!(repeated["revision"], candidates["revision"]);
     assert_eq!(repeated["symbols"], candidates["symbols"]);
     Ok(id.to_owned())
@@ -197,7 +195,7 @@ async fn assert_history_queries(
             .iter()
             .filter(|row| row["message"]["value"].as_str() == message)
             .filter_map(|row| row["revision"]["value"].as_str())
-            .map(|revision| format!("rift://revision/git/{revision}"))
+            .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         for selection in [format!("<{id}>"), "?symbol".to_owned()] {
             let text = format!(

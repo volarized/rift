@@ -32,6 +32,8 @@ struct RecordingUpstream {
     publications: Vec<&'static str>,
     empty: bool,
     symbol: Option<String>,
+    /// Answers the revision a call asks for, with a symbol named after it.
+    pinned: bool,
 }
 
 impl RecordingUpstream {
@@ -176,6 +178,18 @@ impl rmcp::ServerHandler for RecordingUpstream {
         if let Some(revision) = &self.revision {
             retrieval["revision"] = json!(revision);
         }
+        if self.pinned
+            && let Some(revision) = request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("revision"))
+                .and_then(Value::as_str)
+        {
+            let commit = revision.rsplit('/').next().unwrap_or_default();
+            retrieval["revision"] = json!(revision);
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] =
+                json!(format!("rift://symbol/rust/app#beacon_{commit}"));
+        }
         std::future::ready(match request.name.as_ref() {
             "search_retrieval" => {
                 let mut result = CallToolResult::structured(retrieval);
@@ -183,6 +197,26 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 Ok(result.into())
             }
             "search_candidates" => Ok(self.candidate_response(&retrieval, publication, call)),
+            "change" => {
+                let side = |name: &str| {
+                    let value = request
+                        .arguments
+                        .as_ref()
+                        .and_then(|arguments| arguments.get(name))
+                        .cloned()
+                        .unwrap_or_else(|| json!("worktree=."));
+                    json!({"value": value, "worktree": "/work/example-project"})
+                };
+                Ok(CallToolResult::structured(json!({
+                    "from": side("from"),
+                    "to": side("to"),
+                    "changes": [{"kind": "added", "after": {
+                        "source": "rift://source?namespace=local&path=lib.rs#0-14"
+                    }}],
+                    "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+                }))
+                .into())
+            }
             "search" => Ok(CallToolResult::structured(json!({
                 "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
                 "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
@@ -214,6 +248,211 @@ fn proxy_with_api(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> 
         &ServerConfiguration::default(),
         registrations,
     ))
+}
+
+/// A proxy for `root` that registered `registered_root` as `api`, with the profile `docs`
+/// that project defines in its own `rift.toml`.
+fn proxy_with_api_profile(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> {
+    std::fs::create_dir_all(registered_root.join("docs"))?;
+    std::fs::write(
+        registered_root.join("rift.toml"),
+        "[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
+    configuration.projects.insert(
+        "api".to_owned(),
+        registered_root.to_string_lossy().into_owned(),
+    );
+    let registrations = Registrations::accept(root, &configuration.projects, &[], None)?
+        .with_profiles(root, &configuration)?;
+    let identity = ProductIdentity {
+        version: "0.0.11+b006b8433ba06679f06a3c7f0743d65634d32c34".to_owned(),
+    };
+    Ok(RiftProxy::with_configuration(
+        root,
+        identity,
+        OutputPolicy::All,
+        &ServerConfiguration::default(),
+        registrations,
+    ))
+}
+
+/// An upstream whose pattern search answers the symbol `rift://symbol/rust/app#<name>`.
+fn named_upstream(name: &str) -> RecordingUpstream {
+    RecordingUpstream {
+        symbol: Some(format!("rift://symbol/rust/app#{name}")),
+        ..RecordingUpstream::default()
+    }
+}
+
+/// A service whose `:context` names a registered project reads the backend of that project,
+/// and one that names a profile beside it reads the backend of that project's profile; the
+/// served project and the other backends are not read.
+#[tokio::test]
+async fn a_service_context_reads_the_project_and_the_profile_it_names() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (local, _local) = connect_upstream(&proxy, named_upstream("served")).await?;
+    let (api, _api) = connect_upstream(&proxy.backends["api"], named_upstream("project")).await?;
+    let (docs, _docs) =
+        connect_upstream(&proxy.backends["api:docs"], named_upstream("profile")).await?;
+    let symbols = |response: CallToolResponse| -> TestResult<Vec<String>> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        let structured = answer.structured_content.ok_or("typed query result")?;
+        Ok(structured["answer"]["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|binding| binding["symbol"]["value"].as_str())
+            .map(str::to_owned)
+            .collect())
+    };
+
+    let project = proxy
+        .query_forward(&pattern_search(":context 'project=api';")?)
+        .await??;
+    assert_eq!(symbols(project)?, ["rift://symbol/rust/app#project"]);
+    assert_eq!(retrieval_scopes(&api), [json!("local")]);
+    assert_eq!(tools(&docs), Vec::<String>::new());
+
+    let profile = proxy
+        .query_forward(&pattern_search(":context 'project=api&profile=docs';")?)
+        .await??;
+    assert_eq!(symbols(profile)?, ["rift://symbol/rust/app#profile"]);
+    assert_eq!(retrieval_scopes(&docs), [json!("local")]);
+    assert_eq!(tools(&api), ["search_retrieval"]);
+    assert_eq!(
+        tools(&local),
+        Vec::<String>::new(),
+        "the served project is not read"
+    );
+    Ok(())
+}
+
+/// A search whose context names a registered project beside a package goes to the backend
+/// of that project, which reads the release; the project is left out of the context it
+/// receives and the package stays.
+#[tokio::test]
+async fn a_project_context_with_a_package_reads_the_backend_of_the_project() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let (docs, _docs) = connect_recording_upstream(&proxy.backends["api:docs"]).await?;
+    let search = |context: &str| -> TestResult<CallToolRequestParams> {
+        let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
+        arguments.insert("context".to_owned(), json!(context));
+        Ok(CallToolRequestParams::new("search").with_arguments(arguments))
+    };
+
+    proxy
+        .query_forward(&search("project=api&package=pkg:cargo/serde@1.0.228")?)
+        .await??;
+    proxy
+        .query_forward(&search(
+            "project=api&profile=docs&package=pkg:cargo/serde@1.0.228",
+        )?)
+        .await??;
+    for upstream in [&api, &docs] {
+        let calls = upstream.received();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "search");
+        assert_eq!(
+            calls[0].1["context"],
+            "worktree=.&package=pkg:cargo/serde@1.0.228"
+        );
+    }
+    assert_eq!(tools(&local), Vec::<String>::new());
+    Ok(())
+}
+
+/// A change whose contexts name a registered project is compared by the backend of that
+/// project, which receives them without the project; the answer names the project in both
+/// contexts and in each source. A side left out reads the same project, two different
+/// projects are refused, and so is a project no registration names.
+#[tokio::test]
+async fn a_change_reads_the_registered_project_its_contexts_name() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let change = |arguments: Value| -> TestResult<CallToolRequestParams> {
+        Ok(CallToolRequestParams::new("change").with_arguments(serde_json::from_value(arguments)?))
+    };
+
+    let CallToolResponse::Complete(answer) = proxy
+        .routed_read(&change(json!({"from": "project=api&revision=HEAD"}))?)
+        .await?
+        .ok_or("a change in a registered project is routed")??
+    else {
+        return Err("the change answers a complete result".into());
+    };
+    let calls = api.received();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "change");
+    assert_eq!(calls[0].1["from"], "worktree=.&revision=HEAD");
+    assert_eq!(calls[0].1.get("to"), None);
+    let structured = answer.structured_content.ok_or("typed change result")?;
+    assert_eq!(
+        structured["from"]["value"],
+        "worktree=.&revision=HEAD&project=api"
+    );
+    assert_eq!(structured["to"]["value"], "worktree=.&project=api");
+    assert_eq!(
+        structured["changes"][0]["after"]["source"],
+        "rift://source?namespace=local&project=api&path=lib.rs#0-14"
+    );
+    let text = &answer.content[0].as_text().ok_or("text answer")?.text;
+    assert!(
+        text.contains("worktree=.&revision=HEAD&project=api"),
+        "{text}"
+    );
+
+    proxy
+        .routed_read(&change(
+            json!({"from": "project=api&revision=HEAD", "to": "project=api&profile=docs"}),
+        )?)
+        .await?
+        .ok_or("both sides name the project")??;
+    assert_eq!(api.received()[1].1["to"], "worktree=.&profile=docs");
+
+    let mixed = proxy
+        .routed_read(&change(
+            json!({"from": "project=api&revision=HEAD", "to": "revision=main"}),
+        )?)
+        .await
+        .err()
+        .ok_or("two projects are refused")?;
+    assert_eq!(mixed.slug().as_str(), "rift.server.read_invalid");
+    let unknown = proxy
+        .routed_read(&change(json!({"to": "project=web"}))?)
+        .await
+        .err()
+        .ok_or("an unknown project is refused")?;
+    assert_eq!(
+        unknown.slug().as_str(),
+        "rift.server.context_project_unknown"
+    );
+    assert!(
+        unknown.message().contains("context: project=api"),
+        "{}",
+        unknown.message()
+    );
+    assert!(
+        proxy
+            .routed_read(&change(json!({"from": "revision=HEAD"}))?)
+            .await?
+            .is_none(),
+        "a change in the served project stays with the next route"
+    );
+    assert_eq!(api.received().len(), 2);
+    assert_eq!(tools(&local), Vec::<String>::new());
+    Ok(())
 }
 
 /// Connects `backend` to a [`RecordingUpstream`] and returns that upstream with its
@@ -257,6 +496,47 @@ fn pattern_search(scope_input: &str) -> TestResult<CallToolRequestParams> {
     );
     Ok(CallToolRequestParams::new("search")
         .with_arguments(serde_json::from_value(json!({"query": statement}))?))
+}
+
+#[tokio::test]
+async fn service_context_resolves_a_worktree_revision_before_forwarding() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    rift_history::fixture::init(primary.path());
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(primary.path(), "baseline");
+    let expected = rift_history::Repository::open(primary.path())?
+        .resolve_named("HEAD")?
+        .revision()
+        .commit_id();
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() { }\n")?;
+    rift_history::fixture::commit_all(primary.path(), "head");
+    let agent = primary.path().join("agent-a");
+    rift_history::fixture::git(
+        primary.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent-a",
+            agent.to_str().ok_or("worktree path")?,
+            "HEAD",
+        ],
+    );
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let (local, _connection) = connect_recording_upstream(&proxy).await?;
+    let response = proxy
+        .query_forward(&pattern_search(
+            ":context 'worktree=agent-a&revision=HEAD~1';",
+        )?)
+        .await??;
+    assert_eq!(binding_count(response)?, 1);
+    let calls = local.received();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "search_retrieval");
+    assert_eq!(calls[0].1["revision"], expected);
+    Ok(())
 }
 
 /// The bindings one completed query answer carries.
@@ -358,10 +638,9 @@ async fn test_an_unnamed_scope_stays_with_the_primary_project_by_default() -> Te
     Ok(())
 }
 
-/// #743: a combined query names the revision it read. A later page sent with that revision
-/// pages the retained answer without asking any project again; another revision is refused.
+/// A combined query names its context under the heading. Every page reads that context.
 #[tokio::test]
-async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult {
+async fn test_a_combined_query_pages_in_its_context() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     std::fs::write(
@@ -370,19 +649,16 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        revision: Some(format!("{}.1", digit.repeat(16))),
         symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
     let (api, _api_connection) = connect_upstream(&proxy.backends["api"], revised("b")).await?;
-    let paged = |page: u64, revision: Option<&str>| -> TestResult<CallToolRequestParams> {
+    let paged = |page: u64| -> TestResult<CallToolRequestParams> {
         let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
         arguments.insert("page".to_owned(), json!(page));
         arguments.insert("max_results".to_owned(), json!(1));
-        if let Some(revision) = revision {
-            arguments.insert("revision".to_owned(), json!(revision));
-        }
         Ok(CallToolRequestParams::new("search").with_arguments(arguments))
     };
     let result = |response: CallToolResponse| -> TestResult<QueryResult> {
@@ -394,43 +670,215 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
         )?)
     };
 
-    let first = result(proxy.query_forward(&paged(1, None)?).await??)?;
+    let CallToolResponse::Complete(answered) = proxy.query_forward(&paged(1)?).await?? else {
+        return Err("the query answers a complete result".into());
+    };
+    let text = &answered.content[0].as_text().ok_or("text answer")?.text;
+    let line = "context: worktree=. (main worktree)";
+    assert_eq!(text.lines().nth(1), Some(line), "{text}");
+    assert_eq!(text.lines().nth(2), Some(""), "{text}");
+    let first = result(CallToolResponse::Complete(answered))?;
+    let main = primary.path().canonicalize()?.display().to_string();
+    let named = |answer: &QueryResult| {
+        answer
+            .context
+            .as_ref()
+            .map(|context| (format!("context: {context}"), context.worktree.clone()))
+    };
+    assert_eq!(named(&first), Some((line.to_owned(), main.clone())));
     let revision = first
         .revision
         .ok_or("a combined answer names its revision")?;
     let pinned = revision.to_string();
-    assert!(pinned.starts_with("rift://revision/tree/"), "{pinned}");
     for digit in ["a", "b"] {
-        assert_ne!(
-            pinned,
-            format!("rift://revision/tree/{}.1", digit.repeat(16))
-        );
+        assert_ne!(pinned, format!("{}.1", digit.repeat(16)));
     }
     let pagination = first.pagination.ok_or("first page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (1, 2));
 
-    let second = result(proxy.query_forward(&paged(2, Some(&pinned))?).await??)?;
+    let retained_view = proxy
+        .query_routes
+        .retained
+        .lock()
+        .expect("retained answers")[0]
+        .view
+        .id
+        .clone();
+    let second = result(proxy.query_forward(&paged(2)?).await??)?;
     assert_eq!(second.revision.as_ref(), Some(&revision));
+    assert_eq!(named(&second), Some((line.to_owned(), main)));
     let pagination = second.pagination.ok_or("second page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (2, 2));
     assert_ne!(first.answer, second.answer, "pages partition the answer");
+    let retained = proxy
+        .query_routes
+        .retained
+        .lock()
+        .expect("retained answers");
+    assert_eq!(retained.len(), 1, "both pages use one evaluated answer");
+    assert_eq!(
+        retained[0].view.id, retained_view,
+        "paging reuses the evaluated answer"
+    );
+    drop(retained);
     assert_eq!(
         tools(&local),
-        ["search_retrieval"],
-        "page 2 reads no project"
+        ["search_retrieval"; 2],
+        "each page reads the project"
     );
-    assert_eq!(tools(&api), ["search_retrieval"], "page 2 reads no project");
+    assert_eq!(tools(&api), ["search_retrieval"; 2]);
 
-    let other = "rift://revision/tree/cccccccccccccccc.1".to_owned();
-    let refusal = proxy
-        .query_forward(&paged(2, Some(&other))?)
-        .await
-        .expect_err("an unread revision is refused");
-    assert_eq!(
-        refusal.slug().as_str(),
-        "rift.server.read_revision_unserved",
-        "{refusal}"
+    Ok(())
+}
+
+/// Every page names the worktree its context selects.
+#[tokio::test]
+async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let main = primary.path().canonicalize()?;
+    rift_history::fixture::init(&main);
+    std::fs::write(
+        main.join("rift.toml"),
+        "[search]\ndefault_scope = \"all\"\n",
+    )?;
+    rift_history::fixture::commit_all(&main, "add configuration");
+    let linked_parent = tempfile::tempdir()?;
+    let agent = linked_parent.path().join("agent-a");
+    rift_history::fixture::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            agent.to_str().ok_or("temporary path is UTF-8")?,
+            "HEAD",
+        ],
     );
+    let agent = agent.canonicalize()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(&main, registered.path())?;
+    let revised = |digit: &str| RecordingUpstream {
+        revision: Some(format!("{}.1", digit.repeat(16))),
+        symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
+        ..RecordingUpstream::default()
+    };
+    let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
+    let (api, _api_connection) = connect_upstream(&proxy.backends["api"], revised("b")).await?;
+    let paged = |page: u64, context: Option<&str>| -> TestResult<CallToolRequestParams> {
+        let mut arguments = pattern_search("")?.arguments.unwrap_or_default();
+        arguments.insert("page".to_owned(), json!(page));
+        arguments.insert("max_results".to_owned(), json!(1));
+        if let Some(context) = context {
+            arguments.insert("context".to_owned(), json!(context));
+        }
+        Ok(CallToolRequestParams::new("search").with_arguments(arguments))
+    };
+    let result = |response: CallToolResponse| -> TestResult<QueryResult> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        Ok(serde_json::from_value(
+            answer.structured_content.ok_or("typed query result")?,
+        )?)
+    };
+    let worktree = |answer: &QueryResult| {
+        answer
+            .context
+            .as_ref()
+            .map(|context| (context.value.to_string(), context.worktree.clone()))
+    };
+
+    let first = result(proxy.query_forward(&paged(1, None)?).await??)?;
+    assert_eq!(
+        worktree(&first),
+        Some((
+            "worktree=. (main worktree)".to_owned(),
+            main.display().to_string()
+        ))
+    );
+    let second = result(
+        proxy
+            .query_forward(&paged(2, Some("worktree=agent-a"))?)
+            .await??,
+    )?;
+    assert_eq!(
+        worktree(&second),
+        Some(("worktree=agent-a".to_owned(), agent.display().to_string()))
+    );
+    assert_eq!(
+        tools(&local),
+        ["search_retrieval"; 2],
+        "another context reads the projects again"
+    );
+    assert_eq!(tools(&api), ["search_retrieval"; 2]);
+    Ok(())
+}
+
+/// Two services that exchange their contexts read the same producer revisions in another
+/// order, and the answer follows the order.
+#[tokio::test]
+async fn test_services_that_swap_contexts_read_their_new_rows() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    rift_history::fixture::init(primary.path());
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(primary.path(), "baseline");
+    std::fs::write(primary.path().join("lib.rs"), "pub fn beacon() { }\n")?;
+    rift_history::fixture::commit_all(primary.path(), "head");
+    let repository = rift_history::Repository::open(primary.path())?;
+    let commit = |name: &str| -> TestResult<String> {
+        Ok(repository.resolve_named(name)?.revision().commit_id())
+    };
+    let (head, parent) = (commit("HEAD")?, commit("HEAD~1")?);
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let pinned = RecordingUpstream {
+        pinned: true,
+        ..RecordingUpstream::default()
+    };
+    let (local, _connection) = connect_upstream(&proxy, pinned).await?;
+    let statement = |first: &str, second: &str| -> TestResult<CallToolRequestParams> {
+        let service = |context: &str, variable: &str| {
+            format!(
+                "{{ SERVICE :search {{ ?hit :pattern 'beacon'; :context 'revision={context}'; :target 'symbol'; :symbol ?{variable} }} }}"
+            )
+        };
+        let statement = format!(
+            "SELECT ?first ?second {{ {} UNION {} }}",
+            service(first, "first"),
+            service(second, "second")
+        );
+        Ok(CallToolRequestParams::new("search")
+            .with_arguments(serde_json::from_value(json!({"query": statement}))?))
+    };
+    let answered = |response: CallToolResponse| -> TestResult<(QueryResult, String)> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        let structured = answer.structured_content.ok_or("typed query result")?;
+        let first = structured["answer"]["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|binding| binding["first"]["value"].as_str())
+            .ok_or("the first service binds a symbol")?
+            .to_owned();
+        Ok((serde_json::from_value(structured)?, first))
+    };
+    let symbol = |commit: &str| format!("rift://symbol/rust/app#beacon_{commit}");
+
+    let (ordered, ordered_first) =
+        answered(proxy.query_forward(&statement("HEAD~1", "HEAD")?).await??)?;
+    let (swapped, swapped_first) =
+        answered(proxy.query_forward(&statement("HEAD", "HEAD~1")?).await??)?;
+    assert_eq!(
+        ordered.revision, swapped.revision,
+        "both orders read one producer revision set"
+    );
+    assert!(ordered.revision.is_some(), "the answers are retained");
+    assert_eq!(ordered_first, symbol(&parent));
+    assert_eq!(swapped_first, symbol(&head));
+    assert_eq!(tools(&local), ["search_retrieval"; 4]);
     Ok(())
 }
 
@@ -525,7 +973,7 @@ async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult 
 }
 
 #[tokio::test]
-async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> TestResult {
+async fn combined_query_reads_each_page_after_another_query() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     std::fs::write(
@@ -534,7 +982,7 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
     )?;
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        revision: Some(format!("{}.1", digit.repeat(16))),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
@@ -544,12 +992,7 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
         .arguments
         .get_or_insert_default()
         .insert("max_results".to_owned(), json!(1));
-    let CallToolResponse::Complete(answer) = proxy.query_forward(&first).await?? else {
-        return Err("complete query result".into());
-    };
-    let result: QueryResult =
-        serde_json::from_value(answer.structured_content.ok_or("typed result")?)?;
-    let revision = result.revision.ok_or("combined revision")?;
+    assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
     let mut other = first.clone();
     let arguments = other.arguments.get_or_insert_default();
     let statement = format!(
@@ -560,7 +1003,6 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
     assert_eq!(binding_count(proxy.query_forward(&other).await??)?, 1);
     let arguments = first.arguments.get_or_insert_default();
     arguments.insert("page".to_owned(), json!(2));
-    arguments.insert("revision".to_owned(), json!(revision));
     assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
     assert_eq!(tools(&local), ["search_retrieval"; 3]);
     assert_eq!(tools(&api), ["search_retrieval"; 3]);

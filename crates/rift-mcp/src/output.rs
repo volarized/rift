@@ -37,27 +37,61 @@ impl<T: Render + Serialize> IntoCallToolResult for Json<T> {
     }
 }
 
+tokio::task_local! {
+    /// The worktrees the answers of one tool call name in their typed addresses.
+    static ADDRESS_WORKTREES: Option<crate::context::AddressWorktrees>;
+}
+
+/// Runs `call`, one tool call of a server, so that each answer it encodes writes the typed
+/// addresses of live files with their worktree from `worktrees`. `None` leaves addresses as
+/// the call wrote them.
+pub(crate) async fn naming_worktrees<F: Future>(
+    worktrees: Option<crate::context::AddressWorktrees>,
+    call: F,
+) -> F::Output {
+    ADDRESS_WORKTREES.scope(worktrees, call).await
+}
+
 impl<T: Render + Serialize> Json<T> {
+    /// The answer with its typed addresses naming their worktree, and its structured
+    /// content. The naming runs on the typed fields before the text is rendered, so the
+    /// text prints a renamed address only where the answer holds one as a typed field.
+    fn named(self) -> Result<(T, serde_json::Value), serde_json::Error> {
+        let structured = serde_json::to_value(&self.0)?;
+        let mut named = structured.clone();
+        let renamed = ADDRESS_WORKTREES
+            .try_with(|worktrees| {
+                worktrees
+                    .as_ref()
+                    .is_some_and(|worktrees| worktrees.name_typed(&mut named))
+            })
+            .unwrap_or(false);
+        if renamed && let Some(answer) = self.0.reread(&named) {
+            return Ok((answer?, named));
+        }
+        Ok((self.0, structured))
+    }
+
     fn encode(self) -> Result<CallToolResponse, ErrorData> {
-        let content = if self.0.has_text() {
-            match text_of(&self.0) {
+        let (answer, structured) = match self.named() {
+            Ok(named) => named,
+            Err(error) => return refused(AnswerFault::Structured(error)),
+        };
+        let content = if answer.has_text() {
+            match text_of(&answer) {
                 Ok(text) => vec![ContentBlock::text(text)],
                 Err(error) => return refused(AnswerFault::Text(error)),
             }
         } else {
             Vec::new()
         };
-        let structured = match serde_json::to_value(&self.0) {
-            Ok(structured) => structured,
-            Err(error) => return refused(AnswerFault::Structured(error)),
-        };
-        let mut result = if self.0.is_error() {
+        let mut result = if answer.is_error() {
             CallToolResult::error(content)
         } else {
             CallToolResult::success(content)
         };
         result.structured_content = Some(structured);
-        result.meta = match self.0.metadata() {
+        result.meta = match answer.metadata() {
             Ok(meta) => meta,
             Err(error) => return refused(AnswerFault::Structured(error)),
         };

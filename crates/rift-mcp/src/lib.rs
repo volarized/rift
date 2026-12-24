@@ -1,5 +1,15 @@
 //! Model Context Protocol transport boundary.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the proxy routes each call by its worktree; reads take the commit, package and profile once the tools take the context"
+    )
+)]
+mod context;
+#[cfg(test)]
+mod context_selection;
 mod election;
 mod failure;
 mod feedback;

@@ -197,8 +197,7 @@ fn test_exact_answer_over_two_target_candidates_is_refused() -> Result<(), RiftE
 #[test]
 fn a_release_target_keeps_its_revision_in_the_edge_row() -> Result<(), RiftError> {
     let mut record = call((RUN, "app"), 10, (PARSE, "reader", 100));
-    let revision =
-        rift_protocol::revision::Revision::parse("rift://revision/maven/org.example:parser@1.2.3")?;
+    let revision = rift_protocol::revision::Revision::parse("pkg:maven/org.example:parser@1.2.3")?;
     record.target.revision = Some(revision.clone());
     let edge = super::occurrence_edge(&record).expect("owned call");
     assert_eq!(edge.target_revision, Some(revision.clone()));
@@ -211,7 +210,7 @@ fn a_release_target_keeps_its_revision_in_the_edge_row() -> Result<(), RiftError
             .into_iter()
             .map(|(values, _)| values)
             .collect::<Vec<_>>(),
-        [vec![revision.to_string()]]
+        [vec!["pkg:maven/org.example:parser@1.2.3".to_owned()]]
     );
     Ok(())
 }

@@ -67,6 +67,34 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
     verdict.map_err(|failure| format!("{failure}\n--- text ---\n{text}"))
 }
 
+/// The context line under the first line of each element, when the answer names a context:
+/// `context: <value>`, with ` (main worktree)` after a value that names the main worktree.
+fn context_line(structured: &serde_json::Value) -> Result<Option<String>, String> {
+    let Some(context) = structured.get("context") else {
+        return Ok(None);
+    };
+    let value = context["value"].as_str().ok_or("$.context.value")?;
+    let value =
+        rift_protocol::context::ReadContext::parse(value).map_err(|error| error.to_string())?;
+    Ok(Some(format!("context: {value}")))
+}
+
+/// Takes the context line and the empty line under an element's first line from `lines`.
+fn element_context(
+    lines: &mut std::str::Lines<'_>,
+    context: Option<&str>,
+    element: &str,
+) -> Result<(), String> {
+    if let Some(context) = context
+        && (lines.next() != Some(context) || lines.next() != Some(""))
+    {
+        return Err(format!(
+            "missing `{context}` and an empty line under `{element}`"
+        ));
+    }
+    Ok(())
+}
+
 fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let changes = structured["changes"].as_array().ok_or("$.changes")?;
     let mut lines = text.lines();
@@ -92,6 +120,26 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
     if lines.next() != Some(title.as_str()) {
         return Err("change count or page differs from structured output".to_owned());
     }
+    // The contexts the comparison read, one `label: value` line each, then an empty line.
+    let mut named = false;
+    for label in ["from", "to"] {
+        let Some(context) = structured.get(label) else {
+            continue;
+        };
+        let value = context["value"]
+            .as_str()
+            .ok_or_else(|| format!("$.{label}.value"))?;
+        let value =
+            rift_protocol::context::ReadContext::parse(value).map_err(|error| error.to_string())?;
+        let line = format!("{label}: {value}");
+        if lines.next() != Some(line.as_str()) {
+            return Err(format!("missing `{line}`"));
+        }
+        named = true;
+    }
+    if named && !matches!(lines.next(), Some("") | None) {
+        return Err("missing the empty line under the contexts".to_owned());
+    }
     for change in changes {
         let line = lines.next().ok_or("missing contribution change")?;
         let rendered: serde_json::Value =
@@ -110,6 +158,7 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
 /// step, then each further step led by the exact kind of the edge that reaches it, each step
 /// followed by its source when the answer names one.
 fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let context = context_line(structured)?;
     let mut lines = text.lines();
     for (index, flow) in structured["flows"]
         .as_array()
@@ -124,6 +173,7 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
         if !lines.any(|line| line == title) {
             return Err(format!("missing `{title}`"));
         }
+        element_context(&mut lines, context.as_deref(), &title)?;
         for step in steps {
             let symbol = step["symbol"].as_str().ok_or("$.flows[].steps[].symbol")?;
             let symbol = match step.get("source").and_then(serde_json::Value::as_str) {
@@ -441,11 +491,15 @@ fn query_heading(
     } else {
         (rows, 1, 1, 0)
     };
+    let context = context_line(structured)?;
     if total == 0 {
-        if lines.next()
-            != Some("No results were found. Please check the query examples to build it correctly.")
-            || lines.next().is_some()
-        {
+        let report =
+            "No results were found. Please check the query examples to build it correctly.";
+        if lines.next() != Some(report) {
+            return Err("empty query report differs".into());
+        }
+        element_context(lines, context.as_deref(), report)?;
+        if lines.next().is_some() {
             return Err("empty query report differs".into());
         }
         return Ok(false);
@@ -461,7 +515,12 @@ fn query_heading(
         ),
     };
     let heading = format!("{range} | page {page}/{pages}");
-    if lines.next() != Some(heading.as_str()) || lines.next() != Some("") {
+    if lines.next() != Some(heading.as_str()) {
+        return Err("query heading differs".into());
+    }
+    if context.is_some() {
+        element_context(lines, context.as_deref(), &heading)?;
+    } else if lines.next() != Some("") {
         return Err("query heading differs".into());
     }
     Ok(true)

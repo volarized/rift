@@ -34,7 +34,7 @@ def answer(page: int, index: int, start: int, end: int, source: str) -> dict:
             ],
         },
         "pagination": {"page": page, "pages": 2},
-        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "revision": "aaaaaaaaaaaaaaaa.1",
     }
 
 
@@ -63,12 +63,12 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                         )
                     self.assertEqual(call.await_count, 1)
                     self.assertEqual(call.await_args.args[0], "symbols")
-                    self.assertEqual(call.await_args.args[1]["fqdn"], identity)
+                    self.assertEqual(call.await_args.args[1]["symbol"], identity)
                     client.source.assert_not_awaited()
 
     async def read_pages(self, pages: list[dict]) -> AsyncMock:
         exact = {
-            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "revision": "aaaaaaaaaaaaaaaa.1",
             "symbols": [
                 {
                     "fqdn": "rift://symbol/python/probe#lamp",
@@ -109,10 +109,6 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.await_args_list[0].args[0], "symbols")
         self.assertEqual(call.await_args_list[1].args[0], "search")
         self.assertEqual(call.call_args.args[1]["page"], 2)
-        self.assertEqual(
-            call.call_args.args[1]["revision"],
-            "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
-        )
 
     async def test_later_descendant_bytes_are_required(self) -> None:
         with self.assertRaisesRegex(AssertionError, "source disagrees"):

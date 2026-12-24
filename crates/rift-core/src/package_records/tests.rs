@@ -37,7 +37,7 @@ fn publication() -> PackagePublication {
     let call = SOURCE.find("len").expect("call occurrence");
     serde_json::from_value(json!({
         "analyzer_revision": "0000000000000000.0", "namespace": owner,
-        "revision": "rift://revision/pypi/demo@1.0.0",
+        "revision": "pkg:pypi/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
             "source": SOURCE, "source_complete": true,
@@ -394,7 +394,7 @@ fn package_records_keep_unit_bytes_across_release_only_changes() {
     own_edge.target_source = Some(target_source.clone());
     own_edge.target_revision = Some(original.revision.clone());
     original.edges.push(own_edge);
-    let foreign = rift_protocol::revision::Revision::parse("rift://revision/stdlib/cpython@3.12.0")
+    let foreign = rift_protocol::revision::Revision::parse("pkg:stdlib/cpython@3.12.0")
         .expect("foreign runtime release");
     original.edges[0].target_revision = Some(foreign.clone());
     original

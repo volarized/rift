@@ -85,6 +85,7 @@ mod tests {
     fn empty_map() -> WorkspaceMap {
         WorkspaceMap {
             revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
+            worktrees: Vec::new(),
             languages: Vec::new(),
             modules: Vec::new(),
             hubs: Vec::new(),
@@ -104,6 +105,48 @@ mod tests {
         let (compact, body) = contents(&answer, MAP_URI);
         assert_eq!(compact, "workspace map\nNo indexed files.\n");
         assert_eq!(body, serde_json::to_string(&map).expect("map serializes"));
+    }
+
+    #[test]
+    fn map_answer_lists_worktree_contexts_heads_and_index_states() {
+        let mut map = empty_map();
+        map.worktrees = serde_json::from_value(serde_json::json!([
+            {
+                "context": "worktree=.", "folder": "/work/example-project",
+                "branch": "main", "head": "038ba410ffc77064f73241cbb1101cada0c8dd6f",
+                "indexed": true
+            },
+            {
+                "context": "worktree=agent-a",
+                "folder": "/work/example-project/.claude/worktrees/agent-a",
+                "branch": "feat/toml-errors", "head": "4e1d2a9000000000000000000000000000000000",
+                "indexed": true
+            },
+            {
+                "context": "worktree=codex-1",
+                "folder": "/work/example-project/.codex/worktrees/codex-1",
+                "head": "7c19d0e500000000000000000000000000000000",
+                "indexed": false
+            }
+        ]))
+        .expect("worktree rows deserialize");
+        let answer = map_answer(MAP_URI, &map).expect("map renders");
+        let (text, json) = contents(&answer, MAP_URI);
+        assert_eq!(
+            text,
+            concat!(
+                "workspace map\n",
+                "worktrees (2/3 indexed):\n",
+                "\tcontext: worktree=. | /work/example-project | main | HEAD 038ba410 | indexed\n",
+                "\tcontext: worktree=agent-a | /work/example-project/.claude/worktrees/agent-a | feat/toml-errors | HEAD 4e1d2a90 | indexed\n",
+                "\tcontext: worktree=codex-1 | /work/example-project/.codex/worktrees/codex-1 | detached | HEAD 7c19d0e5 | not indexed\n",
+                "No indexed files.\n",
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkspaceMap>(&json).expect("map deserializes"),
+            map
+        );
     }
 
     #[test]

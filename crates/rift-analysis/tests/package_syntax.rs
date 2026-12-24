@@ -552,7 +552,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     assert_eq!(
         reused.publication().revision.to_string(),
-        "rift://revision/cargo/beacon@2.0.0"
+        "pkg:cargo/beacon@2.0.0"
     );
     for symbol in &reused.publication().declarations {
         assert!(

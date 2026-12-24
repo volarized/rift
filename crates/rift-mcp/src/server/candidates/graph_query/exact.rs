@@ -3,7 +3,7 @@ use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
-use rift_protocol::mcp_symbol::SymbolsParams;
+use rift_protocol::mcp_symbol::SymbolsRequest;
 use rift_protocol::read::Symbol;
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
@@ -112,7 +112,7 @@ impl RiftMcp {
         let mut publication = rift_protocol::context::PublicationAgreement::default();
         let answer = candidate_pages(&client, &request, &mut publication).await?;
         let mut facts = ExactFacts {
-            revision: RevisionIri::parse(&revision.to_string())?,
+            revision: RevisionIri::of(&revision)?,
             symbol: None,
             sources: Vec::new(),
             source: query
@@ -151,9 +151,9 @@ pub(super) fn candidate_request(
     id: &SymbolAddress,
     revision: &Revision,
     _registry: Option<&rift_protocol::identity::Registry>,
-) -> SymbolsParams {
+) -> SymbolsRequest {
     let address = id.clone();
-    SymbolsParams {
+    SymbolsRequest {
         context: rift_protocol::identity::SymbolNamespace::Local,
         fqdn: SymbolFqdns::one(address),
         revision: Some(revision.clone()),
@@ -169,7 +169,7 @@ pub(super) fn candidate_request(
 /// span pages appears on each page with that page's sources; its pages merge into one.
 pub(super) async fn candidate_pages(
     client: &rift_cloud_client::GlobalClient,
-    request: &SymbolsParams,
+    request: &SymbolsRequest,
     publication: &mut rift_protocol::context::PublicationAgreement,
 ) -> Result<rift_protocol::mcp_symbol::SymbolsResult, RiftError> {
     let mut answer = client.symbols_with_evidence(request).await?;
@@ -182,7 +182,7 @@ pub(super) async fn candidate_pages(
     };
     for page in 2..=pages {
         let more = client
-            .symbols_with_evidence(&SymbolsParams {
+            .symbols_with_evidence(&SymbolsRequest {
                 page,
                 ..request.clone()
             })
@@ -270,7 +270,7 @@ mod tests {
             &rift_protocol::identity::SymbolPath::file("src/Panel.tsx", vec!["Panel".into()]),
         )
         .expect("identity");
-        let revision = Revision::parse("rift://revision/npm/@acme/ui@1.2.0").expect("release");
+        let revision = Revision::parse("pkg:npm/@acme/ui@1.2.0").expect("release");
         let registry =
             rift_protocol::identity::Registry::parse("registry.npmjs.org").expect("registry");
         let request = candidate_request(&id, &revision, Some(&registry));
@@ -308,7 +308,7 @@ mod tests {
             .select_release(&runtime, None)
             .expect("runtime selection")
             .expect("exact CPython pin");
-        assert_eq!(release.to_string(), "rift://revision/stdlib/cpython@3.12.9");
+        assert_eq!(release.to_string(), "pkg:stdlib/cpython@3.12.9");
         let rust = SymbolNamespace::Runtime {
             runtime: "rust".to_owned(),
         };
@@ -318,7 +318,7 @@ mod tests {
                 .expect("runtime selection")
                 .expect("Rust source owner")
                 .to_string(),
-            "rift://revision/stdlib/rust@1.98.1"
+            "pkg:stdlib/rust@1.98.1"
         );
         assert!(
             context

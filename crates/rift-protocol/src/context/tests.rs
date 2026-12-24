@@ -465,3 +465,347 @@ fn artifact_filenames_select_independent_publications() {
         Err(SelectionUnavailable::Stale)
     );
 }
+
+mod read_context {
+    use rift_error::errors;
+
+    use super::{CONTEXT_BYTES_MAX, MAIN_WORKTREE_NOTE, PackageUrl, ReadContext, Worktree};
+
+    fn parsed(value: &str) -> ReadContext {
+        ReadContext::parse(value).unwrap_or_else(|error| panic!("{value}: {error}"))
+    }
+
+    fn refused(value: &str) -> rift_error::RiftError {
+        ReadContext::parse(value).expect_err(value)
+    }
+
+    /// Every example row of the context table, the Git table and the branch table.
+    const EXAMPLES: [&str; 19] = [
+        "",
+        "worktree=/work/example-project/.claude/worktrees/agent-a/src",
+        "worktree=agent-a",
+        "revision=main",
+        "worktree=agent-a&revision=HEAD~1",
+        "staged=true",
+        "package=pkg:cargo/serde@1.0.228",
+        "profile=docs",
+        "project=docs-site&profile=docs",
+        "worktree=.&staged=true",
+        "worktree=.&revision=HEAD",
+        "worktree=.",
+        "revision=origin/main",
+        "revision=v0.0.126",
+        "revision=5b0e1c7d",
+        "revision=main~3",
+        "revision=HEAD^2",
+        "revision=feat%2312",
+        "worktree=codex-1",
+    ];
+
+    #[test]
+    fn every_example_parses() {
+        for example in EXAMPLES {
+            parsed(example);
+        }
+        assert_eq!(parsed(""), ReadContext::default());
+        let path = parsed("worktree=/work/example-project/.claude/worktrees/agent-a/src");
+        assert_eq!(
+            path.worktree(),
+            &Worktree::Path("/work/example-project/.claude/worktrees/agent-a/src".into())
+        );
+        let head = parsed("worktree=agent-a&revision=HEAD~1");
+        assert_eq!(head.worktree(), &Worktree::Name("agent-a".into()));
+        assert_eq!(head.revision(), Some("HEAD~1"));
+        assert_eq!(parsed("worktree=.").worktree(), &Worktree::Main);
+        assert_eq!(parsed("worktree=."), parsed(""));
+        assert_eq!(parsed("revision=main"), parsed("worktree=.&revision=main"));
+        assert!(parsed("worktree=.&staged=true").staged());
+        assert!(!parsed("staged=false").staged());
+        assert_eq!(parsed("profile=docs").profile(), Some("docs"));
+        let registered = parsed("project=docs-site&profile=docs");
+        assert_eq!(registered.project(), Some("docs-site"));
+        assert_eq!(registered.profile(), Some("docs"));
+        assert_eq!(parsed("project=local"), parsed(""));
+        let package = parsed("package=pkg:cargo/serde@1.0.228");
+        let package = package.package().expect("package");
+        assert_eq!(
+            (package.manager(), package.name(), package.version()),
+            ("cargo", "serde", "1.0.228")
+        );
+    }
+
+    #[test]
+    fn values_are_percent_decoded() {
+        assert_eq!(parsed("revision=feat%2312").revision(), Some("feat#12"));
+        assert_eq!(parsed("revision=a%26b%3Dc%25d").revision(), Some("a&b=c%d"));
+        let scoped = parsed("package=pkg:npm/%40scope/name@2.0.0");
+        let scoped: &PackageUrl = scoped.package().expect("package");
+        assert_eq!((scoped.manager(), scoped.name()), ("npm", "@scope/name"));
+    }
+
+    #[test]
+    fn display_spells_the_default_worktree_and_the_note() {
+        let cases = [
+            ("", "worktree=. (main worktree)"),
+            ("worktree=.", "worktree=. (main worktree)"),
+            ("revision=main", "worktree=.&revision=main (main worktree)"),
+            (
+                "package=pkg:cargo/serde@1.0.228",
+                "worktree=.&package=pkg:cargo/serde@1.0.228 (main worktree)",
+            ),
+            ("worktree=agent-a", "worktree=agent-a"),
+            (
+                "worktree=agent-a&revision=HEAD~1",
+                "worktree=agent-a&revision=HEAD~1",
+            ),
+            (
+                "revision=feat%2312",
+                "worktree=.&revision=feat%2312 (main worktree)",
+            ),
+            (
+                "staged=true&worktree=.",
+                "worktree=.&staged=true (main worktree)",
+            ),
+            ("staged=false", "worktree=. (main worktree)"),
+            ("profile=docs", "worktree=.&profile=docs (main worktree)"),
+            (
+                "profile=docs&project=docs-site",
+                "worktree=.&project=docs-site&profile=docs (main worktree)",
+            ),
+            (
+                "project=docs-site&worktree=agent-a&revision=main",
+                "worktree=agent-a&revision=main&project=docs-site",
+            ),
+            ("project=local", "worktree=. (main worktree)"),
+        ];
+        for (value, written) in cases {
+            assert_eq!(parsed(value).to_string(), written, "{value}");
+        }
+        assert_eq!(parsed("revision=main").value(), "worktree=.&revision=main");
+    }
+
+    /// A context line of a read in a registered project parses back to the same project,
+    /// and the backend of that project reads it without the project and the profile.
+    #[test]
+    fn a_project_context_line_reads_the_same_project() {
+        let context = parsed("worktree=agent-a&project=docs-site&profile=docs");
+        let line = format!("context: {context}");
+        assert_eq!(
+            line,
+            "context: worktree=agent-a&project=docs-site&profile=docs"
+        );
+        assert_eq!(parsed(&line), context);
+        assert_eq!(
+            context.clone().without_project().value(),
+            "worktree=agent-a&profile=docs"
+        );
+        let served = context.without_owner();
+        assert_eq!(served.value(), "worktree=agent-a");
+        assert_eq!(
+            served
+                .with_project(Some("docs-site"))
+                .with_profile(Some("docs"))
+                .value(),
+            "worktree=agent-a&project=docs-site&profile=docs"
+        );
+    }
+
+    fn assert_round_trip(value: &str) {
+        let context = parsed(value);
+        let written = context.to_string();
+        let again = parsed(&written);
+        assert_eq!(again, context, "{value}");
+        assert_eq!(again.to_string(), written, "{value}");
+        assert_eq!(parsed(&context.value()), context, "{value}");
+    }
+
+    #[test]
+    fn display_parses_back_to_the_same_value() {
+        for example in EXAMPLES {
+            assert_round_trip(example);
+        }
+    }
+
+    #[test]
+    fn spaces_in_values_survive_the_round_trip() {
+        let trailing = parsed("worktree=agent-a%20");
+        assert_eq!(trailing.worktree(), &Worktree::Name("agent-a ".into()));
+        assert_eq!(trailing.to_string(), "worktree=agent-a%20");
+        let noted = parsed("worktree=/work/example-project/a%20(main%20worktree)");
+        assert_eq!(
+            noted.worktree(),
+            &Worktree::Path("/work/example-project/a (main worktree)".into())
+        );
+        assert_eq!(
+            noted.to_string(),
+            "worktree=/work/example-project/a%20(main%20worktree)"
+        );
+        for value in [
+            "worktree=agent-a%20",
+            "worktree=/work/example-project/a%20(main%20worktree)",
+            "revision=%20main",
+            "profile=docs&revision=a%20b",
+        ] {
+            assert_round_trip(value);
+        }
+    }
+
+    #[test]
+    fn the_length_bound_holds_for_the_written_line() {
+        let written_extra = "worktree=.&".len() + 1 + MAIN_WORKTREE_NOTE.len();
+        let longest = format!(
+            "revision={}",
+            "a".repeat(CONTEXT_BYTES_MAX - "revision=".len() - written_extra)
+        );
+        assert_eq!(parsed(&longest).to_string().len(), CONTEXT_BYTES_MAX);
+        assert_round_trip(&longest);
+        let cases = [
+            format!("{longest}a"),
+            format!(
+                "revision={}",
+                "a".repeat(CONTEXT_BYTES_MAX - "revision=".len())
+            ),
+            format!("revision={}", "a".repeat(CONTEXT_BYTES_MAX)),
+            format!("revision={}a", "a ".repeat(CONTEXT_BYTES_MAX / 3)),
+        ];
+        for value in cases {
+            let error = refused(&value);
+            assert_eq!(error.slug(), errors::server::context_invalid::SLUG);
+            assert_eq!(
+                error.message(),
+                "context is not key=value pairs joined by &: key context, violation length"
+            );
+        }
+        let spaced_extra = "worktree=.&revision=".len() + 1 + MAIN_WORKTREE_NOTE.len();
+        let spaced = format!(
+            "revision=a{}",
+            "%20a".repeat((CONTEXT_BYTES_MAX - spaced_extra - 1) / 4)
+        );
+        assert_round_trip(&spaced);
+    }
+
+    #[test]
+    fn a_copied_context_line_parses() {
+        let line = parsed("context: worktree=.&revision=main (main worktree)");
+        assert_eq!(line, parsed("worktree=.&revision=main"));
+        assert_eq!(parsed("worktree=. (main worktree)"), parsed("worktree=."));
+        assert_eq!(
+            parsed(&format!("revision=main {MAIN_WORKTREE_NOTE}")),
+            parsed("revision=main")
+        );
+        assert_eq!(
+            parsed("context: worktree=agent-a&revision=HEAD~1"),
+            parsed("worktree=agent-a&revision=HEAD~1")
+        );
+    }
+
+    #[test]
+    fn serde_carries_the_written_value() {
+        let context: ReadContext =
+            serde_json::from_str("\"worktree=agent-a&revision=HEAD~1\"").expect("context");
+        assert_eq!(
+            serde_json::to_string(&context).expect("json"),
+            "\"worktree=agent-a&revision=HEAD~1\""
+        );
+        let error = serde_json::from_str::<ReadContext>("\"branch=main\"").expect_err("key");
+        assert!(error.to_string().contains("branch"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_with_the_keys() {
+        let error = refused("branch=main");
+        assert_eq!(error.slug(), errors::server::context_key_unknown::SLUG);
+        assert_eq!(
+            error.message(),
+            "context has no key branch; the keys are worktree, revision, staged, package, project, profile"
+        );
+        assert_eq!(
+            refused("worktree=agent-a&rev=main").slug(),
+            errors::server::context_key_unknown::SLUG
+        );
+        assert_eq!(
+            refused("Revision=main").slug(),
+            errors::server::context_key_unknown::SLUG
+        );
+    }
+
+    #[test]
+    fn staged_with_revision_is_refused() {
+        for value in ["staged=true&revision=main", "revision=HEAD&staged=true"] {
+            let error = refused(value);
+            assert_eq!(
+                error.slug(),
+                errors::server::context_staged_with_revision::SLUG
+            );
+            assert_eq!(
+                error.message(),
+                "context names staged=true and revision; the staged files and a commit are two places"
+            );
+        }
+        parsed("staged=false&revision=main");
+    }
+
+    #[test]
+    fn a_revision_range_is_refused() {
+        for value in [
+            "main..feature",
+            "main...feature",
+            "^main",
+            "HEAD^@",
+            "HEAD^!",
+            "HEAD^-",
+            "HEAD^-1",
+            "main^-12",
+        ] {
+            let error = refused(&format!("revision={value}"));
+            assert_eq!(
+                error.slug(),
+                errors::server::context_revision_range::SLUG,
+                "{value}"
+            );
+            assert_eq!(
+                error.message(),
+                format!("context revision {value} is a range, not one commit")
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_pairs_are_refused_by_key() {
+        let cases = [
+            ("main", "main", "pair"),
+            ("revision=", "revision", "empty"),
+            ("worktree=a&worktree=b", "worktree", "duplicate"),
+            ("staged=yes", "staged", "boolean"),
+            ("package=serde@1.0.228", "package", "package_url"),
+            ("package=pkg:cargo/serde", "package", "package_url"),
+            ("profile=Docs", "profile", "profile_name"),
+            ("project=Docs", "project", "project_name"),
+            ("project=global", "project", "project_name"),
+            ("worktree=src/lib", "worktree", "relative_path"),
+            ("revision=%FF", "revision", "encoding"),
+            ("revision=a%0Ab", "revision", "control"),
+            (
+                "worktree=agent-a (main worktree)",
+                "worktree",
+                "main_worktree_note",
+            ),
+            ("worktree=.&", "", "pair"),
+        ];
+        for (value, key, violation) in cases {
+            let error = refused(value);
+            assert_eq!(
+                error.slug(),
+                errors::server::context_invalid::SLUG,
+                "{value}"
+            );
+            assert_eq!(
+                error.message(),
+                format!(
+                    "context is not key=value pairs joined by &: key {key}, violation {violation}"
+                ),
+                "{value}"
+            );
+        }
+    }
+}

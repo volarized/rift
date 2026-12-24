@@ -92,6 +92,81 @@ fn results(structured: &Value) -> &[Value] {
     structured["results"].as_array().map_or(&[], Vec::as_slice)
 }
 
+#[tokio::test]
+async fn search_context_branch_and_service_override_read_committed_symbols() -> TestResult {
+    let (directory, client, _server_task) = served_change_workspace().await?;
+    git(directory.path(), &["branch", "codex-1", "baseline"]);
+    let agent = directory.path().join("agent-a");
+    git(
+        directory.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent-a",
+            agent.to_str().ok_or("worktree path")?,
+            "HEAD",
+        ],
+    );
+    fs::write(
+        directory.path().join("src/added.rs"),
+        "pub fn live_only() {}\n",
+    )?;
+    for (query, context, expected) in [
+        (
+            "SELECT ?name { ?symbol a :Symbol; :kind 'function'; :name ?name } ORDER BY ?name",
+            "revision=main",
+            "added",
+        ),
+        (
+            "SELECT ?name { SERVICE :search { ?hit :query 'added'; :target 'symbol'; :symbol ?symbol . ?symbol :kind 'function'; :name ?name } }",
+            "revision=main",
+            "added",
+        ),
+        (
+            "SELECT ?name { SERVICE :search { ?hit :query 'gone'; :target 'symbol'; :context 'revision=codex-1'; :symbol ?symbol . ?symbol :kind 'function'; :name ?name } }",
+            "revision=main",
+            "gone",
+        ),
+        (
+            "SELECT ?name { SERVICE :search { ?hit :query 'gone'; :target 'symbol'; :context 'worktree=agent-a&revision=HEAD~1'; :symbol ?symbol . ?symbol :kind 'function'; :name ?name } }",
+            "revision=main",
+            "gone",
+        ),
+    ] {
+        let structured = call_retrying_acceptance(
+            &client,
+            tool_request(
+                "search",
+                &json!({"query":query,"context":context,"max_results":100}),
+            ),
+        )
+        .await?;
+        let rows = structured["answer"]["bindings"]
+            .as_array()
+            .ok_or_else(|| format!("query answers rows: {structured}"))?;
+        assert!(
+            rows.iter().any(|row| row["name"]["value"] == expected),
+            "{structured}"
+        );
+        assert_eq!(
+            structured["context"]["value"], "worktree=.&revision=main",
+            "{structured}"
+        );
+        assert_eq!(
+            structured["context"]["ref"], "refs/heads/main",
+            "{structured}"
+        );
+        assert!(
+            structured["context"]["commit"].as_str().is_some(),
+            "{structured}"
+        );
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
 /// Each hit's declaration name, its change kind, and the paths it names on both sides.
 fn changes(structured: &Value) -> Vec<(String, String, Value, Value)> {
     results(structured)
@@ -277,7 +352,7 @@ async fn search_change_refuses_the_requests_it_cannot_answer() -> TestResult {
 
     let refusals = [
         (
-            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "rift://revision/git/main"}),
+            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "revision": "main"}),
             ErrorCode::InvalidRequest,
         ),
         (

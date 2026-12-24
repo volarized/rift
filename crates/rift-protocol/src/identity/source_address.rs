@@ -396,6 +396,24 @@ impl SourceAddress {
         Ok(address.spelled())
     }
 
+    /// Selects the same source with selector `key` set to `value`, in canonical order.
+    ///
+    /// # Errors
+    /// Refuses a selector the namespace does not take, and an encoded address above the limit.
+    pub fn with_selector(&self, key: &str, value: &str) -> Result<Self, RiftError> {
+        let mut builder = SourceAddress::builder(self.namespace, self.target.clone());
+        for (held, selected) in &self.selectors {
+            if held != key {
+                builder = builder.selector(held.clone(), selected.clone());
+            }
+        }
+        builder = builder.selector(key, value);
+        if let Some(range) = &self.range {
+            builder = builder.range(range.clone());
+        }
+        builder.build()
+    }
+
     fn validate(&self) -> Result<(), RiftError> {
         let invalid = || Err(source_unit_address_error());
         if self.selectors.len() > self.namespace.selectors().len() {
@@ -629,6 +647,26 @@ fn address_pattern(namespace: SourceNamespace) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selector_set_on_an_address_lands_in_canonical_order() {
+        let address = SourceAddress::parse(
+            "rift://source?namespace=local&project=local&worktree=local&profile=docs&path=a.md#0-4",
+        )
+        .expect("address");
+        assert_eq!(
+            address
+                .with_selector("worktree", "agent-a")
+                .expect("named")
+                .as_str(),
+            "rift://source?namespace=local&project=local&worktree=agent-a&profile=docs&path=a.md#0-4"
+        );
+        let plain = SourceAddress::parse("rift://source?namespace=local&path=a.rs").expect("plain");
+        assert_eq!(
+            plain.with_selector("worktree", ".").expect("main").as_str(),
+            "rift://source?namespace=local&worktree=.&path=a.rs"
+        );
+    }
 
     #[test]
     fn local_file_validates_paths_and_preserves_long_addresses() {

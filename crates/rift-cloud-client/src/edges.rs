@@ -117,7 +117,7 @@ impl GlobalClient {
     /// Returns request, capability, transport or response validation failures.
     pub async fn edges_with_evidence(
         &self,
-        request: &rift_protocol::mcp_edges::EdgesParams,
+        request: &rift_protocol::mcp_edges::EdgesRequest,
     ) -> Result<
         rift_protocol::context::PublicationRead<rift_protocol::mcp_edges::EdgesResult>,
         RiftError,

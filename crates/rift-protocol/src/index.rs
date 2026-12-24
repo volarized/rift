@@ -60,7 +60,7 @@ pub struct PackagePublication {
     /// and source unit of the publication carries this namespace across releases.
     pub namespace: SymbolNamespace,
     /// The one release this publication analyzed, a release revision of `namespace`, as
-    /// `rift://revision/cargo/demo@1.0.0`.
+    /// `pkg:cargo/demo@1.0.0`.
     pub revision: Revision,
     /// Every analyzed source unit, in unit identity order.
     #[schemars(length(max = 5_000_000))]

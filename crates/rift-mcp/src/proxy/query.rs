@@ -45,7 +45,8 @@ struct CombinedRevision {
     producers: BTreeSet<Revision>,
 }
 
-/// One evaluated combined answer, keyed by its statement, selections, and revision.
+/// One evaluated combined answer, keyed by its statement, selections, revision, and the
+/// context it read.
 #[derive(Debug)]
 struct RetainedAnswer {
     key: Vec<u8>,
@@ -159,7 +160,7 @@ impl RiftProxy {
         &self,
         request: &CallToolRequestParams,
     ) -> Result<Response, RiftError> {
-        let parameters: QueryParams =
+        let parameters: rift_protocol::query::QueryToolParams =
             match serde_json::from_value(request.arguments.clone().unwrap_or_default().into()) {
                 Ok(parameters) => parameters,
                 Err(_) => return self.forward_read(request.clone()).await,
@@ -169,23 +170,24 @@ impl RiftProxy {
             parameters.max_results,
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
-        let context = parameters.context.clone();
+        parameters.request(None)?;
+        let default_context = parameters.context.clone();
         let limits = GraphLimits::default();
         let deadline = tokio::time::Instant::now() + self.forward_budget;
         let root = Arc::clone(&self.root);
         let parsed = tokio::time::timeout_at(
             deadline,
-            self.query_routes
-                .work(move || parsed_query(&root, &parameters.query, &limits)),
+            self.query_routes.work(move || {
+                parsed_query(&root, &parameters.query, &limits)
+                    .map(|query| query.with_default_context(default_context.as_ref()))
+            }),
         )
         .await
         .map_err(|_| query_failure("query parsing exceeded its request deadline"))?;
         let Ok(query) = parsed else {
             return self.forward_read(request.clone()).await;
         };
-        let mut response = self
-            .query_plan(request, query, limits, deadline, &context)
-            .await?;
+        let mut response = self.query_plan(request, query, limits, deadline).await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
             QueryOutput::take_display(&mut result.meta);
         }
@@ -198,21 +200,35 @@ impl RiftProxy {
         query: GraphQuery,
         limits: GraphLimits,
         deadline: tokio::time::Instant,
-        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Response, RiftError> {
-        if let Some(backend) = identity::backend_key(context) {
+        let parameters: rift_protocol::query::QueryToolParams =
+            serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
+                .map_err(|error| query_failure(&error.to_string()))?;
+        // The project or profile the context names owns the read, also beside a package,
+        // whose release that backend reads.
+        let route = super::candidates::candidate_route(parameters.context.as_ref())?;
+        if let Some(backend) = identity::backend_key(&route) {
             let mut dispatched = request.clone();
             dispatched.arguments.get_or_insert_default().insert(
                 "context".into(),
-                serde_json::to_value(rift_protocol::identity::SymbolNamespace::<String>::Local)
-                    .map_err(|_| query_failure("invalid source context"))?,
+                serde_json::to_value(
+                    parameters
+                        .context
+                        .map(rift_protocol::context::ReadContext::without_owner),
+                )
+                .map_err(|_| query_failure("invalid source context"))?,
             );
             return self.forward_query_to(&backend, dispatched).await;
         }
         let mut combined = false;
         for service in query.retrieval_requests() {
             let backends = self.candidate_backends(&service.request)?;
-            combined |= backends.len() != 1 || backends[0].0 != "local";
+            combined |= service
+                .context
+                .as_ref()
+                .is_some_and(|context| Some(context) != parameters.context.as_ref())
+                || backends.len() != 1
+                || backends[0].0 != "local";
         }
         if !combined {
             return self.forward_read(request.clone()).await;
@@ -246,7 +262,10 @@ impl RiftProxy {
         if result.is_error == Some(true) {
             return Ok(response);
         }
-        let answer: QueryReadResult = decode(result)?;
+        let mut answer: QueryReadResult = decode(result)?;
+        if let QueryReadResult::Results(result) = &mut answer {
+            super::candidates::restore_owner(&mut result.context, backend);
+        }
         let mut meta = result.meta.clone();
         let display = QueryOutput::take_display(&mut meta);
         let mut qualified = render(QueryOutput::new(answer, display));
@@ -262,23 +281,17 @@ impl RiftProxy {
         query: GraphQuery,
         limits: GraphLimits,
     ) -> Result<Response, RiftError> {
-        let params: QueryParams =
-            serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
-                .map_err(|error| query_failure(&error.to_string()))?;
+        let params = serde_json::from_value::<rift_protocol::query::QueryToolParams>(
+            request.arguments.clone().unwrap_or_default().into(),
+        )
+        .map_err(|error| query_failure(&error.to_string()))?
+        .request(None)?;
         rift_server::accept_page(params.page)?;
         rift_server::accepted_max_results(
             params.max_results,
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
-        let paging = (params.page, params.max_results);
-        if let Some(requested) = &params.revision {
-            let key = answer_key(&query, params.language, requested)?;
-            if let Some((view, bytes)) = self.query_routes.retained(&key, SystemTime::now()) {
-                return self
-                    .retained_page(view, bytes, (paging, params.include), requested.clone())
-                    .await;
-            }
-        }
+        let context = self.combined_context(request).await?;
         let selected = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
@@ -289,8 +302,14 @@ impl RiftProxy {
         served_revision(params.revision.as_ref(), revision.as_ref())?;
         let key = revision
             .as_ref()
-            .map(|revision| answer_key(&query, params.language, revision))
+            .map(|revision| answer_key(&query, params.language, revision, &context, &selected))
             .transpose()?;
+        if let Some(response) = self
+            .retained_page(key.as_deref(), &params, &context, revision.as_ref())
+            .await?
+        {
+            return Ok(response);
+        }
         let cancellation = QueryCancellation::new();
         let _guard = CancelQuery(cancellation.clone());
         let root = Arc::clone(&self.root);
@@ -301,17 +320,7 @@ impl RiftProxy {
                     .search_configuration()
                     .query;
                 let limits = limits.with_resolutions_max(configuration.resolutions);
-                let mut dataset = GraphDataset::builder(limits);
-                let mut warnings = Vec::new();
-                for (service, result) in query.retrieval_requests().iter().zip(&selected) {
-                    dataset.insert_retrieval(service, result)?;
-                    for warning in &result.warnings {
-                        if !warnings.contains(warning) {
-                            warnings.push(warning.clone());
-                        }
-                    }
-                }
-                let dataset = dataset.build();
+                let (dataset, warnings) = retrieval_dataset(&query, &selected, limits)?;
                 let mut answer: QueryAnswer = match dataset.evaluate(&query, &cancellation)? {
                     Ok(answer) => answer.into(),
                     Err(reason) => {
@@ -358,8 +367,42 @@ impl RiftProxy {
         }
         if let QueryReadResult::Results(result) = &mut answer.result {
             result.revision = revision;
+            result.context = Some(context);
         }
         Ok(render(answer))
+    }
+
+    /// The context a combined query names: the worktree its `context` string names, which
+    /// the call is routed to, or with none the worktree that holds this proxy's root, read
+    /// live.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::context::resolve_context`].
+    async fn combined_context(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<rift_protocol::context::AnswerContext, RiftError> {
+        let context = match request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("context"))
+        {
+            Some(serde_json::Value::String(value)) => {
+                rift_protocol::context::ReadContext::parse(value)?
+            }
+            _ => crate::context::served_context(&self.root),
+        };
+        let root = self.context_start(&context)?;
+        let project = context.project().map(str::to_owned);
+        let context = context.without_project();
+        self.query_routes
+            .work(move || crate::context::resolve_context(&root, &context))
+            .await
+            .map(|resolved| {
+                let mut answer = resolved.answer();
+                answer.value = answer.value.with_project(project.as_deref());
+                answer
+            })
     }
 
     /// Reads every retrieval request of `query` from its producers, or the response that
@@ -371,14 +414,43 @@ impl RiftProxy {
         let mut selected = Vec::new();
         let mut publication = PublicationAgreement::default();
         for service in query.retrieval_requests() {
-            let request = &service.request;
-            let producer = if request.pattern.is_some() && request.scope == SearchScope::All {
-                self.combined_pattern(request).await
+            let mut request = service.request.clone();
+            let route = if let Some(context) = &service.context {
+                rift_protocol::identity::candidate_context(Some(context))?;
+                let mut routed = producer_request("search_retrieval", &request)?;
+                routed.arguments.get_or_insert_default().insert(
+                    "context".into(),
+                    serde_json::to_value(context).map_err(encoding_failure)?,
+                );
+                let route = self.call_route(&routed).await?;
+                let context = self.combined_context(&routed).await?;
+                // A release names no tree of the project, so a search under a package
+                // context reads the served files.
+                request.revision = context
+                    .commit
+                    .as_deref()
+                    .map(Revision::commit)
+                    .transpose()?;
+                if let Some(scope) = service.context.as_ref().and_then(owner_scope) {
+                    request.scope = scope;
+                }
+                route
             } else {
-                collect_retrieval(request.clone(), ProducerFailure::from, |request| {
-                    self.query_producer(request)
-                })
-                .await
+                None
+            };
+            let producer = async {
+                if request.pattern.is_some() && request.scope == SearchScope::All {
+                    self.combined_pattern(&request).await
+                } else {
+                    collect_retrieval(request.clone(), ProducerFailure::from, |request| {
+                        self.query_producer(request)
+                    })
+                    .await
+                }
+            };
+            let producer = match route {
+                Some(route) => super::CALL_ROUTE.scope(route, producer).await,
+                None => producer.await,
             };
             let (result, observed) = match producer {
                 Ok(Ok(result)) => result,
@@ -396,14 +468,23 @@ impl RiftProxy {
         Ok(Ok(selected))
     }
 
-    /// Pages a retained combined answer at the revision it was evaluated at.
+    /// Pages the retained combined answer `key` names, at the revision its producers
+    /// currently serve in `context`; `None` when that answer is not retained.
     async fn retained_page(
         &self,
-        view: CapturedView,
-        bytes: Arc<[u8]>,
-        (paging, include): ((u64, u64), rift_protocol::query::QueryInclude),
-        revision: Revision,
-    ) -> Result<Response, RiftError> {
+        key: Option<&[u8]>,
+        params: &QueryParams,
+        context: &rift_protocol::context::AnswerContext,
+        revision: Option<&Revision>,
+    ) -> Result<Option<Response>, RiftError> {
+        let (Some(key), Some(revision)) = (key, revision) else {
+            return Ok(None);
+        };
+        let Some((view, bytes)) = self.query_routes.retained(key, SystemTime::now()) else {
+            return Ok(None);
+        };
+        let (include, page, max_results) =
+            (params.include.clone(), params.page, params.max_results);
         let root = Arc::clone(&self.root);
         let mut answer = self
             .query_routes
@@ -419,8 +500,8 @@ impl RiftProxy {
                     QueryPageOptions {
                         include,
                         configuration: &configuration,
-                        page: paging.0,
-                        max_results: paging.1,
+                        page,
+                        max_results,
                         warnings,
                         display,
                     },
@@ -428,9 +509,10 @@ impl RiftProxy {
             })
             .await?;
         if let QueryReadResult::Results(result) = &mut answer.result {
-            result.revision = Some(revision);
+            result.revision = Some(revision.clone());
+            result.context = Some(context.clone());
         }
-        Ok(render(answer))
+        Ok(Some(render(answer)))
     }
 
     async fn combined_pattern(
@@ -528,6 +610,20 @@ impl RiftProxy {
             .forward_read(producer_request("search_retrieval", &request)?)
             .await?;
         producer_result(response)
+    }
+}
+
+/// The scope of the registered project and the profile `context` names, whose backend a
+/// producer reads; `None` for the served project, which keeps the scope its service names.
+fn owner_scope(context: &rift_protocol::context::ReadContext) -> Option<SearchScope> {
+    use rift_protocol::identity::SymbolNamespace;
+    match rift_protocol::identity::context_owner(context) {
+        SymbolNamespace::NamedLocal { name } => Some(SearchScope::NamedLocal { name }),
+        SymbolNamespace::ProfileLocal { name } => Some(SearchScope::ProfileLocal { name }),
+        SymbolNamespace::NamedProfileLocal { project, name } => {
+            Some(SearchScope::NamedProfileLocal { project, name })
+        }
+        _ => None,
     }
 }
 
@@ -630,20 +726,42 @@ impl QueryRoutes {
     }
 }
 
-/// Names one combined answer by its normalized statement, language, retrieval selections,
-/// and revision.
+/// Names one combined answer by its normalized statement, language, producer revision, the
+/// context it read, and in service order each retrieval selection with the context it
+/// names and the revision its producer answered at.
+///
+/// The combined revision names a set of producer revisions, so two services that exchange
+/// their contexts keep it; the ordered pairs tell those answers apart.
 fn answer_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
     revision: &Revision,
+    context: &rift_protocol::context::AnswerContext,
+    produced: &[Box<SearchResult>],
 ) -> Result<Vec<u8>, RiftError> {
-    let selected = query
-        .retrieval_requests()
+    let selections = query.retrieval_requests();
+    if selections.len() != produced.len() {
+        return Err(query_failure("a retrieval service has no producer answer"));
+    }
+    let selected = selections
         .iter()
-        .map(|selection| &selection.request)
+        .zip(produced)
+        .map(|(selection, result)| {
+            (
+                &selection.request,
+                selection.context.as_ref(),
+                result.revision.as_ref(),
+            )
+        })
         .collect::<Vec<_>>();
-    serde_json::to_vec(&(query.normalized_text(), language, revision, selected))
-        .map_err(encoding_failure)
+    serde_json::to_vec(&(
+        query.normalized_text(),
+        language,
+        revision,
+        selected,
+        context,
+    ))
+    .map_err(encoding_failure)
 }
 
 fn proxy_view<'a>(
@@ -703,7 +821,7 @@ impl Drop for CancelQuery {
     }
 }
 
-/// Refuses a later page whose requested revision is not the one the producers serve.
+/// Refuses a package release the producers do not serve.
 fn served_revision(
     requested: Option<&Revision>,
     revision: Option<&Revision>,
@@ -717,6 +835,25 @@ fn served_revision(
             .fail();
     }
     Ok(())
+}
+
+fn retrieval_dataset(
+    query: &GraphQuery,
+    selected: &[Box<SearchResult>],
+    limits: GraphLimits,
+) -> Result<(GraphDataset, Vec<ReadWarning>), RiftError> {
+    let mut dataset = GraphDataset::builder(limits);
+    let mut warnings = Vec::new();
+    for (service, result) in query.retrieval_requests().iter().zip(selected) {
+        dataset.insert_retrieval(service, result)?;
+        for warning in &result.warnings {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
+        }
+    }
+    let dataset = dataset.build();
+    Ok((dataset, warnings))
 }
 
 #[cfg(test)]

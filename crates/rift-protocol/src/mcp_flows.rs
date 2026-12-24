@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::context::ReadContext;
 use crate::identity::{SourceAddress, SymbolAddress};
 use crate::mcp_edges::CandidateEdge;
 use crate::read::{ExactKind, ReadWarning};
@@ -13,6 +14,27 @@ use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 pub const FLOWS_MAX_RESULTS: u64 = 32;
 /// Flows one answer lists when the request names no `max_results`.
 pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
+/// Most flows the pages before the requested one may hold: a later page is refused, since
+/// the walk enumerates every flow of the earlier pages.
+pub const FLOWS_SKIPPED_MAX: u64 = 1024;
+
+/// Accepts a flows page: from 1, with at most [`FLOWS_SKIPPED_MAX`] flows before it.
+///
+/// # Errors
+/// Returns an invalid request naming the largest page for `max_results`.
+pub fn accept_flows_page(page: u64, max_results: u64) -> Result<(), rift_error::RiftError> {
+    let per_page = max_results.max(1);
+    let largest = FLOWS_SKIPPED_MAX / per_page + 1;
+    if page == 0 || page.saturating_sub(1).saturating_mul(per_page) > FLOWS_SKIPPED_MAX {
+        return rift_error::errors::server::read_invalid()
+            .field("page")
+            .violation(format!(
+                "expected a page from 1 to {largest} for max_results {max_results}, received {page}"
+            ))
+            .fail();
+    }
+    Ok(())
+}
 
 /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -48,6 +70,75 @@ impl FlowEndpoint {
     }
 }
 
+/// One end of a flow in a `flows` call: a symbol address or a source address.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum FlowAddress {
+    /// Every source of a symbol.
+    Symbol(SymbolAddress),
+    /// The source at this address, or the callable scope its range selects.
+    Source(SourceAddress),
+}
+
+impl From<FlowAddress> for FlowEndpoint {
+    fn from(address: FlowAddress) -> Self {
+        match address {
+            FlowAddress::Symbol(symbol) => Self::Symbol(symbol),
+            FlowAddress::Source(source) => Self::Source(source),
+        }
+    }
+}
+
+/// Finds the paths from one symbol or source to another along their edges.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.109"))]
+#[schemars(extend("examples" = [
+    {"from": "rift://symbol/rust/example_project/config#load_default_config", "to": "rift://symbol/rust/example_project/config#parse_config"},
+    {"from": "rift://source?namespace=local&path=src/config.rs#412-515", "to": "rift://symbol/rust/example_project/config#parse_config", "context": "worktree=agent-a"}
+]))]
+pub struct FlowsParams {
+    /// The worktree, commit or package release to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("description" = crate::context::CONTEXT_DESCRIPTION))]
+    pub context: Option<ReadContext>,
+    /// Address of a symbol or a source.
+    pub from: FlowAddress,
+    /// Address of a symbol or a source.
+    pub to: FlowAddress,
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Flows per page, at most 32.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
+    pub max_results: u64,
+}
+
+impl FlowsParams {
+    /// The flow read this call selects: the namespace of its context, and the release of
+    /// its package or `commit`, the commit its `revision` names, resolved by the caller.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::identity::candidate_context`].
+    pub fn request(
+        &self,
+        commit: Option<Revision>,
+    ) -> Result<FlowsToolParams, rift_error::RiftError> {
+        let (context, release) = crate::identity::candidate_context(self.context.as_ref())?;
+        Ok(FlowsToolParams {
+            context,
+            registry: None,
+            from: self.from.clone().into(),
+            to: self.to.clone().into(),
+            revision: release.or(commit),
+            page: self.page,
+            max_results: self.max_results,
+        })
+    }
+}
+
 /// A symbol address with the `symbols` candidate selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +156,8 @@ pub struct FlowSelection {
     pub binding: Option<SymbolBinding>,
 }
 
-/// Reads the paths of edges that lead from one endpoint to another in one read context.
+/// Reads the paths of edges that lead from one endpoint to another at one namespace and
+/// revision: the request of the global API and of a resolved `flows` call.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
@@ -94,13 +186,14 @@ pub struct FlowsToolParams {
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
-    /// Flows to return, at most 32.
+    /// Page of the answer. Starts at 1.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// Flows per page, at most 32.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
     pub max_results: u64,
-    /// Opaque continuation from the preceding page with the same endpoints and revision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
 }
 
 /// One step of a candidate flow: the symbol it reaches and the exact kind that reached it.
@@ -137,7 +230,8 @@ pub struct CandidateFlow {
     {
         "from": "rift://symbol/typescript/@acme/ui/src/Button#Button",
         "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
-        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "revision": "aaaaaaaaaaaaaaaa.1",
+        "page": 1,
         "flows": [{"steps": [
             {"symbol": "rift://symbol/typescript/@acme/ui/src/Button#Button"},
             {"symbol": "rift://symbol/typescript/@acme/ui/src/label#formatLabel", "kind": "calls"}
@@ -147,13 +241,16 @@ pub struct CandidateFlow {
         "outcome": "unavailable",
         "from": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
         "to": "rift://symbol/typescript/@acme/ui/src/Button#Button",
-        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "revision": "aaaaaaaaaaaaaaaa.1",
         "reason": "no_results_found"
     }
 ]))]
 pub enum FlowsToolResult {
     /// An endpoint selection failed, or the read found no flow.
     Unavailable {
+        /// What the answer read, as its context line names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<crate::context::AnswerContext>,
         /// The requested start.
         from: FlowEndpoint,
         /// The requested end.
@@ -173,6 +270,9 @@ pub enum FlowsToolResult {
     /// Both endpoints are selected and the walk ran.
     #[serde(untagged)]
     Flows {
+        /// What the answer read, as its context line names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<crate::context::AnswerContext>,
         /// The requested start.
         from: FlowEndpoint,
         /// The requested end.
@@ -182,9 +282,12 @@ pub enum FlowsToolResult {
         /// Distinct flows, shortest first.
         #[schemars(length(max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
-        /// Opaque continuation for the next page. Absence means enumeration ended.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_cursor: Option<String>,
+        /// Page of the answer. Starts at 1.
+        #[serde(default = "default_page")]
+        page: u64,
+        /// Whether a flow follows the last one of this page.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
 
         /// Competing claims where a branch stopped, one edge per claim.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -204,6 +307,7 @@ impl FlowsToolResult {
         reason: SymbolUnavailableReason,
     ) -> Self {
         Self::Unavailable {
+            context: None,
             from: request.from.clone(),
             to: request.to.clone(),
             revision,
@@ -240,6 +344,21 @@ impl FlowsToolResult {
     pub const fn unresolved_mut(&mut self) -> &mut Vec<CandidateEdge> {
         match self {
             Self::Unavailable { unresolved, .. } | Self::Flows { unresolved, .. } => unresolved,
+        }
+    }
+
+    /// What the answer read, as its context line names it.
+    #[must_use]
+    pub const fn context(&self) -> Option<&crate::context::AnswerContext> {
+        match self {
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => context.as_ref(),
+        }
+    }
+
+    /// What the answer read, to set or amend.
+    pub const fn context_mut(&mut self) -> &mut Option<crate::context::AnswerContext> {
+        match self {
+            Self::Unavailable { context, .. } | Self::Flows { context, .. } => context,
         }
     }
 
@@ -306,6 +425,10 @@ fn default_max_results() -> u64 {
     FLOWS_MAX_RESULTS_DEFAULT
 }
 
+const fn default_page() -> u64 {
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,7 +436,7 @@ mod tests {
 
     const FROM: &str = "rift://symbol/rust/app#main";
     const TO: &str = "rift://symbol/rust/app/parser#parse";
-    const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
+    const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
     fn selected_context_and_revision_bind_the_flow_answer() -> Result<(), Box<dyn std::error::Error>>
@@ -339,10 +462,10 @@ mod tests {
     #[test]
     fn reference_requests_accept_resolved_commits() -> Result<(), Box<dyn std::error::Error>> {
         let request: FlowsToolParams = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": "rift://revision/git/main"
+            "from": FROM, "to": TO, "revision": "main"
         }))?;
         let mut answer: FlowsToolResult = serde_json::from_value(json!({
-            "from": FROM, "to": TO, "revision": format!("rift://revision/git/{}", "a".repeat(40)), "flows": []
+            "from": FROM, "to": TO, "revision": "a".repeat(40), "flows": []
         }))?;
         assert!(answer.is_valid_for_request(&request));
         let FlowsToolResult::Flows { revision, .. } = &mut answer else {
@@ -401,21 +524,76 @@ mod tests {
     }
 
     #[test]
-    fn selected_flow_pages_retain_sources_bindings_and_cursor()
+    fn selected_flow_pages_retain_sources_bindings_and_page()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-20";
         let request: FlowsToolParams = serde_json::from_value(json!({
             "from": {"fqdn": FROM, "source": source, "binding": {"resolver":"selected"}},
-            "to": source, "cursor":"page-one"
+            "to": source, "page": 2
         }))?;
-        let answer = json!({"from":request.from,"to":request.to,"revision":"rift://revision/cargo/demo@1.0.0",
+        let answer = json!({"from":request.from,"to":request.to,"revision":"pkg:cargo/demo@1.0.0",
             "flows":[{"steps":[{"symbol":FROM,"source":source,"binding":{"resolver":"selected"}}, {"symbol":TO,"kind":"calls","source":source}]}],
-            "next_cursor":"page-two"});
+            "page": 2, "more": true});
         let decoded: FlowsToolResult = serde_json::from_value(answer.clone())?;
         assert!(decoded.is_valid_for_request(&request));
         assert_eq!(serde_json::to_value(decoded)?, answer);
-        assert_eq!(serde_json::to_value(request)?["cursor"], "page-one");
+        assert_eq!(serde_json::to_value(request)?["page"], 2);
         Ok(())
+    }
+
+    #[test]
+    fn a_flows_call_takes_addresses_a_context_and_a_page() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let call: FlowsParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
+        assert_eq!(
+            (call.page, call.max_results),
+            (1, FLOWS_MAX_RESULTS_DEFAULT)
+        );
+        let request = call.request(None)?;
+        assert_eq!(
+            request.from,
+            FlowEndpoint::Symbol(SymbolAddress::parse(FROM)?)
+        );
+        assert!(request.context.is_local() && request.revision.is_none());
+        let source = "rift://source?namespace=local&path=src/app.rs#0-20";
+        let call: FlowsParams = serde_json::from_value(json!({
+            "from": source, "to": TO, "page": 3, "max_results": 32, "context": "package=pkg:cargo/demo@1.0.0"
+        }))?;
+        let request = call.request(None)?;
+        assert!(matches!(request.from, FlowEndpoint::Source(_)));
+        assert_eq!((request.page, request.max_results), (3, 32));
+        assert!(!request.context.is_local() && request.revision.is_some());
+        let schema = serde_json::to_value(schemars::schema_for!(FlowsParams))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        for example in schema["examples"].as_array().ok_or("examples")? {
+            assert!(validator.is_valid(example), "{example}");
+            serde_json::from_value::<FlowsParams>(example.clone())?;
+        }
+        for refused in [
+            json!({"from": FROM, "to": TO, "max_results": 33}),
+            json!({"from": FROM, "to": TO, "page": 0}),
+        ] {
+            assert!(!validator.is_valid(&refused), "{refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_flows_page_past_the_skipped_bound_names_the_largest_page() {
+        assert!(accept_flows_page(1, 5).is_ok());
+        assert!(accept_flows_page(205, 5).is_ok());
+        for (page, max_results, largest) in [(206, 5, 205), (0, 5, 205), (1 << 40, 32, 33)] {
+            let refused = accept_flows_page(page, max_results)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.contains(&format!(
+                    "expected a page from 1 to {largest} for max_results {max_results}, received {page}"
+                )),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

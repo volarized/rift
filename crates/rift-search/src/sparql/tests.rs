@@ -17,9 +17,59 @@ const MAIN: &str = "rift://symbol/rust/app/main";
 const PARSE: &str = "rift://symbol/rust/app/parser/parse";
 const LOAD: &str = "rift://symbol/rust/app/config/load";
 const UNIT: &str = "rift://source?namespace=local&path=src/main.rs";
-const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
-const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const RELEASE: &str = "pkg:cargo/demo@1.0.0";
+const TREE: &str = "9f86d081884c7d65.1";
+
+#[test]
+fn search_service_context_selects_worktree_and_revision() -> Result<(), RiftError> {
+    let query = GraphQuery::parse(
+        "SELECT ?symbol { SERVICE :search { ?hit :query 'load_config'; :target 'symbol'; :context 'worktree=agent-a&revision=HEAD~1'; :symbol ?symbol } }",
+        &GraphLimits::default(),
+    )?;
+    let context = query.retrieval_requests()[0]
+        .context
+        .as_ref()
+        .expect("service context");
+    assert_eq!(context.worktree().as_str(), "agent-a");
+    assert_eq!(context.revision(), Some("HEAD~1"));
+    Ok(())
+}
+
+#[test]
+fn search_service_context_defaults_and_overrides() -> Result<(), RiftError> {
+    let default = rift_protocol::context::ReadContext::parse("revision=main")?;
+    let query = GraphQuery::parse(
+        "SELECT ?symbol { SERVICE :search { ?a :query 'load_config'; :symbol ?symbol } SERVICE :search { ?b :query 'load_config'; :context 'worktree=agent-a&revision=HEAD~1'; :symbol ?symbol } }",
+        &GraphLimits::default(),
+    )?.with_default_context(Some(&default));
+    let mut contexts = query
+        .retrieval_requests()
+        .iter()
+        .map(|selection| selection.context.as_ref().expect("context").value())
+        .collect::<Vec<_>>();
+    contexts.sort();
+    assert_eq!(
+        contexts,
+        [
+            "worktree=.&revision=main",
+            "worktree=agent-a&revision=HEAD~1"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn search_service_context_refuses_unknown_keys_like_tools() {
+    let tool = rift_protocol::context::ReadContext::parse("unknown=main").expect_err("unknown key");
+    let service = GraphQuery::parse(
+        "SELECT ?hit { SERVICE :search { ?hit :query 'load_config'; :context 'unknown=main' } }",
+        &GraphLimits::default(),
+    )
+    .expect_err("unknown key");
+    assert_eq!(service.slug(), tool.slug());
+    assert_eq!(service.to_string(), tool.to_string());
+}
 
 fn symbol(id: &str) -> SymbolAddress {
     SymbolAddress::parse(id).expect("canonical symbol FQDN")
@@ -42,8 +92,9 @@ fn rust() -> Language {
     }
 }
 
-fn revision(iri: &str) -> RevisionIri {
-    RevisionIri::parse(iri).expect("revision IRI is valid")
+fn revision(spelling: &str) -> RevisionIri {
+    let revision = rift_protocol::revision::Revision::parse(spelling).expect("revision is valid");
+    RevisionIri::of(&revision).expect("revision spells a graph node")
 }
 
 /// A dataset holding every fact kind once.
@@ -238,7 +289,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     }
     assert!(!selection.includes(super::VocabularyProperty::Occurrence));
 
-    let revision = Revision::parse(RELEASE).expect("valid release");
+    let revision = Revision::parse("pkg:cargo/demo@1.0.0").expect("valid release");
     let mut graph = GraphDataset::builder(limits);
     for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
         let edge = edge_use(MAIN, provider, 0);
@@ -382,7 +433,7 @@ fn reified_edge_adds_annotations_only_when_the_query_asks() {
         &limits,
     )
     .expect("annotation query parses");
-    let revision = Revision::parse(RELEASE).expect("valid release");
+    let revision = Revision::parse("pkg:cargo/demo@1.0.0").expect("valid release");
     let edge = edge_use(MAIN, "static", 0);
     let mut graph = GraphDataset::builder(limits);
     graph
@@ -689,12 +740,8 @@ fn test_graph_dataset_refuses_identity_outside_its_form() {
         );
         assert!(serde_json::from_value::<SymbolAddress>(serde_json::json!(case)).is_err());
     }
-    assert_eq!(
-        refusal(RevisionIri::parse(UNIT)),
-        errors::search::graph_identity_invalid::SLUG
-    );
     assert!(revision(COMMIT).is_commit() && !revision(RELEASE).is_commit());
-    assert_eq!(revision(TREE).as_str(), TREE);
+    assert_eq!(revision(RELEASE).as_str(), RELEASE);
 }
 
 #[test]
@@ -1133,7 +1180,8 @@ fn history_projection_preserves_commit_and_release_events() {
     use rift_protocol::revision::Revision;
 
     let commit = HistoryCommit {
-        revision: Revision::parse(COMMIT).expect("commit revision"),
+        revision: Revision::parse("0123456789abcdef0123456789abcdef01234567")
+            .expect("commit revision"),
         path: ProjectPath("lib.rs".to_owned()),
         timestamp: "2026-01-01T00:00:00Z".to_owned(),
         summary: None,
@@ -1142,7 +1190,7 @@ fn history_projection_preserves_commit_and_release_events() {
             email: "fixture@example.com".to_owned(),
         },
     };
-    let release = Revision::parse(RELEASE).expect("release revision");
+    let release = Revision::parse("pkg:cargo/demo@1.0.0").expect("release revision");
     let history = SymbolHistory {
         symbol: symbol("rift://symbol/rust/app/main"),
         edges: vec![
@@ -1181,7 +1229,7 @@ fn history_projection_preserves_commit_and_release_events() {
         let text = format!(
             "SELECT ?revision {{ ?symbol :{predicate} ?revision . ?revision a :Revision }}"
         );
-        assert_eq!(rows(&dataset, &text), vec![vec![RELEASE], vec![COMMIT]]);
+        assert_eq!(rows(&dataset, &text), vec![vec![COMMIT], vec![RELEASE]]);
     }
     assert_eq!(
         rows(&dataset, "SELECT ?revision { ?revision a :Commit }"),

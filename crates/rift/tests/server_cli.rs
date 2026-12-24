@@ -562,7 +562,7 @@ fn search_request_with_timeout(
         port,
         token,
         "search",
-        &serde_json::to_value(request)?,
+        &serde_json::to_value(query::tool_params(&request)?)?,
         timeout,
     )
 }
@@ -613,7 +613,7 @@ fn symbol_request(port: u16, token: &str, name: &str) -> TestResult<String> {
         port,
         token,
         "tools/call",
-        &serde_json::json!({"name": "search", "arguments": query::declaration(name, "lib.rs")}),
+        &serde_json::json!({"name": "search", "arguments": query::tool_params(&query::declaration(name, "lib.rs"))?}),
     )
 }
 
@@ -686,7 +686,7 @@ fn wait_for_lexical_content_hit(
 ) -> TestResult<(serde_json::Value, serde_json::Value)> {
     let deadline =
         std::time::Instant::now() + POLL_INTERVAL.saturating_mul(START_POLL_ATTEMPT_COUNT);
-    let arguments = serde_json::to_value(lexical_query(query)?)?;
+    let arguments = serde_json::to_value(query::tool_params(&lexical_query(query)?)?)?;
     let mut last_response = String::from("no response received");
     for _ in 0..START_POLL_ATTEMPT_COUNT {
         match tool_request_with_timeout(port, token, "search", &arguments, Some(CONNECT_TIMEOUT)) {

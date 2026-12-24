@@ -155,10 +155,12 @@ async fn map_profile_advice_requires_reconnect_before_named_project_reads() -> T
     assert!(configuration.projects.is_empty());
     assert_eq!(configuration.profiles["docs"].root, "docs");
     wait_until_configured(&client).await?;
-    let query = serde_json::to_value(query::retrieval(&serde_json::from_value(json!({
-        "query":"beacon", "target":"symbol", "scope":"local:docs",
-        "paths":{"include":["page.ts"]},
-    }))?)?)?;
+    let query = serde_json::to_value(query::tool_params(&query::retrieval(
+        &serde_json::from_value(json!({
+            "query":"beacon", "target":"symbol", "scope":"local:docs",
+            "paths":{"include":["page.ts"]},
+        }))?,
+    )?)?)?;
     let refused = proxied_call(&client, "search", &query)
         .await
         .expect_err("the existing connection has no docs profile");

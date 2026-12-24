@@ -1,0 +1,162 @@
+use std::fs;
+use std::path::Path;
+
+use crate::Repository;
+use crate::fixture::{commit_all, git, init};
+
+fn write(root: &Path, path: &str, text: &str) {
+    fs::write(root.join(path), text).expect("fixture file");
+}
+
+/// A main worktree on `main` with two commits, the linked worktree `agent-a` on its own
+/// branch one commit ahead, and the detached linked worktree `codex-1`.
+fn three_checkouts() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    init(root);
+    write(root, "lib.rs", "pub fn first() {}\n");
+    commit_all(root, "first");
+    write(root, "lib.rs", "pub fn second() {}\n");
+    commit_all(root, "second");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/toml-errors",
+            ".claude/worktrees/agent-a",
+        ],
+    );
+    let agent = root.join(".claude/worktrees/agent-a");
+    write(&agent, "lib.rs", "pub fn third() {}\n");
+    commit_all(&agent, "third");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".codex/worktrees/codex-1",
+            "HEAD~1",
+        ],
+    );
+    directory
+}
+
+fn commit(root: &Path, rev: &str) -> String {
+    Repository::open(root)
+        .expect("repository")
+        .resolve(rev)
+        .expect("revision")
+        .commit_id()
+}
+
+#[test]
+fn worktrees_list_the_main_checkout_first_then_linked_ones_by_name() {
+    let directory = three_checkouts();
+    let root = fs::canonicalize(directory.path()).expect("root");
+    let agent = root.join(".claude/worktrees/agent-a");
+    let repository = Repository::open(&agent).expect("repository");
+
+    let worktrees = repository.worktrees().expect("worktrees");
+
+    let rows: Vec<_> = worktrees
+        .iter()
+        .map(|worktree| {
+            (
+                worktree.name(),
+                worktree.root().to_path_buf(),
+                worktree.branch(),
+                worktree.head().map(crate::ResolvedRevision::commit_id),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                None,
+                root.clone(),
+                Some("main"),
+                Some(commit(&root, "main"))
+            ),
+            (
+                Some("agent-a"),
+                agent.clone(),
+                Some("feat/toml-errors"),
+                Some(commit(&agent, "HEAD"))
+            ),
+            (
+                Some("codex-1"),
+                root.join(".codex/worktrees/codex-1"),
+                None,
+                Some(commit(&root, "main~1"))
+            ),
+        ]
+    );
+    assert!(worktrees[0].is_main());
+    assert_eq!(
+        worktrees[1].branch_ref(),
+        Some("refs/heads/feat/toml-errors")
+    );
+}
+
+#[test]
+fn a_removed_linked_folder_leaves_the_list() {
+    let directory = three_checkouts();
+    let root = directory.path();
+    fs::remove_dir_all(root.join(".codex/worktrees/codex-1")).expect("remove folder");
+
+    let names: Vec<_> = Repository::open(root)
+        .expect("repository")
+        .worktrees()
+        .expect("worktrees")
+        .iter()
+        .map(|worktree| worktree.name().map(str::to_owned))
+        .collect();
+
+    assert_eq!(names, [None, Some("agent-a".to_owned())]);
+}
+
+#[test]
+fn a_tag_wins_over_a_branch_of_the_same_name() {
+    let directory = three_checkouts();
+    let root = directory.path();
+    git(root, &["tag", "-a", "-m", "dual", "dual", "HEAD~1"]);
+    git(root, &["branch", "dual", "HEAD"]);
+    let repository = Repository::open(root).expect("repository");
+
+    let named = repository.resolve_named("dual").expect("dual");
+
+    assert_eq!(named.reference(), Some("refs/tags/dual"));
+    assert_eq!(named.revision().commit_id(), commit(root, "main~1"));
+    let branch = repository.resolve_named("refs/heads/dual").expect("branch");
+    assert_eq!(branch.reference(), Some("refs/heads/dual"));
+    assert_eq!(branch.revision().commit_id(), commit(root, "main"));
+}
+
+#[test]
+fn names_keep_the_full_reference_and_parents_resolve_inside_the_checkout() {
+    let directory = three_checkouts();
+    let root = directory.path();
+    git(root, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+    let agent = Repository::open(&root.join(".claude/worktrees/agent-a")).expect("agent-a");
+
+    let main = agent.resolve_named("main").expect("main");
+    let remote = agent.resolve_named("origin/main").expect("origin/main");
+    let parent = agent.resolve_named("HEAD~1").expect("HEAD~1");
+    let short = agent
+        .resolve_named(&commit(root, "main")[..8])
+        .expect("short id");
+
+    assert_eq!(main.reference(), Some("refs/heads/main"));
+    assert_eq!(remote.reference(), Some("refs/remotes/origin/main"));
+    assert_eq!(remote.revision().commit_id(), commit(root, "main~1"));
+    assert_eq!(parent.reference(), None);
+    assert_eq!(parent.revision().commit_id(), commit(root, "main"));
+    assert_eq!(short.reference(), None);
+    assert_eq!(short.revision().commit_id(), commit(root, "main"));
+}

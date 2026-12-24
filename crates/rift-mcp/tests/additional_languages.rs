@@ -235,7 +235,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
     let symbol = id;
     let read = call_retrying_acceptance(
         &client,
-        tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),
+        tool_request("symbols", &json!({"symbol":symbol,"max_results":4})),
     )
     .await?;
     let revision = &read["revision"];
@@ -244,7 +244,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         &client,
         tool_request(
             "symbols",
-            &json!({"fqdn":symbol, "page":2, "max_results":4, "revision":revision}),
+            &json!({"symbol":symbol, "page":2, "max_results":4}),
         ),
     )
     .await?;
@@ -271,7 +271,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         first["candidates"][0]["symbol"],
         next["candidates"][0]["symbol"]
     );
-    let syntax = workspace_client::syntax_rows(&client, symbol, revision.as_str()).await?;
+    let syntax = workspace_client::syntax_rows(&client, symbol, None).await?;
     let (head, tail) = (
         syntax_source_spans(&first["candidates"][0], &syntax)?,
         syntax_source_spans(&next["candidates"][0], &syntax)?,
@@ -295,7 +295,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
     let refused = client
         .call_tool(tool_request(
             "symbols",
-            &json!({"fqdn":symbol, "max_results":4,"revision":revision, "syntax":true}),
+            &json!({"symbol":symbol, "max_results":4, "syntax":true}),
         ))
         .await?;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");

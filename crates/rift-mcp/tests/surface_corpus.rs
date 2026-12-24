@@ -16,7 +16,7 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
-        ("change", json!({"from":{"revision":"HEAD"},"to":{}})),
+        ("change", json!({"from":"revision=HEAD"})),
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
@@ -98,10 +98,22 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
         ("search", json!({"language":"sparql", "query":"SELECT (BNODE() AS ?blank) (<urn:fixture:term> AS ?iri) (1 AS ?number) ('hello'@en AS ?language) WHERE {}"})),
         ("search", json!({"language":"sparql", "query":format!("SELECT ?index {{ VALUES ?index {{ {} }} }} ORDER BY ?index", (0..=rift_protocol::read::MAX_RESULTS_DEFAULT).map(|index| index.to_string()).collect::<Vec<_>>().join(" "))})),
     ]);
+    query_requests(requests)
+}
+
+fn query_requests(requests: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
     requests
         .into_iter()
         .map(|(name, request)| {
-            if name != "search" || request["language"] == "sparql" {
+            if name != "search" {
+                return (name, request);
+            }
+            if request["language"] == "sparql" {
+                let mut request = request;
+                request
+                    .as_object_mut()
+                    .expect("query object")
+                    .remove("language");
                 return (name, request);
             }
             let producer =
@@ -110,7 +122,10 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
                 .expect("static retrieval query");
             (
                 name,
-                serde_json::to_value(request).expect("query parameters serialize"),
+                serde_json::to_value(
+                    crate::workspace_client::query::tool_params(&request).expect("query context"),
+                )
+                .expect("query parameters serialize"),
             )
         })
         .collect()
@@ -144,17 +159,11 @@ pub(crate) async fn prepared_corpus(
             } else {
                 discovered_id(client, &discovery, &name, None).await?
             };
-            let context = (request["scope"] == "global").then(
-                || json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}),
-            );
             let object = request.as_object_mut().ok_or("corpus request object")?;
             for field in ["name", "scope", "packages"] {
                 object.remove(field);
             }
-            object.insert("fqdn".to_owned(), json!(id));
-            if let Some(context) = context {
-                object.insert("context".to_owned(), context);
-            }
+            object.insert("symbol".to_owned(), json!(id));
         }
         if *tool == "symbols"
             && let Some(name) = request["symbol_name"].as_str()
@@ -164,11 +173,19 @@ pub(crate) async fn prepared_corpus(
             let object = request.as_object_mut().ok_or("corpus request object")?;
             object.remove("symbol_name");
             object.remove("symbol_path");
-            object.insert("fqdn".to_owned(), json!(id));
+            object.insert("symbol".to_owned(), json!(id));
         }
         if matches!(*tool, "symbols" | "edges") {
-            let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
-            request["fqdn"] = crate::workspace_client::symbol_request(id)?["fqdn"].clone();
+            let id = request["symbol"]
+                .as_str()
+                .ok_or("observed internal symbol")?;
+            request["symbol"] = crate::workspace_client::symbol_request(id)?["symbol"].clone();
+            // A symbol read takes the commit as its context: `revision=main`.
+            let object = request.as_object_mut().ok_or("corpus request object")?;
+            if let Some(revision) = object.remove("revision") {
+                let reference = revision.as_str().ok_or("corpus revision reference")?;
+                object.insert("context".to_owned(), json!(format!("revision={reference}")));
+            }
         }
         if *tool == "flows" {
             for (field, name, path) in [
@@ -176,7 +193,7 @@ pub(crate) async fn prepared_corpus(
                 ("to", "callee", "traversal_callee.py"),
             ] {
                 let id = crate::workspace_client::captured_seed(client, name, path).await?;
-                request[field] = crate::workspace_client::symbol_request(&id)?["fqdn"].clone();
+                request[field] = crate::workspace_client::symbol_request(&id)?["symbol"].clone();
             }
         }
         if *tool == "search" {
@@ -216,7 +233,7 @@ async fn discovered_id(
     }
     let producer = serde_json::from_value(request.clone())?;
     let request = crate::workspace_client::query::retrieval(&producer)?;
-    let request = serde_json::to_value(request)?;
+    let request = serde_json::to_value(crate::workspace_client::query::tool_params(&request)?)?;
     let result = client
         .call_tool(
             rmcp::model::CallToolRequestParams::new("search")
@@ -420,27 +437,24 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
     vec![
         (
             "symbols",
-            json!({ "name": "beacon_one", "revision": "rift://revision/git/main" }),
+            json!({ "name": "beacon_one", "revision": "main" }),
         ),
         // An ancestry suffix names the fixture's baseline, one commit below `HEAD`.
         (
             "symbols",
-            json!({ "name": "beacon_one", "revision": "rift://revision/git/HEAD~1" }),
+            json!({ "name": "beacon_one", "revision": "HEAD~1" }),
         ),
-        (
-            "search",
-            json!({ "query": "beacon", "revision": "rift://revision/git/main" }),
-        ),
+        ("search", json!({ "query": "beacon", "revision": "main" })),
         (
             "symbols",
-            json!({ "symbol_name": "beacon_one", "revision": "rift://revision/git/main" }),
+            json!({ "symbol_name": "beacon_one", "revision": "main" }),
         ),
         (
             "flows",
             json!({
                 "from": TRAVERSAL_CALLER,
                 "to": TRAVERSAL_CALLEE,
-                "revision": "rift://revision/git/main"
+                "context": "revision=main"
             }),
         ),
     ]

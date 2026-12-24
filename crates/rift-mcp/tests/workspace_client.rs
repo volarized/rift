@@ -31,7 +31,7 @@ pub(crate) type ServedWorkspace = (
 
 /// Reads a discovered symbol address.
 pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
-    Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(id)?}))
+    Ok(json!({"symbol": rift_protocol::identity::SymbolAddress::parse(id)?}))
 }
 
 /// Selects a captured source of `id` in the project or profile `context` names.
@@ -42,7 +42,9 @@ pub(crate) fn symbol_source_request(
 ) -> TestResult<Value> {
     use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolNamespace};
     let mut request = symbol_request(id)?;
-    request["context"] = json!(context);
+    if let SymbolNamespace::ProfileLocal { name } = context {
+        request["context"] = json!(format!("profile={name}"));
+    }
     let (project, profile) = match context.clone() {
         SymbolNamespace::Local => ("local".into(), None),
         SymbolNamespace::NamedLocal { name } => (name, None),
@@ -72,10 +74,10 @@ pub(crate) async fn follow_release_symbol(
     range: std::ops::Range<u64>,
     text: &str,
 ) -> TestResult<Value> {
-    let fqdn = symbol_request(id)?["fqdn"].clone();
+    let fqdn = symbol_request(id)?["symbol"].clone();
     let read = call_retrying_acceptance(
         client,
-        tool_request("symbols", &json!({"fqdn": fqdn, "source": requested})),
+        tool_request("symbols", &json!({"symbol": fqdn, "source": requested})),
     )
     .await?;
     let answer = &read["symbols"][0];
@@ -361,9 +363,13 @@ pub(crate) async fn query_after_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     arguments: &rift_protocol::query::QueryParams,
 ) -> TestResult<Value> {
-    populated_answer(client, "search", &serde_json::to_value(arguments)?)
-        .await
-        .map(|(answer, _warnings)| answer)
+    populated_answer(
+        client,
+        "search",
+        &serde_json::to_value(query::tool_params(arguments)?)?,
+    )
+    .await
+    .map(|(answer, _warnings)| answer)
 }
 
 /// The settled answer and its request warnings from the server log.
@@ -588,7 +594,10 @@ pub(crate) async fn captured_seed(
     let request = query::declaration(name, path);
     let answer = call_retrying_acceptance(
         client,
-        tool_request("search", &serde_json::to_value(request)?),
+        tool_request(
+            "search",
+            &serde_json::to_value(query::tool_params(&request)?)?,
+        ),
     )
     .await?;
     let rows = query::rows(&answer)?;
@@ -713,6 +722,5 @@ pub(crate) async fn syntax_rows(
                 "syntax pages preserve state"
             );
         }
-        params.revision = Some(rift_protocol::revision::Revision::parse(revision)?);
     }
 }

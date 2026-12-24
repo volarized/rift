@@ -120,7 +120,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
     );
     assert_eq!(
         package.release().expect("release").to_string(),
-        "rift://revision/cargo/demo@1.0.0"
+        "pkg:cargo/demo@1.0.0"
     );
     let mut ranged = json.clone();
     ranged["version"] = serde_json::json!("^1.0");
@@ -135,7 +135,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
     ));
     assert_eq!(
         runtime.release().expect("release").to_string(),
-        "rift://revision/stdlib/cpython@3.12.9"
+        "pkg:stdlib/cpython@3.12.9"
     );
     let partial = RuntimeIdentity {
         runtime: "cpython".into(),
@@ -204,11 +204,11 @@ fn mcp_contexts_select_known_registries() {
         let context = serde_json::json!({"kind":"package","manager":"cargo","registry":registry,"name":"demo"});
         let symbol = serde_json::json!({"context":context,"fqdn":"rift://symbol/rust/demo#open"});
         assert_eq!(
-            serde_json::from_value::<crate::mcp_symbol::SymbolsParams>(symbol.clone()).is_ok(),
+            serde_json::from_value::<crate::mcp_symbol::SymbolsRequest>(symbol.clone()).is_ok(),
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<crate::mcp_edges::EdgesParams>(symbol).is_ok(),
+            serde_json::from_value::<crate::mcp_edges::EdgesRequest>(symbol).is_ok(),
             accepted
         );
         let flows = serde_json::json!({"context":context,"from":"rift://symbol/rust/demo#open","to":"rift://symbol/rust/demo#close"});
@@ -222,4 +222,54 @@ fn mcp_contexts_select_known_registries() {
             accepted
         );
     }
+}
+
+/// A context string selects its profile, or the served project for a worktree alone; a
+/// string naming what this read does not take is refused.
+#[test]
+fn mcp_context_string_selects_its_project_and_profile_or_the_served_project()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::mcp_context_namespace;
+
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("worktree=agent-a"))?,
+        SymbolNamespace::Local
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("worktree=.&profile=docs"))?,
+        SymbolNamespace::ProfileLocal {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("project=docs-site"))?,
+        SymbolNamespace::NamedLocal {
+            name: "docs-site".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("project=docs-site&profile=docs"))?,
+        SymbolNamespace::NamedProfileLocal {
+            project: "docs-site".to_owned(),
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        mcp_context_namespace(serde_json::json!("project=local&profile=docs"))?,
+        SymbolNamespace::ProfileLocal {
+            name: "docs".to_owned()
+        }
+    );
+    for (context, key) in [
+        ("worktree=agent-a&revision=main", "revision"),
+        ("staged=true", "staged"),
+        ("package=pkg:cargo/serde@1.0.228", "package"),
+    ] {
+        let refusal = mcp_context_namespace(serde_json::json!(context))
+            .err()
+            .ok_or("a context naming what the read does not take is refused")?;
+        assert_eq!(refusal.slug().as_str(), "rift.server.context_invalid");
+        assert!(refusal.to_string().contains(key), "{refusal}");
+    }
+    Ok(())
 }

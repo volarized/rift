@@ -456,8 +456,7 @@ fn a_history_hit_names_the_last_revision_that_held_it() {
     let hit = SearchHit {
         matched_by: vec![MatchedField::History],
         last_revision: Some(
-            Revision::parse("rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1")
-                .expect("a commit revision"),
+            Revision::parse("1f2080e49da12fee4431e6872630509355cd62d1").expect("a commit revision"),
         ),
         ..placed_symbol_hit(symbol(Some(A_ID), "A"))
     };
@@ -800,7 +799,7 @@ fn every_exceptional_fact_is_written_in_order() {
         &[
             "1 result",
             "\tstruct A",
-            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency pkg:cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\trift://symbol/rust/app/a#A",
         ],
     );
@@ -884,7 +883,7 @@ fn the_origin_is_written_only_when_it_is_not_the_project_default() {
             }),
             source_kind: SourceKind::Authored,
         }),
-        "stdlib rift://revision/stdlib/rustc@1.98.1"
+        "stdlib pkg:stdlib/rustc@1.98.1"
     );
     assert_eq!(
         facts(SymbolOrigin {
@@ -1712,7 +1711,7 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
             "",
             "\t\t↳ constructs (providers: static)",
             "\t\t\tstruct Config",
-            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency pkg:cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\t\t\tat rift://symbol/rust/serde#Config",
             "\t\t\tSettings of a run.",
             "\t\t\tmodified | rift://source?namespace=local&path=old/lib.rs | rift://source?namespace=local&path=new/lib.rs",
@@ -2570,8 +2569,7 @@ fn syntax_fixture() -> SyntaxFixture {
     SyntaxFixture {
         fqdn: SymbolAddress::parse("rift://symbol/rust/app/config#Config")
             .expect("canonical symbol FQDN"),
-        revision: Revision::parse("rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123")
-            .expect("tree revision"),
+        revision: Revision::parse("4e1b6c1ab5d6ddbd.1764460800000123").expect("tree revision"),
         declarations: vec![rift_protocol::read::SourceExcerpt {
             span: rift_protocol::read::SourceUnitSpan {
                 unit: SourceAddress::local_file("src/config.rs").expect("local file"),
@@ -2592,7 +2590,7 @@ fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
     };
     let limits = GraphLimits::default();
     let mut dataset = GraphDataset::builder(limits);
-    let revision = RevisionIri::parse(&fixture.revision.to_string()).expect("syntax revision");
+    let revision = RevisionIri::of(&fixture.revision).expect("syntax revision");
     let count = fixture.read.syntax.as_ref().map_or(0, Vec::len);
     for declaration in &fixture.declarations {
         dataset
@@ -2627,6 +2625,7 @@ fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
     );
     assert!(bindings.iter().all(|row| row.contains_key("source")));
     QueryReadResult::Results(Box::new(QueryResult {
+        context: None,
         answer,
         view: None,
         pagination: Some(Pagination::new(1, count as u64, count as u64)),
@@ -2662,6 +2661,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
         })
         .collect();
     rift_protocol::mcp_symbol::SymbolsResult {
+        context: None,
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![SymbolCandidatesResult {
             fqdn: fixture.fqdn.clone(),
@@ -3151,6 +3151,7 @@ fn local_symbols_render_plural_sources_with_one_based_pages() {
         let rift_protocol::symbol_read::SymbolCandidatesResult { pagination, .. } = &mut candidate;
         pagination.page = page;
         let answer = rift_protocol::mcp_symbol::SymbolsResult {
+            context: None,
             revision: tree_revision(),
             symbols: vec![candidate],
             warnings: Vec::new(),
@@ -3216,6 +3217,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     let address = |value: &str| SymbolAddress::parse(value).expect("public address");
     let source = |value: &str| SourceAddress::parse(value).expect("source address");
     let answer = EdgesResult {
+        context: None,
         revision: tree_revision(),
         symbols: vec![
             SymbolEdgesResult {
@@ -3324,6 +3326,7 @@ fn unavailable_search(
 #[test]
 fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
     let mut answer = rift_protocol::mcp_symbol::SymbolsResult {
+        context: None,
         revision: tree_revision(),
         symbols: vec![candidate_example(
             "rift://source?namespace=local&path=a.rs#0-9",
@@ -3381,18 +3384,24 @@ fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
         (Some("imports"), "rift://symbol/rust/app/io#read"),
         (None, "rift://symbol/rust/app/io#close"),
     ];
-    super::flow::chain(&mut out, 3, "rift://symbol/rust/app#main", hops.into_iter())
-        .expect("flow renders");
+    super::flow::chain(
+        &mut out,
+        3,
+        None,
+        "rift://symbol/rust/app#main",
+        hops.into_iter(),
+    )
+    .expect("flow renders");
     assert_eq!(
         out.finish(),
         text(&[
             "flow 3 (5 hops):",
-            "\trift://symbol/rust/app#main",
-            "\t↳ [calls] rift://symbol/rust/app#run",
-            "\t↳ [has_type] rift://symbol/rust/app#Config",
-            "\t↳ [extends] rift://symbol/rust/app#Base",
-            "\t↳ [imports] rift://symbol/rust/app/io#read",
-            "\t↳ [edge] rift://symbol/rust/app/io#close",
+            "rift://symbol/rust/app#main",
+            "↳ [calls] rift://symbol/rust/app#run",
+            "↳ [has_type] rift://symbol/rust/app#Config",
+            "↳ [extends] rift://symbol/rust/app#Base",
+            "↳ [imports] rift://symbol/rust/app/io#read",
+            "↳ [edge] rift://symbol/rust/app/io#close",
         ])
     );
 }
@@ -3404,7 +3413,9 @@ fn walked_flows(
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Flows {
-        next_cursor: None,
+        context: None,
+        page: 1,
+        more: false,
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
@@ -3451,13 +3462,13 @@ fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
         &answer,
         &[
             "flow 1 (1 hop):",
-            "\trift://symbol/rust/example_project/config#load_default_config",
-            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "rift://symbol/rust/example_project/config#load_default_config",
+            "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
             "",
             "flow 2 (2 hops):",
-            "\trift://symbol/rust/example_project/config#load_default_config",
-            "\t↳ [references] rift://symbol/rust/example_project/config#load_config",
-            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "rift://symbol/rust/example_project/config#load_default_config",
+            "↳ [references] rift://symbol/rust/example_project/config#load_config",
+            "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
             "commit 1f2080e4",
         ],
     );
@@ -3470,6 +3481,7 @@ fn unavailable_flows(
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
     FlowsToolResult::Unavailable {
+        context: None,
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
@@ -3559,4 +3571,173 @@ fn empty_documentation_keeps_the_candidate_symbol_label() {
     let text = rendered(&candidate);
     assert!(text.contains("struct A;"), "{text}");
     assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
+}
+
+/// An answer context with the value `value` in the main or the agent-a worktree.
+fn answer_context(value: &str) -> rift_protocol::context::AnswerContext {
+    let value = rift_protocol::context::ReadContext::parse(value).expect("a context value");
+    let worktree = if value.reads_main_worktree() {
+        "/work/example-project"
+    } else {
+        "/work/example-project/.claude/worktrees/agent-a"
+    };
+    rift_protocol::context::AnswerContext {
+        value,
+        worktree: worktree.to_owned(),
+        branch: None,
+        head: None,
+        reference: None,
+        commit: None,
+    }
+}
+
+/// The five tabs of the mocks context line: the requested context, the address an element
+/// starts with, and the context line under it.
+const CONTEXT_TABS: [(&str, &str, &str); 5] = [
+    (
+        "worktree=.",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=. (main worktree)",
+    ),
+    (
+        "worktree=agent-a",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=agent-a",
+    ),
+    (
+        "revision=main",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=.&revision=main (main worktree)",
+    ),
+    (
+        "worktree=agent-a&revision=HEAD~1",
+        "rift://symbol/rust/example_project/config#load_config",
+        "context: worktree=agent-a&revision=HEAD~1",
+    ),
+    (
+        "package=pkg:cargo/serde@1.0.228",
+        "rift://symbol/rust/serde#Serialize",
+        "context: worktree=.&package=pkg:cargo/serde@1.0.228 (main worktree)",
+    ),
+];
+
+/// Asserts that `text` starts with the element head `head`, the context line `line` and one
+/// empty line, and that the content after them starts at the left margin.
+fn assert_element_head(tool: &str, text: &str, head: &str, line: &str) {
+    let prefix = format!("{head}\n{line}\n\n");
+    assert!(text.starts_with(&prefix), "{tool}: {text}");
+    let content = &text[prefix.len()..];
+    assert!(
+        !content.is_empty() && !content.starts_with(char::is_whitespace),
+        "{tool}: content from the left margin: {text}"
+    );
+}
+
+#[test]
+fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
+    use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep};
+    use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
+    use rift_protocol::read::ExactKind;
+
+    for (value, head, line) in CONTEXT_TABS {
+        let context = answer_context(value);
+        assert_eq!(
+            rift_protocol::context::ReadContext::parse(line).expect("the line parses"),
+            context.value,
+            "{line}"
+        );
+        let pagination = json!({"page": 1, "pages": 1, "max_results": 10, "total": 1});
+
+        let mut symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
+            "revision": "aaaaaaaaaaaaaaaa.1",
+            "symbols": [{"fqdn": head, "candidates": [], "pagination": pagination}],
+        }))
+        .expect("a symbols answer");
+        symbols.context = Some(context.clone());
+        let symbol_text = rendered(&symbols);
+        assert_element_head("symbols", &symbol_text, head, line);
+        assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources 1/1:\n"));
+
+        let mut edges: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(json!({
+            "revision": "aaaaaaaaaaaaaaaa.1",
+            "symbols": [{
+                "fqdn": head,
+                "candidates": [],
+                "pagination": {"page": 1, "pages": 2, "max_results": 1, "total": 2},
+            }],
+        }))
+        .expect("an edges answer");
+        edges.context = Some(context.clone());
+        assert_element_head("edges", &rendered(&edges), head, line);
+
+        let step = |name: &str, kind: Option<&str>| CandidateFlowStep {
+            symbol: config_address(name),
+            kind: kind.map(|kind| ExactKind(kind.to_owned())),
+            source: None,
+            binding: None,
+        };
+        let mut flows = walked_flows(vec![CandidateFlow {
+            steps: vec![
+                step("load_default_config", None),
+                step("parse_config", Some("calls")),
+            ],
+        }]);
+        *flows.context_mut() = Some(context.clone());
+        let flow_text = rendered(&flows);
+        assert_element_head("flows", &flow_text, "flow 1 (1 hop):", line);
+        assert_eq!(
+            flow_text,
+            text(&[
+                "flow 1 (1 hop):",
+                line,
+                "",
+                "rift://symbol/rust/example_project/config#load_default_config",
+                "↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+                "commit 1f2080e4",
+            ])
+        );
+        let mut empty = walked_flows(Vec::new());
+        *empty.context_mut() = Some(context.clone());
+        let no_flow = "no flow from rift://symbol/rust/example_project/config#load_default_config \
+                       to rift://symbol/rust/example_project/config#parse_config";
+        assert_element_head("no flow", &rendered(&empty), no_flow, line);
+
+        let search: crate::output::QueryOutput = QueryReadResult::Results(Box::new(QueryResult {
+            context: Some(context.clone()),
+            answer: QueryAnswer::Boolean { value: true },
+            view: None,
+            pagination: None,
+            revision: None,
+            warnings: Vec::new(),
+        }))
+        .into();
+        assert_element_head("search", &rendered(&search), "row 1 | page 1/1", line);
+        let json = serde_json::to_value(&search).expect("search JSON");
+        assert_eq!(
+            json["context"],
+            serde_json::to_value(&context).expect("context JSON")
+        );
+    }
+}
+
+#[test]
+fn a_change_answer_names_both_states_under_its_title() {
+    let answer = rift_protocol::change::ChangeResult {
+        from: Some(answer_context("revision=HEAD")),
+        to: Some(answer_context("worktree=.")),
+        changes: Vec::new(),
+        pagination: rift_protocol::read::Pagination {
+            page: 1,
+            pages: 0,
+            max_results: 10,
+            total: 0,
+        },
+    };
+
+    let text = super::text_of(&answer).expect("change text");
+
+    assert_eq!(
+        text,
+        "0 results\nfrom: worktree=.&revision=HEAD (main worktree)\nto: worktree=. (main worktree)\n\n"
+    );
 }

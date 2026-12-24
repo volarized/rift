@@ -602,21 +602,23 @@ async fn repository_beacon(
         matches!(row.get("kind"), Some(RdfTerm::Literal { value, .. }) if value == "function"),
         "{answer}"
     );
-    let Some(RdfTerm::Iri { value: revision }) = row.get("revision") else {
+    let Some(RdfTerm::Literal {
+        value: revision, ..
+    }) = row.get("revision")
+    else {
         return Err("captured revision".into());
     };
-    let mut request = crate::workspace_client::symbol_source_request(
+    let request = crate::workspace_client::symbol_source_request(
         identity,
         &rift_protocol::identity::SymbolNamespace::Local,
         "lib.rs",
     )?;
-    request["revision"] = serde_json::json!(revision);
     let lookup = harness::proxied_result(client, "symbols", &request)
         .await?
         .structured_content
         .ok_or("candidate result")?;
     let candidate = &lookup["symbols"][0]["candidates"][0];
-    assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{lookup}");
+    assert_eq!(candidate["symbol"]["fqdn"], request["symbol"], "{lookup}");
     assert_eq!(candidate["symbol"]["name"], "beacon", "{lookup}");
     assert_eq!(lookup["revision"], revision.as_str(), "{lookup}");
     let [declaration] = candidate["sources"]

@@ -282,7 +282,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         let request = crate::workspace_client::symbol_source_request(&id, &context, source_path)?;
         let answer = proxied_call(&client, "symbols", &request).await?;
         let candidate = &answer["candidates"][0];
-        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{answer}");
+        assert_eq!(candidate["symbol"]["fqdn"], request["symbol"], "{answer}");
         assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
         let expected = container.map(|path| format!("rift://symbol/{path}"));
         let enclosing = proxied_call(
@@ -347,7 +347,7 @@ async fn declaration_pages(
     let query = format!(
         "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
     );
-    let syntax_request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
+    let syntax_request = json!({"query":query,"page":1,"max_results":1});
     let syntax = proxied_call(client, "search", &syntax_request).await?;
     assert_eq!(syntax["pagination"], selected["pagination"]);
     assert_eq!(syntax["revision"], revision);
@@ -361,7 +361,6 @@ async fn declaration_pages(
         (
             "symbols",
             {
-                request["revision"] = json!(revision);
                 request["page"] = json!(2);
                 request
             },
@@ -369,7 +368,7 @@ async fn declaration_pages(
         ),
         (
             "search",
-            json!({"query":query,"revision":revision,"page":2,"max_results":1}),
+            json!({"query":query,"page":2,"max_results":1}),
             "bindings",
         ),
     ] {

@@ -22,6 +22,7 @@ use super::RiftProxy;
 mod read;
 #[cfg(test)]
 pub(in crate::proxy) use read::dispatch_symbols_request;
+pub(in crate::proxy) use read::{candidate_route, restore_owner};
 
 #[derive(Debug)]
 pub(super) enum CandidateAnswer {

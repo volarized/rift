@@ -1,6 +1,65 @@
 error_namespace! {
     server;
 
+    context_invalid {
+        message = "context is not key=value pairs joined by &: key {key}, violation {violation}",
+        action = "correct the reported key and resend the request",
+        fields = {
+            key: required(string),
+            violation: required(string),
+        },
+    }
+
+    context_key_unknown {
+        message = "context has no key {key}; the keys are {keys}",
+        action = "name what to read with the keys worktree, revision, staged, package, project and profile, then resend the request",
+        fields = {
+            key: required(string),
+            keys: required(string),
+        },
+    }
+
+    context_profile_unknown {
+        message = "context names profile {profile}, which rift.toml does not define; the profiles are {profiles}",
+        action = "name a profile from the [profiles] table of rift.toml, or leave profile out, and resend the request",
+        fields = {
+            profile: required(string),
+            profiles: required(string),
+        },
+    }
+
+    context_project_unknown {
+        message = "There is no project {project} registered in rift.toml. Registered projects are:\n\n{projects}",
+        action = "pass one of the listed context values, or leave project out for the served project, and resend the request",
+        fields = {
+            project: required(string),
+            projects: required(string),
+        },
+    }
+
+    context_revision_range {
+        message = "context revision {revision} is a range, not one commit",
+        action = "pass one commit in revision; the change tool compares two contexts",
+        fields = {
+            revision: required(string),
+        },
+    }
+
+    context_staged_with_revision {
+        message = "context names staged=true and revision; the staged files and a commit are two places",
+        action = "pass staged=true or revision, not both, and resend the request",
+        fields = {},
+    }
+
+    context_worktree_unknown {
+        message = "There is no worktree {worktree} in this repository. Available worktrees are:\n\n{worktrees}",
+        action = "pass one of the listed context values and resend the request",
+        fields = {
+            worktree: required(string),
+            worktrees: required(string),
+        },
+    }
+
     read_cancelled {
         message = "workspace read was cancelled",
         action = "resend the request if the result is still needed",

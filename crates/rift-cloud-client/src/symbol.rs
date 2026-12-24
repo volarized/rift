@@ -4,7 +4,7 @@ use crate::{
 };
 use rift_error::RiftError;
 use rift_protocol::{
-    mcp_symbol::{SymbolsParams, SymbolsResult},
+    mcp_symbol::{SymbolsRequest, SymbolsResult},
     symbol_read::SymbolSourceInclude,
 };
 
@@ -18,7 +18,7 @@ impl GlobalClient {
     /// Cancellation drops the request without changing its publication.
     pub async fn symbols_with_evidence(
         &self,
-        request: &SymbolsParams,
+        request: &SymbolsRequest,
     ) -> Result<rift_protocol::context::PublicationRead<SymbolsResult>, RiftError> {
         if !self.inner.enabled {
             return Err(failure::configuration_invalid(
@@ -102,7 +102,7 @@ fn metadata_fits(result: &SymbolsResult, maximum: usize) -> bool {
         .is_some()
 }
 
-fn validate_request(request: &SymbolsParams) -> Result<(), RiftError> {
+fn validate_request(request: &SymbolsRequest) -> Result<(), RiftError> {
     if !(1..=rift_protocol::symbol_read::SYMBOL_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "symbols",

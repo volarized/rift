@@ -161,7 +161,7 @@ async fn a_source_outside_the_symbol_is_invalid_request() -> TestResult {
             client
                 .call_tool(workspace_client::tool_request(
                     tool,
-                    &json!({"fqdn": FLOW_ENTRY, "source": source}),
+                    &json!({"symbol": FLOW_ENTRY, "source": source}),
                 ))
                 .await,
         )?;
@@ -221,8 +221,7 @@ async fn a_failed_flow_read_is_temporarily_unavailable() -> TestResult {
                 &json!({
                     "from": "rift://symbol/rust/demo#helper_beacon",
                     "to": "rift://symbol/rust/demo#beacon",
-                    "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
-                    "revision": "rift://revision/cargo/demo@1.0.0",
+                    "context": "package=pkg:cargo/demo@1.0.0",
                 }),
             ))
             .await,
@@ -279,9 +278,11 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
         ("search", json!({ "query": "" })),
         (
             "search",
-            serde_json::to_value(query::retrieval(&serde_json::from_value(json!({
-                "query": "beacon", "paths": { "include": ["[unclosed"] }
-            }))?)?)?,
+            serde_json::to_value(query::tool_params(&query::retrieval(
+                &serde_json::from_value(json!({
+                    "query": "beacon", "paths": { "include": ["[unclosed"] }
+                }))?,
+            )?)?)?,
         ),
         ("symbols", json!({ "name": "beacon", "max_results": 0 })),
         ("symbols", json!({ "path": "missing.rs", "position": 0 })),
@@ -289,19 +290,18 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
             "symbols",
             json!({ "name": "beacon", "include": {"history": true} }),
         ),
-        (
-            "symbols",
-            json!({ "name": "beacon", "revision": "rift://revision/git/main" }),
-        ),
+        ("symbols", json!({ "name": "beacon", "revision": "main" })),
         (
             "search",
-            serde_json::to_value(query::retrieval(&serde_json::from_value(json!({
-                "query": "beacon", "revision": "rift://revision/git/main"
-            }))?)?)?,
+            serde_json::to_value(query::tool_params(&query::retrieval(
+                &serde_json::from_value(json!({
+                    "query": "beacon", "revision": "main"
+                }))?,
+            )?)?)?,
         ),
         (
             "symbols",
-            json!({ "path": "lib.rs", "position": 0, "revision": "rift://revision/git/HEAD~1" }),
+            json!({ "path": "lib.rs", "position": 0, "revision": "HEAD~1" }),
         ),
     ];
     for (tool, request) in failing_requests {
@@ -368,7 +368,7 @@ async fn observed_symbol_call(
     let (client, server_task) = workspace_client::served_root(root).await?;
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
     let internal = rift_protocol::identity::SymbolAddress::parse(&id)?;
-    request["fqdn"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
+    request["symbol"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
         &internal.language(),
         &internal.path(),
     )?)?;
@@ -415,11 +415,9 @@ async fn revision_read_without_a_repository_names_the_remedy() -> TestResult {
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
-    let failure = failing_observed_symbol_error(
-        directory.path(),
-        json!({ "revision": "rift://revision/git/main" }),
-    )
-    .await?;
+    let failure =
+        failing_observed_symbol_error(directory.path(), json!({ "context": "revision=main" }))
+            .await?;
     assert_eq!(failure.code, ErrorCode::CapabilityUnavailable);
     assert_eq!(failure.retry, RetryDirective::OperatorAction);
     let message = &failure.message;
@@ -493,11 +491,12 @@ async fn revision_read_with_history_disabled_is_refused() -> TestResult {
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
-    let failure = failing_observed_symbol_error(
-        directory.path(),
-        json!({ "revision": "rift://revision/git/main" }),
-    )
-    .await?;
+    // A revision resolves inside Git, so the fixture commits its files on `main`.
+    rift_history::fixture::init(directory.path());
+    rift_history::fixture::commit_all(directory.path(), "head");
+    let failure =
+        failing_observed_symbol_error(directory.path(), json!({ "context": "revision=main" }))
+            .await?;
     assert_eq!(failure.code, ErrorCode::CapabilityUnavailable);
     let message = &failure.message;
     assert!(
@@ -568,14 +567,12 @@ async fn package_and_runtime_pages_are_checked_before_release_selection() -> Tes
         workspace_client::served_workspace(&[], Some(configuration)).await?;
     let selections = [
         json!({
-            "fqdn": "rift://symbol/rust/demo#beacon",
-            "context": {"kind": "package", "manager": "cargo", "registry": "crates.io", "name": "demo"},
-            "revision": "rift://revision/cargo/demo@1.0.0",
+            "symbol": "rift://symbol/rust/demo#beacon",
+            "context": "package=pkg:cargo/demo@1.0.0",
         }),
         json!({
-            "fqdn": "rift://symbol/python/os#getcwd",
-            "context": {"kind": "runtime", "runtime": "cpython"},
-            "revision": "rift://revision/stdlib/cpython@3.12.9",
+            "symbol": "rift://symbol/python/os#getcwd",
+            "source": "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&key=os.getcwd",
         }),
     ];
     for tool in ["symbols", "edges"] {

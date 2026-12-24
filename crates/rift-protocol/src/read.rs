@@ -1871,9 +1871,9 @@ pub struct SymbolHistory {
 }
 
 /// One edge from a symbol in its history. Every commit edge names the commit as a
-/// `rift://revision/git/<commit>` revision. Every release edge names the release as a
-/// `rift://revision/<authority>/<name>@<version>` or
-/// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's namespace.
+/// complete commit id. Every release edge names the release as a
+/// `pkg:<authority>/<name>@<version>` or
+/// `pkg:stdlib/<runtime>@<version>` revision of the symbol's namespace.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "edge", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryEdge {
@@ -1983,7 +1983,7 @@ impl SymbolHistory {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryCommit {
-    /// The commit, as `rift://revision/git/<commit>`.
+    /// The commit, as its complete commit id.
     pub revision: crate::revision::Revision,
     /// Where the declaration lived at that commit.
     pub path: ProjectPath,

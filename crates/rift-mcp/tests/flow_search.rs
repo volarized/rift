@@ -210,6 +210,21 @@ async fn flows_tool_lists_every_path_through_a_branching_pair() -> TestResult {
             "{refused:?}"
         );
     }
+    for (page, largest) in [(0, 33), (34, 33)] {
+        let refused = client
+            .call_tool(workspace_client::tool_request(
+                "flows",
+                &serde_json::json!({ "from": entry, "to": finish, "max_results": 32, "page": page }),
+            ))
+            .await?;
+        assert_eq!(refused.is_error, Some(true), "{page}: {refused:?}");
+        assert!(
+            format!("{refused:?}").contains(&format!(
+                "expected a page from 1 to {largest} for max_results 32, received {page}"
+            )),
+            "{refused:?}"
+        );
+    }
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -412,7 +427,7 @@ async fn static_rust_reads_steps_across_pages() -> TestResult {
     };
     let first = query_after_population(&client, &parameters).await?;
     assert_steps(&first, &[(0, entry.as_str()), (1, middle.as_str())])?;
-    let request = workspace_client::query::result_page(&parameters, &first, 2)?;
+    let request = workspace_client::query::result_page(&parameters, 2);
     let next = query_after_population(&client, &request).await?;
     assert_steps(&next, &[(2, finish.as_str())])?;
     assert_eq!(rows(&first)?[0]["flow"], rows(&next)?[0]["flow"]);
@@ -456,9 +471,12 @@ async fn static_rust_flows_and_counts_use_the_captured_calls() -> TestResult {
     let (_fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
-    let (partial, warnings) =
-        workspace_client::populated_answer(&client, "search", &serde_json::to_value(flows(""))?)
-            .await?;
+    let (partial, warnings) = workspace_client::populated_answer(
+        &client,
+        "search",
+        &serde_json::to_value(workspace_client::query::tool_params(&flows(""))?)?,
+    )
+    .await?;
     assert_steps(&partial, &[(0, entry.as_str()), (1, middle.as_str())])?;
     assert!(
         warnings

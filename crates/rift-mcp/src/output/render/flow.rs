@@ -1,17 +1,18 @@
-//! The lines of one flow: a numbered title that counts its hops, then each step in call order.
+//! The lines of one flow: a numbered title that counts its hops, the context line of the
+//! answer and one empty line, then each step in call order from the left margin.
 //!
-//! The first step is one entry. Each further step is one entry led by `↳ [kind]`, the wire name of
+//! The first step is one line. Each further step is one line led by `↳ [kind]`, the wire name of
 //! the kind of the edge that leads to it from the step before, or `↳ [edge]` when the answer
 //! names no kind for that edge.
 
 use super::layout;
-use crate::output::text::{TextError, TextWriter};
+use crate::output::text::{TextError, TextWriter, visible};
 
 /// Label of a hop whose edge kind the answer does not name.
 const UNNAMED_EDGE: &str = "edge";
 
-/// Writes flow `number` from `first` through `hops`, each hop the kind of the edge that reaches a
-/// step, when known, and that step.
+/// Writes flow `number` read in `context` from `first` through `hops`, each hop the kind of the
+/// edge that reaches a step, when known, and that step.
 ///
 /// # Errors
 ///
@@ -19,20 +20,22 @@ const UNNAMED_EDGE: &str = "edge";
 pub(super) fn chain<'a, I>(
     out: &mut TextWriter,
     number: usize,
+    context: Option<&rift_protocol::context::AnswerContext>,
     first: &str,
     hops: I,
 ) -> Result<(), TextError>
 where
     I: ExactSizeIterator<Item = (Option<&'a str>, &'a str)>,
 {
-    out.raw_line(
-        0,
+    layout::element(
+        out,
         &format!("flow {number} ({}):", layout::counted(hops.len(), "hop")),
+        &layout::context_label(context),
     )?;
-    layout::entry(out, 0, first)?;
+    out.raw_line(0, &visible(first))?;
     for (kind, step) in hops {
         let kind = kind.unwrap_or(UNNAMED_EDGE);
-        layout::entry(out, 0, &format!("↳ [{kind}] {step}"))?;
+        out.raw_line(0, &visible(&format!("↳ [{kind}] {step}")))?;
     }
     Ok(())
 }
@@ -46,6 +49,7 @@ where
 pub(super) fn candidate(
     out: &mut TextWriter,
     number: usize,
+    context: Option<&rift_protocol::context::AnswerContext>,
     flow: &rift_protocol::mcp_flows::CandidateFlow,
 ) -> Result<(), TextError> {
     let labels = flow
@@ -65,7 +69,7 @@ pub(super) fn candidate(
             label.as_str(),
         )
     });
-    chain(out, number, first, hops)
+    chain(out, number, context, first, hops)
 }
 
 /// The text of one requested endpoint: its address, or its symbol address and source.

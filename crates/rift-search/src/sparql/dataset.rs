@@ -32,27 +32,67 @@ pub(super) type ChoiceGraphs = BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode
 const SYMBOL_PREFIX: &str = "rift://symbol/";
 /// IRI prefix of a source file address.
 const SOURCE_UNIT_PREFIX: &str = rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
-/// IRI prefix of a revision identity.
-const REVISION_PREFIX: &str = "rift://revision/";
-/// IRI prefix of a git commit revision, which the dataset also types `Commit`.
-const COMMIT_PREFIX: &str = "rift://revision/git/";
+/// Prefix of the graph node of a git commit, which the dataset also types `Commit`. An answer
+/// prints the commit id alone.
+const COMMIT_PREFIX: &str = "urn:rift:commit:";
+/// Prefix of the graph node of a served working tree. An answer prints `<origin>.<serial>` alone.
+const TREE_PREFIX: &str = "urn:rift:tree:";
 
-/// One revision a history or dependency fact names: `rift://revision/git/<commit sha>`, a
-/// package or runtime release, or a served working tree.
+/// What an answer prints for the graph node `iri` of a commit or a served working tree: the
+/// commit id or `<origin>.<serial>`. A release node is its Package URL and prints as written.
+pub(super) fn revision_spelling(iri: &str) -> Option<&str> {
+    iri.strip_prefix(COMMIT_PREFIX)
+        .or_else(|| iri.strip_prefix(TREE_PREFIX))
+}
+
+/// The graph node of one revision a history or dependency fact names: a commit, a package or
+/// runtime release, or a served working tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevisionIri(NamedNode);
 
 impl RevisionIri {
-    /// Accepts `value` as a revision IRI.
+    /// The graph node of `revision`. A release is its Package URL, such as
+    /// `pkg:cargo/demo@1.0.0`.
     ///
     /// # Errors
     ///
-    /// Returns `graph_identity_invalid` when `value` is no IRI under `rift://revision/`.
-    pub fn parse(value: &str) -> Result<Self, RiftError> {
-        identity_iri(value, REVISION_PREFIX).map(Self)
+    /// Returns `graph_identity_invalid` when the revision does not spell an IRI.
+    pub fn of(revision: &rift_protocol::revision::Revision) -> Result<Self, RiftError> {
+        use rift_protocol::revision::RevisionPoint;
+        let value = match revision.point() {
+            RevisionPoint::Commit(id) | RevisionPoint::Reference(id) => {
+                format!("{COMMIT_PREFIX}{id}")
+            }
+            RevisionPoint::Tree(tree) => format!("{TREE_PREFIX}{tree}"),
+            RevisionPoint::Release(..) => revision.to_string(),
+        };
+        match NamedNode::new(value) {
+            Ok(node) => Ok(Self(node)),
+            Err(_) => errors::search::graph_identity_invalid()
+                .identity(revision.to_string())
+                .expected("a commit id, a Package URL or a served working tree")
+                .fail(),
+        }
     }
 
-    /// The IRI as written.
+    /// The revision this graph node stands for.
+    ///
+    /// # Errors
+    ///
+    /// Returns `read_invalid` when the node spells no revision.
+    pub fn revision(&self) -> Result<rift_protocol::revision::Revision, RiftError> {
+        use rift_protocol::revision::Revision;
+        let value = self.as_str();
+        if let Some(commit) = value.strip_prefix(COMMIT_PREFIX) {
+            return Revision::parse(commit);
+        }
+        match value.strip_prefix(TREE_PREFIX) {
+            Some(tree) => Revision::tree(tree),
+            None => Revision::parse(value),
+        }
+    }
+
+    /// The graph node as written.
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -357,7 +397,7 @@ impl GraphDatasetBuilder {
             self.insert(GraphFact::History {
                 symbol: &history.symbol,
                 event,
-                revision: &RevisionIri::parse(&revision.to_string())?,
+                revision: &RevisionIri::of(revision)?,
             })?;
         }
         Ok(())

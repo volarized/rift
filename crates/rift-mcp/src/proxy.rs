@@ -26,12 +26,12 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::{ProductIdentity, ServerLock};
 use rmcp::model::CallToolRequest;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, Implementation,
-    ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod, ListResourceTemplatesResult,
-    ListResourcesRequest, ListResourcesRequestMethod, ListResourcesResult, ListToolsRequest,
-    ListToolsRequestMethod, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
-    ServerPeerInfo, ServerResult,
+    CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, GetExtensions as _,
+    Implementation, ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod,
+    ListResourceTemplatesResult, ListResourcesRequest, ListResourcesRequestMethod,
+    ListResourcesResult, ListToolsRequest, ListToolsRequestMethod, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RequestContext, RoleClient, RoleServer, RunningService,
@@ -64,6 +64,7 @@ use crate::spawn::{
 use crate::validation::ConfigurationState;
 
 mod candidates;
+mod change;
 mod identity;
 pub(crate) use identity::backend_owner;
 mod query;
@@ -72,6 +73,7 @@ mod http_client;
 mod projects;
 mod source;
 pub(crate) use candidates::captured_expiry;
+use http_client::WorktreeRoute;
 pub(crate) use http_client::encode_bounded;
 
 /// Bound on one upstream connect-and-initialize attempt.
@@ -79,6 +81,64 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Allowance past the server's own request bounds for its answer to be
 /// rendered and to travel back to the proxy.
 const FORWARD_ANSWER_GRACE: Duration = Duration::from_secs(10);
+
+tokio::task_local! {
+    /// The worktree the context of the `tools/call` being served names: every request the
+    /// call forwards through the proxy that resolved it reads that worktree.
+    static CALL_ROUTE: CallRoute;
+}
+
+/// The root one `tools/call` reads, and the root of the proxy that forwards it there:
+/// the primary project for a worktree, the profile's backend for a profile, and none for
+/// a profile the starting checkout does not serve, which the call's backend refuses.
+#[derive(Clone, Debug)]
+struct CallRoute {
+    forwarded_by: Option<Arc<Path>>,
+    route: WorktreeRoute,
+}
+
+/// The route to the root `context` names in the repository that holds `start`: the root of
+/// its profile inside the worktree it names, or that worktree's root, with the name of the
+/// profile.
+///
+/// # Errors
+/// Returns the refusal of [`crate::context::resolve_context`], such as
+/// `context_worktree_unknown` with one row per worktree, or `forward_failed` for a root a
+/// header cannot carry.
+async fn context_route(
+    start: &Path,
+    context: rift_protocol::context::ReadContext,
+) -> Result<(WorktreeRoute, Option<String>), RiftError> {
+    let start = start.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let resolved = crate::context::resolve_context(&start, &context)?;
+        match resolved.profile() {
+            Some(profile) => Ok((
+                WorktreeRoute::for_root(&profile.root)?,
+                Some(profile.name.clone()),
+            )),
+            None => Ok((WorktreeRoute::for_root(resolved.worktree().root())?, None)),
+        }
+    })
+    .await
+    .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
+}
+
+/// `request` with the registered project taken out of its `context` string: the backend
+/// of that project serves the project as its own files.
+fn without_context_project(mut request: CallToolRequestParams) -> CallToolRequestParams {
+    let context = request
+        .arguments
+        .as_mut()
+        .and_then(|arguments| arguments.get_mut("context"));
+    if let Some(serde_json::Value::String(value)) = context
+        && let Ok(parsed) = rift_protocol::context::ReadContext::parse(value)
+        && parsed.project().is_some()
+    {
+        *value = parsed.without_project().value();
+    }
+    request
+}
 
 /// Serves agents over stdio MCP, forwarding every request to the
 /// workspace's elected server, as the build `checkout` describes.
@@ -461,14 +521,119 @@ impl RiftProxy {
         }
     }
 
+    /// The worktree the `context` string of `request` names, resolved in the repository
+    /// that holds this proxy's root; `None` for a call without one, which reads the
+    /// worktree its connection names.
+    ///
+    /// A context that names a profile routes the profile's backend to that profile's root
+    /// inside the named worktree; one without a profile routes this proxy to the worktree.
+    /// A context that names a registered project resolves its worktree, revision and
+    /// profile in that project's repository and routes that project's backend.
+    ///
+    /// # Errors
+    /// Returns `context_project_unknown` with one row per registered project for a project
+    /// no registration names, and the refusal of [`context_route`].
+    async fn call_route(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<Option<CallRoute>, RiftError> {
+        let Some(serde_json::Value::String(value)) = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("context"))
+        else {
+            return Ok(None);
+        };
+        let context = rift_protocol::context::ReadContext::parse(value)?;
+        let start = self.context_start(&context)?;
+        let project = context.project().map(str::to_owned);
+        let (route, profile) = context_route(&start, context.without_project()).await?;
+        let key = match (project, profile) {
+            (None, None) => None,
+            (None, Some(name)) => Some(identity::profile_key(&name)),
+            (Some(project), None) => Some(project),
+            (Some(project), Some(name)) => Some(identity::project_profile_key(&project, &name)),
+        };
+        let forwarded_by = match key {
+            Some(key) => self
+                .backends
+                .get(&key)
+                .map(|backend| Arc::clone(&backend.root)),
+            None => Some(Arc::clone(&self.root)),
+        };
+        Ok(Some(CallRoute {
+            forwarded_by,
+            route,
+        }))
+    }
+
+    /// The folder whose repository resolves `context`: the root of the registered project
+    /// it names, or this proxy's root for the served project.
+    ///
+    /// # Errors
+    /// Returns `context_project_unknown` with one row per registered project for a project
+    /// no registration names.
+    fn context_start(
+        &self,
+        context: &rift_protocol::context::ReadContext,
+    ) -> Result<Arc<Path>, RiftError> {
+        match context.project() {
+            Some(project) => self.project_start(project),
+            None => Ok(Arc::clone(&self.root)),
+        }
+    }
+
+    /// The root of the registered project `project`, whose repository resolves a context
+    /// that names it.
+    ///
+    /// # Errors
+    /// Returns `context_project_unknown` with one row per registered project for a project
+    /// no registration names.
+    fn project_start(&self, project: &str) -> Result<Arc<Path>, RiftError> {
+        self.registrations
+            .project_root(project)
+            .map(Arc::from)
+            .ok_or_else(|| {
+                errors::server::context_project_unknown()
+                    .project(project)
+                    .projects(self.registrations.project_rows())
+                    .error()
+            })
+    }
+
+    /// Reads one `tools/call` through the route its tool and selectors name.
+    async fn read_call(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<Result<CallToolResponse, ErrorData>, RiftError> {
+        if let Some(answer) = self.routed_read(&request).await? {
+            return Ok(answer);
+        }
+        let backend = self.call_backend(&request)?;
+        backend.forward_read(without_context_project(request)).await
+    }
+
+    /// `request`, carrying the route of the call being served when this proxy is the one
+    /// the route names: the primary project for a worktree, the profile's backend for a
+    /// profile. A registered project reads its own root.
+    fn routed(&self, mut request: ClientRequest) -> ClientRequest {
+        let _outside_a_call = CALL_ROUTE.try_with(|call| {
+            if call.forwarded_by.as_ref() == Some(&self.root) {
+                request.extensions_mut().insert(call.route.clone());
+            }
+        });
+        request
+    }
+
     fn call_backend(&self, request: &CallToolRequestParams) -> Result<&Self, RiftError> {
         if request.name == "symbols" {
             return match serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
                 request.arguments.clone().unwrap_or_default().into(),
             ) {
-                Ok(params) => {
-                    self.candidate_backend(request, &params.context, params.source.as_ref())
-                }
+                Ok(params) => match candidates::candidate_route(params.context.as_ref()) {
+                    Ok(route) => self.candidate_backend(request, &route, params.source.as_ref()),
+                    Err(_) => Ok(self),
+                },
                 Err(_) => Ok(self),
             };
         }
@@ -476,9 +641,11 @@ impl RiftProxy {
             return Ok(self);
         };
         let traversal = arguments.get("traversal");
+        // A context string names a worktree, which the call's route reads, and a profile,
+        // which names its backend.
         let identity_owner = arguments
             .get("context")
-            .map(|value| serde_json::from_value::<SymbolNamespace>(value.clone()))
+            .map(|value| rift_protocol::identity::mcp_context_namespace(value.clone()))
             .transpose()
             .map_err(|_| Self::scope_refusal(request, "context"))?;
         let scope = arguments
@@ -673,6 +840,7 @@ impl RiftProxy {
         request: ClientRequest,
         answer: fn(ServerResult) -> Option<Value>,
     ) -> Result<Result<Value, ErrorData>, RiftError> {
+        let request = self.routed(request);
         let (peer, generation) = self.leased_peer(None).await?;
         let failure = match self.answered(&peer, request.clone()).await? {
             Ok(result) => return answered_as(self.named(result), answer).map(Ok),
@@ -1437,12 +1605,60 @@ async fn connect_recorded(
     connect_recorded_with_root(lock, timeout, None).await
 }
 
-async fn connect_recorded_for_root(
+pub(crate) async fn connect_recorded_for_root(
     lock: &ServerLock,
     timeout: Duration,
     root: &Path,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
     connect_recorded_with_root(lock, timeout, Some(root)).await
+}
+
+/// A client of a proxy for `root` that forwards over `upstream`, and through the backend of
+/// each profile `profiles` names over that profile's connection, served on one in-memory
+/// connection by the returned task.
+#[cfg(test)]
+pub(crate) async fn proxied_client(
+    root: &Path,
+    product: ProductIdentity,
+    upstream: RunningService<RoleClient, ()>,
+    profiles: Vec<(&str, RunningService<RoleClient, ()>)>,
+) -> Result<
+    (
+        RunningService<RoleClient, ()>,
+        tokio::task::JoinHandle<Result<(), RiftError>>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    use rmcp::ServiceExt as _;
+
+    async fn connected(proxy: &RiftProxy, running: RunningService<RoleClient, ()>) {
+        let mut slot = proxy.upstream.lock().await;
+        slot.connected = Some(Upstream {
+            running,
+            generation: 0,
+        });
+        slot.generation_next = 1;
+    }
+
+    let configuration = rift_server::load_configuration(root)?;
+    let proxy = RiftProxy::with_configuration(
+        root,
+        product,
+        OutputPolicy::All,
+        &configuration.server,
+        served_registrations(root, None)?,
+    );
+    connected(&proxy, upstream).await;
+    for (name, running) in profiles {
+        let backend = proxy
+            .backends
+            .get(&identity::profile_key(name))
+            .ok_or("the configuration names the profile")?;
+        connected(backend, running).await;
+    }
+    let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
+    let connection = tokio::spawn(serve_connection(proxy, proxy_half));
+    Ok((Box::pin(().serve(client_half)).await?, connection))
 }
 
 async fn connect_recorded_with_root(
@@ -1692,13 +1908,10 @@ impl ServerHandler for RiftProxy {
                         format!("unknown tool {}", request.name),
                         None,
                     ))),
-                    _ => match self.routed_read(&request).await {
-                        Err(error) => Err(error),
-                        Ok(Some(answer)) => Ok(answer),
-                        Ok(None) => match self.call_backend(&request) {
-                            Err(refusal) => Err(refusal),
-                            Ok(backend) => backend.forward_read(request).await,
-                        },
+                    _ => match self.call_route(&request).await {
+                        Err(refusal) => Err(refusal),
+                        Ok(None) => self.read_call(request).await,
+                        Ok(Some(route)) => CALL_ROUTE.scope(route, self.read_call(request)).await,
                     },
                 };
                 if let Err(error) = &registered {
@@ -2442,6 +2655,253 @@ mod tests {
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
         assert_eq!(info.instructions.as_deref(), Some("local instructions"));
+    }
+
+    /// The context string of a call routes every request the call forwards through the
+    /// proxy that resolved it to the worktree it names; a request outside a call, or one a
+    /// registered project's proxy forwards, carries no route.
+    #[tokio::test]
+    async fn a_call_context_routes_its_forwarded_requests_to_the_worktree_it_names() -> TestResult {
+        use super::{CALL_ROUTE, CallToolRequest, ClientRequest, WorktreeRoute};
+        use rmcp::model::GetExtensions as _;
+
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = agent.canonicalize()?;
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let call = |context: &str| {
+            CallToolRequestParams::new("symbols").with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load", "context": context})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let forwarded = || {
+            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+                "symbols",
+            )))
+        };
+
+        let route = proxy
+            .call_route(&call("worktree=agent-a"))
+            .await?
+            .ok_or("a context string names a route")?;
+        assert_eq!(route.route, WorktreeRoute::for_root(&agent)?);
+        let routed = CALL_ROUTE
+            .scope(route.clone(), async { proxy.routed(forwarded()) })
+            .await;
+        assert_eq!(
+            routed.extensions().get::<WorktreeRoute>(),
+            Some(&WorktreeRoute::for_root(&agent)?)
+        );
+        let mut project = proxy.clone();
+        project.root = Arc::from(linked_parent.path());
+        let unrouted = CALL_ROUTE
+            .scope(route, async { project.routed(forwarded()) })
+            .await;
+        assert_eq!(unrouted.extensions().get::<WorktreeRoute>(), None);
+        assert_eq!(
+            proxy
+                .routed(forwarded())
+                .extensions()
+                .get::<WorktreeRoute>(),
+            None
+        );
+
+        let main_route = proxy
+            .call_route(&call("worktree=."))
+            .await?
+            .ok_or("a context string names a route")?;
+        assert_eq!(main_route.route, WorktreeRoute::for_root(&main)?);
+        let unknown = proxy
+            .call_route(&call("worktree=agent-b"))
+            .await
+            .err()
+            .ok_or("an unknown worktree is refused")?;
+        assert_eq!(
+            unknown.slug().as_str(),
+            "rift.server.context_worktree_unknown"
+        );
+        Ok(())
+    }
+
+    /// A context that names a registered project resolves its worktree and profile in that
+    /// project's repository and routes the backend of that project or profile; a project no
+    /// registration names is refused with one row per registered project.
+    #[tokio::test]
+    async fn a_project_context_routes_the_backend_of_the_project_it_names() -> TestResult {
+        use super::{CALL_ROUTE, CallToolRequest, ClientRequest, WorktreeRoute};
+        use rmcp::model::GetExtensions as _;
+
+        let primary = tempfile::tempdir()?;
+        let root = primary.path().canonicalize()?;
+        let registered = tempfile::tempdir()?;
+        let sample = registered.path().canonicalize()?;
+        rift_history::fixture::init(&sample);
+        std::fs::create_dir_all(sample.join("docs"))?;
+        std::fs::write(sample.join("docs/lib.rs"), "pub fn amber() {}\n")?;
+        std::fs::write(sample.join("rift.toml"), "[profiles.docs]\nroot = 'docs'\n")?;
+        rift_history::fixture::commit_all(&sample, "add docs");
+        let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
+        configuration
+            .projects
+            .insert("sample".to_owned(), sample.to_string_lossy().into_owned());
+        let registrations =
+            super::projects::Registrations::accept(&root, &configuration.projects, &[], None)?
+                .with_profiles(&root, &configuration)?;
+        let proxy = RiftProxy::with_configuration(
+            &root,
+            test_identity(),
+            OutputPolicy::All,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+            registrations,
+        );
+        let call = |context: &str| {
+            CallToolRequestParams::new("symbols").with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load", "context": context})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let forwarded = || {
+            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+                "symbols",
+            )))
+        };
+
+        for (context, backend, folder) in [
+            ("project=sample", "sample", sample.clone()),
+            (
+                "project=sample&profile=docs",
+                "sample:docs",
+                sample.join("docs"),
+            ),
+        ] {
+            let route = proxy
+                .call_route(&call(context))
+                .await?
+                .ok_or("a context string names a route")?;
+            assert_eq!(route.route, WorktreeRoute::for_root(&folder)?, "{context}");
+            let backend = proxy.backends.get(backend).ok_or("a registered backend")?;
+            let routed = CALL_ROUTE
+                .scope(route.clone(), async { backend.routed(forwarded()) })
+                .await;
+            assert_eq!(
+                routed.extensions().get::<WorktreeRoute>(),
+                Some(&WorktreeRoute::for_root(&folder)?),
+                "{context}"
+            );
+            let primary = CALL_ROUTE
+                .scope(route, async { proxy.routed(forwarded()) })
+                .await;
+            assert_eq!(
+                primary.extensions().get::<WorktreeRoute>(),
+                None,
+                "{context}"
+            );
+        }
+
+        let unknown = proxy
+            .call_route(&call("project=other&profile=docs"))
+            .await
+            .err()
+            .ok_or("an unknown project is refused")?;
+        assert_eq!(
+            unknown.slug().as_str(),
+            "rift.server.context_project_unknown"
+        );
+        assert_eq!(
+            unknown.message(),
+            format!(
+                "There is no project other registered in rift.toml. Registered projects are:\n\ncontext: project=sample  | {}",
+                sample.display()
+            )
+        );
+        let profile = proxy
+            .call_route(&call("project=sample&profile=web"))
+            .await
+            .err()
+            .ok_or("an unknown profile of a registered project is refused")?;
+        assert_eq!(
+            profile.slug().as_str(),
+            "rift.server.context_profile_unknown"
+        );
+
+        Ok(())
+    }
+
+    /// A call forwarded to the backend of a registered project carries its context without
+    /// the project, which that backend serves as its own files; another context is unchanged.
+    #[test]
+    fn a_forwarded_context_leaves_out_the_project_its_backend_serves() {
+        let forwarded_context = |context: &str| {
+            let call = CallToolRequestParams::new("symbols").with_arguments(
+                json!({"symbol": "rift://symbol/rust/app#load", "context": context})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            super::without_context_project(call)
+                .arguments
+                .and_then(|arguments| arguments.get("context").cloned())
+        };
+        assert_eq!(
+            forwarded_context("project=sample&profile=docs&revision=main"),
+            Some(json!("worktree=.&revision=main&profile=docs"))
+        );
+        assert_eq!(
+            forwarded_context("profile=docs"),
+            Some(json!("profile=docs"))
+        );
+    }
+
+    /// The backend of a registered project or profile answers under its own context; the
+    /// proxy names the project and the profile in the context the answer prints, and never
+    /// names the served project.
+    #[test]
+    fn an_answer_names_the_project_and_the_profile_its_backend_read() -> TestResult {
+        let answered = |backend: &str| -> TestResult<String> {
+            let mut context = Some(serde_json::from_value(json!({
+                "value": "worktree=agent-a",
+                "worktree": "/work/example-project/.claude/worktrees/agent-a",
+            }))?);
+            super::candidates::restore_owner(&mut context, backend);
+            Ok(context.ok_or("the answer keeps its context")?.to_string())
+        };
+        assert_eq!(answered("sample")?, "worktree=agent-a&project=sample");
+        assert_eq!(
+            answered("sample:docs")?,
+            "worktree=agent-a&project=sample&profile=docs"
+        );
+        assert_eq!(answered(":docs")?, "worktree=agent-a&profile=docs");
+        assert_eq!(answered("local")?, "worktree=agent-a");
+        let replayed = rift_protocol::context::ReadContext::parse(&format!(
+            "context: {}",
+            answered("sample:docs")?
+        ))?;
+        assert_eq!(
+            super::identity::backend_key(&super::candidates::candidate_route(Some(&replayed))?),
+            Some("sample:docs".to_owned())
+        );
+        Ok(())
     }
 
     /// A proxy that never reached its server advertises the instructions it built from its
@@ -3758,7 +4218,7 @@ mod tests {
         for (tool, arguments) in [
             (
                 "symbols",
-                json!({"fqdn": identity, "context": {"kind": "named_local", "name": "sample"}}),
+                json!({"symbol": identity, "source": "rift://source?namespace=local&project=sample&path=lib.rs"}),
             ),
             (
                 "search",
@@ -3910,10 +4370,9 @@ mod tests {
         });
         let request =
             CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
-                "fqdn": "rift://symbol/typescript/index#known",
-                "context": {"kind":"named_local","name":"sample"}
+                "symbol": "rift://symbol/typescript/index#known",
+                "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
             }))?);
-        let known = "rift://symbol/typescript/index#known";
         let mut previous = None;
         for again in [false, true] {
             if again {
@@ -3933,8 +4392,12 @@ mod tests {
             if let Some(previous) = &previous {
                 assert_eq!(&value, previous);
             }
+            let source = value["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+                .as_str()
+                .ok_or("known source")?
+                .to_owned();
             previous = Some(value);
-            Box::pin(assert_project_reads(&proxy, known)).await?;
+            Box::pin(assert_project_reads(&proxy, &source)).await?;
             // Control: the root itself is preparing, so its own read fails once its
             // readiness timeout ends.
             let value = root_search(&proxy).await?;
@@ -3974,7 +4437,7 @@ mod tests {
                 selected = selected.selector("project", project);
             }
             let rooted = CallToolRequestParams::new("symbols").with_arguments(
-                serde_json::from_value(json!({"fqdn":"rift://symbol/typescript/index#known", "source":selected.build()?}))?
+                serde_json::from_value(json!({"symbol":"rift://symbol/typescript/index#known", "source":selected.build()?}))?
             );
             let CallToolResponse::Complete(answer) = proxy
                 .routed_read(&rooted)
@@ -4036,8 +4499,8 @@ mod tests {
         });
         let request =
             CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
-                "fqdn": "rift://symbol/typescript/index#known",
-                "context": {"kind":"named_local","name":"app"}
+                "symbol": "rift://symbol/typescript/index#known",
+                "source": "rift://source?namespace=local&project=app&worktree=local&path=index.ts"
             }))?);
         // The file as connected, then edited to refuse another key after the client connected.
         for (document, location) in [
@@ -4071,14 +4534,14 @@ mod tests {
         Ok(())
     }
 
-    /// Asserts the registered project's edges and search answer for `known` through `proxy`.
-    async fn assert_project_reads(proxy: &RiftProxy, _known: &str) -> TestResult {
+    /// Asserts the registered project's edges, search and flows answer for `known`, whose
+    /// source is `known_source`, through `proxy`.
+    async fn assert_project_reads(proxy: &RiftProxy, known_source: &str) -> TestResult {
         for (tool, arguments) in [
             (
                 "edges",
                 json!({
-                    "fqdn": "rift://symbol/typescript/index#known",
-                    "context": {"kind":"named_local","name":"sample"},
+                    "symbol": "rift://symbol/typescript/index#known",
                     "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
                 }),
             ),
@@ -4091,10 +4554,7 @@ mod tests {
                 "flows",
                 json!({
                     "from": "rift://symbol/typescript/index#known",
-                    "to": {
-                        "fqdn": "rift://symbol/typescript/index#known",
-                        "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
-                    }
+                    "to": known_source
                 }),
             ),
         ] {
@@ -4111,7 +4571,7 @@ mod tests {
                 .ok_or("structured project answer")?;
             if tool == "flows" {
                 assert_eq!(
-                    value["to"]["source"]
+                    value["to"]
                         .as_str()
                         .map(|source| source.contains("project=sample")),
                     Some(true),
@@ -4381,82 +4841,230 @@ mod tests {
         ))
     }
 
-    /// A package or runtime symbol's syntax elements go to the primary server, which reads them from the
-    /// global API: the proxy forwards the request as written, and a captured global view
-    /// dispatches it with its identity untouched.
+    /// A package symbol goes to the primary server, which reads it from the global API: the
+    /// proxy forwards the request as written, with its identity untouched.
     #[tokio::test]
-    async fn a_package_syntax_elements_symbol_reaches_the_primary_server_unchanged() -> TestResult {
+    async fn a_package_symbol_reaches_the_primary_server_unchanged() -> TestResult {
         let primary = tempfile::tempdir()?;
         let registered = tempfile::tempdir()?;
         let proxy = project_profile_proxy(primary.path(), registered.path())?;
-        for id in [
-            "rift://symbol/rust/demo#beacon",
-            "rift://symbol/python/builtins#len",
-        ] {
-            let context = if id.contains("/python/") {
-                serde_json::json!({"kind":"runtime","runtime":"cpython"})
-            } else {
-                serde_json::json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"})
-            };
-            let request =
-                CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
-                    json!({"fqdn": id, "context":context, "page": 1, "max_results": 10}),
-                )?);
-            assert!(std::ptr::eq(
-                proxy.call_backend(&request)?,
-                &raw const proxy
-            ));
-            let upstream = super::candidates::dispatch_symbols_request(&request)?;
-            assert_eq!(upstream.arguments, request.arguments);
-        }
+        let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
+            json!({"symbol": "rift://symbol/rust/demo#beacon", "context": "package=pkg:cargo/demo@1.0.0", "page": 1, "max_results": 10}),
+        )?);
+        assert!(std::ptr::eq(
+            proxy.call_backend(&request)?,
+            &raw const proxy
+        ));
+        let upstream = super::candidates::dispatch_symbols_request(&request)?;
+        let arguments = upstream.arguments.ok_or("dispatched arguments")?;
+        assert_eq!(
+            arguments.get("symbol"),
+            Some(&json!("rift://symbol/rust/demo#beacon"))
+        );
+        let context = arguments
+            .get("context")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("dispatched context")?;
+        assert_eq!(
+            rift_protocol::context::ReadContext::parse(context)?,
+            rift_protocol::context::ReadContext::parse("package=pkg:cargo/demo@1.0.0")?
+        );
         Ok(())
     }
 
+    /// A profile context reads at that profile's backend, also beside a package: the backend
+    /// reads the release with the profile's own configuration, so the proxy forwards the
+    /// package and drops the profile it has already routed.
     #[tokio::test]
-    async fn a_symbol_context_selects_its_backend_and_preserves_its_address() -> TestResult {
+    async fn a_symbol_context_selects_its_profile_backend_and_preserves_its_address() -> TestResult
+    {
         let primary = tempfile::tempdir()?;
-        let registered = tempfile::tempdir()?;
-        let proxy = project_profile_proxy(primary.path(), registered.path())?;
+        let proxy = profile_proxy(primary.path())?;
+        let docs = primary.path().join("docs").canonicalize()?;
         let id = "rift://symbol/rust/app#beacon";
+        for context in [
+            "profile=docs",
+            "package=pkg:cargo/serde@1.0.228&profile=docs",
+        ] {
+            for tool in ["symbols", "edges"] {
+                let request =
+                    CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(
+                        json!({"symbol": id, "context": context, "page": 2, "max_results": 10}),
+                    )?);
+                let params: rift_protocol::mcp_edges::EdgesParams =
+                    serde_json::from_value(json!({"symbol": id, "context": context}))?;
+                let route = super::candidates::candidate_route(params.context.as_ref())?;
+                let backend = proxy.candidate_backend(&request, &route, None)?;
+                assert_eq!(backend.root.as_ref(), docs.as_path(), "{tool} {context}");
+                if tool == "symbols" {
+                    assert!(std::ptr::eq(proxy.call_backend(&request)?, backend));
+                }
+            }
+        }
         let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
-            json!({"fqdn": id, "context":{"kind":"named_profile_local","project":"sample","name":"docs"}, "page": 2, "max_results": 10}),
+            json!({"symbol": id, "context": "package=pkg:cargo/serde@1.0.228&profile=docs", "page": 2, "max_results": 10}),
         )?);
-
-        let backend = proxy.call_backend(&request)?;
         let upstream = super::candidates::dispatch_symbols_request(&request)?;
-
-        assert_eq!(
-            backend.root.as_ref(),
-            registered.path().join("docs").canonicalize()?.as_path()
-        );
         let arguments = upstream.arguments.ok_or("dispatched arguments")?;
-        assert_eq!(
-            arguments.get("fqdn"),
-            Some(&json!("rift://symbol/rust/app#beacon"))
-        );
+        assert_eq!(arguments.get("symbol"), Some(&json!(id)));
         assert_eq!(arguments.get("page"), Some(&json!(2)));
         assert_eq!(arguments.get("max_results"), Some(&json!(10)));
-        let primary_request = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"fqdn": "rift://symbol/rust/app#beacon"}))?,
+        let context = arguments
+            .get("context")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("dispatched context")?;
+        assert_eq!(
+            rift_protocol::context::ReadContext::parse(context)?,
+            rift_protocol::context::ReadContext::parse("package=pkg:cargo/serde@1.0.228")?
         );
+        let primary_request = CallToolRequestParams::new("symbols")
+            .with_arguments(serde_json::from_value(json!({"symbol": id}))?);
         assert!(std::ptr::eq(
             proxy.call_backend(&primary_request)?,
             &raw const proxy
         ));
-        let position = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"path": "lib.rs", "position": 0}))?,
-        );
-        assert!(super::candidates::dispatch_symbols_request(&position).is_err());
         assert_eq!(
             super::candidates::dispatch_symbols_request(&primary_request)?.name,
             "symbols"
         );
         let malformed = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
+            serde_json::from_value(json!({"symbol": id, "position": "zero"}))?,
         );
         let error = super::candidates::dispatch_symbols_request(&malformed)
-            .expect_err("arguments outside the contributions form refuse");
+            .expect_err("arguments outside the symbols form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
+        Ok(())
+    }
+
+    /// A backend that answers `symbols`, `edges` and `flows` with nothing found and the
+    /// context its server names for a call that names none: the live files of the main
+    /// worktree, with no profile, since it serves the profile as its own files.
+    #[derive(Clone)]
+    struct ContextUpstream {
+        worktree: String,
+    }
+
+    impl rmcp::ServerHandler for ContextUpstream {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
+            let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
+            let context = json!({"value": "worktree=.", "worktree": self.worktree});
+            let revision = "aaaaaaaaaaaaaaaa.1";
+            let answer = match request.name.as_ref() {
+                "symbols" | "edges" => json!({
+                    "context": context,
+                    "revision": revision,
+                    "symbols": [{
+                        "fqdn": arguments["symbol"],
+                        "candidates": [],
+                        "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                    }]
+                }),
+                "flows" => json!({
+                    "outcome": "unavailable",
+                    "context": context,
+                    "from": arguments["from"],
+                    "to": arguments["to"],
+                    "revision": revision,
+                    "reason": "no_results_found"
+                }),
+                other => {
+                    return std::future::ready(Err(ErrorData::invalid_params(
+                        format!("unknown tool {other}"),
+                        None,
+                    )));
+                }
+            };
+            std::future::ready(Ok(CallToolResult::structured(answer).into()))
+        }
+    }
+
+    /// A profile read prints a context line that names the profile, whether the context or
+    /// a source or flow endpoint selected it: the backend serves the profile as its own files
+    /// and names none, and the proxy names the profile of the backend it read. The printed
+    /// value passed back as `context` reads the same profile.
+    #[tokio::test]
+    async fn a_profile_answer_prints_a_context_that_reads_the_same_profile() -> TestResult {
+        use rmcp::ServiceExt as _;
+
+        let primary = tempfile::tempdir()?;
+        let proxy = profile_proxy(primary.path())?;
+        let docs = primary.path().join("docs").canonicalize()?;
+        let backend = proxy.backends.get(":docs").ok_or("docs backend")?;
+        let (client_half, server_half) = tokio::io::duplex(64 * 1024);
+        let (running, upstream) = tokio::join!(
+            Box::pin(().serve(client_half)),
+            Box::pin(
+                ContextUpstream {
+                    worktree: primary.path().display().to_string()
+                }
+                .serve(server_half)
+            )
+        );
+        {
+            let mut slot = backend.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running: running?,
+                generation: 0,
+            });
+            slot.generation_next = 1;
+        }
+        let upstream = upstream?;
+        let id = "rift://symbol/rust/app#beacon";
+        let source = "rift://source?namespace=local&profile=docs&path=lib.rs";
+        let ranged = "rift://source?namespace=local&profile=docs&path=lib.rs#0-14";
+        let calls = [
+            ("symbols", json!({"symbol": id, "source": source})),
+            ("edges", json!({"symbol": id, "source": source})),
+            ("flows", json!({"from": ranged, "to": id})),
+            ("symbols", json!({"symbol": id, "context": "profile=docs"})),
+            ("edges", json!({"symbol": id, "context": "profile=docs"})),
+            (
+                "flows",
+                json!({"from": id, "to": id, "context": "profile=docs"}),
+            ),
+        ];
+        for (tool, arguments) in calls {
+            let request =
+                CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
+            let CallToolResponse::Complete(answer) = proxy
+                .routed_read(&request)
+                .await?
+                .ok_or("a routed read")??
+            else {
+                return Err("a complete answer".into());
+            };
+            let structured = answer.structured_content.ok_or("typed answer")?;
+            assert_eq!(
+                structured["context"]["value"], "worktree=.&profile=docs",
+                "{tool} {structured}"
+            );
+            let text = &answer.content[0].as_text().ok_or("text answer")?.text;
+            assert!(
+                text.contains("context: worktree=.&profile=docs (main worktree)\n"),
+                "{tool} {text}"
+            );
+            let replayed = rift_protocol::context::ReadContext::parse(
+                structured["context"]["value"]
+                    .as_str()
+                    .ok_or("context value")?,
+            )?;
+            let replay = CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(
+                json!({"symbol": id, "context": replayed.to_string()}),
+            )?);
+            let route = super::candidates::candidate_route(Some(&replayed))?;
+            let selected = proxy.candidate_backend(&replay, &route, None)?;
+            assert_eq!(selected.root.as_ref(), docs.as_path(), "{tool} {replayed}");
+        }
+        assert_eq!(proxy.upstream.lock().await.generation_next, 0);
+        upstream.cancel().await?;
         Ok(())
     }
 
@@ -4498,10 +5106,12 @@ mod tests {
         )?
         .as_str()
         .to_owned();
-        let by_identity = CallToolRequestParams::new("symbols").with_arguments(
-            serde_json::from_value(json!({"fqdn": id, "context": owner}))?,
-        );
-        assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
+        let by_source =
+            CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
+                "symbol": id,
+                "source": "rift://source?namespace=local&project=sample&profile=docs&path=lib.rs"
+            }))?);
+        assert!(std::ptr::eq(proxy.call_backend(&by_source)?, backend));
         for arguments in [
             json!({"scope":"local@sample:api"}),
             json!({"scope":"local@sample", "fqdn":id, "context":owner}),
@@ -4651,7 +5261,7 @@ mod tests {
         else {
             panic!("one requested id answers one entry: {first_value}");
         };
-        assert_eq!(first_value["fqdn"], arguments["fqdn"]);
+        assert_eq!(first_value["fqdn"], arguments["symbol"]);
         let source = &first_value["candidates"][0]["sources"][0];
         let uri = rift_protocol::identity::SourceAddress::parse(
             source["uri"].as_str().expect("source address"),
@@ -4668,26 +5278,13 @@ mod tests {
         );
     }
 
-    fn assert_named_walk(initial: &serde_json::Value) {
-        let rows = initial["answer"]["bindings"]
-            .as_array()
-            .expect("walk bindings");
-        assert_eq!(rows.len(), 2);
-        for (row, name) in rows.iter().zip(["zulu", "alpha"]) {
-            assert_eq!(
-                row["symbol"]["value"],
-                format!("rift://symbol/rust/app#{name}")
-            );
-        }
-    }
-
     /// The git revision the named initial read selects.
     #[cfg(unix)]
-    const HEAD: &str = "rift://revision/git/HEAD";
+    const HEAD: &str = "HEAD";
 
     /// The commit the backend answers the named initial read at.
     #[cfg(unix)]
-    const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
+    const COMMIT_REVISION: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
 
     #[cfg(unix)]
     async fn answer_named_symbol_requests(
@@ -4704,14 +5301,17 @@ mod tests {
                 .ok_or(std::io::ErrorKind::UnexpectedEof)?;
             let request: serde_json::Value = serde_json::from_str(&line)?;
             assert_eq!(
-                request["params"]["arguments"]["fqdn"],
+                request["params"]["arguments"]["symbol"],
                 "rift://symbol/rust/app#load"
             );
-            assert_eq!(request["params"]["arguments"]["revision"], HEAD);
+            assert_eq!(
+                request["params"]["arguments"]["context"],
+                format!("worktree=.&revision={HEAD}")
+            );
             let answer = json!({"content":[],"structuredContent":{"revision":COMMIT_REVISION,"symbols":[{
                 "fqdn":"rift://symbol/rust/app#load",
                 "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION.trim_start_matches("rift://revision/git/")),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
+                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&project=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
             }]}});
             let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
             writing
@@ -4744,7 +5344,7 @@ mod tests {
             slot.generation_next = 1;
         }
         let answering = tokio::spawn(answer_named_symbol_requests(upstream));
-        let arguments = json!({"fqdn":"rift://symbol/rust/app#load","context":{"kind":"named_local","name":"sample"},"revision":HEAD});
+        let arguments = json!({"symbol":"rift://symbol/rust/app#load","source":"rift://source?namespace=local&project=sample&path=lib.rs","context":format!("revision={HEAD}")});
         let request = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy
@@ -4761,10 +5361,7 @@ mod tests {
                 .as_str()
                 .ok_or("source address")?,
         )?;
-        assert_eq!(
-            source.selector("revision"),
-            Some(COMMIT_REVISION.trim_start_matches("rift://revision/git/"))
-        );
+        assert_eq!(source.selector("revision"), Some(COMMIT_REVISION));
         std::fs::remove_file(&registration_path)?;
         symlink(second.path(), &registration_path)?;
         let repeated = CallToolRequestParams::new("symbols")
@@ -4795,92 +5392,6 @@ mod tests {
             proxy.routed_read(&repeated).await.is_err(),
             "a removed registration answers no read"
         );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn named_walk_keeps_order_and_the_accepted_root_after_registered_root_retargets()
-    -> TestResult {
-        use std::os::unix::fs::symlink;
-        use tokio::io::AsyncWriteExt as _;
-        let primary = tempfile::tempdir()?;
-        let first = tempfile::tempdir()?;
-        let second = tempfile::tempdir()?;
-        let registration_path = primary.path().join("walk");
-        symlink(first.path(), &registration_path)?;
-        let mut proxy = named_proxy(primary.path(), &registration_path)?;
-        let backend = proxy.backends.get("sample").ok_or("accepted backend")?;
-        let (running, upstream) = direct_upstream();
-        {
-            let mut slot = backend.upstream.lock().await;
-            slot.connected = Some(Upstream {
-                running,
-                generation: 0,
-            });
-            slot.generation_next = 1;
-        }
-        let answering = tokio::spawn(async move {
-            let (reading, mut writing) = tokio::io::split(upstream);
-            let mut lines = tokio::io::BufReader::new(reading).lines();
-            for _ in 0..2 {
-                let line = lines
-                    .next_line()
-                    .await?
-                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
-                let request: serde_json::Value = serde_json::from_str(&line)?;
-                let query = request["params"]["arguments"]["query"]
-                    .as_str()
-                    .expect("forwarded SPARQL");
-                assert!(query.contains("<rift://symbol/rust/app#load>"), "{query}");
-                assert!(!query.contains("local@sample"), "{query}");
-                let rows: Vec<_> = ["zulu", "alpha"].into_iter().map(|name| json!({
-                    "symbol":{"type":"iri", "value":format!("rift://symbol/rust/app#{name}")}
-                })).collect();
-                let answer = json!({"content":[], "structuredContent":{
-                    "answer":{"result":"bindings", "variables":["symbol"], "bindings":rows},
-                    "view":{"id":"claims.walk", "expires_at":"2099-01-01T00:00:00Z"},
-                    "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 2}
-                }});
-                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":answer});
-                writing
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await?;
-            }
-            Ok::<_, std::io::Error>(2)
-        });
-        let initial = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-            "context":{"kind":"named_local","name":"sample"},"query":"SELECT ?symbol { ?symbol :references <rift://symbol/rust/app#load> } ORDER BY DESC(?symbol)"
-        }))?);
-        let CallToolResponse::Complete(initial) = proxy
-            .routed_read(&initial)
-            .await?
-            .ok_or("captured walk")??
-        else {
-            return Err("complete walk".into());
-        };
-        let initial = initial.structured_content.ok_or("typed walk")?;
-        assert_named_walk(&initial);
-        assert_eq!(proxy.upstream.lock().await.generation_next, 0);
-        std::fs::remove_file(&registration_path)?;
-        symlink(second.path(), &registration_path)?;
-        let held =
-            CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-                "context":{"kind":"named_local","name":"sample"},"query":"SELECT ?symbol { ?symbol :references <rift://symbol/rust/app#load> } ORDER BY DESC(?symbol)","page":1
-            }))?);
-        let CallToolResponse::Complete(continued) =
-            proxy.routed_read(&held).await?.ok_or("held walk")??
-        else {
-            return Err("complete held walk".into());
-        };
-        assert_eq!(continued.structured_content.ok_or("held result")?, initial);
-        assert_eq!(
-            proxy.backends["sample"].accepted_root.as_deref(),
-            Some(first.path().canonicalize()?.as_path())
-        );
-        assert_eq!(answering.await??, 2);
-        proxy.backends = Arc::new(std::collections::BTreeMap::new());
-        assert!(proxy.routed_read(&held).await.is_err());
         Ok(())
     }
 

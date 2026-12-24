@@ -955,7 +955,7 @@ fn validate_traversal_seed(
 
 /// Validates each side's Source selectors and rejects competing search selections.
 fn validate_change(
-    change: &rift_protocol::change::ChangeParams,
+    change: &rift_protocol::change::ChangeSelection,
     params: &SearchParams,
 ) -> Result<(), RiftError> {
     if params.revision.is_some() {
@@ -3900,9 +3900,8 @@ impl Tower {
         let visibility = SourceVisibility::default();
         let history = HistoryConfiguration::default();
         let service = ReadService::at_revision(root, &revision, limits, &visibility, history)?;
-        let committed: SearchParams = serde_json::from_value(
-            json!({"query": "committed_probe", "revision": "rift://revision/git/HEAD"}),
-        )?;
+        let committed: SearchParams =
+            serde_json::from_value(json!({"query": "committed_probe", "revision": "HEAD"}))?;
         let answer = service.search(&committed, &StoreAnswer::identifier_only())?;
         let value = serde_json::to_value(answer)?;
         assert!(
@@ -3925,9 +3924,8 @@ impl Tower {
                 .is_some_and(rift_index::WorkspaceIndexWarning::is_left_out_by_bound),
             "the revision index keeps the omission"
         );
-        let refused: SearchParams = serde_json::from_value(
-            json!({"query": "deep_probe", "revision": "rift://revision/git/HEAD"}),
-        )?;
+        let refused: SearchParams =
+            serde_json::from_value(json!({"query": "deep_probe", "revision": "HEAD"}))?;
         let refused_answer = service.search(&refused, &StoreAnswer::identifier_only())?;
         let refused_value = serde_json::to_value(refused_answer)?;
         assert_eq!(
@@ -4887,7 +4885,7 @@ impl Tower {
                 "the local scope reads the project alone",
             ),
             (
-                json!({"query": "beacon", "scope": "all", "revision": "rift://revision/git/main", "packages": packages}),
+                json!({"query": "beacon", "scope": "all", "revision": "main", "packages": packages}),
                 "scope",
                 "package facts are served for the current tree alone",
             ),
@@ -4924,7 +4922,7 @@ impl Tower {
         let (_directory, service) = beacon_fixture()?;
         for scope in ["global", "all"] {
             let params: SearchParams = serde_json::from_value(
-                json!({"query": "beacon", "scope": scope, "revision": "rift://revision/git/main"}),
+                json!({"query": "beacon", "scope": scope, "revision": "main"}),
             )?;
 
             let error = service

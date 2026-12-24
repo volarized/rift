@@ -51,9 +51,7 @@ class _Handler(BaseHTTPRequestHandler):
             if uri.path.endswith(("/symbols", "/edges")):
                 ids = request.get("fqdn", [])
                 ids = ids if isinstance(ids, list) else [ids]
-                response["revision"] = (
-                    request.get("revision") or "rift://revision/cargo/demo@1.0.0"
-                )
+                response["revision"] = request.get("revision") or "pkg:cargo/demo@1.0.0"
                 response["symbols"] = [
                     {"fqdn": fqdn, "candidates": [], "pagination": pagination}
                     for fqdn in ids

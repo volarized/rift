@@ -13,7 +13,7 @@ use rift_history::{GitSourceSelection, GitSourceState, Repository};
 use rift_index::{SymbolMatch, WorkspaceIndex, WorkspaceIndexLimits};
 use rift_protocol::{
     change::{
-        ChangeIdentity, ChangeKind, ChangeParams, ChangeResult, ContributionChange, LocalState,
+        ChangeIdentity, ChangeKind, ChangeResult, ChangeSelection, ContributionChange, LocalState,
     },
     identity::SymbolAddress,
     read::{MatchedField, SearchHit, SearchParams, SearchResult},
@@ -819,7 +819,7 @@ struct Comparison<'a> {
 impl<'a> Comparison<'a> {
     fn open(
         root: &Path,
-        selection: &ChangeParams,
+        selection: &ChangeSelection,
         current: &'a ReadService,
         limits: WorkspaceIndexLimits,
     ) -> Result<Self, RiftError> {
@@ -1014,7 +1014,7 @@ pub(crate) fn committed_changes(
 /// Refuses invalid selectors, unavailable repositories and exhausted source bounds.
 pub fn local_change(
     root: &Path,
-    params: &ChangeParams,
+    params: &ChangeSelection,
     current: &ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<ChangeResult, RiftError> {
@@ -1034,6 +1034,8 @@ pub fn local_change(
     warn_comparison(complete);
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
+        from: None,
+        to: None,
         changes,
         pagination,
     })
@@ -1046,7 +1048,7 @@ pub fn local_change(
 pub fn search_change(
     root: &Path,
     params: &SearchParams,
-    selection: &ChangeParams,
+    selection: &ChangeSelection,
     current: &ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<SearchResult, RiftError> {

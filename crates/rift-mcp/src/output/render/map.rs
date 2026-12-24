@@ -12,6 +12,7 @@ use crate::output::text::{TextError, TextWriter};
 pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
     let mut sections = Sections::new(out);
+    worktree_lines(&mut sections, map)?;
     if !map.languages.is_empty() {
         sections.open("languages")?;
         let mut unused = Vec::new();
@@ -94,6 +95,38 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
         && map.docs.is_empty()
     {
         out.raw_line(0, "No indexed files.")?;
+    }
+    Ok(())
+}
+
+fn worktree_lines(sections: &mut Sections<'_>, map: &WorkspaceMap) -> Result<(), TextError> {
+    if !map.worktrees.is_empty() {
+        let indexed = map
+            .worktrees
+            .iter()
+            .filter(|worktree| worktree.indexed)
+            .count();
+        sections.open(&format!(
+            "worktrees ({indexed}/{} indexed)",
+            map.worktrees.len()
+        ))?;
+        for worktree in &map.worktrees {
+            let branch = worktree.branch.as_deref().unwrap_or("detached");
+            let head = worktree.head.as_deref().unwrap_or("-");
+            let head = &head[..head.len().min(8)];
+            let state = if worktree.indexed {
+                "indexed"
+            } else {
+                "not indexed"
+            };
+            sections.entry(
+                0,
+                &format!(
+                    "context: {} | {} | {branch} | HEAD {head} | {state}",
+                    worktree.context, worktree.folder,
+                ),
+            )?;
+        }
     }
     Ok(())
 }

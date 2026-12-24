@@ -164,14 +164,14 @@ the current tree. A `SymbolHistory` is one
 symbol's history as edges. Each commit edge, a
 `HistoryEdge` of kind `introduced_in`,
 `changed_in`, `renamed_from`, or `removed_in`, names a
-`HistoryCommit`: the commit as a
-`rift://revision/git/<commit>` revision, its author and time, and the path the declaration lived
+`HistoryCommit`: the commit as its
+complete commit id, its author and time, and the path the declaration lived
 at in it. A `co_changes` edge names another symbol and the number of listed commits that changed
 both.
 
 A package or runtime symbol has no commits in the workspace, so its history comes from the global
 API as release edges: `introduced_in_release`, `changed_in_release`, or `removed_in_release`, each
-naming a release of the symbol's namespace as a `rift://revision/cargo/demo@1.0.0`
+naming a release of the symbol's namespace as a `pkg:cargo/demo@1.0.0`
 revision. A release history carries no commit or `co_changes` edge.
 
 The history store keeps each contribution's before and after symbol and Source identities,

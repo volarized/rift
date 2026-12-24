@@ -33,7 +33,7 @@ static REGEX_SEARCH_TRAVERSAL_SEED: std::sync::LazyLock<regex::Regex> = std::syn
 static REGEX_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
-            "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
+            "^(?:[A-Za-z0-9._/-]+(?:~[0-9]*)*|pkg:stdlib/[a-z][a-z0-9_-]*@[^/?#]+|pkg:[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
         )
         .expect("invalid regex")
 });
@@ -1346,7 +1346,7 @@ pub struct Edge {
     pub occurrence: Option<SourceUnitSpan>,
     /// One byte range in a source-catalog unit.
     pub target_source: Option<SourceUnitSpan>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub target_revision: Option<String>,
     /// Sorted analyses that produced this edge, present when `include.providers` is `true`.
     pub providers: Option<Vec<EdgeProvider>>,
@@ -1583,7 +1583,7 @@ pub struct SourceUnitSpan {
     /// validation tests instead.
     pub range: TextRange,
 }
-/// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+/// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
 pub type Revision = String;
 /// Which analysis produced an edge.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
@@ -1843,7 +1843,8 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
         }
     }
 }
-/// Reads independent candidates for each public symbol address in request order.
+/// Reads independent candidates for each public symbol address in request order, at one
+/// namespace and revision: the request of the global API and of a resolved `symbols` call.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -1860,7 +1861,7 @@ pub struct SymbolsParams {
     pub context: Option<ReadContext>,
     /// Public symbol address, or a bounded list of distinct addresses.
     pub fqdn: SymbolsParamsFqdn,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
@@ -1924,7 +1925,13 @@ impl<'de> serde::Deserialize<'de> for KnownRegistry {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolsResult {
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Candidates for each requested address.
     pub symbols: Vec<SymbolCandidatesResult>,
@@ -1933,6 +1940,31 @@ pub struct SymbolsResult {
     /// Corpus revision covering the selected releases, artifacts and resolver inputs.
     pub corpus_revision: String,
 }
+/// What one answer read: the context value and the checkout behind it.
+///
+/// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+/// value that names the main worktree. Passed back as `context`, the value reads the same
+/// worktree or branch.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerContext {
+    /// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.
+    pub value: String,
+    /// Folder of the worktree.
+    pub worktree: String,
+    /// Branch the worktree has checked out. Absent when detached or for a revision.
+    pub branch: Option<String>,
+    /// Commit `HEAD` of the worktree names. Absent for a revision.
+    pub head: Option<String>,
+    /// Full reference name the revision names, such as `refs/heads/main`. Absent for a
+    /// commit id or a parent such as `HEAD~1`.
+    #[serde(rename = "ref")]
+    pub r#ref: Option<String>,
+    /// Commit the revision names.
+    pub commit: Option<String>,
+}
+/// What to read, as `key=value` pairs joined by `&`. Required when the repository has more than one checkout: start with `worktree=` and the worktree name or the folder you work in. With one checkout, the default is its live files. Examples: `worktree=agent-a`, `revision=main`, `worktree=agent-a&revision=HEAD~1`, `package=pkg:cargo/serde@1.0.228`, `project=docs-site&profile=docs`. `revision` reads commits only; live files come from `worktree`. `project` names a project from the `[projects]` table of `rift.toml`; `worktree`, `revision` and `profile` are then read in that project. Each answer repeats the context it read.
+pub type Context = String;
 /// Candidates of one requested symbol address.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -2361,7 +2393,8 @@ impl DeclarationPositionResult {
         })
     }
 }
-/// Reads the paths of edges that lead from one endpoint to another in one read context.
+/// Reads the paths of edges that lead from one endpoint to another at one namespace and
+/// revision: the request of the global API and of a resolved `flows` call.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2381,18 +2414,20 @@ pub struct FlowsToolParams {
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
-    /// Flows to return, at most 32.
+    /// Page of the answer. Starts at 1.
+    #[validate(range(min = 1))]
+    #[default(Some(1u64))]
+    pub page: Option<u64>,
+    /// Flows per page, at most 32.
     #[validate(range(min = 1, max = 32))]
     #[default(Some(5u64))]
     pub max_results: Option<u64>,
-    /// Opaque continuation from the preceding page with the same endpoints and revision.
-    pub cursor: Option<String>,
 }
 /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
@@ -2524,7 +2559,8 @@ pub struct CandidateFlowStep {
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
-/// Reads the edges of each selected candidate of one symbol address, or of a list.
+/// Reads the edges of each selected candidate of one symbol address, or of a list, at one
+/// namespace and revision: the request of the global API and of a resolved `edges` call.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2541,7 +2577,7 @@ pub struct EdgesParams {
     pub context: Option<ReadContext>,
     /// Public symbol address, or a bounded list of distinct addresses.
     pub fqdn: SymbolsParamsFqdn,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
@@ -2580,7 +2616,13 @@ pub struct EdgesInclude {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgesResult {
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Candidate edges for each requested address.
     pub symbols: Vec<SymbolEdgesResult>,
@@ -3509,7 +3551,7 @@ pub enum EdgesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `cursor` continues the same read. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.
+/// Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `page` selects one page of the flows. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct FlowsRequest {
     /// The pair of symbols and the release to read.
@@ -3985,11 +4027,17 @@ pub struct DeclarationPositionResultSourcePosition {
 pub struct FlowsToolResultObject {
     #[default("unavailable".to_string())]
     pub outcome: String,
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
@@ -3998,18 +4046,27 @@ pub struct FlowsToolResultObject {
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct FlowsToolResultObject2 {
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub to: Box<FlowEndpoint>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Distinct flows, shortest first.
     pub flows: Vec<CandidateFlow>,
-    /// Opaque continuation for the next page. Absence means enumeration ended.
-    pub next_cursor: Option<String>,
+    /// Page of the answer. Starts at 1.
+    #[default(Some(1u64))]
+    pub page: Option<u64>,
+    /// Whether a flow follows the last one of this page.
+    pub more: Option<bool>,
     /// Competing claims where a branch stopped, one edge per claim.
     pub unresolved: Option<Vec<CandidateEdge>>,
 }

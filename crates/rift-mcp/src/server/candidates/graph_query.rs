@@ -97,6 +97,7 @@ impl RiftMcp {
     async fn resolved_graph_queries(
         &self,
         params: &QueryParams,
+        context: Option<&rift_protocol::context::ReadContext>,
         limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<
@@ -117,14 +118,7 @@ impl RiftMcp {
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = self
-            .published_workspace(
-                super::super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::HistoryRead::of(history),
-            )
-            .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
+        let resolved = self.graph_workspace(params, history, deadline).await?;
         if released && history {
             return Ok(Err(SearchUnavailable::Unavailable {
                 reason: SymbolUnavailableReason::NoResultsFound,
@@ -158,6 +152,7 @@ impl RiftMcp {
             .clone()
             .filter(|revision| revision.release_version().is_none());
         let text = params.query.clone();
+        let context = context.cloned();
         let queries = tokio::time::timeout_at(
             deadline.at(),
             self.blocking.run("graph query parse", move || {
@@ -183,6 +178,12 @@ impl RiftMcp {
                     owners.extend(released.get(address).into_iter().flatten().cloned());
                     Ok(owners.into_iter().collect())
                 })
+                .map(|queries| {
+                    queries
+                        .into_iter()
+                        .map(|query| query.with_default_context(context.as_ref()))
+                        .collect()
+                })
             }),
         )
         .await
@@ -191,23 +192,69 @@ impl RiftMcp {
         Ok(Ok((resolved, queries)))
     }
 
+    async fn graph_workspace(
+        &self,
+        params: &QueryParams,
+        history: bool,
+        deadline: RequestDeadline,
+    ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
+        let resolved = self
+            .published_workspace(
+                super::super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::of(history),
+            )
+            .await?;
+        let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
+        if let Some(revision) = params
+            .revision
+            .as_ref()
+            .and_then(rift_protocol::revision::Revision::git_revision)
+        {
+            let reads = self
+                .source_state_snapshot(
+                    &resolved,
+                    rift_server::SourceStateSelection {
+                        revision: Some(revision),
+                        cached: false,
+                        submodule: None,
+                    },
+                )
+                .await?;
+            resolved.published = Arc::new(resolved.published.at_reads(reads));
+            resolved.stale = None;
+            resolved.current_tree_refusal = None;
+        }
+        Ok(resolved)
+    }
+
+    #[cfg(test)]
     pub(in crate::server) async fn graph_query(
         &self,
         params: QueryParams,
     ) -> Result<Json<QueryOutput>, ToolFailure> {
-        rift_server::accept_page(params.page).map_err(read_failure)?;
-        rift_server::accepted_max_results(
-            params.max_results,
-            rift_protocol::query::QUERY_MAX_RESULTS,
-        )
-        .map_err(read_failure)?;
+        self.graph_query_in_context(params, None).await
+    }
+
+    pub(in crate::server) async fn graph_query_in_context(
+        &self,
+        mut params: QueryParams,
+        context: Option<rift_protocol::context::ReadContext>,
+    ) -> Result<Json<QueryOutput>, ToolFailure> {
+        accept_query_page(&params)?;
         let deadline = self.request_deadline().await;
         let limits = GraphLimits::default();
-        let (resolved, queries) =
-            match Box::pin(self.resolved_graph_queries(&params, limits, deadline)).await? {
-                Ok(selected) => selected,
-                Err(reason) => return Ok(Json(QueryReadResult::Unavailable(reason).into())),
-            };
+        let (resolved, queries) = match Box::pin(self.resolved_graph_queries(
+            &params,
+            context.as_ref(),
+            limits,
+            deadline,
+        ))
+        .await?
+        {
+            Ok(selected) => selected,
+            Err(reason) => return Ok(Json(QueryReadResult::Unavailable(reason).into())),
+        };
         let paging = (params.page, params.max_results, params.include.clone());
         let Some(query) = queries.first() else {
             return Ok(Json(
@@ -224,6 +271,7 @@ impl RiftMcp {
                     .into(),
             ));
         };
+        read_recorded_release(&mut params, &revision);
         let search_configuration = &resolved
             .published
             .configuration
@@ -251,6 +299,10 @@ impl RiftMcp {
             .query;
         let limits = limits.with_resolutions_max(configuration.resolutions);
         if params.revision.as_ref() == Some(&revision)
+            && query
+                .retrieval_requests()
+                .iter()
+                .all(|selection| selection.context.is_none())
             && let Some(output) = self
                 .retained_query_page(
                     key.clone(),
@@ -429,7 +481,16 @@ impl RiftMcp {
             Ok(retrieved) => retrieved,
             Err(reason) => return Ok(Err(reason)),
         };
-        if !retrieved.is_empty() && !self.engine_tree_matches(&resolved.published).await? {
+        if !retrieved.is_empty()
+            && resolved
+                .published
+                .reads
+                .served_revision()
+                .map_err(read_failure)?
+                .git_revision()
+                .is_none()
+            && !self.engine_tree_matches(&resolved.published).await?
+        {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
@@ -552,6 +613,13 @@ impl RiftMcp {
     }
 }
 
+fn accept_query_page(params: &QueryParams) -> Result<(), ToolFailure> {
+    rift_server::accept_page(params.page).map_err(read_failure)?;
+    rift_server::accepted_max_results(params.max_results, rift_protocol::query::QUERY_MAX_RESULTS)
+        .map_err(read_failure)?;
+    Ok(())
+}
+
 /// The release source that can establish this address among the accepted dependency entries.
 fn release_selection(
     entry: &rift_protocol::dependencies::PackageContextEntry,
@@ -623,6 +691,18 @@ fn release_selection(
     Ok(Some((owner, source)))
 }
 
+/// Drops a requested release that `selected` replaced: the recorded release reads the
+/// served index, as a read that names no release does.
+fn read_recorded_release(params: &mut QueryParams, selected: &rift_protocol::revision::Revision) {
+    if params
+        .revision
+        .as_ref()
+        .is_some_and(|requested| requested.release_version().is_some() && requested != selected)
+    {
+        params.revision = None;
+    }
+}
+
 /// A collected exact selection uses its dependency publication, while a local query
 /// uses the served index revision. Conflicting release selection remains unavailable.
 fn selected_query_revision(
@@ -640,9 +720,6 @@ fn selected_query_revision(
         resolved.published.reads.accept_revision(requested)?;
         return resolved.published.reads.served_revision().map(Some);
     };
-    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
-        return Ok(None);
-    }
     let configuration = resolved.published.configuration.global_configuration();
     let owner = context.address_namespace();
     let registry = match &owner {
@@ -651,10 +728,20 @@ fn selected_query_revision(
         }
         _ => None,
     };
-    Ok(resolved
-        .published
-        .reads
-        .dependency_context()
+    let dependencies = resolved.published.reads.dependency_context();
+    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
+        // The release the workspace records is the one its served index already reads.
+        let recorded = dependencies
+            .select_release_origin(&owner, registry.as_ref(), None)
+            .ok()
+            .flatten()
+            .is_some_and(|(revision, _)| &revision == requested);
+        if !recorded {
+            return Ok(None);
+        }
+        return resolved.published.reads.served_revision().map(Some);
+    }
+    Ok(dependencies
         .select_release_origin(&owner, registry.as_ref(), Some(requested))
         .ok()
         .flatten()
@@ -1186,6 +1273,7 @@ pub(crate) fn query_page(
     let answer = answer.project(options.include);
     let output = QueryOutput::new(
         QueryReadResult::Results(Box::new(QueryResult {
+            context: None,
             answer,
             view: Some(view.clone()),
             revision: None,
@@ -2025,7 +2113,7 @@ mod tests {
             let (candidate, _) = graph_fixture_symbol(graph_id(&address));
             json!({"fqdn":address,"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":1}})
         }).collect::<Vec<_>>();
-        json!({"revision":request.get("revision").cloned().unwrap_or(json!("rift://revision/cargo/demo@1.0.0")),"symbols":symbols})
+        json!({"revision":request.get("revision").cloned().unwrap_or(json!("pkg:cargo/demo@1.0.0")),"symbols":symbols})
     }
 
     pub(super) fn graph_edges(request: &Value, incoming: bool) -> Value {
@@ -2388,18 +2476,9 @@ mod tests {
                 .iter()
                 .all(|request| request["direction"] == "out")
         );
-        assert_eq!(
-            requests_seen[0]["revision"],
-            "rift://revision/cargo/demo@1.0.0"
-        );
-        assert_eq!(
-            requests_seen[1]["revision"],
-            "rift://revision/cargo/demo@1.0.0"
-        );
-        assert_eq!(
-            requests_seen[2]["revision"],
-            "rift://revision/cargo/dependency@2.0.0"
-        );
+        assert_eq!(requests_seen[0]["revision"], "pkg:cargo/demo@1.0.0");
+        assert_eq!(requests_seen[1]["revision"], "pkg:cargo/demo@1.0.0");
+        assert_eq!(requests_seen[2]["revision"], "pkg:cargo/dependency@2.0.0");
         assert_eq!(requests_seen.len(), 3);
         assert!(requests_seen.iter().all(|request| request["context"]["packages"]
             == json!([
@@ -2547,7 +2626,7 @@ mod tests {
         assert_eq!(row["provider"]["value"], "static");
         assert_eq!(row["start"]["value"], "10");
         assert_eq!(row["end"]["value"], "29");
-        assert_eq!(row["revision"]["value"], "rift://revision/cargo/demo@1.0.0");
+        assert_eq!(row["revision"]["value"], "pkg:cargo/demo@1.0.0");
 
         let metadata = server.graph_query(QueryParams {
             context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
@@ -2604,7 +2683,7 @@ mod tests {
     }
 
     fn remote_syntax_symbols(request: &Value) -> Value {
-        const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
+        const RELEASE: &str = "pkg:cargo/demo@1.0.0";
         assert_eq!(request["fqdn"], graph_address(ROOT));
         assert_eq!(request["revision"], RELEASE);
         let (mut candidate, _) = graph_fixture_symbol(ROOT);
@@ -2654,7 +2733,6 @@ mod tests {
     #[tokio::test]
     async fn graph_query_reads_remote_syntax_element_pages_at_the_selected_release() -> TestResult {
         use axum::response::IntoResponse as _;
-        const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
         const UNIT: &str = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&pages);
@@ -2737,7 +2815,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(starts, ["0", "13", "0", "13"]);
         assert!(bindings.iter().all(|row| {
-            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == RELEASE)
+            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == "pkg:cargo/demo@1.0.0")
         }));
         partial.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_unavailable_syntax(&server).await?;

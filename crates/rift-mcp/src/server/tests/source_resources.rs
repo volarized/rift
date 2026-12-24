@@ -211,22 +211,10 @@ async fn source_resources_keep_the_accepted_root_through_an_alias() -> TestResul
 }
 
 #[tokio::test]
-async fn change_identities_read_resources_in_a_linked_project_profile() -> TestResult {
-    use rift_history::fixture::{commit_all, git, init};
-    use rift_protocol::change::{ChangeParams, LocalState};
-    let root = tempfile::tempdir()?;
+async fn change_identities_read_resources_in_a_profile_worktree() -> TestResult {
+    use rift_history::fixture::git;
+    use rift_protocol::change::ChangeParams;
     let project = captured_profile_project()?;
-    init(root.path());
-    std::fs::write(
-        root.path().join("Cargo.toml"),
-        "[package]\nname='host'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
-    )?;
-    std::fs::write(root.path().join("lib.rs"), "pub fn host() {}\n")?;
-    std::fs::write(
-        root.path().join("rift.toml"),
-        format!("[projects]\nother = '{}'\n", project.path().display()),
-    )?;
-    commit_all(root.path(), "host");
     let linked = tempfile::tempdir()?;
     let checkout = linked.path().join("checkout");
     git(
@@ -246,24 +234,17 @@ async fn change_identities_read_resources_in_a_linked_project_profile() -> TestR
         "pub fn beacon() -> u8 { 2 }\n",
     )?;
     let workspace =
-        crate::RiftMcp::build_settled(root.path(), rift_index::WorkspaceIndexLimits::default())
+        crate::RiftMcp::build_settled(project.path(), rift_index::WorkspaceIndexLimits::default())
             .await?;
     let result = workspace
-        .change(crate::parameters::Parameters(ChangeParams {
-            from: LocalState {
-                project: Some("other".into()),
-                profile: Some("docs".into()),
-                revision: Some("HEAD".into()),
-                ..Default::default()
-            },
-            to: LocalState {
-                project: Some("other".into()),
-                profile: Some("docs".into()),
-                worktree: Some(checkout.to_str().ok_or("worktree")?.into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
+        .change(crate::parameters::Parameters(serde_json::from_value::<
+            ChangeParams,
+        >(
+            serde_json::json!({
+            "from": "profile=docs&revision=HEAD",
+            "to": format!("profile=docs&worktree={}", checkout.display()),
+        })
+        )?))
         .await?
         .0;
     let change = result.changes.iter().find(|row| row.after.as_ref().is_some_and(|identity| matches!(identity.source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "lib.rs"))).ok_or("changed declaration")?;

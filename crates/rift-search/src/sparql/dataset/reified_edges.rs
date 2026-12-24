@@ -105,7 +105,7 @@ impl TripleWriter {
         if selection.includes(Property::TargetRevision)
             && let Some(revision) = target_revision
         {
-            let revision = self.revision(&RevisionIri::parse(&revision.to_string())?);
+            let revision = self.revision(&RevisionIri::of(revision)?);
             self.link(node, Property::TargetRevision, revision);
         }
         if selection.includes(Property::Derivation) {

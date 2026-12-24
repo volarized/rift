@@ -319,7 +319,7 @@ impl LocalSymbolViewInput {
 
         let metadata: CapturedMetadata = serde_json::from_slice(&self.material.metadata)
             .map_err(|error| material_error("decode captured metadata", &error))?;
-        let revision = RevisionIri::parse(&metadata.revision.to_string())?;
+        let revision = RevisionIri::of(&metadata.revision)?;
         let index = &self.material.index;
         let check = || check_graph_projection(cancellation, deadline);
         let mut write = |symbol: &rift_index::ReadableSymbol, address: SymbolNode<'_>| {
@@ -410,7 +410,7 @@ impl LocalSymbolViewInput {
 
         let coverage =
             self.project_symbols(reads, selection.symbols, dataset, cancellation, deadline)?;
-        let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
+        let revision = RevisionIri::of(&reads.served_revision()?)?;
         let context = reads.local_context()?;
         let mut files = BTreeMap::<
             rift_core::ProjectPath,

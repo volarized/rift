@@ -11,8 +11,8 @@ use rift_protocol::{
     identity::{
         Registry, SourceAddress, SourceNamespace, SourceTarget, SymbolAddress, SymbolNamespace,
     },
-    mcp_edges::{CandidateEdge, EdgesParams, SymbolEdgesResult},
-    mcp_symbol::SymbolsParams,
+    mcp_edges::{CandidateEdge, EdgesRequest, SymbolEdgesResult},
+    mcp_symbol::SymbolsRequest,
     read::{Edge, ReadWarning, SourceUnitSpan, TraversalDirection},
     revision::Revision,
     symbol_read::{SymbolCandidate, SymbolCandidatesResult, SymbolContribution, SymbolFqdns},
@@ -50,7 +50,7 @@ pub(super) async fn acquire(
     let kind = step.kind;
     let addresses = seeds.to_vec();
     let max_results = client.capabilities().await?.bounds.page_limit_max;
-    let request: EdgesParams = serde_json::from_value(serde_json::json!({"fqdn":addresses,"revision":revision,"direction":direction,"include":{"providers":true},"max_results":max_results})).map_err(|_|coverage_failure())?;
+    let request: EdgesRequest = serde_json::from_value(serde_json::json!({"fqdn":addresses,"revision":revision,"direction":direction,"include":{"providers":true},"max_results":max_results})).map_err(|_|coverage_failure())?;
     let mut answer = client.edges_with_evidence(&request).await?;
     agreement
         .observe(&answer.evidence)
@@ -148,7 +148,7 @@ async fn metadata(
 ) -> Result<BTreeMap<rift_protocol::identity::SymbolAddress, Vec<SymbolCandidate>>, RiftError> {
     let mut candidates = BTreeMap::new();
     for address in wanted {
-        let params = SymbolsParams {
+        let params = SymbolsRequest {
             context: rift_protocol::identity::SymbolNamespace::Local,
             fqdn: SymbolFqdns::new(vec![address]).map_err(|_| coverage_failure())?,
             revision: None,
@@ -473,7 +473,7 @@ mod tests {
                 direction: TraversalDirection::Out,
                 kind: rift_protocol::read::EdgeKind::Calls,
             },
-            &Revision::parse("rift://revision/cargo/demo@1.0.0")?,
+            &Revision::parse("pkg:cargo/demo@1.0.0")?,
             false,
             &mut agreement,
         )

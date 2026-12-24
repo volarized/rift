@@ -315,6 +315,9 @@ impl RepositoryWorkspaceRegistry {
 
     /// The workspace `request` names in its workspace root header, admitted and built on
     /// its first request. A request without the header names the authority root.
+    ///
+    /// Each request names its own workspace: the proxy sends the worktree the context of
+    /// each call names, so two calls on one connection read two worktrees at once.
     async fn requested_workspace(
         &self,
         request: &mut Request,
@@ -1217,7 +1220,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"fqdn": selected})
+                    serde_json::json!({"symbol": selected})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,
@@ -1604,6 +1607,317 @@ mod tests {
             root: None,
             namespace: None,
         }
+    }
+
+    /// The source of every syntax element the worktree `context` names holds, asked on
+    /// `client` through a `tools/call` with that context.
+    async fn context_sources(
+        client: &rmcp::Peer<rmcp::RoleClient>,
+        context: &str,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let arguments = serde_json::json!({
+            "query": "SELECT ?source { ?symbol a :Symbol . ?element a :SyntaxElement; :of ?symbol; :source ?source }",
+            "context": context,
+        });
+        let answer = client
+            .call_tool(
+                CallToolRequestParams::new("search").with_arguments(
+                    arguments
+                        .as_object()
+                        .cloned()
+                        .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        // A refusal, such as the index still preparing, answers its text in place of
+        // sources, so the caller asks again and reports it past its deadline.
+        if answer.is_error == Some(true) {
+            return Ok(vec![format!("refusal: {:?}", answer.content)]);
+        }
+        Ok(answer
+            .structured_content
+            .as_ref()
+            .and_then(|content| content["answer"]["bindings"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["source"]["value"].as_str())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// The text and the first source address of a `symbols` read of `cedar` in the
+    /// worktree `agent-a`.
+    async fn live_address(
+        client: &rmcp::Peer<rmcp::RoleClient>,
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+        let answer = client
+            .call_tool(
+                CallToolRequestParams::new("symbols").with_arguments(
+                    serde_json::json!({
+                        "symbol": "rift://symbol/rust/workspace_fixture#cedar",
+                        "context": "worktree=agent-a",
+                    })
+                    .as_object()
+                    .cloned()
+                    .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        let text = answer
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .map(|block| block.text.clone())
+            .unwrap_or_default();
+        let address = answer
+            .structured_content
+            .as_ref()
+            .and_then(|structured| {
+                structured["symbols"][0]["candidates"][0]["sources"][0]["uri"].as_str()
+            })
+            .ok_or_else(|| format!("a source address: {text}"))?
+            .to_owned();
+        Ok((text, address))
+    }
+
+    /// The text `address` reads on a new proxy connection to `server` at `main`.
+    async fn read_on_another_connection(
+        server: &HttpServer,
+        main: &Path,
+        address: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let upstream = crate::proxy::connect_recorded_for_root(
+            &recorded_lock(server),
+            Duration::from_secs(60),
+            main,
+        )
+        .await?;
+        let (other, other_connection) =
+            crate::proxy::proxied_client(main, server.product_identity().clone(), upstream, vec![])
+                .await?;
+        let resource = other
+            .peer()
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(address))
+            .await?;
+        let [
+            rmcp::model::ResourceContents::TextResourceContents {
+                text: read_text, ..
+            },
+        ] = resource.contents.as_slice()
+        else {
+            return Err(format!("text bytes at {address}").into());
+        };
+        let read_text = read_text.clone();
+        other.cancel().await?;
+        other_connection.await??;
+        Ok(read_text)
+    }
+
+    /// Two calls on one proxy connection, one with the context `worktree=.` and one with
+    /// `worktree=agent-a`, are served at once, and each answer holds the files of the
+    /// worktree its context names.
+    #[tokio::test]
+    async fn two_calls_on_one_connection_read_the_worktrees_their_contexts_name()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path()).map_err(|error| error.to_string())?;
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        rift_history::fixture::commit_all(&main, "add package manifest");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        std::fs::write(agent.join("lib.rs"), "pub fn cedar() {}\n")?;
+        let server = repository_server(&main)
+            .await
+            .map_err(|error| error.to_string())?;
+        let upstream = crate::proxy::connect_recorded_for_root(
+            &recorded_lock(&server),
+            Duration::from_secs(60),
+            &main,
+        )
+        .await?;
+        let (client, connection) = crate::proxy::proxied_client(
+            &main,
+            server.product_identity().clone(),
+            upstream,
+            vec![],
+        )
+        .await?;
+        let peer = client.peer();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (main_sources, agent_sources) = loop {
+            let (main_sources, agent_sources) = tokio::try_join!(
+                context_sources(peer, "worktree=."),
+                context_sources(peer, "worktree=agent-a"),
+            )?;
+            let holds =
+                |sources: &[String], text: &str| sources.iter().any(|source| source == text);
+            if (holds(&main_sources, "pub fn amber() {}")
+                && holds(&agent_sources, "pub fn cedar() {}"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                break (main_sources, agent_sources);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            main_sources
+                .iter()
+                .any(|source| source == "pub fn amber() {}")
+                && !main_sources.iter().any(|source| source.contains("cedar")),
+            "worktree=. reads the main worktree: {main_sources:?}"
+        );
+        assert!(
+            agent_sources
+                .iter()
+                .any(|source| source == "pub fn cedar() {}")
+                && !agent_sources.iter().any(|source| source.contains("amber")),
+            "worktree=agent-a reads its own worktree: {agent_sources:?}"
+        );
+        let (text, address) = live_address(peer).await?;
+        assert!(
+            rift_protocol::identity::SourceAddress::parse(&address)?.selector("worktree")
+                == Some("agent-a")
+                && text.contains(&address),
+            "a live address names its worktree: {text}"
+        );
+        // The address handed to another connection reads the same file.
+        let read_text = read_on_another_connection(&server, &main, &address).await?;
+        assert!(
+            read_text.contains("pub fn cedar() {}"),
+            "{address} reads the file of agent-a: {read_text}"
+        );
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        assert_eq!(
+            retained_workspaces(registry).await.0,
+            {
+                let mut roots = vec![main.clone(), std::fs::canonicalize(&agent)?];
+                roots.sort();
+                roots
+            },
+            "one connection reads both worktrees"
+        );
+        client.cancel().await?;
+        connection.await??;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Two calls on one proxy connection with the contexts `worktree=.&profile=docs` and
+    /// `worktree=agent-a&profile=docs` are served at once through the profile's backend, and
+    /// each answer holds the profile files of the worktree its context names.
+    #[tokio::test]
+    async fn two_profile_calls_on_one_connection_read_the_profile_of_their_worktrees()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const MANIFEST: &str =
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n";
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = std::fs::canonicalize(directory.path())?;
+        crate::server::hermetic_workspace(&main, "\n[profiles.docs]\nroot = 'docs'\n")?;
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        std::fs::write(main.join("Cargo.toml"), MANIFEST)?;
+        std::fs::create_dir(main.join("docs"))?;
+        std::fs::write(main.join("docs/lib.rs"), "pub fn birch() {}\n")?;
+        std::fs::write(main.join("docs/Cargo.toml"), MANIFEST)?;
+        rift_history::fixture::init(&main);
+        rift_history::fixture::commit_all(&main, "add workspace and profile sources");
+        let linked_parent = tempfile::tempdir()?;
+        let agent = linked_parent.path().join("agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = std::fs::canonicalize(&agent)?;
+        std::fs::write(agent.join("docs/lib.rs"), "pub fn spruce() {}\n")?;
+        let server = repository_server(&main)
+            .await
+            .map_err(|error| error.to_string())?;
+        let lock = recorded_lock(&server);
+        let upstream =
+            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(60), &main).await?;
+        let docs_upstream = crate::proxy::connect_recorded_for_root(
+            &lock,
+            Duration::from_secs(60),
+            &main.join("docs"),
+        )
+        .await?;
+        let (client, connection) = crate::proxy::proxied_client(
+            &main,
+            server.product_identity().clone(),
+            upstream,
+            vec![("docs", docs_upstream)],
+        )
+        .await?;
+        let peer = client.peer();
+
+        let holds = |sources: &[String], text: &str| sources.iter().any(|source| source == text);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (main_sources, agent_sources) = loop {
+            let (main_sources, agent_sources) = tokio::try_join!(
+                context_sources(peer, "worktree=.&profile=docs"),
+                context_sources(peer, "worktree=agent-a&profile=docs"),
+            )?;
+            if (holds(&main_sources, "pub fn birch() {}")
+                && holds(&agent_sources, "pub fn spruce() {}"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                break (main_sources, agent_sources);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            holds(&main_sources, "pub fn birch() {}")
+                && !main_sources.iter().any(|source| source.contains("spruce")),
+            "worktree=.&profile=docs reads the main worktree's profile: {main_sources:?}"
+        );
+        assert!(
+            holds(&agent_sources, "pub fn spruce() {}")
+                && !agent_sources.iter().any(|source| source.contains("birch")),
+            "worktree=agent-a&profile=docs reads agent-a's profile: {agent_sources:?}"
+        );
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let retained = retained_workspaces(registry).await.0;
+        assert!(
+            retained.contains(&main.join("docs")) && retained.contains(&agent.join("docs")),
+            "one connection reads the profile of both worktrees: {retained:?}"
+        );
+        client.cancel().await?;
+        connection.await??;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
     }
 
     /// One process serves the main worktree and a linked worktree, each with its own

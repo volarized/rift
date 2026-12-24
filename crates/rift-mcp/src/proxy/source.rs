@@ -62,6 +62,9 @@ impl RiftProxy {
                 return false;
             };
             root == worktree
+                || (!std::path::Path::new(worktree).is_absolute()
+                    && crate::context::worktree_folder(std::path::Path::new(root), worktree)
+                        .is_some())
                 || rift_server::local_source_root(
                     std::path::Path::new(root),
                     &rift_protocol::change::LocalState {

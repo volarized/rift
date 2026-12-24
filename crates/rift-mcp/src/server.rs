@@ -830,6 +830,48 @@ pub(crate) fn moved_paths(changes: &PathChanges) -> Option<String> {
     })
 }
 
+impl RiftMcp {
+    /// `uri` with the worktree it names by `.` or its name, as answers write it, taken to
+    /// that worktree's folder, which a read takes.
+    async fn address_folder(&self, uri: &str) -> Result<String, ErrorData> {
+        if !uri.contains("worktree=") {
+            return Ok(uri.to_owned());
+        }
+        let root = self.root.clone();
+        let mut address = serde_json::Value::String(uri.to_owned());
+        let address = tokio::task::spawn_blocking(move || {
+            crate::context::address_folders(&root, &mut address);
+            address
+        })
+        .await
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(address.as_str().unwrap_or(uri).to_owned())
+    }
+
+    /// Takes every address in the arguments of `request` that names a worktree by `.` or
+    /// its name, as answers write it, to that worktree's folder, which a read takes.
+    async fn address_folders(&self, request: &mut CallToolRequestParams) -> Result<(), ErrorData> {
+        // An address handed over from another agent names its worktree as answers write it;
+        // the read takes that worktree's folder.
+        if let Some(arguments) = request.arguments.take() {
+            let mut arguments = serde_json::Value::Object(arguments);
+            if arguments.to_string().contains("worktree=") {
+                let root = self.root.clone();
+                arguments = tokio::task::spawn_blocking(move || {
+                    crate::context::address_folders(&root, &mut arguments);
+                    arguments
+                })
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            }
+            if let serde_json::Value::Object(arguments) = arguments {
+                request.arguments = Some(arguments);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The request-time capture a test forces in place of reading the tree.
 #[cfg(test)]
 type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
@@ -1576,6 +1618,8 @@ pub struct RiftMcp {
     identity: ProductIdentity,
     limits: WorkspaceIndexLimits,
     published: Arc<RwLock<IndexState>>,
+    /// Index states held by this repository process.
+    peers: Option<crate::peers::PeerIndexes>,
     validation: Arc<IndexValidation>,
     /// Cancels the index supervisor when the last clone drops. The
     /// supervisor task and the watcher hold [`IndexValidation`] directly,
@@ -1973,7 +2017,7 @@ impl RiftMcp {
             &population,
             &lexical,
         );
-        if let Some(peers) = options.peers {
+        if let Some(peers) = options.peers.clone() {
             peers.serve(&root, &published);
             context.peers = Some(peers);
         }
@@ -1987,6 +2031,7 @@ impl RiftMcp {
             identity,
             limits,
             published,
+            peers: options.peers,
             validation,
             supervisor_cancellation,
             blocking,
@@ -2213,14 +2258,23 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Compares two independently selected local repository states. Each side carries Source
-    /// selectors. Results retain before and after identities and stored contribution bindings.
-    /// The server records missing source evidence in its operator logs.
+    /// Lists the symbols that differ between two states of the repository.
+    ///
+    /// `from` and `to` are contexts, written as in the other tools. Each names its worktree as
+    /// in the other tools; with one checkout, each defaults to its live files.
     #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,
         Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
     ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
+        let root = self.root.clone();
+        let (params, from, to) = self
+            .blocking
+            .run("change context resolution", move || {
+                crate::context::change_selection(&root, params)
+            })
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let deadline = self.request_deadline().await;
         let resolved = self
             .published_for_revisions(wire::ErrorPhase::Read, deadline, HistoryRead::Skipped)
@@ -2247,22 +2301,41 @@ impl RiftMcp {
                 rift_server::local_change(&root, &params, &current, limits)
             })
             .await
-            .map(Json)
+            .map(|mut answer| {
+                answer.from = Some(from);
+                answer.to = Some(to);
+                Json(answer)
+            })
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
-    /// Reads independent candidates at each public `fqdn`, in request order. Full `binding`
-    /// and `source` selection precedes grouping, result bounds and candidate paging.
+    /// Reads the sources of each `symbol`, in request order, in what `context` names.
+    /// Full `binding` and `source` selection precedes grouping, result bounds and paging.
     /// `include` requests source signatures or documentation, including fileless sources.
     /// Empty candidates establish absence; unavailable selections report a typed reason.
-    /// Use source addresses with `resources/read` to read bytes.
     #[tool(title = "Read symbols", annotations(read_only_hint = true))]
     async fn symbols(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_symbol::SymbolsParams>,
         extensions: rmcp::model::Extensions,
     ) -> Result<Json<rift_protocol::mcp_symbol::SymbolsResult>, ToolFailure> {
-        let result = Box::pin(self.read_symbols(params)).await;
+        // A request the parameters refuse is refused before its context is resolved.
+        let resolved = match params.request(None) {
+            Ok(_) => self.call_context(params.context.as_ref()).await,
+            Err(error) => Err(error),
+        };
+        let result =
+            match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
+                Ok((request, context)) => {
+                    Box::pin(self.read_symbols(request))
+                        .await
+                        .map(|Json(mut answer)| {
+                            answer.context = Some(context);
+                            Json(answer)
+                        })
+                }
+                Err(error) => Err(candidates::read_failure(error)),
+            };
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
@@ -2271,31 +2344,43 @@ impl RiftMcp {
         result
     }
 
-    /// Reads each candidate's edges at each public `fqdn`, in request order. `source` and
-    /// `binding` select candidates, and `page` selects their page. `max_results` bounds
-    /// candidates and edge entries; claims at one physical occurrence stay together.
-    /// Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
-    /// `max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
+    /// Reads every edge of each `symbol`, in request order, in what `context` names.
+    /// `source` and `binding` select candidates; `page` and `max_results` page them.
+    /// `direction` reads `in` or `out` alone. Use `flows` for a path between two symbols.
     #[tool(title = "Read edges", annotations(read_only_hint = true))]
     async fn edges(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
     ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
-        Box::pin(self.read_edges(params)).await
+        params.request(None).map_err(candidates::read_failure)?;
+        let (commit, context) = self
+            .call_context(params.context.as_ref())
+            .await
+            .map_err(candidates::read_failure)?;
+        let request = params.request(commit).map_err(candidates::read_failure)?;
+        let Json(mut answer) = Box::pin(self.read_edges(request)).await?;
+        answer.context = Some(context);
+        Ok(Json(answer))
     }
 
-    /// Reads the flows from `from` to `to`: paths of established edges, shortest first, each
-    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
-    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
-    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
-    /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
-    /// direct edges of one symbol.
+    /// Finds the paths from one symbol to another along their edges, shortest first. Each step
+    /// names the kind of the edge that reaches it. `from` and `to` are symbol or source
+    /// addresses; a source selects a contribution or a callable scope inside it. `page` and
+    /// `max_results` page the flows. Use `edges` for the direct edges of one symbol.
     #[tool(title = "Find flows", annotations(read_only_hint = true))]
     async fn flows(
         &self,
-        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
+        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
-        Box::pin(self.read_flows(params)).await
+        params.request(None).map_err(candidates::read_failure)?;
+        let (commit, context) = self
+            .call_context(params.context.as_ref())
+            .await
+            .map_err(candidates::read_failure)?;
+        let request = params.request(commit).map_err(candidates::read_failure)?;
+        let Json(mut answer) = Box::pin(self.read_flows(request)).await?;
+        *answer.context_mut() = Some(context);
+        Ok(Json(answer))
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
@@ -2304,6 +2389,8 @@ impl RiftMcp {
     /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
+    /// The `context` argument supplies the default for every service. A service's
+    /// `:context "worktree=agent-a&revision=HEAD~1"` selects its own worktree and commit.
     ///
     /// A query answers from the facts the selected analyses established, and `page` and
     /// `max_results` page every row of the answer. A read that finds no answer reports
@@ -2312,9 +2399,20 @@ impl RiftMcp {
     #[tool(name = "search", title = "Search", annotations(read_only_hint = true))]
     async fn search_query(
         &self,
-        Parameters(params): Parameters<rift_protocol::query::QueryParams>,
+        Parameters(params): Parameters<rift_protocol::query::QueryToolParams>,
     ) -> Result<Json<crate::output::QueryOutput>, ToolFailure> {
-        Box::pin(self.graph_query(params)).await
+        params.request(None).map_err(candidates::read_failure)?;
+        let (commit, context) = self
+            .call_context(params.context.as_ref())
+            .await
+            .map_err(candidates::read_failure)?;
+        let request = params.request(commit).map_err(candidates::read_failure)?;
+        let Json(mut output) =
+            Box::pin(self.graph_query_in_context(request, params.context)).await?;
+        if let rift_protocol::query::QueryReadResult::Results(result) = &mut output.result {
+            result.context = Some(context);
+        }
+        Ok(Json(output))
     }
 
     async fn graph_search(
@@ -2453,7 +2551,7 @@ impl RiftMcp {
     async fn change_search(
         &self,
         params: SearchParams,
-        change: rift_protocol::change::ChangeParams,
+        change: rift_protocol::change::ChangeSelection,
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
@@ -3393,6 +3491,19 @@ impl RiftMcp {
     where
         Answer: ReadAnswer + Send + 'static,
     {
+        let reads = self.source_state_snapshot(resolved, selection).await?;
+        self.blocking
+            .run("revision workspace read", move || operation(&reads))
+            .await
+            .map(Json)
+            .map_err(candidates::read_failure)
+    }
+
+    async fn source_state_snapshot(
+        &self,
+        resolved: &ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+    ) -> Result<Arc<ReadService>, ToolFailure> {
         let RevisionRead {
             root,
             limits,
@@ -3417,10 +3528,9 @@ impl RiftMcp {
                 if let Some(stored) = &stored {
                     reads.attach_history_store(stored);
                 }
-                operation(&reads)
+                Ok(Arc::new(reads))
             })
             .await
-            .map(Json)
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
@@ -4487,12 +4597,52 @@ impl RiftMcp {
                 .await
                 .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
         }
-        let map = current.workspace_map();
+        let mut map = current.workspace_map().clone();
+        let root = self.root.clone();
+        let worktrees = self
+            .blocking
+            .run(
+                "map worktrees",
+                move || match rift_history::Repository::open(&root) {
+                    Ok(repository) => repository.worktrees(),
+                    Err(_) => Ok(Vec::new()),
+                },
+            )
+            .await
+            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
+        let indexed = match &self.peers {
+            Some(peers) => peers.indexed_roots().await,
+            None => tokio::fs::canonicalize(&self.root)
+                .await
+                .ok()
+                .into_iter()
+                .filter(|_| current.preparation.is_none())
+                .collect(),
+        };
+        map.worktrees = worktrees
+            .into_iter()
+            .map(|worktree| rift_protocol::map::MapWorktree {
+                context: rift_protocol::context::ReadContext::default()
+                    .with_worktree(
+                        worktree
+                            .name()
+                            .map_or(rift_protocol::context::Worktree::Main, |name| {
+                                rift_protocol::context::Worktree::Name(name.to_owned())
+                            }),
+                    )
+                    .value(),
+                folder: worktree.root().display().to_string(),
+                branch: worktree.branch().map(str::to_owned),
+                head: worktree
+                    .head()
+                    .map(rift_history::ResolvedRevision::commit_id),
+                indexed: indexed.contains(worktree.root()),
+            })
+            .collect();
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
-            return resource::map_answer(uri, map);
+            return resource::map_answer(uri, &map);
         }
         let pool = self.engine_pool_for(&current).await;
-        let mut map = map.clone();
         for language in &mut map.languages {
             if let Some(lsp) = &mut language.lsp {
                 lsp.state = pool
@@ -4582,9 +4732,17 @@ impl ServerHandler for RiftMcp {
     /// Any other error stays the JSON-RPC error the router returned.
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        self.address_folders(&mut request).await?;
+        // The answer writes each typed address of a live file with its worktree before its
+        // text is rendered, so the text and the structured content print one address.
+        let root = self.root.clone();
+        let worktrees =
+            tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -4607,7 +4765,7 @@ impl ServerHandler for RiftMcp {
         let answered;
         let elapsed = rift_tracing::measure_elapsed!("tools/call", {
             answered = span
-                .instrument(async {
+                .instrument(crate::output::naming_worktrees(worktrees, async {
                     rift_tracing::debug!("tool request started");
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
@@ -4652,7 +4810,7 @@ impl ServerHandler for RiftMcp {
                         "tool request completed"
                     );
                     result
-                })
+                }))
                 .await;
         })
         .ok()
@@ -4786,9 +4944,26 @@ impl ServerHandler for RiftMcp {
                         .map_err(ErrorData::from)?;
                         Ok(answer.into())
                     } else if source::is_source(&request.uri) {
-                        self.read_source_resource(&request.uri)
-                            .await
-                            .map(Into::into)
+                        // The answer names the address as the request wrote it.
+                        let uri = self.address_folder(&request.uri).await?;
+                        self.read_source_resource(&uri).await.map(|mut result| {
+                            if uri != request.uri {
+                                for content in &mut result.contents {
+                                    if let rmcp::model::ResourceContents::TextResourceContents {
+                                        uri: read,
+                                        ..
+                                    }
+                                    | rmcp::model::ResourceContents::BlobResourceContents {
+                                        uri: read,
+                                        ..
+                                    } = content
+                                    {
+                                        request.uri.clone_into(read);
+                                    }
+                                }
+                            }
+                            result.into()
+                        })
                     } else if request.uri == resource::MAP_URI {
                         self.read_map(&request.uri).await.map(Into::into)
                     } else {
@@ -5042,6 +5217,7 @@ mod global_api;
 #[cfg(test)]
 mod tests {
     mod source_resources;
+
     /// `initialize` answers the instructions of the served root, whatever the default scope.
     #[tokio::test]
     async fn initialize_answers_the_instructions_of_the_root() -> TestResult {
@@ -5933,7 +6109,7 @@ done
             .await?;
         assert_indexing_failure(&symbols);
         assert_indexing_failure(&call_syntax(&client).await?);
-        let address = symbol_request(beacon)?["fqdn"].clone();
+        let address = symbol_request(beacon)?["symbol"].clone();
         let flows = client
             .call_tool(
                 CallToolRequestParams::new("flows")
@@ -5972,7 +6148,7 @@ done
         });
         let client = ().serve(client_transport).await?;
         let beacon = "rift://symbol/rust/beacon";
-        let address = symbol_request(beacon)?["fqdn"].clone();
+        let address = symbol_request(beacon)?["symbol"].clone();
         for (tool, parameters) in [
             ("symbols", symbol_request(beacon)?),
             ("flows", json!({"from": address, "to": address})),
@@ -7703,7 +7879,7 @@ done
         assert_eq!(structured["answer"]["result"], "bindings");
         assert_eq!(
             structured["answer"]["bindings"],
-            json!([{"symbol": {"type":"iri", "value":symbol_request(&id)?["fqdn"]}}])
+            json!([{"symbol": {"type":"iri", "value":symbol_request(&id)?["symbol"]}}])
         );
 
         let source_uri = source_uri.to_string();
@@ -7720,7 +7896,7 @@ done
         assert_eq!(uri, &source_uri);
         assert_eq!(text, "pub fn beacon() {}");
         let syntax = client.call_tool(CallToolRequestParams::new("search").with_arguments(arguments(&json!({
-            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index", symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?)
+            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index", symbol_request(&id)?["symbol"].as_str().ok_or("public address")?)
         }))?)).await?;
         let structured = syntax
             .structured_content
@@ -7735,7 +7911,7 @@ done
             let response = client
                 .call_tool(
                     CallToolRequestParams::new("symbols")
-                        .with_arguments(arguments(&json!({"fqdn": id, field: true}))?),
+                        .with_arguments(arguments(&json!({"symbol": id, field: true}))?),
                 )
                 .await?;
             assert_eq!(response.is_error, Some(true), "{field}: {response:?}");
@@ -7751,7 +7927,7 @@ done
     ) -> TestResult<rift_protocol::identity::SourceAddress> {
         assert!(structured.get("outcome").is_none());
         assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
-        assert_eq!(structured["fqdn"], symbol_request(id)?["fqdn"]);
+        assert_eq!(structured["fqdn"], symbol_request(id)?["symbol"]);
         let candidates = structured["candidates"]
             .as_array()
             .ok_or("candidate array")?;
@@ -8080,9 +8256,7 @@ done
             failing_call(&json!({"query": "ASK {}", "path": "src/lib.rs"}), "search").await?;
         let text = assert_error_result(&result, "invalid_request")?;
         assert!(
-            text.contains(
-                "accepted context, include, language, max_results, page, query, revision"
-            ),
+            text.contains("accepted context, include, max_results, page, query"),
             "{text}"
         );
         assert!(text.contains("tool search"), "{text}");
@@ -8097,12 +8271,15 @@ done
     /// A closed set's member names the values it takes.
     #[tokio::test]
     async fn a_value_outside_a_closed_set_is_refused_by_listing_the_set() -> TestResult {
-        let result =
-            failing_call(&json!({"query": "ASK {}", "language": "cypher"}), "search").await?;
+        let result = failing_call(
+            &json!({"symbol": "rift://symbol/typescript/example#parse", "direction": "sideways"}),
+            "edges",
+        )
+        .await?;
         let text = assert_error_result(&result, "invalid_request")?;
-        assert!(text.contains("example \"sparql\""), "{text}");
-        assert!(text.contains("field language"), "{text}");
-        assert!(text.contains("tool search"), "{text}");
+        assert!(text.contains("accepted in, out"), "{text}");
+        assert!(text.contains("field direction"), "{text}");
+        assert!(text.contains("tool edges"), "{text}");
         assert!(!text.contains("unknown variant"), "{text}");
         Ok(())
     }
@@ -8495,7 +8672,7 @@ done
             "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
             format!(
                 "SELECT ?usage {{ <{}> :usages ?usage }}",
-                symbol_request(&worker)?["fqdn"]
+                symbol_request(&worker)?["symbol"]
                     .as_str()
                     .ok_or("public address")?
             ),
@@ -9009,7 +9186,7 @@ done
     }
 
     pub(super) fn symbol_request(id: impl std::fmt::Display) -> TestResult<serde_json::Value> {
-        Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(&id.to_string())?}))
+        Ok(json!({"symbol": rift_protocol::identity::SymbolAddress::parse(&id.to_string())?}))
     }
 
     /// A candidate read uses the accepted publication without waiting on history fill.
@@ -9035,7 +9212,7 @@ done
         };
         assert_eq!(
             fqdn.as_str(),
-            request["fqdn"].as_str().ok_or("public address")?
+            request["symbol"].as_str().ok_or("public address")?
         );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].sources.len(), 1);
@@ -9691,7 +9868,7 @@ done
             TestResult::Ok(usize::from(resolved.context_pending.is_some()))
         };
         let flows = || async {
-            let address = symbol_request(&seed)?["fqdn"].clone();
+            let address = symbol_request(&seed)?["symbol"].clone();
             let params: rift_protocol::mcp_flows::FlowsToolParams =
                 serde_json::from_value(json!({"from": address, "to": address}))?;
             let mut answer = server
@@ -9870,7 +10047,7 @@ done
         else {
             return Err(format!("one canonical beacon must be found: {first:?}").into());
         };
-        assert_eq!(fqdn, &params.fqdn.as_slice()[0]);
+        assert_eq!(fqdn, &params.symbol.as_slice()[0]);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].sources.len(), 1);
         assert!(
@@ -10070,7 +10247,10 @@ done
     async fn a_symbols_read_whose_tree_keeps_moving_fails_with_progress() -> TestResult {
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
-        let params = serde_json::from_value(symbol_request(&id)?)?;
+        let params = serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
+            symbol_request(&id)?,
+        )?
+        .request(None)?;
 
         let result = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
             .await
@@ -12108,10 +12288,7 @@ done
             assert!(fields["request_id"].as_str().is_some());
             assert_eq!(fields["gen_ai.tool.name"], "symbols");
         }
-        for identity in [
-            "rift.server.read_revision_unserved",
-            "rift.mcp.parameter_invalid",
-        ] {
+        for identity in ["rift.server.context_invalid", "rift.mcp.parameter_invalid"] {
             assert_eq!(
                 closed
                     .iter()
@@ -12149,11 +12326,11 @@ done
     fn symbol_failure_requests(
         id: &rift_protocol::read::SymbolAddress,
     ) -> TestResult<[(serde_json::Value, &'static str); 2]> {
-        let mut revision = symbol_request(id)?;
-        revision["revision"] = json!("rift://revision/tree/0000000000000000.1");
+        let mut staged = symbol_request(id)?;
+        staged["context"] = json!("staged=true");
         let mut limit = symbol_request(id)?;
         limit["max_results"] = json!(false);
-        Ok([(revision, "resource_not_found"), (limit, "invalid_request")])
+        Ok([(staged, "invalid_request"), (limit, "invalid_request")])
     }
 
     #[tokio::test]
@@ -12665,7 +12842,7 @@ done
         search_after_population(&server, "beacon").await?;
 
         let query = |terms: &str, selector: &str, page, revision| {
-            server.search_query(Parameters(QueryParams {
+            server.graph_query(QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local,
                 include: rift_protocol::query::QueryInclude::default(),
                 language: QueryLanguage::Sparql,
@@ -12674,7 +12851,7 @@ done
                     "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
                      SELECT ?hit ?path {{ SERVICE :search {{ ?hit :query '{terms}'; :target 'symbol'; {selector} :path ?path }} }} ORDER BY ?hit"
                 ),
-            }))
+            })
         };
         for (selector, path) in [
             (
@@ -12759,6 +12936,62 @@ done
                 assert_eq!(rows.len(), expected);
             }
         }
+        Ok(())
+    }
+
+    /// A search served from a linked worktree names that worktree in its context, and the
+    /// printed value passed back as `context` from the main worktree reads the same one.
+    #[tokio::test]
+    async fn a_linked_worktree_search_prints_a_context_that_reads_it_again() -> TestResult {
+        use rift_protocol::context::ReadContext;
+        use rift_protocol::query::{QueryReadResult, QueryToolParams};
+
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let agent = main.join(".claude/worktrees/agent-a");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/agent",
+                agent.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        let agent = agent.canonicalize()?;
+        super::hermetic_workspace(&agent, "")?;
+        let server = RiftMcp::build_settled(&agent, WorkspaceIndexLimits::default()).await?;
+        search_after_population(&server, "amber").await?;
+
+        let output = server
+            .search_query(Parameters(QueryToolParams {
+                context: None,
+                include: rift_protocol::query::QueryInclude::default(),
+                page: 1,
+                max_results: 10,
+                query: "SELECT ?symbol { SERVICE :search { ?hit :query 'amber'; :target 'symbol'; :symbol ?symbol } }".to_owned(),
+            }))
+            .await?
+            .0;
+        let QueryReadResult::Results(result) = output.result else {
+            return Err("the search answers results".into());
+        };
+        let context = result.context.ok_or("the search names its context")?;
+        assert_eq!(context.to_string(), "worktree=agent-a");
+        assert_eq!(context.worktree, agent.display().to_string());
+        assert_eq!(context.branch.as_deref(), Some("feat/agent"));
+        let replayed = crate::context::resolve_context(
+            &main,
+            &ReadContext::parse(&format!("context: {context}"))?,
+        )?;
+        assert_eq!(replayed.worktree().root(), agent.as_path());
+        assert_eq!(replayed.answer(), context);
         Ok(())
     }
 

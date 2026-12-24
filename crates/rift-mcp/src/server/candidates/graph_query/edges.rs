@@ -1351,9 +1351,7 @@ impl<'request> AdjacencyWalk<'request> {
                     &remote.client,
                     seeds,
                     step,
-                    &rift_protocol::revision::Revision::parse(
-                        self.acquired.remote_revision(&seeds[0])?.iri.as_str(),
-                    )?,
+                    &self.acquired.remote_revision(&seeds[0])?.iri.revision()?,
                     needs_source,
                     &mut self.acquired.publication,
                 ),
@@ -1556,7 +1554,7 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
             address,
             Some(RemoteRevision {
                 registry,
-                iri: RevisionIri::parse(&revision.to_string())?,
+                iri: RevisionIri::of(&revision)?,
             }),
         );
     }
@@ -1651,7 +1649,7 @@ mod domain_tests {
                 .expect("exact release")
                 .iri
                 .as_str(),
-            "rift://revision/npm/@scope/parser@1.0.0"
+            "pkg:npm/@scope/parser@1.0.0"
         );
 
         let ambiguous = exact_domain(&workspace.with_requested(&[public, other], 2))

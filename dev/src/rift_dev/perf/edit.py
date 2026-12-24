@@ -196,7 +196,7 @@ def lexical_revision(root: Path) -> str:
                 "SELECT tree_revision FROM lexical_index_state"
             ).fetchall()
     require(len(rows) == 1, "expected one ready workspace revision")
-    return "rift://revision/tree/" + string_value(rows[0][0], "lexical revision")
+    return string_value(rows[0][0], "lexical revision")
 
 
 def lexical_state(root: Path, marker: str, path: str) -> tuple[str, str] | None:
@@ -291,7 +291,6 @@ async def read_edit_syntax(
         ":language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] "
         "OPTIONAL { ?element :parent ?parent_element . ?parent_element :index ?parent } } "
         "ORDER BY ?unit ?start ?index",
-        "revision": revision,
         "max_results": QUERY_MAX_RESULTS,
     }
     selection = None
@@ -381,7 +380,9 @@ async def read_edit(
     while True:
         try:
             address = symbol_address(symbol)
-            answer = await client.call("symbols", {"fqdn": address, "max_results": 10})
+            answer = await client.call(
+                "symbols", {"symbol": address, "max_results": 10}
+            )
             result = only_symbol(answer)
             require(
                 not result.get("warnings"), "edited source requires complete coverage"

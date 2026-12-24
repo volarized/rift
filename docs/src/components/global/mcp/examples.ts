@@ -6,7 +6,7 @@ export type ToolExample = { label: string; arguments: Arguments };
 type Package = { manager: string; registry: string; name: string; version?: string };
 
 const ITOA: Package = { manager: "cargo", registry: "crates.io", name: "itoa", version: "1.0.18" };
-const ITOA_REVISION = "rift://revision/cargo/itoa@1.0.18";
+const ITOA_REVISION = "pkg:cargo/itoa@1.0.18";
 const ITOA_BUFFER = "rift://symbol/rust/itoa#Buffer";
 
 /**

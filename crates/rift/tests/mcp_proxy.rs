@@ -178,8 +178,8 @@ async fn wait_for<T>(
 
 fn ranked_symbol(name: &str) -> TestResult<serde_json::Value> {
     let parameters = serde_json::from_value(json!({"query":name,"target":"symbol"}))?;
-    Ok(serde_json::to_value(workspace_client::query::retrieval(
-        &parameters,
+    Ok(serde_json::to_value(workspace_client::query::tool_params(
+        &workspace_client::query::retrieval(&parameters)?,
     )?)?)
 }
 
@@ -971,6 +971,7 @@ fn text_of(result: &CallToolResult) -> TestResult<&str> {
 fn assert_term_kind_text(text: &str) -> TestResult {
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("row 1 | page 1/1"));
+    assert_eq!(lines.next(), Some("context: worktree=. (main worktree)"));
     assert_eq!(lines.next(), Some(""));
     assert!(
         lines
@@ -1090,7 +1091,9 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
                 break;
             }
             request["page"] = json!(page + 1);
-            if let Some(revision) = reference.get("revision") {
+            if name != "search"
+                && let Some(revision) = reference.get("revision")
+            {
                 request["revision"] = revision.clone();
             }
         }
@@ -1109,7 +1112,9 @@ async fn await_surface_population(
     proxied_call(
         client,
         "search",
-        &serde_json::to_value(workspace_client::query::declaration("beacon", "lib.rs"))?,
+        &serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::declaration("beacon", "lib.rs"),
+        )?)?,
     )
     .await?;
     await_commit_population(client).await?;
@@ -1133,8 +1138,9 @@ async fn assert_paged_index_text(
 ) -> TestResult {
     let max_results = rift_protocol::read::MAX_RESULTS_DEFAULT;
     let total = max_results + 1;
-    let mut expected =
-        format!("rows 1-{max_results} of {total} | page 1/2\n\n| ?index |\n| ------ |\n");
+    let mut expected = format!(
+        "rows 1-{max_results} of {total} | page 1/2\ncontext: worktree=. (main worktree)\n\n| ?index |\n| ------ |\n"
+    );
     for index in 0..max_results {
         writeln!(expected, "| {index:<6} |")?;
     }
@@ -1146,20 +1152,13 @@ async fn assert_paged_index_text(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let mut request = json!({"query":query,"page":2,"max_results":max_results});
-    if let Some(revision) = result
-        .structured_content
-        .as_ref()
-        .and_then(|answer| answer.get("revision"))
-    {
-        request["revision"] = revision.clone();
-    }
+    let request = json!({"query":query,"page":2,"max_results":max_results});
     let held = proxied_result(client, "search", &request).await?;
     assert_ne!(held.is_error, Some(true), "{held:?}");
     assert_eq!(
         text_of(&held)?,
         format!(
-            "row {total} of {total} | page 2/2\n\n| ?index |\n| ------ |\n| {max_results:<6} |\n"
+            "row {total} of {total} | page 2/2\ncontext: worktree=. (main worktree)\n\n| ?index |\n| ------ |\n| {max_results:<6} |\n"
         )
     );
     Ok(())
@@ -1225,7 +1224,7 @@ async fn a_failing_tool_call_returns_the_same_error_text_through_both_proxies() 
         ),
         (
             "edges",
-            json!({"fqdn": entry, "source": "rift://source?namespace=local&path=other.mjs"}),
+            json!({"symbol": entry, "source": "rift://source?namespace=local&path=other.mjs"}),
             ErrorCode::InvalidRequest,
         ),
         (
@@ -1622,7 +1621,9 @@ async fn assert_refused_without_a_stop(version: &str) -> TestResult {
         "the refusal from a server this proxy does not replace",
         client.call_tool(
             CallToolRequestParams::new("search").with_arguments(arguments(&serde_json::to_value(
-                workspace_client::query::declaration("beacon", "lib.rs"),
+                workspace_client::query::tool_params(&workspace_client::query::declaration(
+                    "beacon", "lib.rs",
+                ))?,
             )?)?),
         ),
     )
@@ -1754,7 +1755,9 @@ async fn held_election_without_a_server_refuses_with_operator_guidance() -> Test
         "the unserved workspace's refusal",
         client.call_tool(
             CallToolRequestParams::new("search").with_arguments(arguments(&serde_json::to_value(
-                workspace_client::query::declaration("beacon", "lib.rs"),
+                workspace_client::query::tool_params(&workspace_client::query::declaration(
+                    "beacon", "lib.rs",
+                ))?,
             )?)?),
         ),
     )
@@ -1823,7 +1826,9 @@ async fn a_spawned_server_that_cannot_bind_its_port_refuses_with_redacted_stderr
         "the refusal from a server that could not bind its port",
         client.call_tool(
             CallToolRequestParams::new("search").with_arguments(arguments(&serde_json::to_value(
-                workspace_client::query::declaration("beacon", "lib.rs"),
+                workspace_client::query::tool_params(&workspace_client::query::declaration(
+                    "beacon", "lib.rs",
+                ))?,
             )?)?),
         ),
     )
@@ -1935,7 +1940,7 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
     let target = proxied_call(
         &client,
         "search",
-        &serde_json::to_value(query::declaration("beacon", "hub.rs"))?,
+        &serde_json::to_value(query::tool_params(&query::declaration("beacon", "hub.rs"))?)?,
     )
     .await?;
     let [target] = query::rows(&target)? else {
@@ -2037,7 +2042,7 @@ fn caller_source_range(
 }
 
 #[tokio::test]
-async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
+async fn proxy_query_page_reads_the_files_after_an_edit_and_a_removal() -> TestResult {
     use workspace_client::query;
     let directory = laid_out_workspace(
         &[
@@ -2073,7 +2078,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         "lib.rs",
     )?;
     let exact = proxied_call(&client, "symbols", &candidate_request).await?;
-    assert_eq!(exact["fqdn"], candidate_request["fqdn"]);
+    assert_eq!(exact["fqdn"], candidate_request["symbol"]);
     let uri = exact["candidates"][0]["sources"][0]["uri"]
         .as_str()
         .ok_or("candidate source address")?;
@@ -2089,7 +2094,8 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         })
         .ok_or("source bytes")?;
     assert_eq!(returned, source);
-    let pinned = serde_json::to_value(query::result_page(&request, &original, 1)?)?;
+    // A page names no stored answer: the same request reads the files as they are now.
+    let page = serde_json::to_value(query::tool_params(&query::result_page(&request, 1))?)?;
     for removed in [false, true] {
         if removed {
             fs::remove_file(root.join("lib.rs"))?;
@@ -2112,19 +2118,14 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         }
         assert!(
             observed,
-            "current index must observe the edit or removal before the held read"
+            "current index must observe the edit or removal before the page read"
         );
-        let failure = workspace_client::failed_call(
-            client
-                .call_tool(
-                    CallToolRequestParams::new("search")
-                        .with_arguments(pinned.as_object().cloned().ok_or("pinned request")?),
-                )
-                .await,
-        )?;
+        let reread = proxied_call(&client, "search", &page).await?;
         assert_eq!(
-            failure.code,
-            rift_protocol::error::ErrorCode::ResourceNotFound
+            query::rows(&reread)?,
+            &[] as &[serde_json::Value],
+            "the page reads the files after the {}: {reread}",
+            if removed { "removal" } else { "edit" }
         );
     }
     client.cancel().await?;

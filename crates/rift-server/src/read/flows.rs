@@ -74,6 +74,7 @@ impl ReadService {
         context: &LocalContext,
         claims: &ProviderClaims,
     ) -> Result<FlowsToolResult, RiftError> {
+        rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
         let served = self.served_revision()?;
         self.accept_revision(request.revision.as_ref())?;
         if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
@@ -97,21 +98,12 @@ impl ReadService {
             Ok(evidence) => evidence,
             Err(reason) => return unwalked(request, served, reason),
         };
-        let mut walked = walk_endpoints(self, &mut evidence, request, &served)?;
-        walked.next_cursor = walked
-            .next_cursor
-            .map(|cursor| serde_json::to_string(&(&served, &request.from, &request.to, cursor)))
-            .transpose()
-            .map_err(|error| {
-                rift_error::errors::server::read_task()
-                    .operation("flow cursor")
-                    .detail(error.to_string())
-                    .error()
-            })?;
+        let walked = walk_endpoints(self, &mut evidence, request)?;
         let warnings = walk_warnings(&walked);
         let unresolved = walked.stopped.iter().flat_map(unresolved_edges).collect();
-        if walked.flows.is_empty() && request.cursor.is_none() {
+        if walked.flows.is_empty() && request.page == 1 {
             return Ok(FlowsToolResult::Unavailable {
+                context: None,
                 from: request.from.clone(),
                 to: request.to.clone(),
                 revision: served,
@@ -131,11 +123,13 @@ impl ReadService {
             })
             .collect();
         Ok(FlowsToolResult::Flows {
+            context: None,
             from: request.from.clone(),
             to: request.to.clone(),
             revision: served,
             flows,
-            next_cursor: walked.next_cursor,
+            page: request.page,
+            more: walked.more,
             unresolved,
             warnings,
         })
@@ -157,7 +151,6 @@ fn walk_endpoints(
     reads: &ReadService,
     evidence: &mut OccurrenceFlowEvidence<'_>,
     request: &FlowsToolParams,
-    revision: &rift_protocol::revision::Revision,
 ) -> Result<FlowWalk, RiftError> {
     let starts = endpoint_visits(evidence, &request.from, request)
         .map_err(|reason| endpoint_error(reads, &request.from, reason))?;
@@ -171,25 +164,12 @@ fn walk_endpoints(
             .and(ends.first())
             .and_then(|visit| visit.scope.clone().or_else(|| visit.source.clone())),
     };
-    let continuation = request
-        .cursor
-        .as_ref()
-        .map(|cursor| {
-            let (served, from, to, state): (
-                rift_protocol::revision::Revision,
-                FlowEndpoint,
-                FlowEndpoint,
-                String,
-            ) = serde_json::from_str(cursor).map_err(|_| flow_cursor_error(cursor))?;
-            if served != *revision || from != request.from || to != request.to {
-                return Err(flow_cursor_error(cursor));
-            }
-            Ok(state)
-        })
-        .transpose()?;
+    let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
     let limits = FlowWalkLimits {
-        flows_max: usize::try_from(request.max_results).unwrap_or(usize::MAX),
-        cursor: continuation.as_deref(),
+        flows_max,
+        skip: usize::try_from(request.page.saturating_sub(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(flows_max),
     };
     traversal::walk(
         starts,
@@ -199,11 +179,6 @@ fn walk_endpoints(
         &traversal::FlowFilter::outgoing(),
     )
     .map_err(|reason| {
-        if reason == SymbolUnavailableReason::Selection
-            && let Some(cursor) = request.cursor.as_deref()
-        {
-            return flow_cursor_error(cursor);
-        }
         reason.read_error(
             "flows",
             &SymbolReadErrorContext::new("flow occurrence claims"),
@@ -225,6 +200,7 @@ fn unwalked(
         ));
     }
     Ok(FlowsToolResult::Unavailable {
+        context: None,
         from: request.from.clone(),
         to: request.to.clone(),
         revision: served,
@@ -232,15 +208,6 @@ fn unwalked(
         unresolved: Vec::new(),
         warnings: Vec::new(),
     })
-}
-
-fn flow_cursor_error(cursor: &str) -> RiftError {
-    rift_error::errors::server::read_invalid()
-        .field("cursor")
-        .violation(format!(
-            "cursor {cursor} does not match the selected endpoints and publication"
-        ))
-        .error()
 }
 
 fn endpoint_error(
@@ -483,9 +450,8 @@ mod tests {
             "from": "rift://symbol/javascript/flow#entry",
             "to": "rift://symbol/javascript/flow#finish",
         }))?;
-        let served = rift_protocol::revision::Revision::parse(
-            "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
-        )?;
+        let served =
+            rift_protocol::revision::Revision::parse("1f2080e49da12fee4431e6872630509355cd62d1")?;
         let answer = unwalked(
             &request,
             served.clone(),

@@ -354,7 +354,7 @@ fn restored_facts_in_child() {
         );
         assert_eq!(
             restored.publication().revision.to_string(),
-            "rift://revision/cargo/beacon@2.0.0"
+            "pkg:cargo/beacon@2.0.0"
         );
         assert!(declaration.unit.as_str().ends_with("src/moved.rs"));
     }

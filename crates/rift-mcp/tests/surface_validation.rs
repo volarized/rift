@@ -172,11 +172,14 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
     use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
     if matches!(name, "symbols" | "edges") {
-        serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
-        let context: SymbolNamespace = match request.get("context") {
-            Some(context) => serde_json::from_value(context.clone()).ok()?,
-            None => SymbolNamespace::Local,
-        };
+        serde_json::from_value::<SymbolFqdns>(request["symbol"].clone()).ok()?;
+        let context = request
+            .get("context")
+            .map(|context| rift_protocol::context::ReadContext::parse(context.as_str()?).ok())
+            .map(|context| context.ok_or(()))
+            .transpose()
+            .ok()?;
+        let (context, _) = rift_protocol::identity::candidate_context(context.as_ref()).ok()?;
         let source = request["source"]
             .as_str()
             .map(rift_protocol::identity::SourceAddress::parse)
@@ -202,27 +205,17 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 }
 
 #[test]
-fn exact_reads_require_the_fqdn_field() {
+fn exact_reads_take_the_symbol_field() {
     use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams};
 
-    let address = "rift://symbol/rust/app#beacon";
-    for field in ["fqdn", "id", "symbol"] {
-        let request = json!({ (field): address });
-        let accepted = field == "fqdn";
-        assert_eq!(
-            serde_json::from_value::<SymbolsParams>(request.clone()).is_ok(),
-            accepted
-        );
-        assert_eq!(
-            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
-            accepted
-        );
-    }
+    let request = json!({ "symbol": "rift://symbol/rust/app#beacon" });
+    assert!(serde_json::from_value::<SymbolsParams>(request.clone()).is_ok());
+    assert!(serde_json::from_value::<EdgesParams>(request).is_ok());
 }
 
 #[test]
 fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
-    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
+    use rift_protocol::identity::SymbolAddress;
     let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
     let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
     let local = SymbolAddress::new(
@@ -231,22 +224,19 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     )?
     .as_str()
     .to_owned();
-    let package_owner = SymbolNamespace::registry_package(
-        global_api::COLLECTED.0,
-        "crates.io",
-        global_api::COLLECTED.1,
-    )?;
+    let (manager, name, version) = global_api::COLLECTED;
+    let package_context = format!("package=pkg:{manager}/{name}@{version}");
     for (identity, context, reaches_dependencies) in [
-        (package, package_owner, true),
-        (
-            runtime,
-            global_api::named_owner(&global_api::NAMED_POSITIONS[0]),
-            true,
-        ),
-        (local, SymbolNamespace::Local, false),
+        (package, Some(package_context), true),
+        (runtime, None, false),
+        (local, None, false),
     ] {
+        let mut request = json!({"symbol": identity});
+        if let Some(context) = context {
+            request["context"] = json!(context);
+        }
         assert_eq!(
-            request_reaches_dependencies("symbols", &json!({"fqdn": identity,"context":context})),
+            request_reaches_dependencies("symbols", &request),
             Some(reaches_dependencies)
         );
     }
@@ -258,7 +248,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         })
         .is_err()
     );
-    for request in [json!({"fqdn": "beacon"}), json!({})] {
+    for request in [json!({"symbol": "beacon"}), json!({})] {
         assert_eq!(request_reaches_dependencies("symbols", &request), None);
         assert!(
             std::panic::catch_unwind(|| assert_wire_hygiene("symbols", &request, &json!({})))
@@ -273,7 +263,10 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         Some(true)
     );
     assert_eq!(
-        request_reaches_dependencies("symbols", &json!({"fqdn":"rift://symbol/rust/demo#beacon"})),
+        request_reaches_dependencies(
+            "symbols",
+            &json!({"symbol":"rift://symbol/rust/demo#beacon"})
+        ),
         Some(false)
     );
     Ok(())
@@ -449,7 +442,7 @@ async fn absent_request(
     )?;
     let mut request = workspace_client::symbol_request(missing.as_str())?;
     if let Some(revision) = revision {
-        request["revision"] = json!(format!("rift://revision/git/{revision}"));
+        request["context"] = json!(format!("revision={revision}"));
     }
     Ok(request)
 }
@@ -518,13 +511,15 @@ async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResul
     let request = absent_request(&client, "beacon_ane", "rust", None).await?;
     assert_validates(input, &request, "symbols request");
     assert!(
-        input.is_valid(&json!({"fqdn": request["fqdn"], "include":["signatures","documentation"]}))
+        input.is_valid(
+            &json!({"symbol": request["symbol"], "include":["signatures","documentation"]})
+        )
     );
     for invalid in [
-        json!({"fqdn":request["fqdn"], "include":["history","edges"]}),
-        json!({"fqdn":request["fqdn"], "include":{"history":true}}),
-        json!({"fqdn":request["fqdn"], "include":["source","source"]}),
-        json!({"fqdn":request["fqdn"], "exclude":["other"]}),
+        json!({"symbol":request["symbol"], "include":["history","edges"]}),
+        json!({"symbol":request["symbol"], "include":{"history":true}}),
+        json!({"symbol":request["symbol"], "include":["source","source"]}),
+        json!({"symbol":request["symbol"], "exclude":["other"]}),
     ] {
         assert!(!input.is_valid(&invalid), "{invalid}");
     }
@@ -609,8 +604,8 @@ async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestR
         json!({"query":"helper_beacon","scope":"all","include":{}}),
         json!({"query":"helper_beacon","scope":"all","include":{},"max_results":1,"page":100}),
     ] {
-        let request = serde_json::to_value(workspace_client::query::retrieval(
-            &serde_json::from_value(request)?,
+        let request = serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::retrieval(&serde_json::from_value(request)?)?,
         )?)?;
         let answer =
             call_tool_retrying_acceptance(&client, tools_call_request("search", &request)?)
@@ -888,9 +883,6 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 expected_page = page_number + 1;
                 past_end = page_number == pages;
                 request["page"] = json!(expected_page);
-                if let Some(revision) = structured.get("revision") {
-                    request["revision"] = revision.clone();
-                }
                 continue;
             }
             break;
@@ -915,7 +907,7 @@ async fn assert_complete_remote_binding(
     let request = workspace_client::query::retrieval(&serde_json::from_value(json!({
         "query":"helper_beacon", "scope":"global", "include":{"source": true}
     }))?)?;
-    let request = serde_json::to_value(request)?;
+    let request = serde_json::to_value(workspace_client::query::tool_params(&request)?)?;
     let (input, output) = validators.get("search").ok_or("search validators")?;
     assert_validates(input, &request, "complete remote query request");
     let result =
@@ -1096,7 +1088,9 @@ async fn outgoing_walks_over_scripted_engines_match_the_served_schemas() -> Test
     )
     .await?;
     let beacon = workspace_client::captured_seed(&client, "Beacon", "lib.rs").await?;
-    let unprepared = serde_json::to_value(workspace_client::query::path(&beacon, ":calls")?)?;
+    let unprepared = serde_json::to_value(workspace_client::query::tool_params(
+        &workspace_client::query::path(&beacon, ":calls")?,
+    )?)?;
     assert_validates(
         input_validator,
         &unprepared,
@@ -1124,7 +1118,9 @@ async fn outgoing_walks_over_scripted_engines_match_the_served_schemas() -> Test
     )
     .await?;
     let caller = workspace_client::captured_seed(&client, "caller", "lib.rs").await?;
-    let unconfirmed = serde_json::to_value(workspace_client::query::path(&caller, ":calls")?)?;
+    let unconfirmed = serde_json::to_value(workspace_client::query::tool_params(
+        &workspace_client::query::path(&caller, ":calls")?,
+    )?)?;
     assert_validates(input_validator, &unconfirmed, "an outgoing walk");
     let mut diagnostics = workspace_client::ReadDiagnostics::capture()?;
     let structured = workspace_client::call_retrying_acceptance(
@@ -1221,7 +1217,7 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
     let requests = [
         (
             "symbols",
-            json!({ "fqdn": workspace_client::symbol_request(&id)?["fqdn"], "unknown": true }),
+            json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "unknown": true }),
         ),
         (
             "search",
@@ -1229,13 +1225,13 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         ),
         (
             "search",
-            json!({ "query": "helper_beacon", "scope": "global", "revision": "rift://revision/git/main", "packages": packages }),
+            json!({ "query": "helper_beacon", "scope": "global", "revision": "main", "packages": packages }),
         ),
     ];
     for (name, producer) in requests {
         let request = if name == "search" {
-            serde_json::to_value(workspace_client::query::retrieval(
-                &serde_json::from_value(producer.clone())?,
+            serde_json::to_value(workspace_client::query::tool_params(
+                &workspace_client::query::retrieval(&serde_json::from_value(producer.clone())?)?,
             )?)?
         } else {
             producer.clone()
@@ -1263,9 +1259,9 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         if name == "symbols" {
             assert!(
                 failure.message.contains("tool symbols")
-                    && failure
-                        .message
-                        .contains("accepted binding, context, fqdn, include")
+                    && failure.message.contains(
+                        "accepted binding, context, include, max_results, page, source, symbol"
+                    )
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
                 failure.message
@@ -1302,7 +1298,7 @@ async fn search_pattern_refusals_carry_their_codes() -> TestResult {
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({ "pattern": "beacon", "revision": "rift://revision/git/main" }),
+            json!({ "pattern": "beacon", "revision": "main" }),
             ErrorCode::InvalidRequest,
         ),
         (json!({ "pattern": "beacon(" }), ErrorCode::InvalidRequest),
@@ -1313,8 +1309,8 @@ async fn search_pattern_refusals_carry_their_codes() -> TestResult {
         ),
     ];
     for (producer, code) in refused {
-        let arguments = serde_json::to_value(workspace_client::query::retrieval(
-            &serde_json::from_value(producer)?,
+        let arguments = serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::retrieval(&serde_json::from_value(producer)?)?,
         )?)?;
         let failure = workspace_client::failed_call(
             client
@@ -1387,33 +1383,16 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     Ok(())
 }
 
-/// A revision spelling past the advertised form - a reflog selector, or an ancestry suffix
-/// followed by a path - refuses `invalid_request` naming the field that carried it.
-/// Every read reports the revision it answered at: a git reference answers at the commit
-/// it resolves to, a reported tree revision pins a later read, and a tree the index no
-/// longer serves refuses `resource_not_found` naming the tree it serves. A `cached=true`
-/// source reads the index state and answers sources that read back the same bytes.
+/// A read at a commit reports the commit it answered at: a context revision answers at the
+/// commit it resolves to, as a source with the same revision does. A `cached=true` source
+/// reads the index state and answers sources that read back the same bytes.
 #[tokio::test]
-async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
+async fn reads_report_their_revision_and_cached_sources_read_the_index() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
     let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
     let request = workspace_client::symbol_request(&id)?;
-    let address = request["fqdn"].clone();
-    let current = structured_answer(&client, "symbols", &request).await?;
-    let query = serde_json::to_value(workspace_client::query::declaration("beacon_one", "lib.rs"))?;
-    let captured = structured_answer(&client, "search", &query).await?;
-    let tree = captured["revision"]
-        .as_str()
-        .ok_or("tree revision")?
-        .to_owned();
-    assert!(tree.starts_with("rift://revision/tree/"), "{captured:#}");
-    let pinned = json!({ "fqdn": address, "revision": tree });
-    let selected = structured_answer(&client, "symbols", &pinned).await?;
-    assert_eq!(
-        selected, current,
-        "the selected tree keeps its candidate sources"
-    );
-    let at_main = json!({ "fqdn": address, "revision": "rift://revision/git/main" });
+    let address = request["symbol"].clone();
+    let at_main = json!({ "symbol": address, "context": "revision=main" });
     let committed = structured_answer(&client, "symbols", &at_main).await?;
     let source = &committed["symbols"][0]["candidates"][0]["sources"][0]["uri"];
     let uri =
@@ -1427,7 +1406,8 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         let source = format!(
             "rift://source?namespace=local&project=local&worktree=local&revision={revision}&path=lib.rs"
         );
-        let request = json!({"fqdn":address,"revision":"rift://revision/git/main","source":source,"binding":{}});
+        let request =
+            json!({"symbol":address,"context":"revision=main","source":source,"binding":{}});
         if expected {
             let answer = structured_answer(&client, "symbols", &request).await?;
             assert_eq!(answer, committed, "references to the same commit agree");
@@ -1441,14 +1421,15 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
             assert!(failure.text.contains("selection"), "{}", failure.text);
         }
     }
-    let source_only =
-        json!({"fqdn":address,"source":"rift://source?namespace=local&revision=main&path=lib.rs"});
-    assert_eq!(
-        structured_answer(&client, "symbols", &source_only).await?,
-        committed
-    );
+    let source_only = json!({"symbol":address,"source":"rift://source?namespace=local&revision=main&path=lib.rs"});
+    // The source names the commit and the call names no context, so the answer agrees on
+    // everything but the context it repeats.
+    let mut by_source = structured_answer(&client, "symbols", &source_only).await?;
+    assert_eq!(by_source["context"]["value"], "worktree=.", "{by_source:#}");
+    by_source["context"] = committed["context"].clone();
+    assert_eq!(by_source, committed);
     let cached =
-        json!({"fqdn":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
+        json!({"symbol":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
     let staged = structured_answer(&client, "symbols", &cached).await?;
     let staged_source = rift_protocol::identity::SourceAddress::parse(
         staged["symbols"][0]["candidates"][0]["sources"][0]["uri"]
@@ -1477,19 +1458,6 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
     }
     assert!(texts[0].contains("beacon_one"), "{}", texts[0]);
     assert_eq!(texts[0], texts[1]);
-    let moved = json!({ "fqdn": address, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
-    let refused = workspace_client::failed_call(
-        client
-            .call_tool(tools_call_request("symbols", &moved)?)
-            .await,
-    )?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::ResourceNotFound,
-        "{}",
-        refused.text
-    );
-    assert!(refused.message.contains(&tree), "{}", refused.message);
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -1518,8 +1486,8 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     let refused = [
         (
             "symbols",
-            json!({ "fqdn": workspace_client::symbol_request(&id)?["fqdn"], "revision": "rift://revision/git/HEAD@{1}" }),
-            "field revision",
+            json!({ "symbol": workspace_client::symbol_request(&id)?["symbol"], "context": "revision=main..HEAD" }),
+            "field context",
         ),
         (
             "search",
@@ -1529,8 +1497,8 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     ];
     for (name, producer, field) in refused {
         let arguments = if name == "search" {
-            serde_json::to_value(workspace_client::query::retrieval(
-                &serde_json::from_value(producer)?,
+            serde_json::to_value(workspace_client::query::tool_params(
+                &workspace_client::query::retrieval(&serde_json::from_value(producer)?)?,
             )?)?
         } else {
             producer
@@ -1571,10 +1539,7 @@ async fn search_commit_refusals_name_the_field() -> TestResult {
             json!({ "change": { "from": {"revision": "baseline"} } }),
             "change",
         ),
-        (
-            json!({ "revision": "rift://revision/git/main" }),
-            "revision",
-        ),
+        (json!({ "revision": "main" }), "revision"),
         (json!({ "packages": packages, "scope": "all" }), "packages"),
         (json!({ "paths": { "include": ["lib.rs"] } }), "paths"),
         (json!({ "scope": "global" }), "scope"),
@@ -1584,8 +1549,8 @@ async fn search_commit_refusals_name_the_field() -> TestResult {
         if let (Some(arguments), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
             arguments.extend(extra.clone());
         }
-        let arguments = serde_json::to_value(workspace_client::query::retrieval(
-            &serde_json::from_value(arguments)?,
+        let arguments = serde_json::to_value(workspace_client::query::tool_params(
+            &workspace_client::query::retrieval(&serde_json::from_value(arguments)?)?,
         )?)?;
         let failure = workspace_client::failed_call(
             client
@@ -1778,7 +1743,6 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
-            let revision = answer["revision"].clone();
             let answer = if matches!(name, "symbols") {
                 answer["symbols"][0].clone()
             } else {
@@ -1797,7 +1761,6 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
                 rows.as_array().ok_or("answer rows")?.len(),
                 usize::from(page <= total)
             );
-            request["revision"] = revision;
         }
         for (field, value) in [
             ("page", 0),
@@ -1914,7 +1877,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
     let (input, output) = validators
         .get("symbols")
         .ok_or("candidate tool validators")?;
-    let request = json!({"fqdn":"rift://symbol/typescript/index#open","include":["signatures","documentation"]});
+    let request = json!({"symbol":"rift://symbol/typescript/index#open","include":["signatures","documentation"]});
     assert_validates(input, &request, "candidate request");
     let result = client
         .call_tool(tools_call_request("symbols", &request)?)
@@ -1968,7 +1931,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
         assert!(failure.text.contains("selection"), "{}", failure.text);
     }
     for (name, count) in [("Merge", 1), ("Pair", 2), ("absent", 0)] {
-        let request = json!({"fqdn":format!("rift://symbol/typescript/index#{name}")});
+        let request = json!({"symbol":format!("rift://symbol/typescript/index#{name}")});
         let result = client
             .call_tool(tools_call_request("symbols", &request)?)
             .await?;

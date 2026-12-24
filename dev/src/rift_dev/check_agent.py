@@ -202,7 +202,7 @@ async def declaration_contribution(client: Client, name: str) -> str:
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
     address = symbol_address(identity)
-    answer = await client.call("symbols", {"fqdn": address})
+    answer = await client.call("symbols", {"symbol": address})
     sources = candidate_sources(answer, address)
     require(len(sources) == 1, f"expected one candidate source: {answer}")
     source = sources[0]
@@ -228,7 +228,6 @@ async def declaration_contribution(client: Client, name: str) -> str:
             "query": f"SELECT (<{identity}> AS ?symbol) ?index ?unit ?start ?end ?source {{ "
             f"?element a :SyntaxElement; :of <{identity}>; :index ?index; :source ?source; "
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?index",
-            "revision": revision,
         },
     )
     require(

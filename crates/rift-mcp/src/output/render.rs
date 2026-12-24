@@ -46,6 +46,15 @@ pub(crate) trait Render {
         Ok(None)
     }
 
+    /// This answer read back from `structured`, its structured content after the typed
+    /// addresses in it were renamed. `None` for an answer that keeps its addresses as written.
+    fn reread(&self, _structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Writes this answer into `out`.
     ///
     /// # Errors
@@ -73,11 +82,21 @@ pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextErro
 }
 
 impl Render for rift_protocol::change::ChangeResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         let page = Page {
             pagination: &self.pagination,
         };
         layout::answer_of(out, &page, self.changes.len(), |out| {
+            let contexts = [("from", self.from.as_ref()), ("to", self.to.as_ref())];
+            let contexts = contexts
+                .iter()
+                .filter_map(|(label, context)| context.map(|context| (*label, context)))
+                .collect::<Vec<_>>();
+            layout::context_lines(out, &contexts)?;
             for change in &self.changes {
                 let value = serde_json::to_string(change)
                     .map_err(|error| TextError::Custom(error.to_string()))?;
@@ -89,6 +108,10 @@ impl Render for rift_protocol::change::ChangeResult {
 }
 
 impl Render for SearchResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -115,6 +138,10 @@ impl Render for SearchResult {
 }
 
 impl Render for rift_protocol::search_read::SearchReadResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         match self {
             Self::Results(result) => result.log_warnings(),
@@ -171,11 +198,15 @@ mod resource_tests;
 
 impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        symbol::canonical(out, self)
+        symbol::canonical(out, self, None)
     }
 }
 
 impl Render for rift_protocol::mcp_symbol::SymbolsResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -184,13 +215,17 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
             if index > 0 {
                 out.blank_line()?;
             }
-            symbol.render(out)?;
+            symbol::canonical(out, symbol, self.context.as_ref())?;
         }
         Ok(())
     }
 }
 
 impl Render for rift_protocol::mcp_edges::EdgesResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -202,48 +237,55 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
             if index > 0 {
                 out.blank_line()?;
             }
-            symbol::edges(out, symbol)?;
+            symbol::edges(out, symbol, self.context.as_ref())?;
         }
         Ok(())
     }
 }
 
 impl Render for rift_protocol::mcp_flows::FlowsToolResult {
+    fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
+        Some(serde::Deserialize::deserialize(structured))
+    }
+
     fn log_warnings(&mut self) {
         record_warnings(self.warnings_mut());
     }
 
-    /// Writes one numbered block per flow, a blank line between two flows: the first step, then
-    /// each further step led by the exact kind of the edge that reaches it, or one no-flow line
-    /// for an empty page. Then each stopped branch and the revision the walk read.
+    /// Writes one numbered block per flow, a blank line between two flows: its title, the
+    /// context line and one empty line, the first step, then each further step led by the exact
+    /// kind of the edge that reaches it, or one no-flow line for an empty page. Then each stopped
+    /// branch and the revision the walk read.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_flows::FlowsToolResult;
 
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
+        let context = layout::context_label(self.context());
+        let no_flow = format!("no flow from {from} to {to}");
         match self {
             FlowsToolResult::Unavailable {
                 reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
                 ..
-            } => out.raw_line(0, &format!("no flow from {from} to {to}"))?,
+            } => layout::element(out, &no_flow, &context)?,
             FlowsToolResult::Unavailable { reason, .. } => {
-                out.raw_line(0, &format!("flows from {from} to {to}"))?;
+                layout::element(out, &format!("flows from {from} to {to}"), &context)?;
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
-                flows, next_cursor, ..
+                flows, page, more, ..
             } => {
                 if flows.is_empty() {
-                    out.raw_line(0, &format!("no flow from {from} to {to}"))?;
+                    layout::element(out, &no_flow, &context)?;
                 }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
                         out.blank_line()?;
                     }
-                    flow::candidate(out, index.saturating_add(1), candidate)?;
+                    flow::candidate(out, index.saturating_add(1), self.context(), candidate)?;
                 }
-                if let Some(cursor) = next_cursor {
-                    out.raw_line(0, &format!("next_cursor {cursor}"))?;
+                if *more {
+                    out.raw_line(0, &format!("next page {}", page.saturating_add(1)))?;
                 }
             }
         }

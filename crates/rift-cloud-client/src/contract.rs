@@ -818,7 +818,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<DocumentationHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsRequest>();
     let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsResult>();
     let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
@@ -827,7 +827,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
 
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsToolParams>();
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsToolResult>();
-    let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesRequest>();
     let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeFeature>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeInclude>();

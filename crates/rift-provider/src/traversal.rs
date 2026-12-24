@@ -160,11 +160,11 @@ impl FlowEnd {
 
 /// Page of a flow walk.
 #[derive(Clone, Copy, Debug)]
-pub struct FlowWalkLimits<'cursor> {
+pub struct FlowWalkLimits {
     /// Flows to show on this page.
     pub flows_max: usize,
-    /// Opaque continuation from the preceding page of the same publication and endpoints.
-    pub cursor: Option<&'cursor str>,
+    /// Flows of the preceding pages, walked and left out.
+    pub skip: usize,
 }
 
 /// One step of a walked flow: where it stands and the exact kind of the claim that reached it.
@@ -194,8 +194,8 @@ pub struct FlowWalk {
     pub stopped: Vec<StoppedOccurrence>,
     /// Whether the evidence of every read visit covered each use inside it.
     pub covered: bool,
-    /// Continuation of the lazy path enumeration.
-    pub next_cursor: Option<String>,
+    /// Whether a flow follows the last one of this page.
+    pub more: bool,
     /// Visits whose claims the walk read.
     pub visited: usize,
 }
@@ -293,7 +293,7 @@ pub fn walk(
     starts: Vec<OccurrenceTarget>,
     end: &FlowEnd,
     evidence: &mut impl FlowEvidence,
-    limits: FlowWalkLimits<'_>,
+    limits: FlowWalkLimits,
     filter: &FlowFilter,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
     let (mut reach, mut origins) = Reach::from_starts(starts);
@@ -312,13 +312,13 @@ pub fn walk(
         reach.nodes[index].hops = hops;
     }
     origins.sort_by_key(|origin| reach.nodes[*origin].visit.key());
-    let (flows, next_cursor) = list_flows(&reach, &origins, end, limits)?;
+    let (flows, more) = list_flows(&reach, &origins, end, limits)?;
     Ok(FlowWalk {
         flows,
         visited: read.len(),
         stopped: reach.stopped,
         covered: reach.covered,
-        next_cursor,
+        more,
     })
 }
 
@@ -637,6 +637,10 @@ fn competing_targets<'a>(targets: impl Iterator<Item = &'a (ExactKind, Occurrenc
     })
 }
 
+/// Most hops one flow page may try: a walk past it ends with
+/// [`SymbolUnavailableReason::ResultBound`], not a partial page.
+pub const FLOW_STEPS_MAX: usize = 1 << 20;
+
 /// A partial flow: the nodes it passed and the kinds of the hops between them.
 #[derive(Clone)]
 struct Partial {
@@ -649,30 +653,19 @@ fn list_flows(
     reach: &Reach,
     origins: &[usize],
     end: &FlowEnd,
-    limits: FlowWalkLimits<'_>,
-) -> Result<(Vec<Vec<WalkStep>>, Option<String>), SymbolUnavailableReason> {
+    limits: FlowWalkLimits,
+) -> Result<(Vec<Vec<WalkStep>>, bool), SymbolUnavailableReason> {
     if limits.flows_max == 0 {
         return Err(SymbolUnavailableReason::Selection);
     }
-    let mut state = match limits.cursor {
-        Some(cursor) => cursor
-            .split('.')
-            .map(|part| usize::from_str_radix(part, 16))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| SymbolUnavailableReason::Selection)?,
-        None => vec![2, 0, 0],
-    };
-    if state.len() < 3
-        || state.len() > reach.nodes.len() + 3
-        || state[0] < 2
-        || state[0] > reach.nodes.len() + 1
-    {
-        return Err(SymbolUnavailableReason::Selection);
-    }
+    // The enumeration state: the flow length, the origin, then the hop chosen at each step.
+    let mut state = vec![2, 0, 0];
+    let mut skipped = 0;
+    let mut steps = 0_usize;
     let reaching = reaching_end(reach, end);
     let mut flows = Vec::new();
     if reaching.is_empty() {
-        return Ok((flows, None));
+        return Ok((flows, false));
     }
     while state[0] <= reach.nodes.len() + 1 {
         if state[1] >= origins.len() {
@@ -705,16 +698,19 @@ fn list_flows(
             continue;
         };
         state[next] += 1;
+        steps += 1;
+        if steps > FLOW_STEPS_MAX {
+            return Err(SymbolUnavailableReason::ResultBound);
+        }
         let accepted = end.accepts(&reach.nodes[hop.to].visit);
         if accepted && partial.nodes.len() + 1 == state[0] {
-            flows.push(partial.extended(hop).steps(reach));
             if flows.len() == limits.flows_max {
-                let cursor = state
-                    .iter()
-                    .map(|value| format!("{value:x}"))
-                    .collect::<Vec<_>>()
-                    .join(".");
-                return Ok((flows, Some(cursor)));
+                return Ok((flows, true));
+            }
+            if skipped < limits.skip {
+                skipped += 1;
+            } else {
+                flows.push(partial.extended(hop).steps(reach));
             }
         } else if !accepted
             && partial.nodes.len() + 1 < state[0]
@@ -726,7 +722,7 @@ fn list_flows(
             state.push(0);
         }
     }
-    Ok((flows, None))
+    Ok((flows, false))
 }
 
 impl Partial {

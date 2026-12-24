@@ -143,12 +143,115 @@ pub enum SymbolNamespace<RegistryField = String> {
 }
 
 /// Decodes an MCP context with the shipped registry enum before retaining its selected namespace.
+///
+/// A context string selects the namespace its profile names, or the served project: the
+/// worktree it names is the workspace the request reaches, which the proxy routes per call.
 pub(crate) fn deserialize_mcp_context<'de, D>(deserializer: D) -> Result<SymbolNamespace, D::Error>
 where
     D: Deserializer<'de>,
 {
-    SymbolNamespace::<KnownRegistry>::deserialize(deserializer)
-        .map(|namespace| namespace.map_registry(|registry| registry.as_str().to_owned()))
+    let value = serde_json::Value::deserialize(deserializer)?;
+    mcp_context_namespace(value).map_err(serde::de::Error::custom)
+}
+
+/// The namespace the MCP `context` argument `value` selects: a namespace object, or a
+/// context string whose project and profile name a registered project or a profile.
+///
+/// # Errors
+/// Returns the refusal of [`crate::context::ReadContext::parse`] for a malformed string,
+/// `context_invalid` naming `revision`, `staged` or `package` for a string that names one,
+/// which this read does not take, and the namespace grammar violation of an object.
+pub fn mcp_context_namespace(value: serde_json::Value) -> Result<SymbolNamespace, RiftError> {
+    let serde_json::Value::String(text) = value else {
+        return SymbolNamespace::<KnownRegistry>::deserialize(value)
+            .map(|namespace| namespace.map_registry(|registry| registry.as_str().to_owned()))
+            .map_err(|source| {
+                errors::server::context_invalid()
+                    .key("context")
+                    .violation(source.to_string())
+                    .error()
+            });
+    };
+    let context = crate::context::ReadContext::parse(&text)?;
+    let unread = [
+        ("revision", context.revision().is_some()),
+        ("staged", context.staged()),
+        ("package", context.package().is_some()),
+    ];
+    if let Some((key, _)) = unread.into_iter().find(|(_, named)| *named) {
+        return Err(errors::server::context_invalid()
+            .key(key)
+            .violation("this read takes the worktree, the project and the profile of its context")
+            .error());
+    }
+    Ok(context_owner(&context))
+}
+
+/// The project or profile whose files `context` reads: the registered project its `project`
+/// names, the profile its `profile` names in that project, or the served project.
+#[must_use]
+pub fn context_owner(context: &crate::context::ReadContext) -> SymbolNamespace {
+    match (context.project(), context.profile()) {
+        (None, None) => SymbolNamespace::Local,
+        (None, Some(name)) => SymbolNamespace::ProfileLocal {
+            name: name.to_owned(),
+        },
+        (Some(project), None) => SymbolNamespace::NamedLocal {
+            name: project.to_owned(),
+        },
+        (Some(project), Some(name)) => SymbolNamespace::NamedProfileLocal {
+            project: project.to_owned(),
+            name: name.to_owned(),
+        },
+    }
+}
+
+/// The namespace and the release a context selects for a `symbols` or `edges` read: the
+/// dependency release its `package` names, the registered project or the profile it names,
+/// or the served project.
+/// The commit of its `revision` is resolved inside its worktree by the server that reads it.
+///
+/// # Errors
+/// Returns `context_invalid` naming `staged` for a context that names it, which these reads
+/// do not take yet, and naming `package` for a package manager without a known registry,
+/// or for a package beside a `revision`, which names another commit of the project.
+pub fn candidate_context(
+    context: Option<&crate::context::ReadContext>,
+) -> Result<(SymbolNamespace, Option<crate::revision::Revision>), RiftError> {
+    let Some(context) = context else {
+        return Ok((SymbolNamespace::Local, None));
+    };
+    let refused = |key: &str, violation: &str| {
+        errors::server::context_invalid()
+            .key(key)
+            .violation(violation.to_owned())
+            .error()
+    };
+    if context.staged() {
+        return Err(refused(
+            "staged",
+            "this read takes the live files or one commit of a worktree",
+        ));
+    }
+    if let Some(package) = context.package() {
+        if context.revision().is_some() {
+            return Err(refused(
+                "package",
+                "a package names its own release; not with revision",
+            ));
+        }
+        let registry = KnownRegistry::default_for(package.manager())
+            .ok_or_else(|| refused("package", "this package manager has no known registry"))?;
+        let owner = SymbolNamespace::Package {
+            manager: package.manager().to_owned(),
+            registry: registry.as_str().to_owned(),
+            name: package.name().to_owned(),
+        };
+        let release = crate::revision::Revision::release(&owner, package.version())
+            .map_err(|source| refused("package", source.message()))?;
+        return Ok((owner, Some(release)));
+    }
+    Ok((context_owner(context), None))
 }
 
 /// Namespace selected by a symbol address. Package registry selection travels separately.
