@@ -332,15 +332,10 @@ impl ReadRecord {
 }
 
 impl TextSourceFile {
-    /// A fixture source with its captured temporary file's raw stat identity.
+    /// A fixture source with the key of a captured file of its own.
     #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
-        let captured = tempfile::NamedTempFile::new().expect("fixture file");
-        std::fs::write(captured.path(), &content).expect("fixture source");
-        let identity = FileIdentity::Stat(FileStat::of(
-            &captured.as_file().metadata().expect("fixture stat"),
-        ));
-        let key = FileKey::captured(captured.path(), identity);
+        let key = crate::test_capture(&content);
         Self::keyed(path, content, key, false, None, None, None)
     }
 
